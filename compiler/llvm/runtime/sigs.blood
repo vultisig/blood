@@ -931,7 +931,7 @@ pub fn rt_export_global_decl_for(mode: RtMode, target: LlvmTarget, sym: str) -> 
 }
 
 /// Process-wide hook (`i32 (ptr, i64)`) installed by a hosted `TestBatch` `main` once
-/// `BLOOD_TEST_DONE` is captured; `null` in standalone programs, libraries, and Wasm.
+/// `BLOOD_TEST_DONE` is captured; `null` in standalone programs, libraries, Wasm, and bare-metal targets.
 priv const TEST_SKIP_HOOK_SYM: str = "@__blood_test_skip_hook"
 
 /// Declaration line for [[TEST_SKIP_HOOK_SYM]] derived from its `RT_SIGS` row when `rt_decls`
@@ -1017,7 +1017,7 @@ pub fn push_c_decls(mut set: Vec<EmitRow>, syms: Vec<str>) {
 }
 
 /// Target pointer-width variant of [[push_c_decls]].
-pub fn push_c_decls_for(mut set: Vec<EmitRow>, syms: Vec<str>, ptr: PtrWidth) {
+pub fn push_c_decls_for(mut set: Vec<EmitRow>, syms: [str], ptr: PtrWidth) {
     for sym in syms { if runtime_declaration_for(sym, ptr) is Option.Some(value) { set.push(c_decl(sym, value)) } }
 }
 
