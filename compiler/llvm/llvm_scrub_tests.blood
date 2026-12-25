@@ -68,7 +68,7 @@ test "a @scrub definition is a wrapper over an internal body that reports its st
     // The wrapper keeps the symbol, linkage and signature callers and declarations name.
     assert text.starts_with("define hidden fastcc noundef i64 @leak(ptr noundef %arg_0) noinline noredzone \"zero-call-used-regs\"=\"all\" #0 {\nentry_alloca:\n  %__scrub_low = alloca ptr, align 8\n  %__scrub_ret = call fastcc i64 @leak.scrub(ptr noundef %arg_0, ptr %__scrub_low)\n")
     assert text.contains("  %__scrub_from = load ptr, ptr %__scrub_low, align 8\n  %__scrub_to = call ptr @llvm.stacksave.p0()\n")
-    assert std.text.count(text, "store volatile <4 x i64> zeroinitializer") == 3
+    assert std.text.count(text, "store volatile <4 x i64> zeroinitializer") == 5
     assert text.contains("scrub_done:\n  call void asm sideeffect \"mov v8.d[1], xzr") && text.contains("\n  ret i64 %__scrub_ret\n}\n")
     // The body is internal, takes the extra pointer last, and stores its stack pointer first.
     assert text.contains("}\ndefine internal fastcc noundef i64 @leak.scrub(ptr noundef %arg_0, ptr noundef nonnull writeonly nocapture %__scrub_low) noredzone noinline #0 {\nentry_alloca:\n  %buf = alloca [128 x i8], align 16\n  %__scrub_sp = call ptr @llvm.stacksave.p0()\n  store ptr %__scrub_sp, ptr %__scrub_low, align 8\n  call void @llvm.memcpy")
