@@ -26,8 +26,8 @@ priv fn scrub_leaky_def(sym: str, scrub: FrameScrub) -> IrFnDef {
 /// may judge it.
 priv fn scrub_module(triple: str) -> str {
     let ir: str = "target triple = \"$triple\"\ndeclare void @scrub_seen(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n$DECL_STACKSAVE\n"
-    let how = if triple.starts_with("x86_64") { FrameScrub.WipeX64 } else { FrameScrub.WipeArm64 }
-    if how is FrameScrub.WipeX64 { ir.push(SCRUB_VREGS_GLOBAL); ir.push(scrub_vregs_probe_ir()) }
+    let how = if triple.starts_with("x86_64") { FrameScrub.WipeX64 { avx: false } } else { FrameScrub.WipeArm64 }
+    if how is FrameScrub.WipeX64 { .. } { ir.push(SCRUB_VREGS_GLOBAL); ir.push(scrub_vregs_probe_ir()) }
     ir.push(ir_fn_text(scrub_leaky_def("@leak_plain", FrameScrub.Off), false, FnPlacement.Normal))
     ir.push(ir_fn_text(scrub_leaky_def("@leak_scrub", how), false, FnPlacement.Normal))
     for name in ["plain", "scrub"] {
@@ -68,7 +68,7 @@ test "a @scrub definition is a wrapper over an internal body that reports its st
     // The wrapper keeps the symbol, linkage and signature callers and declarations name.
     assert text.starts_with("define hidden fastcc noundef i64 @leak(ptr noundef %arg_0) noinline noredzone \"zero-call-used-regs\"=\"all\" #0 {\nentry_alloca:\n  %__scrub_low = alloca ptr, align 8\n  %__scrub_ret = call fastcc i64 @leak.scrub(ptr noundef %arg_0, ptr %__scrub_low)\n")
     assert text.contains("  %__scrub_from = load ptr, ptr %__scrub_low, align 8\n  %__scrub_to = call ptr @llvm.stacksave.p0()\n")
-    assert std.text.count(text, "store volatile i64 0, ptr %__scrub_at, align 8") == 1
+    assert std.text.count(text, "store volatile <4 x i64> zeroinitializer") == 2
     assert text.contains("scrub_done:\n  call void asm sideeffect \"mov v8.d[1], xzr") && text.contains("\n  ret i64 %__scrub_ret\n}\n")
     // The body is internal, takes the extra pointer last, and stores its stack pointer first.
     assert text.contains("}\ndefine internal fastcc noundef i64 @leak.scrub(ptr noundef %arg_0, ptr noundef nonnull writeonly nocapture %__scrub_low) noredzone noinline #0 {\nentry_alloca:\n  %buf = alloca [128 x i8], align 16\n  %__scrub_sp = call ptr @llvm.stacksave.p0()\n  store ptr %__scrub_sp, ptr %__scrub_low, align 8\n  call void @llvm.memcpy")
@@ -81,11 +81,18 @@ test "a @scrub definition is a wrapper over an internal body that reports its st
     assert unit_text.starts_with("define internal fastcc void @\"t.f$1\"() noinline noredzone \"zero-call-used-regs\"=\"all\" #3 {\n")
     assert unit_text.contains("  call fastcc void @\"t.f$1.scrub\"(ptr %__scrub_low)\n") && !unit_text.contains("%__scrub_ret")
     assert unit_text.contains("\"()\n  ret void\n}\ndefine internal fastcc void @\"t.f$1.scrub\"(ptr noundef nonnull writeonly nocapture %__scrub_low) noredzone noinline #3 {\n")
-    // x86-64 asks the CPU which vector state it has; a vector result keeps its upper half.
-    let x64 = ir_fn_text(scrub_leaky_def("@leak", FrameScrub.WipeX64), false, FnPlacement.Normal)
-    assert x64.contains("@__blood_scrub_vregs_probe()") && x64.contains("scrub_avx512:\n  call void asm sideeffect \".byte 0x62,0xa1,0x7d,0x40,0xef,0xc0,") && x64.contains("\".byte 0xc5,0xf8,0x77\"")
-    let wide = ir_fn_text(IrFnDef { ret: "<4 x i64>", ..scrub_leaky_def("@leak", FrameScrub.WipeX64) }, false, FnPlacement.Normal)
-    assert wide.contains("scrub_avx512:") && !wide.contains("0xc5,0xf8,0x77")
+    // x86-64: a body that calls out asks the CPU which vector state it has; one that calls nothing,
+    // or only traps, clears `xmm0` to `xmm15` alone; a vector result is left to the backend.
+    let x64 = ir_fn_text(scrub_leaky_def("@leak", FrameScrub.WipeX64 { avx: true }), false, FnPlacement.Normal)
+    assert x64.contains("\"zero-call-used-regs\"=\"all-gpr\"") && x64.contains("@__blood_scrub_vregs_probe()")
+    assert x64.contains(".byte 0x62,0xa1,0x7d,0x40,0xef,0xc0,") && x64.contains("\".byte 0xc5,0xf9,0xef,0xc0,") && !x64.contains("0x66,0x0f,0xef,0xc0")
+    let old_cpu = ir_fn_text(scrub_leaky_def("@leak", FrameScrub.WipeX64 { avx: false }), false, FnPlacement.Normal)
+    assert old_cpu.contains("0xc5,0xf9,0xef,0xc0") && old_cpu.contains("0x66,0x0f,0xef,0xc0")
+    let leaf = IrFnDef { body: "  %c = icmp eq i64 0, 1\n  br i1 %c, label %t, label %r\nt:\n  call void @blood_trap(i32 1)\n  unreachable\nr:\n  %m = call i64 @llvm.umin.i64(i64 1, i64 2)\n  ret i64 %m\n}\n", ..scrub_leaky_def("@leak", FrameScrub.WipeX64 { avx: true }) }
+    let quiet = ir_fn_text(leaf, false, FnPlacement.Normal)
+    assert quiet.contains("0xc5,0xf9,0xef,0xc0") && !quiet.contains("__scrub_state") && !quiet.contains("0x62,0xa1")
+    let wide = ir_fn_text(IrFnDef { ret: "<4 x i64>", ..scrub_leaky_def("@leak", FrameScrub.WipeX64 { avx: true }) }, false, FnPlacement.Normal)
+    assert wide.contains("=\"all\"") && wide.contains("0x62,0xa1") && !wide.contains("0xc5,0xf9,0xef,0xc0")
     assert scrub_body_sym("@plain") == "@plain.scrub"
     assert ir_ret_type("noundef zeroext i8") == "i8" && ir_ret_type("{ i64, i64 }") == "{ i64, i64 }" && ir_ret_type("void") == "void"
 }
@@ -96,15 +103,15 @@ test "a @scrub function is refused where its wrapper cannot exist" {
         params: [], return_type: 0u32, slots: [], reg_types: [], blocks: [],
         uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
     }
-    assert try { frame_scrub(f, LlvmTarget.Aarch64MacOs, false, IrLinkage.Internal)? } catch { BodyGap { .. } => FrameScrub.Off } is FrameScrub.WipeArm64
-    assert try { frame_scrub(f, LlvmTarget.X86_64Linux, false, IrLinkage.Hidden)? } catch { BodyGap { .. } => FrameScrub.Off } is FrameScrub.WipeX64
+    assert try { frame_scrub(f, LlvmTarget.Aarch64MacOs, TargetCpuAttrs {}, false, IrLinkage.Internal)? } catch { BodyGap { .. } => FrameScrub.Off } is FrameScrub.WipeArm64
+    assert try { frame_scrub(f, LlvmTarget.X86_64Linux, TargetCpuAttrs {}, false, IrLinkage.Hidden)? } catch { BodyGap { .. } => FrameScrub.Off } is FrameScrub.WipeX64 { .. }
     for target in [LlvmTarget.Wasm32Unknown, LlvmTarget.Wasm32Wasi] {
-        assert try { let _ = frame_scrub(f, target, false, IrLinkage.Internal)?; false } catch { BodyGap { reason } => reason.contains("@scrub is not available on this target") }
+        assert try { let _ = frame_scrub(f, target, TargetCpuAttrs {}, false, IrLinkage.Internal)?; false } catch { BodyGap { reason } => reason.contains("@scrub is not available on this target") }
     }
-    assert try { let _ = frame_scrub(f, LlvmTarget.Aarch64MacOs, true, IrLinkage.Internal)?; false } catch { BodyGap { reason } => reason.contains("continuation") }
-    assert try { let _ = frame_scrub(f, LlvmTarget.Aarch64MacOs, false, IrLinkage.AvailableExternally)?; false } catch { BodyGap { reason } => reason.contains("inlining") }
+    assert try { let _ = frame_scrub(f, LlvmTarget.Aarch64MacOs, TargetCpuAttrs {}, true, IrLinkage.Internal)?; false } catch { BodyGap { reason } => reason.contains("continuation") }
+    assert try { let _ = frame_scrub(f, LlvmTarget.Aarch64MacOs, TargetCpuAttrs {}, false, IrLinkage.AvailableExternally)?; false } catch { BodyGap { reason } => reason.contains("inlining") }
     let plain = BirFunction { scrub: false, ..f.clone() }
-    assert try { frame_scrub(plain, LlvmTarget.Wasm32Unknown, true, IrLinkage.AvailableExternally)? } catch { BodyGap { .. } => FrameScrub.WipeX64 } is FrameScrub.Off
+    assert try { frame_scrub(plain, LlvmTarget.Wasm32Unknown, TargetCpuAttrs {}, true, IrLinkage.AvailableExternally)? } catch { BodyGap { .. } => FrameScrub.WipeArm64 } is FrameScrub.Off
 }
 
 /// The outside judge: clang accepts the module, and in the machine code it writes for the wrapper
@@ -135,7 +142,7 @@ test "clang zeroes the caller-saved registers before a @scrub wrapper's ret" {
             std.r#test.assert_msg(last_call > 0u64, wrapper)
             let tail = wrapper[last_call..wrapper.len]
             let zeroed: Vec<str> = if std.os.linux() {
-                ["xorl\t%ecx, %ecx", "xorl\t%edx, %edx", "xorl\t%esi, %esi", "xorl\t%edi, %edi", "xorl\t%r8d, %r8d", "xorl\t%r9d, %r9d", "xorl\t%r10d, %r10d", "xorl\t%r11d, %r11d", "%xmm0, %xmm0", "%xmm15, %xmm15"]
+                ["xorl\t%ecx, %ecx", "xorl\t%edx, %edx", "xorl\t%esi, %esi", "xorl\t%edi, %edi", "xorl\t%r8d, %r8d", "xorl\t%r9d, %r9d", "xorl\t%r10d, %r10d", "xorl\t%r11d, %r11d", ".byte\t102"]
             } else {
                 let rows: Vec<str> = []
                 for r in 1u64..18u64 { rows.push("mov\tx$r, #0") }
