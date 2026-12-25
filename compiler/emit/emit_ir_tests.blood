@@ -956,8 +956,8 @@ test "emit_ir: units are numbered by name, and a new export clears the last one'
         blood.drive_core.disk_replace(mut disk, "out/notes.s", std.bytes.of_str("kept\n"))?
         let cc = CcIdentity { version: "clang", target: "x86_64-unknown-linux-gnu", flags: ["-O2"] }
         let man = "schema: b2.seed.ir.v1\n"
-        man.push(emit_ir_listed_manifest(cc.clone(), [ub.clone(), ua.clone()])?)
-        let rep = emit_ir_files(mut disk, "out", "x86_64-unknown-linux-gnu", cc.clone(), NativeLinkSpec {}, mut man, [ub.clone(), ua.clone()])?
+        man.push(emit_ir_listed_manifest(cc, [ub.clone(), ua.clone()])?)
+        let rep = emit_ir_files(mut disk, "out", "x86_64-unknown-linux-gnu", cc, NativeLinkSpec {}, mut man, [ub.clone(), ua.clone()])?
         assert rep.shards == 2u64 && rep.listed == 0u64
         for stale in ["out/0007-gone.ll", "out/0007-gone.opt.ll", "out/0007-gone.s"] {
             assert (try blood.drive_core.disk_read(mut disk, stale)).ok() is .None
@@ -965,9 +965,9 @@ test "emit_ir: units are numbered by name, and a new export clears the last one'
         assert blood.drive_core.disk_read(mut disk, "out/notes.s")?.len() == 5u64
         let written = std.bytes.to_str(blood.drive_core.disk_read(mut disk, "out/MANIFEST.txt")?.view_of())?
         // Each `listed:` line names the object a build under `cc` makes of that unit's IR.
-        let want = "schema: b2.seed.ir.v1\nlisted: 0000-rt.s 0000-rt.opt.ll ${emit_shard_obj_name(cc.clone(), "aa")}\nlisted: 0001-shard_1.s 0001-shard_1.opt.ll ${emit_shard_obj_name(cc.clone(), "bb")}\n0000-rt.ll 4 aa\n0001-shard_1.ll 4 bb\n"
+        let want = "schema: b2.seed.ir.v1\nlisted: 0000-rt.s 0000-rt.opt.ll ${emit_shard_obj_name(cc, "aa")}\nlisted: 0001-shard_1.s 0001-shard_1.opt.ll ${emit_shard_obj_name(cc, "bb")}\n0000-rt.ll 4 aa\n0001-shard_1.ll 4 bb\n"
         assert written == want
-        assert emit_shard_obj_name(cc.clone(), "aa") != emit_shard_obj_name(CcIdentity { flags: ["-O3"], ..cc.clone() }, "aa")
+        assert emit_shard_obj_name(cc, "aa") != emit_shard_obj_name(CcIdentity { flags: ["-O3"], ..cc.clone() }, "aa")
     }
 }
 
@@ -990,7 +990,7 @@ test "emit_ir: listing runs clang twice per unit with the manifest's flags and r
         let ub = EmittedUnit { name: "shard_1", ir: "; b\n", key: blood.Hash.def(blood.zero_hash()), bytes_hex: "bb", shared: [] }
         let ua = EmittedUnit { name: "rt", ir: "; a\n", key: blood.Hash.def(blood.zero_hash()), bytes_hex: "aa", shared: [] }
         let cc = CcIdentity { version: "clang", target: "", flags: ["-O2", "-ffunction-sections"] }
-        assert emit_ir_list_units("$dir/out", mock_cc, cc.clone(), [ub.clone(), ua.clone()])? == 2u64
+        assert emit_ir_list_units("$dir/out", mock_cc, cc, [ub.clone(), ua.clone()])? == 2u64
         let raw = std.bytes.Bytes.new()
         std.os.read_file("$dir/cc.log", mut raw)?
         let seen = std.bytes.to_str(raw.view_of())?
