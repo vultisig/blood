@@ -35,8 +35,8 @@ fn entry() -> u8 {
         let closed = sec_close(src, "scr_ret.entry", 997)?
         assert sec_run_vm(closed)? == 0u64
         let ir = sec_emit_all_ir(closed)?
-        assert std.text.count(ir, "\"zero-call-used-regs\"=\"all\"") == 7
-        assert std.text.count(ir, "store volatile i64 0, ptr %__scrub_at") == 7
+        assert std.text.count(ir, "\"zero-call-used-regs\"=\"all") == 7
+        assert std.text.count(ir, "store volatile <4 x i64> zeroinitializer, ptr %__scrub_at") == 7
         // An instruction spells the bare type: an attribute there does not parse.
         assert ir.contains("  ret i64 %__scrub_ret\n") && !ir.contains("ret noundef") && !ir.contains("= call fastcc noundef")
         let cc = compiler.ir_judge_any_cc()

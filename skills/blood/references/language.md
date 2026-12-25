@@ -447,12 +447,12 @@ pub fn mix(key: [u8; 32], mut out: [u8; 32]) {
 
 - **Wiped:** the function's whole stack frame (locals, spill slots, saved registers, and the sources
   of moved values) with volatile stores, then every caller-saved register that does not carry the
-  result: general and vector ones, on x86-64 also `zmm16`-`zmm31` when the CPU it runs on has
-  AVX-512, whatever CPU the build is for (libc's `memcpy` uses them). `volatile_zero` clears only the place it names; copies the optimizer made stay.
+  result: general and vector ones, on x86-64 also `zmm16`-`zmm31` and the masks `k0`-`k7` when the
+  CPU it runs on has AVX-512, whatever CPU the build is for (libc's `memcpy` and `memcmp` use them). `volatile_zero` clears only the place it names; copies the optimizer made stay.
 - **Not wiped:** frames of the functions it calls, unless LLVM inlines them or they are `@scrub`
   too, so mark each non-inlined callee that handles the secret; the returned value, which lands in
   the caller's frame and stays there unless the caller is `@scrub` too; arguments passed on the
-  stack; on arm64 `x18` and the SVE predicate registers; on x86-64 the AVX-512 masks, x87, MMX and AMX
+  stack; on arm64 `x18` and the SVE predicate registers; on x86-64 x87, MMX and AMX
   state; heap buffers. A trap skips it.
 - It keeps the function out of line, so `@inline`, `@inline(never)`, `@inline(always)` and `@cold`
   beside it are refused, and it takes no arguments. An `@intrinsic` cannot take it.
