@@ -225,7 +225,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     if !target_is_wasm(c.target) { fe.divisions = loop_divisions(f, m, ops, blocks) }
     if !(scrub is FrameScrub.Off) { fe.traps.sites.push(c_decl("llvm.stacksave.p0", DECL_STACKSAVE)) }
     if scrub is FrameScrub.WipeX64 {
-        fe.traps.sites.push(global_row("@__blood_scrub_vregs", SCRUB_VREGS_GLOBAL, true))
+        fe.traps.sites.push(global_row("@__blood_scrub_vregs", SCRUB_VREGS_GLOBAL.clone(), true))
         fe.traps.allocs.push(text_def_row("@__blood_scrub_vregs_probe", scrub_vregs_probe_ir(), true))
     }
     run.state = fe
