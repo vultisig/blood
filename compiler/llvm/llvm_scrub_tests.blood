@@ -26,7 +26,7 @@ priv fn scrub_leaky_def(sym: str, scrub: FrameScrub) -> IrFnDef {
 /// may judge it.
 priv fn scrub_module(triple: str) -> str {
     let ir: str = "target triple = \"$triple\"\ndeclare void @scrub_seen(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n$DECL_STACKSAVE\n"
-    let how = if triple.starts_with("x86_64") { FrameScrub.WipeX64 { avx: false } } else { FrameScrub.WipeArm64 }
+    let how = if triple.starts_with("x86_64") { FrameScrub.WipeX64 { avx: false, avx512: false } } else { FrameScrub.WipeArm64 }
     if how is FrameScrub.WipeX64 { .. } { ir.push(SCRUB_VREGS_GLOBAL); ir.push(scrub_vregs_probe_ir()) }
     ir.push(ir_fn_text(scrub_leaky_def("@leak_plain", FrameScrub.Off), false, FnPlacement.Normal))
     ir.push(ir_fn_text(scrub_leaky_def("@leak_scrub", how), false, FnPlacement.Normal))
@@ -68,7 +68,7 @@ test "a @scrub definition is a wrapper over an internal body that reports its st
     // The wrapper keeps the symbol, linkage and signature callers and declarations name.
     assert text.starts_with("define hidden fastcc noundef i64 @leak(ptr noundef %arg_0) noinline noredzone \"zero-call-used-regs\"=\"all\" #0 {\nentry_alloca:\n  %__scrub_low = alloca ptr, align 8\n  %__scrub_ret = call fastcc i64 @leak.scrub(ptr noundef %arg_0, ptr %__scrub_low)\n")
     assert text.contains("  %__scrub_from = load ptr, ptr %__scrub_low, align 8\n  %__scrub_to = call ptr @llvm.stacksave.p0()\n")
-    assert std.text.count(text, "store volatile <4 x i64> zeroinitializer") == 2
+    assert std.text.count(text, "store volatile <4 x i64> zeroinitializer") == 3
     assert text.contains("scrub_done:\n  call void asm sideeffect \"mov v8.d[1], xzr") && text.contains("\n  ret i64 %__scrub_ret\n}\n")
     // The body is internal, takes the extra pointer last, and stores its stack pointer first.
     assert text.contains("}\ndefine internal fastcc noundef i64 @leak.scrub(ptr noundef %arg_0, ptr noundef nonnull writeonly nocapture %__scrub_low) noredzone noinline #0 {\nentry_alloca:\n  %buf = alloca [128 x i8], align 16\n  %__scrub_sp = call ptr @llvm.stacksave.p0()\n  store ptr %__scrub_sp, ptr %__scrub_low, align 8\n  call void @llvm.memcpy")
@@ -83,15 +83,18 @@ test "a @scrub definition is a wrapper over an internal body that reports its st
     assert unit_text.contains("\"()\n  ret void\n}\ndefine internal fastcc void @\"t.f$1.scrub\"(ptr noundef nonnull writeonly nocapture %__scrub_low) noredzone noinline #3 {\n")
     // x86-64: a body that calls out asks the CPU which vector state it has; one that calls nothing,
     // or only traps, clears `xmm0` to `xmm15` alone; a vector result is left to the backend.
-    let x64 = ir_fn_text(scrub_leaky_def("@leak", FrameScrub.WipeX64 { avx: true }), false, FnPlacement.Normal)
+    let x64 = ir_fn_text(scrub_leaky_def("@leak", FrameScrub.WipeX64 { avx: true, avx512: false }), false, FnPlacement.Normal)
     assert x64.contains("\"zero-call-used-regs\"=\"all-gpr\"") && x64.contains("@__blood_scrub_vregs_probe()")
     assert x64.contains(".byte 0x62,0xa1,0x7d,0x40,0xef,0xc0,") && x64.contains("\".byte 0xc5,0xf9,0xef,0xc0,") && !x64.contains("0x66,0x0f,0xef,0xc0")
-    let old_cpu = ir_fn_text(scrub_leaky_def("@leak", FrameScrub.WipeX64 { avx: false }), false, FnPlacement.Normal)
+    let old_cpu = ir_fn_text(scrub_leaky_def("@leak", FrameScrub.WipeX64 { avx: false, avx512: false }), false, FnPlacement.Normal)
     assert old_cpu.contains("0xc5,0xf9,0xef,0xc0") && old_cpu.contains("0x66,0x0f,0xef,0xc0")
-    let leaf = IrFnDef { body: "  %c = icmp eq i64 0, 1\n  br i1 %c, label %t, label %r\nt:\n  call void @blood_trap(i32 1)\n  unreachable\nr:\n  %m = call i64 @llvm.umin.i64(i64 1, i64 2)\n  ret i64 %m\n}\n", ..scrub_leaky_def("@leak", FrameScrub.WipeX64 { avx: true }) }
+    let leaf = IrFnDef { body: "  %c = icmp eq i64 0, 1\n  br i1 %c, label %t, label %r\nt:\n  call void @blood_trap(i32 1)\n  unreachable\nr:\n  %m = call i64 @llvm.umin.i64(i64 1, i64 2)\n  ret i64 %m\n}\n", ..scrub_leaky_def("@leak", FrameScrub.WipeX64 { avx: true, avx512: false }) }
     let quiet = ir_fn_text(leaf, false, FnPlacement.Normal)
     assert quiet.contains("0xc5,0xf9,0xef,0xc0") && !quiet.contains("__scrub_state") && !quiet.contains("0x62,0xa1")
-    let wide = ir_fn_text(IrFnDef { ret: "<4 x i64>", ..scrub_leaky_def("@leak", FrameScrub.WipeX64 { avx: true }) }, false, FnPlacement.Normal)
+    // A build for AVX-512 may use those registers in a body that calls nothing.
+    let own = ir_fn_text(IrFnDef { scrub: FrameScrub.WipeX64 { avx: true, avx512: true }, ..leaf }, false, FnPlacement.Normal)
+    assert own.contains("0x62,0xa1") && own.contains("0xc5,0xfc,0x47,0xc0") && x64.contains("0xc5,0xfc,0x47,0xc0")
+    let wide = ir_fn_text(IrFnDef { ret: "<4 x i64>", ..scrub_leaky_def("@leak", FrameScrub.WipeX64 { avx: true, avx512: false }) }, false, FnPlacement.Normal)
     assert wide.contains("=\"all\"") && wide.contains("0x62,0xa1") && !wide.contains("0xc5,0xf9,0xef,0xc0")
     assert scrub_body_sym("@plain") == "@plain.scrub"
     assert ir_ret_type("noundef zeroext i8") == "i8" && ir_ret_type("{ i64, i64 }") == "{ i64, i64 }" && ir_ret_type("void") == "void"
@@ -202,21 +205,23 @@ test "a @scrub definition leaves no word of a secret on the dead stack" {
 
 /// libc copies with registers no build names: here `scrub_seen` puts a pattern in `zmm16` to `zmm31`,
 /// as an AVX-512 `memcpy` does. The plain call must leave it there, the
-/// `@scrub` one none of it. A machine without AVX-512 has no such state: the program says so (exit 0).
+/// `@scrub` one none of it; the masks `k0` to `k7` likewise. A machine without AVX-512 has no such state: the program says so (exit 0).
 test "a @scrub definition clears the AVX-512 registers its own build does not name" {
     provide { std.os.Libc } {
         let cc: str = ir_judge_any_cc()
         std.r#test.assert_msg(cc.len() > 0u64, "no clang to judge emitted IR with")
         if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return }
         let c_src: str = "#include <stdint.h>\n#include <string.h>\n"
-        c_src.push("extern uint64_t call_plain(const uint8_t *k);\nextern uint64_t call_scrub(const uint8_t *k);\n#define V __attribute__((target(\"avx512f\"), noinline))\n")
+        c_src.push("extern uint64_t call_plain(const uint8_t *k);\nextern uint64_t call_scrub(const uint8_t *k);\n#define V __attribute__((target(\"avx512f\"), noinline))\nstatic uint16_t m[8]; /* the masks */\n")
         c_src.push("static uint8_t secret[128];\nstatic uint8_t z[16][64];\nstatic int on;\n")
         c_src.push("V static void fill(void) {\n  uint32_t x = 0x5aa5;\n  __asm__ volatile(\"")
         for r in 16u64..32u64 { c_src.push("vpbroadcastd %0, %%zmm$r;") }
+        for r in 0u64..8u64 { c_src.push("kmovw %0, %%k$r;") }
         c_src.push("\" :: \"r\"(x));\n}\nvoid scrub_seen(const void *p) { (void)p; if (on) fill(); }\n")
         c_src.push("V static int left(uint64_t (*f)(const uint8_t *)) {\n  f(secret);\n  __asm__ volatile(\"")
         for r in 16u64..32u64 { c_src.push("vmovdqu64 %%zmm$r, ${(r - 16) * 64}(%0);") }
-        c_src.push("\" :: \"r\"(z) : \"memory\");\n  int n = 0;\n  for (int r = 0; r < 16; r++) for (int i = 0; i < 64; i++) n += z[r][i] != 0;\n  return n;\n}\n")
+        for r in 0u64..8u64 { c_src.push("kmovw %%k$r, ${r * 2}(%1);") }
+        c_src.push("\" :: \"r\"(z), \"r\"(m) : \"memory\");\n  int n = 0, k = 0;\n  for (int r = 0; r < 8; r++) k += m[r] != 0;\n  if (k != 0 && f == call_scrub) return 1;\n  if (k != 8 && f == call_plain) return 0;\n  for (int r = 0; r < 16; r++) for (int i = 0; i < 64; i++) n += z[r][i] != 0;\n  return n;\n}\n")
         c_src.push("int main(void) {\n  on = __builtin_cpu_supports(\"avx512f\");\n  if (!on) return 0;\n  if (left(call_plain) == 0) return 12;\n  return left(call_scrub) ? 14 : 0;\n}\n")
         let dir = std.os.temp_dir("/tmp", "blood-scrub-vregs")?
         defer { std.os.remove_all(dir) ?? () }
@@ -228,5 +233,44 @@ test "a @scrub definition clears the AVX-512 registers its own build does not na
         std.r#test.assert_msg(bout.status is std.sys.Exit.Code { code: 0 }, bout.stderr)
         let rout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/run"))? }
         std.r#test.assert_msg(rout.status is std.sys.Exit.Code { code: 0 }, "12 = the plain call left nothing to find, 14 = left after the @scrub call: ${rout.status is std.sys.Exit.Code { code: 14 }}")
+    }
+}
+
+/// The wipe stops at the body's own stack pointer: the lowest frame a program's stack holds may end
+/// at the guard page. Every size of frame (in words, 1 to 40) is painted below and above.
+test "a @scrub wrapper's wipe covers the frame and nothing below it" {
+    provide { std.os.Libc } {
+        let cc: str = ir_judge_any_cc()
+        std.r#test.assert_msg(cc.len() > 0u64, "no clang to judge emitted IR with")
+        if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return }
+        let ir: str = "target triple = \"x86_64-unknown-linux-gnu\"\n$DECL_STACKSAVE\n"
+        ir.push(SCRUB_VREGS_GLOBAL); ir.push(scrub_vregs_probe_ir())
+        let c_src: str = "#include <stdint.h>\n#include <string.h>\n#include <stdio.h>\nstatic _Alignas(64) uint8_t st[8192];\n"
+        let calls: str = ""
+        for n in 1u64..41u64 {
+            let body = "  store volatile i64 -1, ptr %b, align 8\n  %sp = call ptr @llvm.stacksave.p0()\n  %s = ptrtoint ptr %sp to i64\n  ret i64 %s\n}\n"
+            ir.push(ir_fn_text(IrFnDef { sym: "@f$n", linkage: IrLinkage.Hidden, ret: "i64", params: "", decl_params: "", attrs: "noinline ", dbg: "", allocas: [IrAlloca { name: "%b", ty: "[$n x i64]", align: 8 }], body, looped: false, scrub: FrameScrub.WipeX64 { avx: true, avx512: false } }, false, FnPlacement.Normal))
+            ir.push("define i64 @c$n() noinline #0 {\n  %r = call fastcc i64 @f$n()\n  ret i64 %r\n}\n")
+            c_src.push("uint64_t c$n(void);\n"); calls.push("  if ((r = go(c$n))) return r;\n")
+        }
+        ir.push("attributes #0 = { nounwind }\n")
+        // Runs `f` on a painted stack. Below the body's stack pointer nothing may change; above it, up
+        // to the wrapper's frame, no painted word may be left.
+        c_src.push("static int go(uint64_t (*f)(void)) {\n  uint64_t sp;\n  memset(st, 0xA5, sizeof st);\n")
+        c_src.push("  __asm__ volatile(\"mov %%rsp, %%rbx; mov %[top], %%rsp; call *%[f]; mov %%rbx, %%rsp\" : \"=a\"(sp) : [top] \"r\"(st + 4096), [f] \"r\"(f) : \"rbx\", \"rcx\", \"rdx\", \"rsi\", \"rdi\", \"r8\", \"r9\", \"r10\", \"r11\", \"memory\", \"cc\", \"xmm0\", \"xmm1\");\n")
+        c_src.push("  uint8_t *p = (uint8_t *)sp;\n  if (p < st || p >= st + 4096) return 10;\n")
+        c_src.push("  for (uint8_t *q = st; q < p; q++) if (*q != 0xA5) return 14;\n  for (uint8_t *q = p; q < p + 8; q++) if (*q) return 15;\n")
+        c_src.push("  uint64_t *w = (uint64_t *)p;\n  while (!*w) w++;\n  for (; (uint8_t *)w < st + 4096 - 48; w++) if (*w == 0xA5A5A5A5A5A5A5A5u || *w == ~0ull) return 16;\n  return 0;\n}\n")
+        c_src.push("int main(void) {\n  int r;\n"); c_src.push(calls); c_src.push("  return 0;\n}\n")
+        let dir = std.os.temp_dir("/tmp", "blood-scrub-edge")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/m.ll", ir)?
+        shard_test_write("$dir/d.c", c_src)?
+        let bcmd = std.sys.command(cc)
+        for a in ["-O2", "-march=x86-64-v3", "-Wno-override-module", "$dir/m.ll", "$dir/d.c", "-o", "$dir/run"] { std.sys.arg(mut bcmd, a) }
+        let bout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(bcmd)? }
+        std.r#test.assert_msg(bout.status is std.sys.Exit.Code { code: 0 }, bout.stderr)
+        let rout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/run"))? }
+        std.r#test.assert_msg(rout.status is std.sys.Exit.Code { code: 0 }, "14 = written below the body's frame: ${rout.status is std.sys.Exit.Code { code: 14 }}, 15 or 16 = frame left: ${rout.status is std.sys.Exit.Code { code: 15 }} ${rout.status is std.sys.Exit.Code { code: 16 }}")
     }
 }
