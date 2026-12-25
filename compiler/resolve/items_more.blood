@@ -100,6 +100,9 @@ priv fn item_export(c: Ctx, a: blood.SurfaceAttr, prev: Option<str>, prev_span: 
 /// `@inline` (or `@inline(always)`) splices a body into its callers and `@cold` keeps it out of
 /// line, so one function names at most one of them.
 priv const INLINE_COLD_CONTRADICT: str = "@inline and @cold contradict; a function is either inlined into its callers or kept out of line as a cold path"
+/// `@scrub` wipes the frame of one call, so the body is always its own out-of-line function:
+/// an inline mark contradicts it, and `@inline(never)` or `@cold` beside it says nothing new.
+priv const SCRUB_INLINE_CONTRADICT: str = "@scrub already keeps a function out of line so the frame it wipes is its own; write it without @inline, @inline(never) or @cold"
 priv const INLINE_NEVER_COLD_REDUNDANT: str = "@inline(never) is redundant beside @cold; @cold already keeps a function out of line"
 
 /// Embedded layer members begin after captured parameters; an ordinary function starts at zero.
@@ -159,6 +162,7 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
     let interpolator_span: Option<blood.TextSpan> = Option.None
     let constant_time: Option<blood.DefConstantTime> = Option.None
     let constant_time_span: Option<blood.TextSpan> = Option.None
+    let scrub_span: Option<blood.TextSpan> = Option.None
     for a in it.attrs { match a.path {
         "inline" => {
             if inline_span is Option.Some(prev) { fail dup_reject_at(a.span, prev, "duplicate @inline attribute; an item is inlined once") }
@@ -250,6 +254,11 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
             }
             target_features_span = Option.Some(a.span)
         }
+        "scrub" => {
+            if scrub_span is Option.Some(prev) { fail dup_reject_at(a.span, prev, "duplicate @scrub attribute; a function is scrubbed once") }
+            if a.args.len() != 0 { fail word_reject(blood.Code.Syntax, a.span, "@scrub takes no arguments") }
+            scrub_span = Option.Some(a.span)
+        }
         "interpolator" => {
             if policy is ExportPolicy.Forbidden { fail word_reject(blood.Code.Syntax, a.span, "@interpolator is only valid on a top-level function") }
             if it.intrinsic is Option.Some { fail word_reject(blood.Code.InvalidIntrinsicSignature, a.span, "@interpolator cannot be placed on an @intrinsic function") }
@@ -272,6 +281,10 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
     if target_span is Option.Some(at) && (export_name is Option.None || policy is ExportPolicy.Forbidden) {
         fail word_reject(blood.Code.UnsupportedType, at, "@target marks a foreign op or a top-level @c_fn/@export function: one C reaches only on those OSes")
     }
+    if scrub_span is Option.Some(at) {
+        if inline_span is Option.Some(prev) { fail dup_reject_at(at, prev, SCRUB_INLINE_CONTRADICT) }
+        if cold_span is Option.Some(prev) { fail dup_reject_at(at, prev, SCRUB_INLINE_CONTRADICT) }
+    }
     if target_features_span is Option.Some(at) {
         if inline_always || inline_hint {
             fail word_reject(blood.Code.UnsupportedType, at, "@target_feature cannot be combined with @inline or @inline(always); a feature-specialized function stays out of line so its instructions cannot leak into baseline callers")
@@ -280,7 +293,7 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
             fail word_reject(blood.Code.UnsupportedType, at, "@target_feature cannot be placed on an @export or @c_fn function; C callers do not run Blood's runtime feature check")
         }
     }
-    FnHead { func: blood.DefFn { type_params: move sig.generics, budget, todo, params, ret: rt, from_clause, errors, services, pre, post, body: std.meta.Expr { id: c.d.exprs.len() }, overflow, always_inline: inline_always, inline_hint, cold: cold_fn, inline_never, export_name, target_mask, signal_safe, interpolator, target_features, constant_time }, scope }
+    FnHead { func: blood.DefFn { type_params: move sig.generics, budget, todo, params, ret: rt, from_clause, errors, services, pre, post, body: std.meta.Expr { id: c.d.exprs.len() }, overflow, always_inline: inline_always, inline_hint, cold: cold_fn, inline_never, scrub: scrub_span is Option.Some, export_name, target_mask, signal_safe, interpolator, target_features, constant_time }, scope }
 }
 
 /// `@constant_time` or `@constant_time(public: [a, b])`: the positions of the parameters the

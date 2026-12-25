@@ -25,17 +25,18 @@ pub const INTERPOLATOR_TRAILER: u8 = 73u8;
 /// omitted from the interface projection (only own `stem` changes). Bit 4 is `@constant_time`:
 /// after the feature mask come a 2-byte LE count and that many 2-byte LE positions, the public
 /// parameters in ascending order. A caller's check reads them, so the interface projection
-/// carries them behind [[CONSTANT_TIME_TRAILER]].
+/// carries them behind [[CONSTANT_TIME_TRAILER]]. Bit 5 is `@scrub`, not part of the interface.
 pub const EXT_INLINE_NEVER: u8 = 4u8;
 pub const EXT_TARGET_FEATURES: u8 = 8u8;
 pub const EXT_CONSTANT_TIME: u8 = 16u8;
-pub const EXT_KNOWN_MASK: u8 = TAIL_MODE | EXT_INLINE_NEVER | EXT_TARGET_FEATURES | EXT_CONSTANT_TIME;
+pub const EXT_SCRUB: u8 = 32u8;
+pub const EXT_KNOWN_MASK: u8 = TAIL_MODE | EXT_INLINE_NEVER | EXT_TARGET_FEATURES | EXT_CONSTANT_TIME | EXT_SCRUB;
 /// The interface projection's mark for a `@constant_time` function (distinct from
 /// `INTERPOLATOR_TRAILER` = 73 and `LANG_TRAILER` = 76); the count and positions follow it.
 pub const CONSTANT_TIME_TRAILER: u8 = 67u8;
 
 /// A function tail's extension byte and what follows it.
-priv struct FnTailExt { mode: std.meta.OverflowMode, mode_byte: u8, inline_never: bool = false, target_features: u16 = 0u16, constant_time: Option<blood.DefConstantTime> = Option<blood.DefConstantTime>.None }
+priv struct FnTailExt { mode: std.meta.OverflowMode, mode_byte: u8, inline_never: bool = false, target_features: u16 = 0u16, scrub: bool = false, constant_time: Option<blood.DefConstantTime> = Option<blood.DefConstantTime>.None }
 
 /// `@constant_time`'s public parameter positions: strictly ascending, each below `n`.
 priv fn read_constant_time(bs: [u8], mut r: Reader, n: u64) -> blood.DefConstantTime fails { Malformed } {
@@ -73,19 +74,21 @@ priv fn read_fn_tail_ext(bs: [u8], mut r: Reader, tail: u8, tail_at: u64, n: u64
     let inline_never = (ext & EXT_INLINE_NEVER) != 0u8
     let has_tf = (ext & EXT_TARGET_FEATURES) != 0u8
     let has_ct = (ext & EXT_CONSTANT_TIME) != 0u8
-    if !inline_never && !has_tf && !has_ct { fail Malformed { at: ext_at } }
+    let scrub = (ext & EXT_SCRUB) != 0u8
+    if !inline_never && !has_tf && !has_ct && !scrub { fail Malformed { at: ext_at } }
     let target_features: u16 = if has_tf {
         let tf_at = r.at
         let v = read_le(bs, mut r, 2)?.to_u16()
         if v == 0u16 || (v & compiler.TARGET_FEATURE_ALL_MASK) != v { fail Malformed { at: tf_at } }
         v
     } else { 0u16 }
-    if inline_never && ((tail & TAIL_INLINE) != 0 || (tail & TAIL_COLD) != 0 || (tail & TAIL_INTRINSIC) != 0) { fail Malformed { at: tail_at } }
+    if (inline_never || scrub) && ((tail & TAIL_INLINE) != 0 || (tail & TAIL_COLD) != 0 || (tail & TAIL_INTRINSIC) != 0) { fail Malformed { at: tail_at } }
+    if inline_never && scrub { fail Malformed { at: ext_at } }
     if target_features != 0u16 && ((tail & TAIL_INLINE) != 0 || (tail & TAIL_INTRINSIC) != 0 || (tail & TAIL_EXPORT) != 0) { fail Malformed { at: tail_at } }
     // Resolve refuses `@constant_time` on an `@intrinsic`, so no definition it wrote carries the pair.
     if has_ct && (tail & TAIL_INTRINSIC) != 0 { fail Malformed { at: tail_at } }
     let constant_time: Option<blood.DefConstantTime> = if has_ct { Option.Some(read_constant_time(bs, mut r, n)?) } else { Option.None }
-    FnTailExt { mode, mode_byte, inline_never, target_features, constant_time }
+    FnTailExt { mode, mode_byte, inline_never, target_features, scrub, constant_time }
 }
 
 pub fn intrinsic_name_ok(name: str) -> bool {
@@ -130,6 +133,7 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
     let mode_byte = ext.mode_byte
     let inline_never = ext.inline_never
     let target_features = ext.target_features
+    let scrub = ext.scrub
     if (tail & TAIL_TARGET) != 0 && (tail & TAIL_EXPORT) == 0 { fail Malformed { at: tail_at } }
     let inline_marked = (tail & TAIL_INLINE) != 0
     let inline_always = inline_marked && (tail & TAIL_COLD) != 0
@@ -185,7 +189,7 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
     }
     r.locals = base; r.in_iface = true
     if site is FnSite.Member { r.type_params = ty_base }
-    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, export_name, intrinsic, target_mask, signal_safe, interpolator, target_features, constant_time: ext.constant_time }
+    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, scrub, export_name, intrinsic, target_mask, signal_safe, interpolator, target_features, constant_time: ext.constant_time }
 }
 
 @inline
@@ -219,7 +223,8 @@ pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fail
         TAIL_INTRINSIC
     } else { 0 }
     if (f.always_inline && f.inline_hint) || (f.cold && (f.always_inline || f.inline_hint || f.intrinsic is Option.Some)) { fail Malformed { at: out.len() } }
-    if f.inline_never && (f.always_inline || f.inline_hint || f.cold || f.intrinsic is Option.Some) { fail Malformed { at: out.len() } }
+    if (f.inline_never || f.scrub) && (f.always_inline || f.inline_hint || f.cold || f.intrinsic is Option.Some) { fail Malformed { at: out.len() } }
+    if f.inline_never && f.scrub { fail Malformed { at: out.len() } }
     if f.target_features != 0u16 {
         if (f.target_features & compiler.TARGET_FEATURE_ALL_MASK) != f.target_features { fail Malformed { at: out.len() } }
         if f.always_inline || f.inline_hint || f.intrinsic is Option.Some || f.export_name is Option.Some { fail Malformed { at: out.len() } }
@@ -232,11 +237,11 @@ pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fail
     let inline_flag: u8 = if f.always_inline || f.inline_hint { TAIL_INLINE } else { 0 }
     let cold_flag: u8 = if f.cold || f.always_inline { TAIL_COLD } else { 0 }
     if f.constant_time is Option.Some && (!(d.kind is blood.DefKind.Fn) || f.intrinsic is Option.Some) { fail Malformed { at: out.len() } }
-    let has_ext = f.inline_never || f.target_features != 0u16 || f.constant_time is Option.Some
+    let has_ext = f.inline_never || f.target_features != 0u16 || f.constant_time is Option.Some || f.scrub
     let tail_mode: u8 = if has_ext { TAIL_MODE } else { mode }
     out.push(tail_mode | inline_flag | cold_flag | (if annotated { TAIL_ANNOTATED } else { 0 }) | export_flag | intrinsic_flag | target_flag)
     if has_ext {
-        out.push(mode | (if f.inline_never { EXT_INLINE_NEVER } else { 0u8 }) | (if f.target_features != 0u16 { EXT_TARGET_FEATURES } else { 0u8 }) | (if f.constant_time is Option.Some { EXT_CONSTANT_TIME } else { 0u8 }))
+        out.push(mode | (if f.inline_never { EXT_INLINE_NEVER } else { 0u8 }) | (if f.target_features != 0u16 { EXT_TARGET_FEATURES } else { 0u8 }) | (if f.constant_time is Option.Some { EXT_CONSTANT_TIME } else { 0u8 }) | (if f.scrub { EXT_SCRUB } else { 0u8 }))
         if f.target_features != 0u16 {
             out.push((f.target_features & 0xFFu16).to_u8())
             out.push((f.target_features >> 8u16).to_u8())

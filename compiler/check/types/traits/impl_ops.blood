@@ -92,7 +92,8 @@ pub fn impl_op_state(move ctx: Env, type_params: Vec<blood.TypeParam>, op: blood
     s.b.g.header.always_inline = op.func.always_inline
     s.b.g.header.inline_hint = op.func.inline_hint
     s.b.g.header.cold = op.func.cold
-    s.b.g.header.inline_never = op.func.inline_never
+    s.b.g.header.inline_never = op.func.inline_never || op.func.scrub
+    s.b.g.header.scrub = op.func.scrub
     s.b.g.header.target_features = op.func.target_features
     s.b.g.header.budget = op.func.budget
     let self_ty = match saved_own.node { blood.SigNode.Impl { self_ty, .. } => import_inst(op_ctx, mut s, saved_own.types, empty, self_ty, own_subst(), at)?, _ => fail missing(at, blood.Construct.Malformed) }
