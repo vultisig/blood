@@ -115,11 +115,11 @@ A trap can surface through `blood test` as one failed row (`fail 101 blood trap:
   `IoKind.Invalid` when `from > tx.len()`; `Net.Live` forwards the raw send count for
   `from < tx.len()` without mapping `0` to an error), and still fails `IoKind.WouldBlock` when
   the send buffer is full — advance `from` by the returned count and retry after readiness.
+- **A trap skips every `defer`:** the trap path zeroes only live `std.crypto.Secret`s
+  and `std.crypto.wipe_on_trap(mut bytes) { b => .. }` regions.
 - **HashDoS on unseeded maps (`std.Map`, `std.Set`, `std.OrderedMap`):** `std.Map` uses a
   deterministic unseeded hash shared by `std.Set` and `std.OrderedMap`; adversarial keys can degrade
-  lookups to O(n). Use `std.SecureMap<K, V>` (keyed SipHash-1-3; `std.SecureMap<T, ()>` for sets)
-  for untrusted input (see `blood map --sig 'std.SecureMap*'` and `docs/blood-defaults.md`
-  in the Blood compiler repo).
+  lookups to O(n). Use `std.SecureMap<K, V>` (keyed SipHash-1-3; `V = ()` for sets) for them.
 
 A native `main` may declare `fails { .. }`. On the LLVM backend an uncaught failure prints
 `blood failure: ..` and a trace to stderr, then exits 1. Trace entries can include source
