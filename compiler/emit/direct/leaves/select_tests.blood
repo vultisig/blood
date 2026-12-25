@@ -210,7 +210,9 @@ test "emit_direct_bucket_leaf_ids drops split wrappers with empty marked and tie
     assert picked.len() == 5
 }
 
-test "emit_direct_bucket_leaf_ids enforces exact remaining marked-pool budget for tiny soft hints" {
+/// A forced kernel that takes its whole budget leaves the tiny hints theirs: charged to one budget,
+/// every one-line `@inline` helper of a shard with big kernels was called out of line.
+test "emit_direct_bucket_leaf_ids gives tiny soft hints a budget apart from forced kernels" {
     let caller_id = ed_sel_id("bench.demo.mb_caller")
     let wrap_id = ed_sel_id("pkg.demo.mb_wrap")
     let core_exact_id = ed_sel_id("pkg.demo.mb_core_exact")
@@ -241,8 +243,8 @@ test "emit_direct_bucket_leaf_ids enforces exact remaining marked-pool budget fo
     )?
     assert picked.contains(wrap_id)
     assert picked.contains(core_exact_id)
-    assert !picked.contains(hint_id)
-    assert picked.len() == 2
+    assert picked.contains(hint_id)
+    assert picked.len() == 3
 
     sel.meta.insert(core_exact_id, LeafMeta { ops: DIRECT_SHARD_AI_MIN_WOPS - 4, flags: LEAF_ALWAYS })
     let picked_fit = emit_direct_bucket_leaf_ids(

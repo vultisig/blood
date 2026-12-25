@@ -789,7 +789,8 @@ pub fn direct_unit_input_with_leaf_pool(
             let frontier = direct_fn_call_targets(f, refs)
             for rn in b.rt_names { if env.rt_by_name.lookup_str(rn) is Option.Some(rdef) { push_unique_unit(mut frontier, rdef) } }
             let depth: u64 = 0
-            while depth < DIRECT_LEAF_MAX_DEPTH && frontier.len() > 0 {
+            // A caller that filtered the pool chose what to attach: follow it to the end.
+            while (pool_filter is LeafPoolFilter.PreFiltered || depth < DIRECT_LEAF_MAX_DEPTH) && frontier.len() > 0 {
                 let next_frontier: Vec<UnitId> = []
                 for cid in frontier {
                     if selected_set.contains(cid) { continue }

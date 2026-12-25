@@ -208,8 +208,8 @@ priv fn emit_direct_is_always(sel: LeafSelect, id: blood.link.UnitId) -> bool {
 
 /// One bucket's admitted cross-shard leaves, ordered as the Tier 0+1 fast pool, the uncapped
 /// direct `@inline(always)` pool, the dedicated strictly-`@inline(always)` chain pool, the
-/// budgeted marked pool (`@inline(always)` entries before tiny soft `@inline` hints), then the
-/// Tier-2 budget. All three `@inline(always)` pools are decided first so non-`@inline(always)`
+/// budgeted marked pools (`@inline(always)` entries, then tiny soft `@inline` hints, each with the
+/// same budget), then the Tier-2 budget. All three `@inline(always)` pools are decided first so non-`@inline(always)`
 /// split wrappers are skipped before spending any pool's count or w-op budget, and a final
 /// reachability pass drops leaves left unreachable from depth-1 seeds. Tier 2 ranks leaves by
 /// benefit per op: call sites (loop calls weigh more), doubled for the same clique and for a soft
@@ -383,7 +383,10 @@ priv fn emit_direct_bucket_leaf_ids(
     emit_direct_admit_pool(emit_direct_drop_split_pri(move t1_pri, sel, own_set, admitted_always, all), sel.meta, all, mut fast_budget, mut out)
     for id in move always_out { out.push(id) }
     if ai_hint_pri.len() > 0 {
-        emit_direct_admit_pool(emit_direct_drop_split_pri(move ai_hint_pri, sel, own_set, admitted_always, all), sel.meta, all, mut marked_budget, mut out)
+        // Tiny soft hints have a budget of their own, as large: charged to the `@inline(always)`
+        // pool, a shard with big forced kernels copied none and called every one-line helper.
+        let hint_budget = LeafPoolBudget { max_wops: marked_budget.max_wops }
+        emit_direct_admit_pool(emit_direct_drop_split_pri(move ai_hint_pri, sel, own_set, admitted_always, all), sel.meta, all, mut hint_budget, mut out)
     }
     let live_t2: Vec<(u64, u64, bool, LeafMeta)> = Vec.with_capacity(t2_cands.len())
     let t2_set = Set.with_capacity<blood.link.UnitId>(t2_cands.len())

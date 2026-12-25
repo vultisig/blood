@@ -5228,6 +5228,24 @@ test "emit_direct_pick_unit_leaf_idxs returns sorted ascending indices for spars
     assert picked.len() == 3u64 && picked[0] == 7u64 && picked[1] == 99u64 && picked[2] == 400u64
 }
 
+/// A leaf attached for one unit is skipped for every later one, so the walk must not stop above what
+/// it calls: seven leaves in a row, two more than `DIRECT_LEAF_MAX_DEPTH`.
+test "emit_direct_pick_unit_leaf_idxs follows a chain of leaves to its end" {
+    let n: u64 = blood.link.DIRECT_LEAF_MAX_DEPTH + 2
+    let ids: Vec<blood.link.UnitId> = [ed_sel_id("test.chain.$i") for i in 0..n]
+    let leaf_idx = Map.with_capacity<blood.link.UnitId, u64>(n)
+    let leaf_calls: Vec<Vec<blood.link.UnitId>> = [[] for _ in 0..n]
+    for i: u64 in 0..n {
+        leaf_idx.insert(ids[i], i)
+        if i + 1 < n { leaf_calls[i] = [ids[i + 1]] }
+    }
+    let refs: Vec<Option<blood.link.DefRef>> = [Option.Some(blood.link.DefRef.Unit { id: ids[0] })]
+    let kept: Vec<u64> = [i for i in 0..n]
+    let rt_seeds: Vec<(blood.link.UnitId, u64)> = []
+    let picked = emit_direct_pick_unit_leaf_idxs(ed_sel_id("test.chain.caller"), ed_u64_n_const_fn(1u64, false), refs, [], blood.link.DirectEmitEnv {}, kept, leaf_calls, leaf_idx, Set.new<blood.link.UnitId>(), rt_seeds.view_of())
+    assert picked == kept
+}
+
 test "emit_cold_side_eligible and emit_cold_side_next_at verify plan-slot alignment" {
     let nb = EMIT_GLUE_SHARD_COUNT.to_u64()
     let glue: Vec<Vec<compiler.IrGlueDef>> = [Vec.new<compiler.IrGlueDef>() for _b in 0..nb]
