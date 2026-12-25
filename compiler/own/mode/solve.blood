@@ -604,13 +604,34 @@ priv fn mode_classify_releases(g: blood.cfg.Cfg, ix: ModeIndex, want_own: Vec<bo
                     else if ix.use_const_elem[ui] || ix.use_cell_copy[ui] { blood.Release.Copy }
                     else {
                         let take_dst = rd != std.u32.MAX && want_own[rd.to_u64()]
-                        if take_dst || (ix.use_can_take_dead[ui] && mode_place_mode(g, u.place, state.local_mode, state.temp_mode) != ValMode.Lent) { blood.Release.Take }
-                        else { blood.Release.Read }
+                        let place_mode = mode_place_mode(
+                            g, u.place, state.local_mode, state.temp_mode,
+                        )
+                        // A projected field of a lent non-parameter local cannot supply ownership;
+                        // keep its loan visible to flow so owning sinks report view_escapes.
+                        // Whole-local reads keep their root loan in flow (and Probe B refills).
+                        let take = if place_mode is .Lent {
+                            take_dst && !mode_projected_non_param_local(g, u.place)
+                        } else {
+                            take_dst || ix.use_can_take_dead[ui]
+                        }
+                        if take { .Take } else { .Read }
                     }
                 }
             }
         }
     }
+}
+
+/// Whether `place` is a direct (non-indexed, non-deref) projection of a non-parameter local.
+@inline
+priv fn mode_projected_non_param_local(g: blood.cfg.Cfg, place: blood.cfg.PlaceId) -> bool {
+    let pv = g.place_view(place)
+    let blood.cfg.Root.Local { local } = pv.root else { return false }
+    pv.steps.len() > 0
+        && blood.Ordinal.index(local) >= g.header.param_count.to_u64()
+        && !own_place_indexes(g, place)
+        && !own_place_derefs(g, place)
 }
 
 /// Runs one forward op-transfer sweep and commits joined local and whole-temp fill modes.

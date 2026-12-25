@@ -1002,6 +1002,15 @@ priv fn flow_step_read(ctx: FlowStepCtx, mut cur: StateCursor, oi: u64, dst: blo
             flow_path_add_bit(ctx.d, mut cur.origins, into, blood.Ordinal.index(loan))
             if closure_own { flow_add_storage_tree_loans(ctx.d, ctx.loans, mut cur, into, oi) }
         }
+    } else if !copies && rel == .Take && !(own_kind_bits(made) || own_closure_lent(made))
+        && mode_projected_non_param_local(ctx.g, s_place)
+        && flow_root_lent(ctx.m, ctx.g.place_view(s_place).root)
+        && !root_is_closure_own(ctx.g, ctx.d, ctx.g.place_view(s_place).root)
+    {
+        // An explicit move of a field out of a borrowed local inherits the root's borrow
+        // loans so owning sinks reject it instead of lowering a Take from a lending slot.
+        let inherited = flow_inherited_words(ctx.d, cur.origins, path)
+        flow_path_add(ctx.d, mut cur.origins, into, inherited)
     }
     if copies {
         if !(made.holds_ref || made.has_param) { flow_path_clear(ctx.d, mut cur.origins, into) }
