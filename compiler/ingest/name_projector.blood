@@ -47,19 +47,31 @@ pub struct NameProjector.Rebind {
 
 /// Reusable read-only projector built once from a staged `Candidate`.
 ///
-/// Precondition for `check_moves`: every workspace-local file whose declarations may move (and any
-/// non-`Std` file holding synthetic `@deriver` companions) must have been staged in `candidate`;
-/// only non-local base libraries (such as mounted `std`) may be retained from a prior
-/// `stage_mounted` index. `check_moves` enforces this via `Candidate`'s `StageCoverage`.
+/// Enforced `check_moves` precondition (via `Candidate`'s `StageCoverage`): each moved
+/// declaration's defining file must have been staged in `candidate` and still own that live public
+/// lineage. Unmoved files from a prior `stage_mounted` base may be retained, provided every
+/// non-`Std` file with non-empty synthetic `@deriver` outputs was staged in `candidate` and every
+/// retained public `impl` entry carries its marker in `candidate.moves` (as `QueryStd.stage`
+/// provides for mounted `std`).
 pub struct NameProjector {
     priv index: NameIndex
     priv own_pins: Map<str, Vec<ProjectedName>>
     priv synth_parents: Set<Lineage>
     priv non_fn: Set<Lineage>
+    priv impl_claims: Vec<ImplClaim>
+    priv impl_claim_lins: Set<Lineage>
     priv coverage: StageCoverage
     priv table: Option<BatchNameTable>
     priv dots: DotIndex
     priv implicit: BatchImplicitNames
+}
+
+/// Public written `impl` marker and structural slot retained from `Candidate.moves` because
+/// `bind_store_name` returns `.None` for `BindKey.Impl`.
+priv struct ImplClaim {
+    priv path: str
+    priv name: str
+    priv slot: Lineage
 }
 
 priv struct ConflictList {
@@ -90,9 +102,13 @@ priv struct MovedNameLookup {
     priv added: view Map<str, Lineage>
 }
 
-priv fn moved_hit_public_exact(n: MovedNameLookup, full: str) -> Option<Lineage> {
-    if n.added.get_cloned(full) is .Some(lin) { return .Some(lin) }
-    let (ns, short) = ing_split_qualified(full)
+priv fn moved_hit_parts_exact(n: MovedNameLookup, ns: str, short: str) -> Option<Lineage> {
+    // `added` stores canonical dotted paths; skip it when `short` itself contains a dot so a
+    // dotted-label key such as `("a", "b.c")` is not conflated with `("a.b", "c")`.
+    if ing_last_dot(short) >= short.len() {
+        let full = if ns == "" { short.clone() } else { "$ns.$short" }
+        if n.added.get_cloned(full) is .Some(lin) { return .Some(lin) }
+    }
     match find_public_slot_exact(n.base, ns, short) {
         .Some(.Live { lineage, .. }) | .Some(.Frozen { lineage }) => {
             if n.removed.contains(lineage) { .None } else { .Some(lineage) }
@@ -101,26 +117,29 @@ priv fn moved_hit_public_exact(n: MovedNameLookup, full: str) -> Option<Lineage>
     }
 }
 
-priv fn moved_hit_public(n: MovedNameLookup, full: str) -> ProbeHit {
-    if moved_hit_public_exact(n, full) is .Some(lineage) { return .Hit { lineage } }
-    if blood.testing_alias(full) is .Some(alt) {
-        if moved_hit_public_exact(n, alt) is .Some(lineage) { return .Hit { lineage } }
+priv fn moved_hit_parts(n: MovedNameLookup, ns: str, short: str) -> ProbeHit {
+    if moved_hit_parts_exact(n, ns, short) is .Some(lineage) { return .Hit { lineage } }
+    if testing_alias_parts(ns, short) is .Some((ans, ashort)) {
+        if moved_hit_parts_exact(n, ans, ashort) is .Some(lineage) { return .Hit { lineage } }
     }
     .Missing
+}
+
+priv fn moved_hit_public(n: MovedNameLookup, full: str) -> ProbeHit {
+    let (ns, short) = ing_split_qualified(full)
+    moved_hit_parts(n, ns, short)
 }
 
 impl NameLookup for MovedNameLookup {
     fn hit(n: Self, key: BindKey) -> ProbeHit {
         match key {
-            .Item { scope: .Public, ns, name } => {
-                if ns == "" { moved_hit_public(n, name) } else { moved_hit_public(n, "$ns.$name") }
-            }
+            .Item { scope: .Public, ns, name } => moved_hit_parts(n, ns, name)
             _ => lookup_key(n.base, key)
         }
     }
     fn hit_public(n: Self, full: str) -> ProbeHit { moved_hit_public(n, full) }
     fn hit_public_parts(n: Self, ns: str, short: str) -> ProbeHit {
-        if ns == "" { moved_hit_public(n, short) } else { moved_hit_public(n, "$ns.$short") }
+        moved_hit_parts(n, ns, short)
     }
     fn fast_miss(n: Self) -> bool { let _ = n; true }
     fn lookup_priv_pkg(
@@ -138,23 +157,42 @@ impl NameLookup for MovedNameLookup {
 
 /// Build a `NameProjector` from a staged `Candidate`, retaining its `NameIndex`, exact R1
 /// synthetic-private `own_pins`, `@deriver` companion-parent lineages, external-head-check
-/// non-function lineages, and stage coverage while dropping staged records and moves.
+/// non-function lineages, public written `impl` marker claims (from `candidate.moves`), and stage
+/// coverage while dropping staged records and the remaining moves.
 ///
-/// Callers invoking `check_moves` must supply a candidate that staged every local workspace file
-/// (retained base entries are permitted only for non-local libraries such as mounted `std`).
+/// See `NameProjector` for the exact `StageCoverage` precondition enforced by `check_moves` (each
+/// moved file and any non-`Std` synthetic-output file must be staged, and retained public `impl`
+/// entries must carry their markers in `candidate.moves`; ordinary unmoved base files may stay
+/// retained).
 pub fn NameProjector.new(move candidate: Candidate) -> NameProjector {
     let index = std.mem.replace(mut candidate.index, NameIndex.empty())
     let own_pins = std.mem.replace(mut candidate.own_pins, Map.new())
     let synth_parents = std.mem.replace(mut candidate.synth_parents, Set.new())
     let non_fn = std.mem.replace(mut candidate.non_fn, Set.new())
     let coverage = std.mem.replace(mut candidate.coverage, .Unstaged)
+    let cand_moves = std.mem.replace(mut candidate.moves, [])
+    let impl_claims: Vec<ImplClaim> = []
+    let impl_claim_lins: Set<Lineage> = Set.new()
+    for mv in move cand_moves {
+        if mv is .Set { binding } {
+            if binding.facts.slot is .Some(slot) {
+                if binding.name != "" {
+                    let _ = impl_claim_lins.insert(binding.lineage)
+                    impl_claims.push(ImplClaim { path: binding.path, name: binding.name, slot })
+                }
+            }
+        }
+    }
     let dots = build_dot_index(index)
     let table = batch_name_table_build(index)
     let implicit = match table {
         .Some(tbl) => batch_implicit_names(BatchNameLookup { ix: index, tbl })
         .None => batch_implicit_names(index)
     }
-    NameProjector { index, own_pins, synth_parents, non_fn, coverage, table, dots, implicit }
+    NameProjector {
+        index, own_pins, synth_parents, non_fn, impl_claims, impl_claim_lins,
+        coverage, table, dots, implicit,
+    }
 }
 
 /// Find a public symbol by canonical dotted name using ingest's live, frozen, and alias lookup.
@@ -176,8 +214,11 @@ pub fn NameProjector.find_public(p: NameProjector, full: str) -> Option<PublicSy
 /// `@deriver` companions, `decl_name_rule_diag` violations (private prefix, external-package
 /// namespace/head clashes), and companion-owner types that would orphan an existing `from.*`
 /// companion or adopt an existing unmoved `to.*` declaration; then vacates the moving lineages via
-/// `reserve_declarations_except` and reclaims their destinations and reserved service/trait/enum
-/// members through `claim_declaration` and `claim_member_names` (plus frozen `std`).
+/// `reserve_declarations_except` (plus stationary public written `impl` markers and structural
+/// slots retained from `Candidate.moves`) and reclaims their destinations and reserved
+/// service/trait/enum members through `claim_declaration` and `claim_member_names` (plus frozen
+/// `std`). Callers that also rewrite `impl` heads (changing `impl_marker`) should re-stage the
+/// spliced candidate snapshot to catch newly produced marker or structural-slot collisions.
 ///
 /// Independent and non-moving-base conflicts are returned before pairwise conflicts between two
 /// proposed moves so callers can drop rejected moves, retain their old names, and re-check to a
@@ -192,6 +233,7 @@ pub fn NameProjector.check_moves(
 
     let direct = ConflictList {}
     let unstaged_synth = find_unstaged_local_synth(p)
+    let unstaged_impl = find_unstaged_impl(p)
     let has_external = pkgs_any_external(p.index.pkgs)
     let no_span = blood.TextSpan { lo: 0, hi: 0 }
     let from_owners: Map<str, u64> = Map.new()
@@ -199,7 +241,7 @@ pub fn NameProjector.check_moves(
     for mi in 0..moves.len() {
         let m = moves[mi]
         let from_s = blood.print.escape_path(m.from)
-        if coverage_conflict(p.coverage, unstaged_synth, m.owner_path, from_s) is .Some(why) {
+        if coverage_conflict(p.coverage, unstaged_synth, unstaged_impl, m.owner_path, from_s) is .Some(why) {
             direct.push(mi, m.lineage, why)
             continue
         }
@@ -244,6 +286,10 @@ pub fn NameProjector.check_moves(
     let ignored: Vec<LocatedFault> = []
     let state = ClaimState {
         claims: reserve_declarations_except(p.index, Set.new(), excluded, 0, mut ignored),
+    }
+    for ic in p.impl_claims {
+        let pkg = pkg_id_of_path(p.index.pkgs, ic.path)
+        let _ = claim_declaration(mut state.claims, pkg, ic.path, ic.name, .Some(ic.slot))
     }
     for mi in 0..moves.len() {
         let m = moves[mi]
@@ -515,9 +561,24 @@ priv fn find_unstaged_local_synth(p: NameProjector) -> Option<str> {
     .None
 }
 
+priv fn find_unstaged_impl(p: NameProjector) -> Option<str> {
+    let .Partial(staged) = p.coverage else { return .None }
+    let keys = p.index.entries.keys_view()
+    let vals = p.index.entries.values_view()
+    for i in 0..keys.len() {
+        if !(keys[i] is .Impl) { continue }
+        if p.impl_claim_lins.contains(vals[i].lineage) { continue }
+        let file = UnitOrigin.path(vals[i].owner)
+        if file != "" && staged.contains(file) { continue }
+        return .Some(if file == "" { "<unknown>" } else { file })
+    }
+    .None
+}
+
 priv fn coverage_conflict(
     coverage: StageCoverage,
     unstaged_synth: Option<str>,
+    unstaged_impl: Option<str>,
     owner_path: str,
     from_s: str,
 ) -> Option<str> {
@@ -533,6 +594,9 @@ priv fn coverage_conflict(
             }
             if unstaged_synth is .Some(sf) {
                 return .Some("cannot rename `$from_s`: file `$sf` holds synthetic `@deriver` outputs not staged in this candidate")
+            }
+            if unstaged_impl is .Some(imf) {
+                return .Some("cannot rename `$from_s`: file `$imf` holds a public `impl` marker not staged in this candidate")
             }
             .None
         }

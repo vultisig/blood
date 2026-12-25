@@ -192,6 +192,24 @@ priv enum CandidateKind { Ref, Decl }
 @derive(Copy, Eq)
 priv enum FailureAction { UpgradeOrDrop, Drop }
 
+@derive(Copy, Eq)
+priv struct RefRole {
+    priv is_member: bool = false
+    priv is_enum_init: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct RefMatch {
+    priv target: blood.Hash
+    priv role: RefRole
+}
+
+@derive(Copy, Eq, Ord)
+priv struct SpanKey {
+    priv lo: u64
+    priv hi: u64
+}
+
 priv struct CandidateEdit {
     priv item: u64
     priv rule_idx: u64
@@ -199,6 +217,9 @@ priv struct CandidateEdit {
     priv hi: u64
     priv short_after: str
     priv full_after: str
+    /// Byte length of any preserved shorthand field prefix (`"old: "`) before the rewritten path.
+    priv ref_offset: u64 = 0
+    priv role: RefRole = RefRole {}
     priv kind: CandidateKind
     priv state: CandidateState
 }
@@ -231,6 +252,7 @@ priv struct RecordedRef {
     priv hi: u64
     priv span_hi: u64
     priv target: blood.Hash
+    priv role: RefRole
 }
 
 priv struct RecordedDot {
@@ -245,6 +267,7 @@ priv struct OrigItem {
     priv binding: Option<str>
     priv refs: Vec<RecordedRef>
     priv dots: Vec<RecordedDot>
+    priv def_bytes: Option<Vec<u8>>
 }
 
 priv struct ExtDotSite {
@@ -505,6 +528,7 @@ pub fn Migration.Plan.run_file(
     let item_count = tree.items.len()
     if item_count == 0 { return empty_outcome() }
     let orig_expr_count = tree.exprs.len()
+    let orig_pat_count = tree.pats.len()
     let .Some((pre_names, orig_self)) = project(tree, .Initial) else {
         fail Error { kind: .Resolve, message: "initial name projection failed" }
     }
@@ -518,6 +542,7 @@ pub fn Migration.Plan.run_file(
     let orig_items: Vec<OrigItem> = Vec.with_capacity(item_count)
     let capture_items: Vec<u64> = []
     let dot_spans: Option<std.BTreeSet<DotSpanKey>> = .None
+    let shorthand_spans: Option<std.BTreeSet<SpanKey>> = .None
     let resolve_err: Option<Error> = .None
     for k in 0..item_count {
         let out = blood.resolve.resolve_session_item(mut active_session, mut slot, k.to_u32())
@@ -542,15 +567,17 @@ pub fn Migration.Plan.run_file(
         let before_cands = candidates.len()
         collect_decl_candidate(plan, text, it, k, lex, self_target, mut candidates, mut sink)
         collect_ref_candidates(
-            plan, text, k, lex, unit.scope, self_target, pres.ref_sites.view_of(), mut candidates, mut sink,
+            plan, text, slot[0], orig_expr_count, orig_pat_count, k, lex, unit.scope,
+            self_target, pres, mut shorthand_spans, mut candidates, mut sink,
         )
         collect_open_dot_notes(plan, slot[0], orig_expr_count, pres, mut dot_spans, mut sink)
         let has_to_leaf = item_mentions_to_leaf(plan, text, it.span, lex, binding)
         if has_to_leaf { capture_items.push(k) }
         let track = candidates.len() > before_cands || has_to_leaf
-        let refs = if track { record_item_refs(text, pres.ref_sites.view_of(), self_target) } else { [] }
+        let refs = if track { record_item_refs(text, pres.draft.def, pres.ref_sites.view_of(), self_target) } else { [] }
         let dots = if track { record_item_dots(pres.draft.dots.view_of()) } else { [] }
-        orig_items.push(OrigItem { span: it.span, lex, binding, refs, dots })
+        let def_bytes: Option<Vec<u8>> = if track { encode_def_opt(pres.draft.def) } else { .None }
+        orig_items.push(OrigItem { span: it.span, lex, binding, refs, dots, def_bytes })
         recycle_presented(mut active_session, move pres)
     }
     session = .Some(move active_session)
@@ -809,8 +836,25 @@ priv fn has_recorded_dot(dots: [RecordedDot], dc: blood.DotCandidate) -> bool {
     false
 }
 
+priv fn ref_site_role(def: blood.Def, site: blood.resolve.RefSite) -> RefRole {
+    let is_enum_init = match site.expr_id {
+        .Some(eid) => {
+            let idx = eid.to_u64()
+            idx < def.exprs.len() && def.exprs[idx] is .EnumInit
+        }
+        .None => false
+    }
+    RefRole { is_member: site.is_member, is_enum_init }
+}
+
+priv fn encode_def_opt(def: blood.Def) -> Option<Vec<u8>> {
+    let out: Option<Vec<u8>> = try blood.codec.encode(def)
+    out
+}
+
 priv fn record_item_refs(
     text: str,
+    def: blood.Def,
     sites: [blood.resolve.RefSite],
     self_target: Option<blood.Hash>,
 ) -> Vec<RecordedRef> {
@@ -820,7 +864,8 @@ priv fn record_item_refs(
         let .Some(target) = resolved else { continue }
         let .Some(ps) = extract_ref_path(text, site) else { continue }
         let span_hi = site.span.hi.to_u64()
-        out.push(RecordedRef { lo: ps.lo, hi: ps.hi, span_hi, target })
+        let role = ref_site_role(def, site)
+        out.push(RecordedRef { lo: ps.lo, hi: ps.hi, span_hi, target, role })
     }
     out
 }
@@ -919,18 +964,79 @@ priv fn collect_decl_candidate(
     })
 }
 
+priv fn is_shorthand_before(text: str, outer_lo: u64, field_lo: u64) -> bool {
+    if outer_lo >= field_lo || field_lo > text.len() { return false }
+    let .Ok(toks) = (try lex_slice(text, outer_lo, field_lo)) else { return false }
+    let n = non_end_len(toks.view_of())
+    if n == 0 { return false }
+    !(toks[n - 1].kind is .Punct { p: .Colon | .LParen })
+}
+
+/// Index shorthand field initializers (`Row { old }`) and shorthand field patterns
+/// (`Row { CONST }`) from the pre-resolution `Surface` so renaming the referenced value expands
+/// `old` to `old: <new>` instead of silently renaming the field label.
+priv fn build_shorthand_spans(
+    text: str,
+    surf: blood.Surface,
+    orig_expr_count: u64,
+    orig_pat_count: u64,
+) -> std.BTreeSet<SpanKey> {
+    let out: std.BTreeSet<SpanKey> = std.BTreeSet.new()
+    let elim = if orig_expr_count < surf.exprs.len() { orig_expr_count } else { surf.exprs.len() }
+    for i in 0..elim {
+        let e = surf.exprs[i]
+        let .Construct { fields, .. } = e.kind else { continue }
+        let outer_lo = e.span.lo.to_u64()
+        for f in fields {
+            let vi = f.value.index()
+            if vi >= elim { continue }
+            let ve = surf.exprs[vi]
+            let .Path { name } = ve.kind else { continue }
+            if name != f.name { continue }
+            let lo = ve.span.lo.to_u64()
+            let hi = ve.span.hi.to_u64()
+            if lo < hi && is_shorthand_before(text, outer_lo, lo) {
+                let _ = out.insert(SpanKey { lo, hi })
+            }
+        }
+    }
+    let plim = if orig_pat_count < surf.pats.len() { orig_pat_count } else { surf.pats.len() }
+    for i in 0..plim {
+        let p = surf.pats[i]
+        let .Variant { fields, braced: true, .. } = p.kind else { continue }
+        let outer_lo = p.span.lo.to_u64()
+        for f in fields {
+            let pi = f.pat.index()
+            if pi >= plim { continue }
+            let fp = surf.pats[pi]
+            let .Name { path } = fp.kind else { continue }
+            if path != f.name { continue }
+            let lo = fp.span.lo.to_u64()
+            let hi = fp.span.hi.to_u64()
+            if lo < hi && is_shorthand_before(text, outer_lo, lo) {
+                let _ = out.insert(SpanKey { lo, hi })
+            }
+        }
+    }
+    out
+}
+
 priv fn collect_ref_candidates(
     plan: Migration.Plan,
     text: str,
+    surf: blood.Surface,
+    orig_expr_count: u64,
+    orig_pat_count: u64,
     item: u64,
     lex: str,
     scope: Migration.FileScope,
     self_target: Option<blood.Hash>,
-    sites: [blood.resolve.RefSite],
+    pres: blood.resolve.Presented,
+    mut shorthand_spans: Option<std.BTreeSet<SpanKey>>,
     mut candidates: Vec<CandidateEdit>,
     mut sink: RuleSink,
 ) {
-    for site in sites {
+    for site in pres.ref_sites {
         let target = if site.self_ref { self_target } else { site.target }
         let .Some(th) = target else { continue }
         if plan.notes.get_view(th) is .Some(nlist) {
@@ -959,9 +1065,28 @@ priv fn collect_ref_candidates(
             continue
         }
         let (preferred, is_short) = choose_replacement(entry, ps.segs.len(), lex, plan.prelude)
+        let is_shorthand = if ps.segs.len() == 1 {
+            if shorthand_spans is .None {
+                shorthand_spans = .Some(build_shorthand_spans(text, surf, orig_expr_count, orig_pat_count))
+            }
+            match shorthand_spans {
+                .Some(spans) => spans.contains(SpanKey { lo: ps.lo, hi: ps.hi })
+                .None => false
+            }
+        } else {
+            false
+        }
+        let (short_after, full_after, ref_offset) = if is_shorthand {
+            let prefix = "${text[ps.lo..ps.hi]}: "
+            let off = prefix.len()
+            ("$prefix$preferred", "$prefix${entry.to_spell}", off)
+        } else {
+            (preferred, entry.to_spell.clone(), 0u64)
+        }
+        let role = ref_site_role(pres.draft.def, site)
         candidates.push(CandidateEdit {
             item, rule_idx: ri, lo: ps.lo, hi: ps.hi,
-            short_after: preferred, full_after: entry.to_spell.clone(),
+            short_after, full_after, ref_offset, role,
             kind: .Ref, state: if is_short { .Short } else { .Full },
         })
     }
@@ -1406,20 +1531,25 @@ priv fn decl_shadowed_in(names: blood.Names, to: str, expected: blood.Hash) -> b
     names.bindings.get_cloned(uk) is .Some(h) && h != expected
 }
 
-priv fn find_ref_target(
+priv fn find_ref_match(
     cand_text: str,
+    def: blood.Def,
     sites: [blood.resolve.RefSite],
     self_target: Option<blood.Hash>,
     new_lo: u64,
     new_hi: u64,
-) -> Option<blood.Hash> {
+) -> Option<RefMatch> {
     for site in sites {
         let slo = site.span.lo.to_u64()
         let shi = site.span.hi.to_u64()
         if slo > new_lo || shi < new_hi { continue }
         if slo != new_lo && (slo >= cand_text.len() || cand_text.byte(slo) != '@') { continue }
-        if extract_ref_path(cand_text, site) is .Some(ps) && ps.lo == new_lo && ps.hi == new_hi {
-            return if site.self_ref { self_target } else { site.target }
+        if extract_ref_path(cand_text, site) is .Some(ps) {
+            if ps.lo == new_lo && ps.hi == new_hi {
+                let resolved = if site.self_ref { self_target } else { site.target }
+                let .Some(target) = resolved else { return .None }
+                return .Some(RefMatch { target, role: ref_site_role(def, site) })
+            }
         }
     }
     .None
@@ -1510,55 +1640,101 @@ priv fn blame_capture_rule(
     }
 }
 
-/// Detect untouched references in one re-resolved item whose target or resolved path extent shifted
-/// under `post_names`, failing closed on any unexplained lost binding. Blocks capturing `.Local`
-/// moves (returning `true` to trigger re-verification) and records notes for `.External` moves.
+priv fn blame_ref_shift(
+    plan: Migration.Plan,
+    text: str,
+    orig_lo: u64,
+    orig_end: u64,
+    targets: [blood.Hash],
+    round_blocked_len: u64,
+    mut sink: RuleSink,
+) -> bool {
+    let blocked_any = false
+    let blamed = false
+    for h in targets {
+        for ri in 0..plan.rename_list.len() {
+            let entry = plan.rename_list[ri]
+            if !(entry.mode is .Move) || entry.expected != h { continue }
+            blamed = true
+            // A rule blocked earlier in this same round is still in `post_names`; the next
+            // round re-verifies without it, so do not re-blame or fall through to all rules.
+            if sink.blocked.contains(ri) { continue }
+            if blame_capture_rule(plan, ri, orig_lo, "capture", mut sink) { blocked_any = true }
+        }
+    }
+    if !blamed {
+        let spelled = if orig_lo <= orig_end && orig_end <= text.len() { text[orig_lo..orig_end] } else { "" }
+        for ri in 0..plan.rename_list.len() {
+            if !is_active_move(plan, ri, sink.blocked) { continue }
+            if !entry_to_matches(plan.rename_list[ri], spelled) { continue }
+            blamed = true
+            if blame_capture_rule(plan, ri, orig_lo, "alter", mut sink) { blocked_any = true }
+        }
+    }
+    // Only fail closed across all active moves when `post_names` still reflects `sink.blocked`;
+    // otherwise a rule blocked earlier in this round already forces a fresh round.
+    if !blamed && sink.blocked.len() == round_blocked_len {
+        for ri in 0..plan.rename_list.len() {
+            if !is_active_move(plan, ri, sink.blocked) { continue }
+            if blame_capture_rule(plan, ri, orig_lo, "alter", mut sink) { blocked_any = true }
+        }
+    }
+    blocked_any
+}
+
+priv fn overlaps_active_new(active: [ActiveSpan], lo: u64, hi: u64) -> bool {
+    for sp in active {
+        if sp.new_hi <= lo { continue }
+        if sp.new_lo < hi { return true }
+        break
+    }
+    false
+}
+
+/// Detect untouched references in one re-resolved item whose target, role, or resolved path extent
+/// shifted under `post_names`, as well as newly introduced `RefSite`s at untouched spans (such as a
+/// builtin `dbg(x)` fallback or bare variant pattern turning into a direct reference), failing
+/// closed on any unexplained shift. Blocks capturing `.Local` moves (returning `true` to trigger
+/// re-verification) and records notes for `.External` moves.
 priv fn check_untouched_captures(
     plan: Migration.Plan,
     text: str,
     cand_text: str,
     pre_refs: [RecordedRef],
     active: [ActiveSpan],
+    post_def: blood.Def,
     post_sites: [blood.resolve.RefSite],
     self_target: Option<blood.Hash>,
     round_blocked_len: u64,
     mut sink: RuleSink,
 ) -> bool {
     let blocked_any = false
+    let shifted_pre: std.BTreeSet<SpanKey> = std.BTreeSet.new()
     for pre in pre_refs {
         let .Some((new_lo, new_hi)) = shift_untouched_span(active, pre.lo, pre.hi) else { continue }
-        let post_t = find_ref_target(cand_text, post_sites, self_target, new_lo, new_hi)
-        if post_t is .Some(h) && h == pre.target { continue }
-        let blamed = false
+        let _ = shifted_pre.insert(SpanKey { lo: new_lo, hi: new_hi })
+        let same = match find_ref_match(cand_text, post_def, post_sites, self_target, new_lo, new_hi) {
+            .Some(m) => m.target == pre.target && m.role == pre.role
+            .None => false
+        }
+        if same { continue }
         let overlapping = find_overlapping_ref_targets(cand_text, post_sites, self_target, new_lo, new_hi)
-        for h in overlapping {
-            for ri in 0..plan.rename_list.len() {
-                let entry = plan.rename_list[ri]
-                if !(entry.mode is .Move) || entry.expected != h { continue }
-                blamed = true
-                // A rule blocked earlier in this same round is still in `post_names`; the next
-                // round re-verifies without it, so do not re-blame or fall through to all rules.
-                if sink.blocked.contains(ri) { continue }
-                if blame_capture_rule(plan, ri, pre.lo, "capture", mut sink) { blocked_any = true }
-            }
+        let end = if pre.span_hi >= pre.hi && pre.span_hi <= text.len() { pre.span_hi } else { pre.hi }
+        if blame_ref_shift(plan, text, pre.lo, end, overlapping.view_of(), round_blocked_len, mut sink) {
+            blocked_any = true
         }
-        if !blamed {
-            let end = if pre.span_hi >= pre.hi && pre.span_hi <= text.len() { pre.span_hi } else { pre.hi }
-            let spelled = if end <= text.len() { text[pre.lo..end] } else { "" }
-            for ri in 0..plan.rename_list.len() {
-                if !is_active_move(plan, ri, sink.blocked) { continue }
-                if !entry_to_matches(plan.rename_list[ri], spelled) { continue }
-                blamed = true
-                if blame_capture_rule(plan, ri, pre.lo, "alter", mut sink) { blocked_any = true }
-            }
-        }
-        // Only fail closed across all active moves when `post_names` still reflects `sink.blocked`;
-        // otherwise a rule blocked earlier in this round already forces a fresh round.
-        if !blamed && sink.blocked.len() == round_blocked_len {
-            for ri in 0..plan.rename_list.len() {
-                if !is_active_move(plan, ri, sink.blocked) { continue }
-                if blame_capture_rule(plan, ri, pre.lo, "alter", mut sink) { blocked_any = true }
-            }
+    }
+    for site in post_sites {
+        let .Some(ps) = extract_ref_path(cand_text, site) else { continue }
+        if overlaps_active_new(active, ps.lo, ps.hi) { continue }
+        if shifted_pre.contains(SpanKey { lo: ps.lo, hi: ps.hi }) { continue }
+        let resolved = if site.self_ref { self_target } else { site.target }
+        let .Some(target) = resolved else { continue }
+        let targets: Vec<blood.Hash> = [target]
+        let orig_lo = unshift_offset(active, ps.lo)
+        let orig_hi = unshift_offset(active, ps.hi)
+        if blame_ref_shift(plan, text, orig_lo, orig_hi, targets.view_of(), round_blocked_len, mut sink) {
+            blocked_any = true
         }
     }
     blocked_any
@@ -1790,28 +1966,64 @@ priv fn verify_candidates(
                         let ci = sp.index
                         if candidates[ci].state is .Dropped { continue }
                         let entry = plan.rename_list[candidates[ci].rule_idx]
-                        let ok = match candidates[ci].kind {
-                            .Decl => blood.surface_binding(slot[0], slot[0].items[item]) == entry.to
-                            .Ref => find_ref_target(
-                                cand_text, pres.ref_sites.view_of(), self_target, sp.new_lo, sp.new_hi,
-                            ) is .Some(h) && h == entry.expected
+                        let fail_why: Option<str> = match candidates[ci].kind {
+                            .Decl => if blood.surface_binding(slot[0], slot[0].items[item]) == entry.to {
+                                .None
+                            } else {
+                                .Some("replacement is shadowed or does not resolve to the target here")
+                            }
+                            .Ref => {
+                                let ref_lo = sp.new_lo + candidates[ci].ref_offset
+                                match find_ref_match(
+                                    cand_text, pres.draft.def, pres.ref_sites.view_of(),
+                                    self_target, ref_lo, sp.new_hi,
+                                ) {
+                                    .Some(m) => if m.target != entry.expected {
+                                        .Some("replacement is shadowed or does not resolve to the target here")
+                                    } else if m.role != candidates[ci].role {
+                                        .Some("replacement changes the resolved reference role (field vs nominal member)")
+                                    } else {
+                                        .None
+                                    }
+                                    .None => .Some("replacement is shadowed or does not resolve to the target here")
+                                }
+                            }
                         }
-                        if !ok {
-                            advance_failed(plan, mut candidates[ci], action, "replacement is shadowed or does not resolve to the target here", mut sink)
+                        if fail_why is .Some(why) {
+                            advance_failed(plan, mut candidates[ci], action, why, mut sink)
                             need_rerun = true
                         }
                     }
+                    let notes_before_refs = sink.notes.len()
                     if check_untouched_captures(
                         plan, text, cand_text, orig_items[item].refs.view_of(), active.view_of(),
-                        pres.ref_sites.view_of(), self_target, round_blocked_len, mut sink,
+                        pres.draft.def, pres.ref_sites.view_of(), self_target, round_blocked_len, mut sink,
                     ) {
                         need_rerun = true
                     }
+                    let ref_noted = sink.notes.len() > notes_before_refs
                     if check_new_dot_candidates(
                         plan, slot[0], cand_expr_count, orig_items[item].dots.view_of(),
                         active.view_of(), pres, mut cand_dot_spans, mut sink,
                     ) {
                         need_rerun = true
+                    }
+                    // Catch any remaining resolve-time desugaring shift on an untouched item (even
+                    // when no `RefSite` is emitted) via the canonical `Def` wire encoding. Skip when
+                    // `check_untouched_captures` already noted a shift (such as an `.External` move)
+                    // on this item so it is not double-reported or blamed on a sibling local move.
+                    if ais.len() == 0 && !ref_noted && sink.blocked.len() == round_blocked_len {
+                        if orig_items[item].def_bytes is .Some(pre_bytes) {
+                            let same_def = match encode_def_opt(pres.draft.def) {
+                                .Some(post_bytes) => post_bytes == pre_bytes
+                                .None => false
+                            }
+                            if !same_def {
+                                if block_capture_suspects(plan, text, orig_items[item], round_blocked_len, mut sink) {
+                                    need_rerun = true
+                                }
+                            }
+                        }
                     }
                     recycle_presented(mut active_session, move pres)
                 }

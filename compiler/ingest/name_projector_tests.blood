@@ -1,5 +1,7 @@
 /// Unit tests for `NameProjector`: `slice_dot_index` + frozen `std` dot merging,
-/// `project_candidate` alignment/precedence/alias checks, and `StageCoverage` enforcement.
+/// `project_candidate` alignment, non-lineage-handle, and dot-rebind checks, `MovedNameLookup`
+/// exact-parts lookup, public `impl` marker reservation, and `StageCoverage` enforcement
+/// (cross-package precedence and alias rewrites are covered in `compiler/drive/rewrite_tests.blood`).
 namespace blood.ingest
 
 test "name_projector slices dot index with aligned resolved rows and merges frozen std buckets" {
@@ -140,4 +142,55 @@ test "name_projector rejects moves of unstaged declarations in incremental stage
         NameProjector.Move { lineage: fresh_ty.lineage, owner_path: "app/b.blood", from: "app.FreshType", to: "app.cache" },
     ])
     assert bad_ty.len() == 1
+
+    // Stationary public written `impl` markers are reserved via `Candidate.moves`, and a retained
+    // unstaged public `impl` without its marker in `Candidate.moves` fails closed.
+    let imp_d1 = IngestDelta {
+        ops: [
+            .Upsert { unit: SourceUnit {
+                path: "p/a.blood",
+                batch: "p",
+                text: "namespace p\npub trait Show { fn show(r: Self) -> u64 }\npub struct Row { n: u64 }\nimpl Show for Row { fn show(r: Row) -> u64 { r.n } }\npub fn old() -> u64 { 1 }\n",
+            } },
+        ],
+    }
+    let imp_c1 = stage_projected(imp_d1, .WhenClean, 1)?
+    assert imp_c1.faults.len() == 0
+    let imp_base = imp_c1.index.clone()
+    let imp_proj = NameProjector.new(move imp_c1)
+    let .Some(old_sym) = imp_proj.find_public("p.old") else { assert false; return }
+    let imp_clash = imp_proj.check_moves([
+        NameProjector.Move { lineage: old_sym.lineage, owner_path: "p/a.blood", from: "p.old", to: "p.Show_for_Row" },
+    ])
+    assert imp_clash.len() == 1 && imp_clash[0].reason.contains("already reserved in `p/a.blood`")
+
+    let imp_d2 = IngestDelta {
+        ops: [
+            .Upsert { unit: SourceUnit { path: "p/b.blood", batch: "p", text: "namespace p\npub fn f() -> u64 { 2 }\n" } },
+        ],
+    }
+    let imp_c2 = stage_mounted(imp_d2, .WhenClean, 1, move imp_base)?
+    assert imp_c2.faults.len() == 0
+    let imp_proj2 = NameProjector.new(move imp_c2)
+    let .Some(f_sym) = imp_proj2.find_public("p.f") else { assert false; return }
+    let unstaged_imp = imp_proj2.check_moves([
+        NameProjector.Move { lineage: f_sym.lineage, owner_path: "p/b.blood", from: "p.f", to: "p.Show_for_Row" },
+    ])
+    assert unstaged_imp.len() == 1 && unstaged_imp[0].reason.contains("impl` marker not staged")
+
+    // `MovedNameLookup` preserves exact `(ns, short)` parts for dotted-label keys.
+    let dotted_ix = NameIndex.empty()
+    let l_dotted = Lineage { hi: 20, lo: 1 }
+    let l_added = Lineage { hi: 20, lo: 2 }
+    dotted_ix.seed(.Item { scope: .Public, ns: "a", name: "b.c" }, l_dotted, "a.blood")
+    let removed: Set<Lineage> = Set.new()
+    let added: Map<str, Lineage> = Map.new()
+    added.insert("a.b.c", l_added)
+    let ml = MovedNameLookup { base: dotted_ix, removed, added }
+    assert NameLookup.hit_public_parts(ml, "a", "b.c") is .Hit { lineage: h1 } && h1 == l_dotted
+    assert NameLookup.hit_public_parts(ml, "a.b", "c") is .Hit { lineage: h2 } && h2 == l_added
+    assert NameLookup.hit(ml, .Item { scope: .Public, ns: "a", name: "b.c" }) is .Hit { lineage: h3 } && h3 == l_dotted
+    let _ = removed.insert(l_dotted)
+    let ml_rem = MovedNameLookup { base: dotted_ix, removed, added }
+    assert NameLookup.hit_public_parts(ml_rem, "a", "b.c") is .Missing
 }

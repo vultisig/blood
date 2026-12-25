@@ -806,6 +806,32 @@ test "rewrite migration respects strict discovery boundaries, rejects stale dige
         assert mf_err.text.contains("\"error\":\"path_denied\"")
         assert mf_err.text.contains("\"committed\":[]")
         assert b2b_read(ws, "a.blood") == a_src
+
+        // An unchanged mixed-case `src/Package.blood` with zero planned edits is skipped (matching
+        // pass-only runs) rather than aborting a resolved migration; one with planned edits is
+        // still refused with `path_denied` before publishing `a.blood`.
+        b2b_put(ws, "src/workspace.blood", "namespace r\npub fn ws_ok() -> u64 { 0 }\n")
+        b2b_put(ws, "src/Package.blood", "namespace r\npub fn pkg_mod_ok() -> u64 { 0 }\n")
+        let mc_ok = run_rewrite_with(mut disk, .Json, RewriteOptions {
+            target: .File(rules.clone()),
+            apply: .DryRun,
+            dirty: .AllowDirty,
+            in_dirs: [],
+            root_override: .Some(ws.clone()),
+        })
+        assert mc_ok.code == 0 && mc_ok.text.contains("pub fn New()")
+        b2b_put(ws, "src/Package.blood", "namespace r\npub fn pkg_mod_call() -> u64 { Old() }\n")
+        let mc_deny = run_rewrite_with(mut disk, .Json, RewriteOptions {
+            target: .File(rules.clone()),
+            apply: .Commit,
+            dirty: .AllowDirty,
+            in_dirs: [],
+            root_override: .Some(ws.clone()),
+        })
+        assert mc_deny.code == 1
+        assert mc_deny.text.contains("\"error\":\"path_denied\"")
+        assert mc_deny.text.contains("\"committed\":[]")
+        assert b2b_read(ws, "a.blood") == a_src
     }
 }
 
@@ -1046,6 +1072,34 @@ test "rewrite migration guards cross-package private capture, scoped merge maski
         // Alternate `std.test` / `std.testing` spelling caller.
         b2b_put(ws, "a/alias_call.blood", "namespace app\npub fn call_alias() -> u64 { std.test.AliasMove() + std.testing.AliasMove() }\n")
 
+        // Stationary and rewritten public written `impl` markers, shorthand initializer with both
+        // fields defaulted, builtin `dbg` fallback capture, and `point.X -> Point.X` role change.
+        b2b_put(ws, "std/dbg.blood", "namespace std\npub fn dbg<T>(x: T, site: u64) -> T { let _ = site; x }\npub fn dbg_site() -> u64 { 0 }\n")
+        b2b_put(ws, "a/impls.blood", """
+            namespace imp
+            pub trait Show { fn show(r: Self) -> u64 }
+            pub struct Row { pub n: u64 }
+            impl Show for Row { fn show(r: Row) -> u64 { r.n } }
+            pub fn old_marker() -> u64 { 1 }
+            pub struct MoveRow { pub n: u64 }
+            impl Show for MoveRow { fn show(r: MoveRow) -> u64 { r.n } }
+            pub fn Show_for_NewRow() -> u64 { 2 }
+            pub fn imp_keep() -> u64 { 3 }
+        """)
+        b2b_put(ws, "a/shorthand.blood", """
+            namespace sh
+            pub struct Row { pub old: u64 = 0, pub fresh: u64 = 0 }
+            pub const old: u64 = 7
+            pub fn make() -> Row { Row { old } }
+            pub fn old_dbg(x: u64) -> u64 { let _ = x; 99 }
+            pub fn read_dbg() -> u64 { dbg(5u64) }
+            pub struct Cap { pub X: u64 }
+            pub const point: Cap = Cap { X: 7u64 }
+            pub fn read_cap() -> u64 { point.X }
+            pub const qpoint: Cap = Cap { X: 8u64 }
+            pub fn read_qcap() -> u64 { sh.qpoint.X }
+        """)
+
         let rules_dir = std.r#test.TempDir.with_prefix("blood-rewrite-guards-rules")?
         defer { let _ = try rules_dir.close() }
         b2b_put(rules_dir.path, "rules.blood", """
@@ -1061,6 +1115,13 @@ test "rewrite migration guards cross-package private capture, scoped merge maski
                     .Rename { from: "app.OldOwner", to: "app.NewBox" }
                     .Rename { from: "app.old_fn_owner", to: "app.FnBox" }
                     .Rename { from: "std.testing.AliasMove", to: "std.test.AliasMoved", origin: .Std }
+                    .Rename { from: "imp.old_marker", to: "imp.Show_for_Row" }
+                    .Rename { from: "imp.MoveRow", to: "imp.NewRow" }
+                    .Rename { from: "imp.imp_keep", to: "imp.imp_kept" }
+                    .Rename { from: "sh.old", to: "sh.fresh" }
+                    .Rename { from: "sh.old_dbg", to: "sh.dbg" }
+                    .Rename { from: "sh.point", to: "sh.Point" }
+                    .Rename { from: "sh.qpoint", to: "sh.QPoint" }
                 ]
             }
         """)
@@ -1087,8 +1148,23 @@ test "rewrite migration guards cross-package private capture, scoped merge maski
         assert a_owners.contains("pub fn old_fn_owner() -> u64 { 0 }")
         assert b2b_read(ws, "std/test_mod.blood").contains("pub fn AliasMoved() -> u64 { 2 }")
         assert b2b_read(ws, "a/alias_call.blood").contains("std.test.AliasMoved() + std.test.AliasMoved()")
+        let a_impls = b2b_read(ws, "a/impls.blood")
+        assert a_impls.contains("pub fn old_marker() -> u64 { 1 }")
+        assert a_impls.contains("pub struct MoveRow { pub n: u64 }")
+        assert a_impls.contains("impl Show for MoveRow")
+        assert a_impls.contains("pub fn imp_kept() -> u64 { 3 }")
+        let a_sh = b2b_read(ws, "a/shorthand.blood")
+        assert a_sh.contains("pub const fresh: u64 = 7")
+        assert a_sh.contains("pub fn make() -> Row { Row { old: fresh } }")
+        assert a_sh.contains("pub fn old_dbg(x: u64)")
+        assert a_sh.contains("pub const point: Cap = Cap { X: 7u64 }")
+        assert a_sh.contains("pub fn read_cap() -> u64 { point.X }")
+        assert a_sh.contains("pub const qpoint: Cap = Cap { X: 8u64 }")
+        assert a_sh.contains("pub fn read_qcap() -> u64 { sh.qpoint.X }")
         assert res.text.contains("companion candidate")
         assert res.text.contains("unrelated declaration `foo.bar`")
+        assert res.text.contains("imp.Show_for_Row")
+        assert res.text.contains("imp.Show_for_NewRow")
 
         let restaged = restage_rewrite_workspace(mut disk, ws, .None)?
         assert restaged.faults.len() == 0
@@ -1104,6 +1180,9 @@ test "rewrite migration guards cross-package private capture, scoped merge maski
         assert b_selfs[0] is .Some && b_selfs[1] is .Some
         assert qual_refs == [b_selfs[0]] && qual_refs[0] != .Some(pub_old_qual_h)
         assert bare_refs == [b_selfs[1]] && bare_refs[0] != .Some(pub_bare_h)
+        // Confirm `read_dbg()` still desugars to builtin `std.dbg` (no direct-call `RefSite` to `sh.old_dbg`).
+        let (_, dbg_refs) = resolve_item_ref_targets(proj, "a/shorthand.blood", "a", a_sh, 4u32)?
+        assert dbg_refs.len() == 0
 
         // Scoped `--apply --in selected`: an unapplied out-of-scope `.Merge` (`size -> fresh`)
         // must not mask capture of `other/use.blood`'s `size()` by in-scope `app.old -> app.size`.

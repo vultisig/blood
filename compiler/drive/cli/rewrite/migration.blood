@@ -285,6 +285,200 @@ priv fn project_rewrite_surface(
     }
 }
 
+priv fn path_leaf(full: str) -> str {
+    match (try std.text.rfind(full, ".")) {
+        .Ok(dot) => full[dot + 1..full.len()].clone()
+        .Err => full.clone()
+    }
+}
+
+priv fn push_restage_block(
+    mut out: Vec<blood.rewrite.Migration.RuleBlock>,
+    mut seen: Set<blood.Hash>,
+    mv: blood.rewrite.Migration.Move,
+    why: str,
+) {
+    if seen.insert(mv.target) {
+        let to_s = blood.print.escape_path(mv.to)
+        out.push(blood.rewrite.Migration.RuleBlock {
+            target: mv.target,
+            reason: .Some("cannot rename to `$to_s`: $why"),
+        })
+    }
+}
+
+priv fn file_edits_rule(edited_by_path: Map<str, Vec<blood.Hash>>, path: str, target: blood.Hash) -> bool {
+    match edited_by_path.get_view(path) {
+        .Some(rules) => rules.contains(target)
+        .None => false
+    }
+}
+
+priv fn fault_decl_sites(fault: blood.ingest.LocatedFault) -> Option<blood.DeclarationSites> {
+    for d in fault.diags {
+        if blood.declaration_sites(d) is .Some(sites) { return .Some(sites) }
+    }
+    .None
+}
+
+priv fn blame_restage_fault(
+    local_moves: [blood.rewrite.Migration.Move],
+    edited_by_path: Map<str, Vec<blood.Hash>>,
+    fault: blood.ingest.LocatedFault,
+    mut seen: Set<blood.Hash>,
+    mut out: Vec<blood.rewrite.Migration.RuleBlock>,
+) {
+    if fault_decl_sites(fault) is .Some(sites) {
+        let label_s = blood.print.escape_path(sites.label)
+        let why = if sites.first == sites.second {
+            "rewritten declaration `$label_s` collides with another declaration in `${sites.first}`"
+        } else {
+            "rewritten declaration `$label_s` collides between `${sites.first}` and `${sites.second}`"
+        }
+        let matched = false
+        for mv in local_moves {
+            let touches = file_edits_rule(edited_by_path, sites.first, mv.target)
+                || file_edits_rule(edited_by_path, sites.second, mv.target)
+            let names_label = mv.to == sites.label || sites.label.contains(path_leaf(mv.to))
+            if touches && names_label {
+                push_restage_block(mut out, mut seen, mv, why)
+                matched = true
+            }
+        }
+        if matched { return }
+        for mv in local_moves {
+            if file_edits_rule(edited_by_path, sites.first, mv.target)
+                || file_edits_rule(edited_by_path, sites.second, mv.target)
+            {
+                push_restage_block(mut out, mut seen, mv, why)
+                matched = true
+            }
+        }
+        if matched { return }
+        for mv in local_moves {
+            if mv.to == sites.label || sites.label.contains(path_leaf(mv.to)) {
+                push_restage_block(mut out, mut seen, mv, why)
+                matched = true
+            }
+        }
+        if matched { return }
+        for mv in local_moves { push_restage_block(mut out, mut seen, mv, why) }
+        return
+    }
+    let why = "rewritten workspace failed staging in `${fault.path}`"
+    let matched = false
+    for mv in local_moves {
+        if file_edits_rule(edited_by_path, fault.path, mv.target) {
+            push_restage_block(mut out, mut seen, mv, why)
+            matched = true
+        }
+    }
+    if !matched {
+        for mv in local_moves { push_restage_block(mut out, mut seen, mv, why) }
+    }
+}
+
+/// Re-stage the spliced selected workspace snapshot through `lib.stage` (canonical `stage_v3`) so
+/// declaration claims produced by rewritten `impl` heads (markers and structural slots), `@derive`
+/// markers, and mounted `std` collisions are checked by ingest itself. In files that received an
+/// `.External` `.Move` edit, only M1 duplicate-declaration faults are enforced because the external
+/// package's new symbol is not yet present; in every other file, every staging fault is enforced.
+priv fn collect_restage_blocks(
+    lib: QueryStd,
+    base_delta: blood.ingest.IngestDelta,
+    plan: blood.rewrite.Migration.Plan,
+    outcomes: Map<u64, blood.rewrite.Migration.FileOutcome>,
+    filters: [(str, str)],
+    ext_move_targets: Set<blood.Hash>,
+    fmt: blood.diag.RenderFormat,
+) -> Result<Vec<blood.rewrite.Migration.RuleBlock>, blood.diag.Rendered> needs { std.os.Libc } {
+    let any_edit = false
+    let ext_move_paths: Set<str> = Set.new()
+    let edited_by_path: Map<str, Vec<blood.Hash>> = Map.new()
+    let okeys = outcomes.keys_view()
+    let ovals = outcomes.values_view()
+    for i in 0..okeys.len() {
+        let oi = okeys[i]
+        let out = ovals[i]
+        if out.edits.len() == 0 { continue }
+        let .Upsert { unit } = base_delta.ops[oi] else { continue }
+        if !matches_any_filter(unit.path, filters) { continue }
+        any_edit = true
+        for t in out.edited_rules {
+            if ext_move_targets.contains(t) { let _ = ext_move_paths.insert(unit.path.clone()) }
+        }
+        edited_by_path.insert(unit.path.clone(), out.edited_rules.clone())
+    }
+    if !any_edit { return .Ok([]) }
+
+    let cand_ops: Vec<blood.ingest.DeltaOp> = Vec.with_capacity(base_delta.ops.len())
+    for oi in 0..base_delta.ops.len() {
+        let op = base_delta.ops[oi]
+        if op is .Upsert { unit } {
+            if edited_by_path.contains_str(unit.path) {
+                if outcomes.get_view(oi) is .Some(out) {
+                    let next = match (try blood.rewrite.apply_span_edits(unit.text, out.edits.clone())) {
+                        .Ok(s) => s
+                        .Err(blood.rewrite.Error { message, .. }) => {
+                            return .Err(rewrite_error("invalid_edit", "`${unit.path}`: $message", fmt, 1))
+                        }
+                    }
+                    cand_ops.push(.Upsert { unit: blood.ingest.SourceUnit {
+                        path: unit.path.clone(),
+                        batch: unit.batch.clone(),
+                        text: move next,
+                    } })
+                    continue
+                }
+            }
+        }
+        cand_ops.push(op.clone())
+    }
+    let cand_delta = blood.ingest.IngestDelta { ops: move cand_ops, pkgs: base_delta.pkgs.clone() }
+    let local_moves = plan.local_moves()
+    let staged = try { lib.stage(cand_delta, .WhenClean, ingest_workers())? } catch {
+        blood.drive_core.Corrupt { what, .. } => {
+            if local_moves.len() > 0 && what == "standard-library name collision" {
+                let blocks: Vec<blood.rewrite.Migration.RuleBlock> = []
+                let seen: Set<blood.Hash> = Set.new()
+                for mv in local_moves {
+                    push_restage_block(mut blocks, mut seen, mv, "rewritten workspace collides with a mounted `std` declaration")
+                }
+                return .Ok(blocks)
+            }
+            return .Err(rewrite_error("resolve_failed", "candidate staging failed: $what", fmt, 1))
+        }
+        blood.Unsupported { .. } => {
+            if local_moves.len() > 0 {
+                let blocks: Vec<blood.rewrite.Migration.RuleBlock> = []
+                let seen: Set<blood.Hash> = Set.new()
+                for mv in local_moves {
+                    push_restage_block(mut blocks, mut seen, mv, "rewritten workspace hit an unsupported construct during staging")
+                }
+                return .Ok(blocks)
+            }
+            return .Err(rewrite_error("resolve_failed", "candidate staging hit an unsupported construct", fmt, 1))
+        }
+    }
+    if staged.faults.len() == 0 { return .Ok([]) }
+    let relevant: Vec<blood.ingest.LocatedFault> = []
+    for f in staged.faults {
+        let keep = !ext_move_paths.contains(f.path) || fault_decl_sites(f) is .Some
+        if keep { relevant.push(f.clone()) }
+    }
+    if relevant.len() == 0 { return .Ok([]) }
+    let blocks: Vec<blood.rewrite.Migration.RuleBlock> = []
+    let seen: Set<blood.Hash> = Set.new()
+    for f in relevant {
+        blame_restage_fault(local_moves.view_of(), edited_by_path, f, mut seen, mut blocks)
+    }
+    if blocks.len() == 0 {
+        let msg = qv2_import_text(.Rejected(move relevant), cand_delta, .Compact).trim()
+        return .Err(rewrite_error("resolve_failed", msg, fmt, 1))
+    }
+    .Ok(blocks)
+}
+
 /// Stage the already-discovered workspace in memory (no `.blood` store writes) and plan
 /// `.Rename`/`.Note` rules across all local files to a blocking fixpoint before any file is written.
 priv fn build_rewrite_plan(
@@ -388,6 +582,30 @@ priv fn build_rewrite_plan(
         return .Ok(RewritePlan { digests, files: std.BTreeMap.new(), extra_notes: [] })
     }
 
+    let matched_targets: Set<blood.Hash> = Set.new()
+    let ext_candidates: Vec<(blood.Hash, str)> = []
+    for rule in migration.rules {
+        let .Rename { from, to, origin } = rule else { continue }
+        let .Some(sym) = projector.find_public(from) else { continue }
+        let sym_origin = classify_symbol_origin(pkgs, origins, frozen_origin, sym.owner_path)
+        if origin is .Some(want) {
+            if want != sym_origin { continue }
+        }
+        let target = blood.ingest.slot_target_handle(.Follow { lineage: sym.lineage })
+        let _ = matched_targets.insert(target)
+        if !local_owners.contains(target) {
+            ext_candidates.push((target, to.clone()))
+        }
+    }
+    let ext_move_targets: Set<blood.Hash> = Set.new()
+    for (target, to) in ext_candidates {
+        let is_merge = match projector.find_public(to) {
+            .Some(ex) => !matched_targets.contains(blood.ingest.slot_target_handle(.Follow { lineage: ex.lineage }))
+            .None => false
+        }
+        if !is_merge { let _ = ext_move_targets.insert(target) }
+    }
+
     let to_run: Vec<u64> = []
     for oi in 0..capture.delta.ops.len() {
         if capture.delta.ops[oi] is .Upsert { unit } {
@@ -435,6 +653,12 @@ priv fn build_rewrite_plan(
         }
         if pending_blocks.len() == 0 {
             pending_blocks = collect_workspace_blocks(plan, capture.delta.ops.view_of(), outcomes, filters)
+        }
+        if pending_blocks.len() == 0 {
+            match collect_restage_blocks(lib, capture.delta, plan, outcomes, filters, ext_move_targets, fmt) {
+                .Ok(rb) => pending_blocks = rb
+                .Err(err) => return .Err(err)
+            }
         }
         if pending_blocks.len() == 0 { break }
         let changed = plan.block_rules(pending_blocks.view_of()) { moves =>

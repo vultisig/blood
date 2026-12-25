@@ -357,12 +357,22 @@ priv fn rewrite_process_file(
     let snap = match read_checkout_snapshot(mut disk, root, rel, .Some(opts.max_file_bytes)) {
         .Ready { snap } => FileSnapshot { text: snap.text.clone(), identity: snap.identity }
         .PathDenied { reason: .ManifestDenied } => {
-            // Planned migrations sweep only staged source files; a manifest classification here
-            // means a staged file drifted after planning, even when it has no planned edits.
-            if rewrite_plan is .Some {
-                return .Err(rewrite_sweep_error(
-                    sweep, "path_denied", "`$rel` ${edit_path_error_text(.ManifestDenied)}", fmt,
-                ))
+            if rewrite_plan is .Some(rp) {
+                let has_edits = match rp.files.get_view(rel) {
+                    .Some(pf) => pf.edits.len() > 0
+                    .None => false
+                }
+                // `check_edit_path` rejects manifest names case-insensitively (such as an unchanged
+                // `src/Package.blood` on Linux that case-sensitive discovery staged). A path-only
+                // denial cannot change classification after staging, so only abort it when the plan
+                // edits that file; a content-based denial (such as `src/workspace.blood` turning
+                // into `Workspace { ... }`) means the staged file drifted and always aborts.
+                let path_only = check_edit_path(rel) is .Err(.ManifestDenied)
+                if has_edits || !path_only {
+                    return .Err(rewrite_sweep_error(
+                        sweep, "path_denied", "`$rel` ${edit_path_error_text(.ManifestDenied)}", fmt,
+                    ))
+                }
             }
             return .Ok(())
         }

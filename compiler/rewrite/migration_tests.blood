@@ -820,4 +820,79 @@ test "migration rename guards new dot companions, bindings, reverse owners, obse
     )?
     assert ta_blocked.len() == 0 && ta_notes.len() == 0
     assert ta_out == "namespace app\npub fn call() -> u64 { std.test.Bar() + std.test.Bar() }\n"
+
+    // Shorthand struct initializer expands `old` -> `old: fresh` (and `old: app.fresh` when
+    // shadowed, including newline-separated fields) while keeping explicit `old: old` and
+    // `old: // keep` + newline `old` un-duplicated; shorthand const patterns expand `OLD` -> `OLD: NEW`.
+    let sh_names = test_names(["app.Row", "app.old", "app.Tag", "app.OLD"])
+    let sh_src = """
+        namespace app
+        pub struct Row { old: u64 = 0, fresh: u64 = 0 }
+        pub const old: u64 = 7
+        pub fn make() -> Row { Row { old } }
+        pub fn make_explicit() -> Row { Row { old: old, fresh: old } }
+        pub fn make_comment() -> Row {
+            Row {
+                old: // keep
+                    old
+            }
+        }
+        pub fn make_multi() -> Row {
+            Row {
+                fresh: 1
+                old
+            }
+        }
+        pub fn make_shadow(fresh: u64) -> Row { let _ = fresh; Row { old } }
+        pub struct Tag { OLD: u64 = 0, NEW: u64 = 0 }
+        pub const OLD: u64 = 3
+        pub fn check_tag(t: Tag) -> u64 { match t { Tag { OLD, .. } => 1, _ => 0 } }
+    """
+    let (sh_out, sh_notes, sh_blocked) = run_plan_fixture(
+        "Migration { schema_version: 1, rules: [.Rename { from: \"app.old\", to: \"app.fresh\" }, .Rename { from: \"app.OLD\", to: \"app.NEW\" }] }",
+        sh_src, sh_names, origins,
+    )?
+    assert sh_blocked.len() == 0 && sh_notes.len() == 0
+    assert sh_out.contains("pub fn make() -> Row { Row { old: fresh } }")
+    assert sh_out.contains("pub fn make_explicit() -> Row { Row { old: fresh, fresh: fresh } }")
+    assert sh_out.contains("old: // keep\n                fresh")
+    assert sh_out.contains("fresh: 1\n            old: fresh")
+    assert sh_out.contains("Row { old: app.fresh }")
+    assert sh_out.contains("Tag { OLD: NEW, .. }")
+
+    // Builtin `dbg(x)` fallback must not be silently hijacked by renaming `app.old -> app.dbg`.
+    let dbg_names = test_names(["app.old", "app.keep"])
+    let dbg_src = "namespace app\npub fn old(x: u64) -> u64 { 99 }\npub fn keep() -> u64 { 1 }\npub fn read() -> u64 { dbg(5u64) }\n"
+    let (dbg_out, dbg_notes, dbg_blocked) = run_plan_fixture(
+        "Migration { schema_version: 1, rules: [.Rename { from: \"app.old\", to: \"app.dbg\" }, .Rename { from: \"app.keep\", to: \"app.kept\" }] }",
+        dbg_src, dbg_names, origins,
+    )?
+    assert dbg_blocked.len() == 1
+    assert dbg_out.contains("pub fn old(x: u64) -> u64 { 99 }")
+    assert dbg_out.contains("pub fn kept() -> u64 { 1 }")
+    assert dbg_notes.any { n => n.symbol == "app.old" && n.message.contains("capture") }
+
+    // Casing change turning a field read `point.X` into an enum constructor `Point.X` is blocked.
+    let role_names = test_names(["app.Row", "app.point", "app.keep"])
+    let role_src = "namespace app\npub struct Row { X: u64 }\npub const point: Row = Row { X: 7u64 }\npub fn read() -> u64 { point.X }\npub fn keep() -> u64 { 1 }\n"
+    let (role_out, role_notes, role_blocked) = run_plan_fixture(
+        "Migration { schema_version: 1, rules: [.Rename { from: \"app.point\", to: \"app.Point\" }, .Rename { from: \"app.keep\", to: \"app.kept\" }] }",
+        role_src, role_names, origins,
+    )?
+    assert role_blocked.len() == 1
+    assert role_out.contains("pub const point: Row = Row { X: 7u64 }")
+    assert role_out.contains("pub fn read() -> u64 { point.X }")
+    assert role_out.contains("pub fn kept() -> u64 { 1 }")
+    assert role_notes.any { n => n.symbol == "app.point" && n.message.contains("reference role") }
+
+    // Bare capitalized pattern `CONST` must not silently become a `PatNode.Const` binding.
+    let pat_names = test_names(["app.old", "app.keep"])
+    let pat_src = "namespace app\npub const old: u64 = 1\npub fn keep() -> u64 { 2 }\npub fn f(x: u64) -> u64 { match x { CONST => 0, _ => 1 } }\n"
+    let (pat_out, _, pat_blocked) = run_plan_fixture(
+        "Migration { schema_version: 1, rules: [.Rename { from: \"app.old\", to: \"app.CONST\" }, .Rename { from: \"app.keep\", to: \"app.kept\" }] }",
+        pat_src, pat_names, origins,
+    )?
+    assert pat_blocked.len() == 1
+    assert pat_out.contains("pub const old: u64 = 1")
+    assert pat_out.contains("pub fn kept() -> u64 { 2 }")
 }
