@@ -972,7 +972,7 @@ priv fn extract_ref_path(text: str, site: blood.resolve.RefSite) -> Option<PathS
     while i < n {
         let pos: blood.WordPosition = if segs.len() == 0 { .Name } else { .Member }
         let next: blood.Tok = if i + 1 < n { toks[i + 1].kind } else { .End }
-        let .Some(seg) = path_segment_canon(text[base..end], toks[i], pos, next) else { break }
+        let .Some(seg) = path_segment_canon(toks[i], pos, next) else { break }
         if segs.len() == 0 { start = base + toks[i].span.lo.to_u64() }
         segs.push(seg)
         ends.push(base + toks[i].span.hi.to_u64())
