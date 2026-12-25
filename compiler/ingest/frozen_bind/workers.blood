@@ -242,16 +242,8 @@ priv fn fb_m1_chunk(job: FrozenM1Job, units: UnitList) -> Vec<FbM1Row> {
     out
 }
 
-/// Own-file pins aligned to `lins` so sibling privates never shadow local declarations: an
-/// ordinary item under its unqualified key, and a private item under its declared full key as
-/// well (`p.hidden` and `hidden` name the same file-scoped definition, inside `namespace p` or
-/// outside it). A dotted declaration (`struct demo.Msg` under `namespace demo;`) also pins its
-/// absolute declared name, because an absolute path the file itself spells — the
-/// `@derive impl std.Json for r#demo.r#Msg;` stub, above all — resolves by that name and not by
-/// the unqualified `(demo, Msg)` pair, even when nothing else in the file mentions it. Only this
-/// file's pins ever hold a private key, so `f.helper()` and `Foo.helper(f)` resolve here and in
-/// no other file.
-priv fn fb_push_own_unqual(mut out: Vec<ProjectedName>, s: blood.Surface, it: blood.SurfaceItem, lineage: Lineage) {
+/// Append the own-file pins for one declared item `it` with known `lineage` into `out`.
+priv fn push_own_unqual(mut out: Vec<ProjectedName>, s: blood.Surface, it: blood.SurfaceItem, lineage: Lineage) {
     if it.name == "" || it.kind is .Test { return }
     let lex: str = if it.ns != "" { it.ns } else { s.ns }
     let (bns, short) = blood.declared_binding(it, lex, it.name)
@@ -274,11 +266,20 @@ priv fn fb_push_own_unqual(mut out: Vec<ProjectedName>, s: blood.Surface, it: bl
     }
 }
 
+/// Own-file pins aligned to `lins` so sibling privates never shadow local declarations: an
+/// ordinary item under its unqualified key, and a private item under its declared full key as
+/// well (`p.hidden` and `hidden` name the same file-scoped definition, inside `namespace p` or
+/// outside it). A dotted declaration (`struct demo.Msg` under `namespace demo;`) also pins its
+/// absolute declared name, because an absolute path the file itself spells — the
+/// `@derive impl std.Json for r#demo.r#Msg;` stub, above all — resolves by that name and not by
+/// the unqualified `(demo, Msg)` pair, even when nothing else in the file mentions it. Only this
+/// file's pins ever hold a private key, so `f.helper()` and `Foo.helper(f)` resolve here and in
+/// no other file.
 priv fn fb_own_unquals(s: blood.Surface, lins: Vec<Lineage>) -> Vec<ProjectedName> {
     let out: Vec<ProjectedName> = Vec.with_capacity<ProjectedName>(s.items.len())
     for k in 0..s.items.len() {
         if k >= lins.len() { continue }
-        fb_push_own_unqual(mut out, s, s.items[k], lins[k])
+        push_own_unqual(mut out, s, s.items[k], lins[k])
     }
     out
 }

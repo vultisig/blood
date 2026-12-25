@@ -676,15 +676,15 @@ priv fn ix_find_priv_item(privs: Map<NsShortKey, PrivOwner>, h: u64, pkg: blood.
     })).ok()
 }
 
-/// Look up `BindKey.Item { scope: VisScope.Public, ns, name: short }` in `ix` without cloning
-/// `ns` or `short` on the common live-table hit/miss path.
 @derive(Copy)
 priv enum PublicHit {
     Live { index: u64, lineage: Lineage }
     Frozen { lineage: Lineage }
 }
 
-priv fn ix_lookup_public_slot(ix: NameIndex, ns: str, short: str) -> Option<PublicHit> {
+/// Look up `BindKey.Item { scope: VisScope.Public, ns, name: short }` in `ix` without cloning
+/// `ns` or `short` on the common live-table hit/miss path.
+priv fn find_public_slot(ix: NameIndex, ns: str, short: str) -> Option<PublicHit> {
     let h = ix_hash_public_item(ns, short)
     if ix_find_public_item(ix.entries, h, ns, short) is .Some(i) {
         return .Some(.Live { index: i, lineage: ix.entries.values_view()[i].lineage })
@@ -708,7 +708,7 @@ priv fn ix_lookup_public_slot(ix: NameIndex, ns: str, short: str) -> Option<Publ
 }
 
 priv fn ix_lookup_public_parts(ix: NameIndex, ns: str, short: str) -> ProbeHit {
-    match ix_lookup_public_slot(ix, ns, short) {
+    match find_public_slot(ix, ns, short) {
         .Some(.Live { lineage, .. }) | .Some(.Frozen { lineage }) => .Hit { lineage }
         .None => .Missing
     }

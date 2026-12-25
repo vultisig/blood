@@ -22,6 +22,10 @@ pub struct Candidate {
     rule: CommitRule = CommitRule.WhenClean
     /// Non-empty R1 same-file pins for private synthetic derive companions, keyed by file path.
     priv own_pins: Map<str, Vec<ProjectedName>> = Map.new()
+    /// Lineages of declarations for which R1 emitted synthetic `@deriver` companions.
+    priv synth_parents: Set<Lineage> = Set.new()
+    /// Public non-function lineages staged while an external package is present (for M1 head-clash checks).
+    priv non_fn: Set<Lineage> = Set.new()
 }
 
 /// Max total source bytes for keeping M1's parsed `Surface`s alive into local M2 (zero re-parse).
@@ -817,6 +821,12 @@ priv fn sv3_fold_and_stage_records(
         sv3_recompute_all_owner_homes(mut ix, pkgs)
     }
     let synth_empty = synth_plan_is_empty(synth)
+    let synth_parents: Set<Lineage> = Set.new()
+    if !synth_empty {
+        for c in synth.companions {
+            if c.parent_lin != zero_lineage() { let _ = synth_parents.insert(c.parent_lin) }
+        }
+    }
     let owner_homes = sv3_fold_projections(mut infos, ix, pkgs, own_lins, !need_recompute)
     let extra_projections: Map<str, ItemProjection> = if synth_empty { Map.new() } else {
         sv3_fold_synth_projections(mut synth, infos, ix, pkgs)
@@ -828,6 +838,18 @@ priv fn sv3_fold_and_stage_records(
             let lin = owner_homes.keys.get(i)
             if ix.type_owners.contains(lin) {
                 ix.owner_homes.insert(lin, owner_homes.values.get(i).clone())
+            }
+        }
+    }
+    let non_fn: Set<Lineage> = Set.new()
+    if pkgs_any_external(pkgs) {
+        for i in 0..infos.len() {
+            for d in infos[i].decls {
+                if !d.is_non_fn || !(d.key is .Item { scope: .Public, .. }) { continue }
+                let pos = d.item_idx.to_u64()
+                if pos < own_lins[i].len() && own_lins[i][pos] != zero_lineage() {
+                    let _ = non_fn.insert(own_lins[i][pos])
+                }
             }
         }
     }
@@ -848,6 +870,8 @@ priv fn sv3_fold_and_stage_records(
     cand.index = move ix
     cand.diff = move diff
     cand.own_pins = move own_pins
+    cand.synth_parents = move synth_parents
+    cand.non_fn = move non_fn
     cand
 }
 

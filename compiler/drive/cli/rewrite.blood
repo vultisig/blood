@@ -1,11 +1,13 @@
 /// `blood rewrite (--pass NAME | RULES.blood) [--apply] [--allow-dirty] [--in DIR]...`:
-/// enumerate local workspace sources via `pkg_local_sources` on Linux/macOS, sweep one `.blood`
-/// file at a time (pass-only runs retain one source text at a time; migrations with `.Rename` or
-/// `.Note` first stage the workspace in memory to plan rules to a fixpoint and then drop the
-/// capture before sweeping), and either
-/// preview sanitized unified diffs via `pkg/diff` (buffered into `Rendered.text`, or `files` under
-/// `--json`) or commit per file via `span_apply` when `--apply` is passed on a verified clean git
-/// working tree (or with `--allow-dirty`). Unsafe filenames rejected by `check_edit_path` (such as
+/// rewrite local workspace sources on Linux/macOS and either preview sanitized unified diffs via
+/// `pkg/diff` (buffered into `Rendered.text`, or `files` under `--json`) or commit via
+/// `span_apply` when `--apply` is passed on a verified clean git working tree (or with
+/// `--allow-dirty`). Pass-only runs enumerate via `pkg_local_sources`, stream one source text at a
+/// time, and commit per file. Migrations with `.Rename` or `.Note` run one strict read-only
+/// `pkg_discover_tool` walk, stage the workspace in memory to plan rules to a fixpoint (dropping
+/// the capture before sweeping the staged file inventory), preflight every selected file against
+/// its staged digest and size/pass checks, and commit all changed files in one rollback-capable
+/// `commit_file_edits_hooked` batch. Unsafe filenames rejected by `check_edit_path` (such as
 /// Windows-reserved device names) fail closed with `path_denied`.
 namespace blood.drive
 
@@ -64,6 +66,7 @@ priv struct RewriteSweep {
     priv files_scanned: u64 = 0
     priv files_changed: u64 = 0
     priv committed: Vec<str> = []
+    priv pending: Vec<FileEditPlan> = []
     priv diff_out: str = ""
     priv json_files: Vec<RewriteFileJson> = []
     priv notes: Vec<RewriteNoteJson> = []
@@ -353,7 +356,14 @@ priv fn rewrite_process_file(
 ) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
     let snap = match read_checkout_snapshot(mut disk, root, rel, .Some(opts.max_file_bytes)) {
         .Ready { snap } => FileSnapshot { text: snap.text.clone(), identity: snap.identity }
-        .PathDenied { reason: .ManifestDenied } => return .Ok(())
+        .PathDenied { reason: .ManifestDenied } => {
+            if rewrite_plan is .Some(rp) && rp.files.get_view(rel) is .Some(pf) && pf.edits.len() > 0 {
+                return .Err(rewrite_sweep_error(
+                    sweep, "path_denied", "`$rel` ${edit_path_error_text(.ManifestDenied)}", fmt,
+                ))
+            }
+            return .Ok(())
+        }
         .PathDenied { reason } => return .Err(rewrite_sweep_error(
             sweep, "path_denied", "`$rel` ${edit_path_error_text(reason)}", fmt,
         ))
@@ -419,25 +429,29 @@ priv fn rewrite_process_file(
         .None
     }
     if opts.apply is .Commit {
-        let plan = FileEditPlan {
+        let edit_plan = FileEditPlan {
             path: rel.clone(),
             base: snap.text,
             next: move next,
             identity: snap.identity,
         }
-        let outcome = provide { NoFileReplaceHook } {
-            commit_file_edits_hooked(mut disk, root, [plan], REWRITE_TEMP_PREFIX)
+        if rewrite_plan is .Some {
+            sweep.pending.push(move edit_plan)
+        } else {
+            let outcome = provide { NoFileReplaceHook } {
+                commit_file_edits_hooked(mut disk, root, [edit_plan], REWRITE_TEMP_PREFIX)
+            }
+            if outcome is .Aborted { abort, unrestored } {
+                let (kind, msg) = format_commit_abort(abort, unrestored, AbortCopy {
+                    stale_cause: "changed during rewrite",
+                    stale_hint: "re-run `blood rewrite`",
+                    result_adj: "rewritten",
+                    prior_changed: sweep.committed.len(),
+                })
+                return .Err(rewrite_error(kind, msg, fmt, 1, sweep.committed))
+            }
+            sweep.committed.push(rel.clone())
         }
-        if outcome is .Aborted { abort, unrestored } {
-            let (kind, msg) = format_commit_abort(abort, unrestored, AbortCopy {
-                stale_cause: "changed during rewrite",
-                stale_hint: "re-run `blood rewrite`",
-                result_adj: "rewritten",
-                prior_changed: sweep.committed.len(),
-            })
-            return .Err(rewrite_error(kind, msg, fmt, 1, sweep.committed))
-        }
-        sweep.committed.push(rel.clone())
     } else if !(fmt is .Json) {
         if patch_opt is .Some(patch_str) {
             let safe_patch = k2_sanitize_terminal_text(patch_str.clone(), true)
@@ -456,6 +470,85 @@ priv fn rewrite_process_file(
     }
     sweep.files_changed += 1
     .Ok(())
+}
+
+priv fn preflight_rewrite_scope(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    unnameable: [str],
+    walk_dirs: [str],
+    filters: [(str, str)],
+    opts: RewriteOptions,
+    fmt: blood.diag.RenderFormat,
+) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
+    if unnameable.len() > 0 {
+        return .Some(rewrite_error(
+            "discover_failed",
+            "cannot process non-UTF-8 source path `${unnameable[0]}`",
+            fmt,
+            1,
+        ))
+    }
+    if filters.len() > 0 {
+        if validate_in_filters(root, filters, walk_dirs) is .Err(msg) {
+            return .Some(rewrite_error("usage", msg, fmt, 2))
+        }
+    }
+    if opts.apply is .Commit && opts.dirty is .RequireClean {
+        if require_clean_git_tree(mut disk, root) is .Err(msg) {
+            return .Some(rewrite_error("dirty_worktree", msg, fmt, 2))
+        }
+    }
+    .None
+}
+
+/// Sweep `files` matching `filters`. Pass-only runs commit each changed file as they go; planned
+/// migrations preflight every selected file first and publish all changes in one rollback-capable
+/// batch through `commit_file_edits_hooked`.
+priv fn rewrite_sweep_files(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    files: [str],
+    filters: [(str, str)],
+    opts: RewriteOptions,
+    passes: [blood.rewrite.Pass],
+    exclude_id: Option<std.sys.FileId>,
+    mut plan: Option<RewritePlan>,
+    fmt: blood.diag.RenderFormat,
+) -> Result<RewriteSweep, blood.diag.Rendered> needs { std.os.Libc } {
+    let sweep = RewriteSweep {}
+    let failed = provide { std.sys.SystemFs } {
+        let err_out: Option<blood.diag.Rendered> = .None
+        for rel in files {
+            if !matches_any_filter(rel, filters) { continue }
+            if rewrite_process_file(
+                mut disk, root, rel, opts, passes, exclude_id, mut plan, fmt, mut sweep,
+            ) is .Err(err) {
+                err_out = .Some(err)
+                break
+            }
+        }
+        if err_out is .None && sweep.pending.len() > 0 {
+            let outcome = provide { NoFileReplaceHook } {
+                commit_file_edits_hooked(mut disk, root, sweep.pending.view_of(), REWRITE_TEMP_PREFIX)
+            }
+            match outcome {
+                .Applied { committed } => sweep.committed = committed
+                .Aborted { abort, unrestored } => {
+                    let (kind, msg) = format_commit_abort(abort, unrestored, AbortCopy {
+                        stale_cause: "changed during rewrite",
+                        stale_hint: "re-run `blood rewrite`",
+                        result_adj: "rewritten",
+                        prior_changed: 0,
+                    })
+                    err_out = .Some(rewrite_error(kind, msg, fmt, 1, unrestored))
+                }
+            }
+        }
+        err_out
+    }
+    if failed is .Some(err) { return .Err(err) }
+    .Ok(sweep)
 }
 
 priv fn run_rewrite_with(
@@ -512,53 +605,49 @@ priv fn run_rewrite_with(
         .Ok(list) => list
         .Err(msg) => return rewrite_error("usage", msg, fmt, 2)
     }
-    let sources = try {
-        blood.drive_core.pkg_local_sources(mut disk, root)?
-    } catch {
-        err => return rewrite_error("discover_failed", qv2_workspace_fault_text(err), fmt, 1)
-    }
-    if sources.unnameable.len() > 0 {
-        return rewrite_error(
-            "discover_failed",
-            "cannot process non-UTF-8 source path `${sources.unnameable[0]}`",
-            fmt,
-            1,
-        )
-    }
-    if filters.len() > 0 {
-        if validate_in_filters(root, filters.view_of(), sources.walk_dirs.view_of()) is .Err(msg) {
-            return rewrite_error("usage", msg, fmt, 2)
-        }
-    }
-    if opts.apply is .Commit && opts.dirty is .RequireClean {
-        if require_clean_git_tree(mut disk, root) is .Err(msg) {
-            return rewrite_error("dirty_worktree", msg, fmt, 2)
-        }
-    }
-    let plan: Option<RewritePlan> = match loaded {
+    let (sweep_files, plan): (Vec<str>, Option<RewritePlan>) = match loaded {
         .Some(lm) if lm.migration.needs_resolve() => {
-            match build_rewrite_plan(mut disk, root, lm.migration, exclude_id, filters.view_of(), fmt) {
-                .Ok(res) => .Some(res)
+            let discovered = match discover_rewrite_program(mut disk, root) {
+                .Ok(d) => d
+                .Err(msg) => return rewrite_error("discover_failed", msg, fmt, 1)
+            }
+            if preflight_rewrite_scope(
+                mut disk, root, discovered.program.unnameable.view_of(),
+                discovered.local_walk_dirs.view_of(), filters.view_of(), opts, fmt,
+            ) is .Some(err) {
+                return err
+            }
+            let rp = match build_rewrite_plan(
+                mut disk, root, move discovered, lm.path, lm.migration, exclude_id, filters.view_of(), fmt,
+            ) {
+                .Ok(res) => res
                 .Err(err) => return err
             }
+            let files = rp.digests.keys_cloned()
+            (files, .Some(move rp))
         }
-        _ => .None
-    }
-    let sweep = RewriteSweep {}
-    let sweep_res = provide { std.sys.SystemFs } {
-        let failed: Option<blood.diag.Rendered> = .None
-        for rel in sources.files {
-            if !matches_any_filter(rel, filters.view_of()) { continue }
-            if rewrite_process_file(
-                mut disk, root, rel, opts, passes.view_of(), exclude_id, mut plan, fmt, mut sweep,
-            ) is .Err(err) {
-                failed = .Some(err)
-                break
+        _ => {
+            let sources = try {
+                blood.drive_core.pkg_local_sources(mut disk, root)?
+            } catch {
+                err => return rewrite_error("discover_failed", qv2_workspace_fault_text(err), fmt, 1)
             }
+            if preflight_rewrite_scope(
+                mut disk, root, sources.unnameable.view_of(),
+                sources.walk_dirs.view_of(), filters.view_of(), opts, fmt,
+            ) is .Some(err) {
+                return err
+            }
+            (sources.files, .None)
         }
-        failed
     }
-    if sweep_res is .Some(err) { return err }
+    let sweep = match rewrite_sweep_files(
+        mut disk, root, sweep_files.view_of(), filters.view_of(), opts, passes.view_of(),
+        exclude_id, mut plan, fmt,
+    ) {
+        .Ok(done) => done
+        .Err(err) => return err
+    }
     if plan is .Some(done_plan) {
         for n in done_plan.extra_notes { sweep.notes.push(n.clone()) }
     }

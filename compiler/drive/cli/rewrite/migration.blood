@@ -1,5 +1,5 @@
 /// Migration-file loading, strict read-only workspace staging, `Migration.Origin` classification,
-/// and two-phase workspace-wide planning for `RefSite`-backed `blood rewrite RULES.blood`.
+/// and workspace-wide fixpoint planning for `RefSite`-backed `blood rewrite RULES.blood`.
 namespace blood.drive
 
 priv enum MigrationReadError {
@@ -28,7 +28,7 @@ priv struct PlannedFile {
 }
 
 /// Pre-planned, workspace-consistent `.Rename` edits and `.Note`s pinned to the exact staged
-/// content digest of every local workspace source file.
+/// content digest of every local workspace source file (from one `pkg_discover_tool` walk).
 priv struct RewritePlan {
     priv digests: std.BTreeMap<str, blood_core.ContentDigest>
     priv files: std.BTreeMap<str, PlannedFile>
@@ -97,7 +97,7 @@ priv fn load_rewrite_std(
             return .Err("cannot resolve compiler image identity: ${blood.emit.emit_fault_to_fault(err, "emitter").item}")
         }
     }
-    let lib = try { qv2_open_std(mut disk, "", id.image)? } catch {
+    let lib = try { open_query_std(mut disk, "", id.image)? } catch {
         blood.drive_core.IoFailed { path, code } => {
             return .Err(blood.drive_core.io_code_text(path, code))
         }
@@ -182,21 +182,85 @@ priv fn to_note_json(path: str, text: str, note: blood.rewrite.Migration.Note) -
     }
 }
 
-/// Stage the workspace in memory (strict local discovery, read-only package cache, no `.blood`
-/// store writes) and plan `.Rename`/`.Note` rules across all local files to a blocking fixpoint
-/// before any file is written.
+priv fn validate_local_moves(
+    projector: blood.ingest.NameProjector,
+    local_owners: Map<blood.Hash, (blood.ingest.Lineage, str)>,
+    moves: [blood.rewrite.Migration.Move],
+) -> Vec<blood.rewrite.Migration.RuleBlock> {
+    let proposed: Vec<blood.ingest.NameProjector.Move> = Vec.with_capacity(moves.len())
+    for mv in moves {
+        let .Some((lineage, owner_path)) = local_owners.get_cloned(mv.target) else { continue }
+        proposed.push(blood.ingest.NameProjector.Move {
+            lineage,
+            owner_path,
+            from: mv.from.clone(),
+            to: mv.to.clone(),
+        })
+    }
+    let conflicts = projector.check_moves(proposed.view_of())
+    let out: Vec<blood.rewrite.Migration.RuleBlock> = Vec.with_capacity(conflicts.len())
+    for c in move conflicts {
+        out.push(blood.rewrite.Migration.RuleBlock {
+            target: blood.ingest.slot_target_handle(.Follow { lineage: c.lineage }),
+            reason: .Some(c.reason),
+        })
+    }
+    out
+}
+
+/// Enforce workspace-wide invariants once per-file blocks settle: every surviving `.Local` `.Move`
+/// must have a verified source declaration edit, and under `--in` must not have any edit outside
+/// the selected directories (leaving `.External` and `.Merge` caller edits scoped to `--in`).
+priv fn collect_workspace_blocks(
+    plan: blood.rewrite.Migration.Plan,
+    ops: [blood.ingest.DeltaOp],
+    outcomes: Map<u64, blood.rewrite.Migration.FileOutcome>,
+    filters: [(str, str)],
+) -> Vec<blood.rewrite.Migration.RuleBlock> {
+    let local_moves = plan.local_moves()
+    if local_moves.len() == 0 { return [] }
+    let moved_decls: Set<blood.Hash> = Set.new()
+    let outside_edits: Set<blood.Hash> = Set.new()
+    let keys = outcomes.keys_view()
+    let vals = outcomes.values_view()
+    for i in 0..keys.len() {
+        let oi = keys[i]
+        let out = vals[i]
+        for t in out.moved_decls { let _ = moved_decls.insert(t) }
+        if filters.len() > 0 && ops[oi] is .Upsert { unit } && !matches_any_filter(unit.path, filters) {
+            for t in out.edited_rules { let _ = outside_edits.insert(t) }
+        }
+    }
+    let blocks: Vec<blood.rewrite.Migration.RuleBlock> = []
+    for mv in local_moves {
+        let to_s = blood.print.escape_path(mv.to)
+        if !moved_decls.contains(mv.target) {
+            blocks.push(blood.rewrite.Migration.RuleBlock {
+                target: mv.target,
+                reason: .Some("cannot rename to `$to_s`: no editable source declaration was found"),
+            })
+        } else if outside_edits.contains(mv.target) {
+            blocks.push(blood.rewrite.Migration.RuleBlock {
+                target: mv.target,
+                reason: .Some("cannot rename to `$to_s`: local move touches files outside `--in` (run without `--in` to apply it)"),
+            })
+        }
+    }
+    blocks
+}
+
+/// Stage the already-discovered workspace in memory (no `.blood` store writes) and plan
+/// `.Rename`/`.Note` rules across all local files to a blocking fixpoint before any file is written.
 priv fn build_rewrite_plan(
     mut disk: blood.drive_core.Disk,
     root: str,
+    move discovered: blood.drive_core.ToolDiscovery,
+    migration_path: str,
     migration: blood.rewrite.Migration,
     exclude_id: Option<std.sys.FileId>,
     filters: [(str, str)],
     fmt: blood.diag.RenderFormat,
 ) -> Result<RewritePlan, blood.diag.Rendered> needs { std.os.Libc } {
-    let discovered = match discover_rewrite_program(mut disk, root) {
-        .Ok(d) => d
-        .Err(msg) => return .Err(rewrite_error("discover_failed", msg, fmt, 1))
-    }
     let program = move discovered.program
     let lock = move discovered.lock
     if exclude_id is .Some(eid) {
@@ -224,13 +288,14 @@ priv fn build_rewrite_plan(
         let msg = qv2_import_text(.Rejected(capture.faults.clone()), capture.delta, .Compact).trim()
         return .Err(rewrite_error("resolve_failed", msg, fmt, 1))
     }
+    if capture.digests.len() != program.files.len() {
+        return .Err(rewrite_error("resolve_failed", "workspace capture digest count did not match discovered files", fmt, 1))
+    }
     let digests: std.BTreeMap<str, blood_core.ContentDigest> = std.BTreeMap.new()
     for i in 0..program.files.len() {
         let mf = program.files[i]
         if blood.drive_core.pkg_external_dir(mf.path) { continue }
-        if i < capture.digests.len() {
-            digests.insert(mf.path.clone(), capture.digests[i])
-        }
+        digests.insert(mf.path.clone(), capture.digests[i])
     }
     let cand = try { lib.stage(capture.delta, .WhenClean, ingest_workers())? } catch {
         blood.drive_core.Corrupt { what, .. } => {
@@ -248,16 +313,12 @@ priv fn build_rewrite_plan(
     let projector = blood.ingest.NameProjector.new(move cand)
 
     let local_owners: Map<blood.Hash, (blood.ingest.Lineage, str)> = Map.new()
-    let from_by_target: Map<blood.Hash, str> = Map.new()
     for rule in migration.rules {
         let .Rename { from, .. } = rule else { continue }
         let .Some(sym) = projector.find_public(from) else { continue }
-        let target = blood.ingest.slot_target_handle(.Follow { lineage: sym.lineage })
-        if !from_by_target.contains(target) { from_by_target.insert(target, from.clone()) }
-        if sym.owner_path is .Some(owner) {
-            if digests.contains(owner) {
-                local_owners.insert(target, (sym.lineage, owner))
-            }
+        if sym.owner_path is .Some(owner) && digests.contains(owner) {
+            let target = blood.ingest.slot_target_handle(.Follow { lineage: sym.lineage })
+            local_owners.insert(target, (sym.lineage, owner))
         }
     }
 
@@ -279,12 +340,7 @@ priv fn build_rewrite_plan(
                 .None => .None
             }
         },
-        { target, to =>
-            match local_owners.get_cloned(target) {
-                .Some((lin, owner)) => projector.decl_conflict(owner, lin, to)
-                .None => .None
-            }
-        },
+        { moves => validate_local_moves(projector, local_owners, moves) },
     )) {
         .Ok(p) => p
         .Err(blood.rewrite.Error { message, .. }) => {
@@ -296,22 +352,19 @@ priv fn build_rewrite_plan(
         return .Ok(RewritePlan { digests, files: std.BTreeMap.new(), extra_notes: [] })
     }
 
-    let active_ops: Vec<u64> = []
+    let to_run: Vec<u64> = []
     for oi in 0..capture.delta.ops.len() {
         if capture.delta.ops[oi] is .Upsert { unit } {
             if digests.contains(unit.path) && plan.may_match(unit.text) {
-                active_ops.push(oi)
+                to_run.push(oi)
             }
         }
     }
     let session: Option<blood.resolve.Session> = .None
-    let outcomes: Map<u64, PlannedFile> = Map.new()
-    let sticky_notes: Map<u64, Vec<blood.rewrite.Migration.Note>> = Map.new()
-    let blocked_symbols: std.BTreeSet<str> = std.BTreeSet.new()
-    let to_run = active_ops
+    let outcomes: Map<u64, blood.rewrite.Migration.FileOutcome> = Map.new()
+    let sticky_notes: Map<u64, Vec<blood.rewrite.Migration.BlockedNote>> = Map.new()
     loop {
-        let newly_blocked: Vec<blood.Hash> = []
-        let next_run: Vec<u64> = []
+        let pending_blocks: Vec<blood.rewrite.Migration.RuleBlock> = []
         for oi in to_run {
             let .Upsert { unit } = capture.delta.ops[oi] else { continue }
             let meta = blood.rewrite.Migration.Unit {
@@ -319,8 +372,8 @@ priv fn build_rewrite_plan(
                 batch: unit.batch.clone(),
                 trust: projector.trust(unit.path),
             }
-            let out = match (try plan.run_file(unit.text, meta, mut session) { surf =>
-                projector.project(surf, unit.path)
+            let out = match (try plan.run_file(unit.text, meta, mut session) { surf, targets =>
+                projector.project(surf, unit.path, targets)
             }) {
                 .Ok(v) => v
                 .Err(blood.rewrite.Error { message, .. }) => {
@@ -329,31 +382,31 @@ priv fn build_rewrite_plan(
             }
             let had_activity = out.edits.len() > 0 || out.notes.len() > 0 || out.blocked_rules.len() > 0
             if out.blocked_rules.len() > 0 {
-                for t in out.blocked_rules {
-                    newly_blocked.push(t)
-                    if from_by_target.get_cloned(t) is .Some(from) {
-                        let _ = blocked_symbols.insert(from)
-                    }
-                }
-                for n in out.notes {
-                    if blocked_symbols.contains(n.symbol) {
-                        sticky_notes.push_entry(oi, n.clone())
-                    }
-                }
+                for b in out.blocked_rules { pending_blocks.push(b.clone()) }
+                for bn in out.blocking_notes { sticky_notes.push_entry(oi, bn.clone()) }
             }
             if had_activity {
-                next_run.push(oi)
-                outcomes.insert(oi, PlannedFile { edits: out.edits, notes: out.notes })
+                outcomes.insert(oi, move out)
             } else {
                 let _ = outcomes.remove(oi)
             }
         }
-        if newly_blocked.len() == 0 || !plan.block_rules(newly_blocked.view_of()) { break }
+        if pending_blocks.len() == 0 {
+            pending_blocks = collect_workspace_blocks(plan, capture.delta.ops.view_of(), outcomes, filters)
+        }
+        if pending_blocks.len() == 0 { break }
+        let changed = plan.block_rules(pending_blocks.view_of()) { moves =>
+            validate_local_moves(projector, local_owners, moves)
+        }
+        if !changed { break }
+        let next_run: Vec<u64> = [k for k in outcomes.keys_view()]
+        next_run.sort()
         to_run = move next_run
     }
 
     let files: std.BTreeMap<str, PlannedFile> = std.BTreeMap.new()
     let extra_notes: Vec<RewriteNoteJson> = []
+    let reported_blocks: Set<blood.Hash> = Set.new()
     let keys: Vec<u64> = [k for k in outcomes.keys_view()]
     for k in sticky_notes.keys_view() {
         if !outcomes.contains(k) { keys.push(k) }
@@ -361,26 +414,64 @@ priv fn build_rewrite_plan(
     keys.sort()
     for oi in keys {
         let .Upsert { unit } = capture.delta.ops[oi] else { continue }
-        let pf = match outcomes.remove(oi) {
-            .Some(v) => v
-            .None => PlannedFile { edits: [], notes: [] }
-        }
-        if sticky_notes.get_view(oi) is .Some(sn) {
-            for n in sn.view_of() { pf.notes.push(n.clone()) }
-            pf.notes.sort()
-            pf.notes.dedup()
-        }
+        let out_opt = outcomes.remove(oi)
         if matches_any_filter(unit.path, filters) {
+            let pf = match move out_opt {
+                .Some(out) => {
+                    for bn in out.blocking_notes { let _ = reported_blocks.insert(bn.target) }
+                    PlannedFile { edits: out.edits, notes: out.notes }
+                }
+                .None => PlannedFile { edits: [], notes: [] }
+            }
+            if sticky_notes.get_view(oi) is .Some(sn) {
+                for bn in sn.view_of() {
+                    let _ = reported_blocks.insert(bn.target)
+                    pf.notes.push(bn.note.clone())
+                }
+                pf.notes.sort()
+                pf.notes.dedup()
+            }
             if pf.edits.len() > 0 || pf.notes.len() > 0 {
                 files.insert(unit.path.clone(), move pf)
             }
         } else {
-            for n in pf.notes {
-                if blocked_symbols.contains(n.symbol) {
-                    extra_notes.push(to_note_json(unit.path, unit.text, n))
+            let blocked_here: Vec<blood.rewrite.Migration.Note> = []
+            if out_opt is .Some(out) {
+                for bn in out.blocking_notes {
+                    let _ = reported_blocks.insert(bn.target)
+                    blocked_here.push(bn.note.clone())
                 }
             }
+            if sticky_notes.get_view(oi) is .Some(sn) {
+                for bn in sn.view_of() {
+                    let _ = reported_blocks.insert(bn.target)
+                    blocked_here.push(bn.note.clone())
+                }
+            }
+            blocked_here.sort()
+            blocked_here.dedup()
+            for n in blocked_here {
+                extra_notes.push(to_note_json(unit.path, unit.text, n))
+            }
         }
+    }
+    // Emit rule-level reasons for blocked rules with no source declaration or reference site
+    // (for example synthetic `@deriver` targets).
+    let all_blocked = plan.blocked_rules()
+    for br in move all_blocked {
+        let .Some(msg) = br.reason else { continue }
+        if reported_blocks.contains(br.target) { continue }
+        let where_path = match local_owners.get_cloned(br.target) {
+            .Some((_, owner)) => owner
+            .None => migration_path.clone()
+        }
+        extra_notes.push(RewriteNoteJson {
+            path: where_path,
+            line: 1,
+            col: 1,
+            symbol: br.symbol,
+            message: msg,
+        })
     }
     .Ok(RewritePlan { digests, files, extra_notes })
 }

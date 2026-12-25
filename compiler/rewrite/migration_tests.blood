@@ -44,7 +44,7 @@ priv fn run_plan_fixture(
     names: blood.Names,
     origins: Map<str, Migration.Origin>,
     external: Set<str> = Set.new(),
-) -> (str, Vec<Migration.Note>, Vec<blood.Hash>) fails { Error } {
+) -> (str, Vec<Migration.Note>, Vec<Migration.RuleBlock>) fails { Error } {
     let mig = Migration.parse(mig_src)?
     let plan = Migration.Plan.new(
         mig,
@@ -58,10 +58,10 @@ priv fn run_plan_fixture(
                 .None => .None
             }
         },
-        { _, _ => .None },
+        { _ => [] },
     )?
     let session: Option<blood.resolve.Session> = .None
-    let outcome = plan.run_file(src, test_unit("src/app.blood"), mut session) { surf =>
+    let outcome = plan.run_file(src, test_unit("src/app.blood"), mut session) { surf, _ =>
         project_fixture(names, surf)
     }?
     let next = apply_span_edits(src, move outcome.edits)?
@@ -87,6 +87,8 @@ test "migration parse accepts valid schema and rejects malformed data" {
     assert m.to is .Some(v) && v == "0.0.23"
     assert m.rules.len() == 5
     assert m.needs_resolve()
+    let kw_m = Migration.parse("Migration { schema_version: 1, rules: [.Rename { from: \"std.test.Old\", to: \"std.test.New\" }] }")?
+    assert kw_m.rules[0] is .Rename { from: kf, to: kt, .. } && kf == "std.test.Old" && kt == "std.test.New"
     assert m.rules[2] is .Rename { from, to, origin: .Some(.Std) }
         && from == "std.test.Old" && to == "std.test.New"
 
@@ -352,7 +354,7 @@ test "migration rename blocks local moves atomically on shadows, captures, dot c
                 .None => .None
             }
         },
-        { _, _ => .None },
+        { _ => [] },
     )?
     assert plan.may_match("let _ = Foo()")
     assert plan.may_match("let _ = html\"hi\"")
@@ -407,7 +409,7 @@ test "migration rename blocks local moves atomically on shadows, captures, dot c
     let res = try Migration.Plan.new(
         conflict,
         { _ => .Some(Migration.Symbol { target: alias_h, origin: .Workspace, scope: .Local }) },
-        { _, _ => .None },
+        { _ => [] },
     )
     assert res is .Err(Error { kind: .InvalidMigration, .. })
 
@@ -423,11 +425,11 @@ test "migration rename blocks local moves atomically on shadows, captures, dot c
                 .None
             }
         },
-        { _, _ => .None },
+        { _ => [] },
     )?
     let alias_src = "namespace t\npub fn AliasA() -> u64 { 1 }\npub fn call() -> u64 { AliasA() }\n"
-    let alias_sess: Option<blood.resolve.Session> = .None
-    let alias_out = alias_plan.run_file(alias_src, test_unit("t.blood"), mut alias_sess) { surf =>
+    let alias_session: Option<blood.resolve.Session> = .None
+    let alias_out = alias_plan.run_file(alias_src, test_unit("t.blood"), mut alias_session) { surf, _ =>
         project_fixture(names, surf)
     }?
     let alias_text = apply_span_edits(alias_src, move alias_out.edits)?
@@ -456,7 +458,7 @@ test "dedup_candidates drops entire connected overlap groups and records every r
                 .None => .None
             }
         },
-        { _, _ => .None },
+        { _ => [] },
     )?
     let raw: Vec<CandidateEdit> = [
         CandidateEdit { item: 0, rule_idx: 0, lo: 0, hi: 3, short_after: "A2", full_after: "t.A2", kind: .Ref, state: .Short },
@@ -464,14 +466,158 @@ test "dedup_candidates drops entire connected overlap groups and records every r
         CandidateEdit { item: 0, rule_idx: 2, lo: 4, hi: 7, short_after: "C2", full_after: "t.C2", kind: .Ref, state: .Short },
         CandidateEdit { item: 0, rule_idx: 3, lo: 7, hi: 9, short_after: "D2", full_after: "t.D2", kind: .Ref, state: .Short },
     ]
-    let skipped: std.BTreeSet<u64> = std.BTreeSet.new()
-    let blocked: std.BTreeSet<u64> = std.BTreeSet.new()
-    let notes: Vec<Migration.Note> = []
-    let out = dedup_candidates(plan, move raw, mut skipped, mut blocked, mut notes)
+    let sink = RuleSink {}
+    let out = dedup_candidates(plan, move raw, mut sink)
     assert out.len() == 2
     assert out[0].state is .Dropped
     assert out[1].rule_idx == 3 && out[1].state is .Short
-    assert skipped.contains(0) && skipped.contains(1) && skipped.contains(2)
-    assert !skipped.contains(3)
-    assert notes.len() == 2
+    assert sink.skipped_rules.contains(0) && sink.skipped_rules.contains(1) && sink.skipped_rules.contains(2)
+    assert !sink.skipped_rules.contains(3)
+    assert sink.notes.len() == 3
+
+    // Identical-span contributors sharing one merge target are all retained and reported if a later
+    // candidate overlaps the collapsed span.
+    let merge_names = test_names(["t.A", "t.B", "t.C", "t.M"])
+    let merge_mig = Migration.parse("""
+        Migration {
+            schema_version: 1
+            rules: [
+                .Rename { from: "t.A", to: "t.M" }
+                .Rename { from: "t.B", to: "t.M" }
+                .Rename { from: "t.C", to: "t.C2" }
+            ]
+        }
+    """)?
+    let merge_plan = Migration.Plan.new(
+        merge_mig,
+        { full =>
+            match merge_names.bindings.get_cloned(full) {
+                .Some(target) => .Some(Migration.Symbol { target, origin: .Workspace, scope: .External })
+                .None => .None
+            }
+        },
+        { _ => [] },
+    )?
+    let merge_raw: Vec<CandidateEdit> = [
+        CandidateEdit { item: 0, rule_idx: 0, lo: 0, hi: 3, short_after: "M", full_after: "t.M", kind: .Ref, state: .Short },
+        CandidateEdit { item: 0, rule_idx: 1, lo: 0, hi: 3, short_after: "M", full_after: "t.M", kind: .Ref, state: .Short },
+        CandidateEdit { item: 0, rule_idx: 2, lo: 2, hi: 5, short_after: "C2", full_after: "t.C2", kind: .Ref, state: .Short },
+    ]
+    let merge_sink = RuleSink {}
+    let merge_out = dedup_candidates(merge_plan, move merge_raw, mut merge_sink)
+    assert merge_out.len() == 1 && merge_out[0].state is .Dropped
+    assert merge_sink.skipped_rules.contains(0) && merge_sink.skipped_rules.contains(1) && merge_sink.skipped_rules.contains(2)
+    assert merge_sink.notes.len() == 3
+}
+
+test "migration rename guards path-growth capture, dot owners, cascades, bad spans, and by_hash" {
+    let origins: Map<str, Migration.Origin> = Map.new()
+
+    // Path-growth capture: `E.Red` initially records owner `E`; `app.Other -> app.E.Red` makes the
+    // whole `E.Red` resolve to `app.Other`, so `app.Other` is blocked while `app.Keep` still moves.
+    let cap_names = test_names(["E", "app.Other", "app.Keep"])
+    let cap_mig = """
+        Migration {
+            schema_version: 1
+            rules: [
+                .Rename { from: "app.Other", to: "app.E.Red" }
+                .Rename { from: "app.Keep", to: "app.Kept" }
+            ]
+        }
+    """
+    let cap_src = "namespace app\npub const Other: E = E.Blue\npub fn read() -> E { E.Red }\npub fn Keep() -> u64 { 1 }\n"
+    let (cap_out, cap_notes, cap_blocked) = run_plan_fixture(cap_mig, cap_src, cap_names, origins)?
+    assert cap_blocked.len() == 1
+    assert cap_out.contains("pub const Other: E = E.Blue")
+    assert cap_out.contains("pub fn Kept() -> u64 { 1 }")
+    assert cap_notes.len() == 1 && cap_notes[0].symbol == "app.Other"
+
+    // Renaming a nominal owner without its companion blocks on a handwritten receiver dot call.
+    let dot_names = test_names(["t.Point", "t.Point.norm"])
+    let dot_src = "namespace t\npub struct Point { pub v: u64 }\npub fn Point.norm(p: Point) -> u64 { p.v }\npub fn use_pt(p: Point) -> u64 { p.norm() }\n"
+    let (dot_out, dot_notes, dot_blocked) = run_plan_fixture(
+        "Migration { schema_version: 1, rules: [.Rename { from: \"t.Point\", to: \"t.Vector\" }] }",
+        dot_src, dot_names, origins,
+    )?
+    assert dot_out == dot_src
+    assert dot_blocked.len() == 1
+    assert dot_notes.len() == 1 && dot_notes[0].symbol == "t.Point"
+
+    // Cross-file cascade preserves `A`'s retained-name reason when `B` is blocked in a third file,
+    // and cascades consistently to an `.External` rule reported at its reference site.
+    let cas_names = test_names(["t.A", "t.B", "ext.X"])
+    let cas_mig = Migration.parse("""
+        Migration {
+            schema_version: 1
+            rules: [
+                .Rename { from: "t.A", to: "t.B" }
+                .Rename { from: "t.B", to: "t.C" }
+                .Rename { from: "ext.X", to: "t.A" }
+            ]
+        }
+    """)?
+    let cas_plan = Migration.Plan.new(
+        cas_mig,
+        { full =>
+            match cas_names.bindings.get_cloned(full) {
+                .Some(target) => {
+                    let scope: Migration.DeclScope = if full == "ext.X" { .External } else { .Local }
+                    .Some(Migration.Symbol { target, origin: .Workspace, scope })
+                }
+                .None => .None
+            }
+        },
+        { _ => [] },
+    )?
+    let session: Option<blood.resolve.Session> = .None
+    let third = cas_plan.run_file("namespace t\npub fn c() -> u64 { t. // keep\nB() }\n", test_unit("c.blood"), mut session) { surf, _ =>
+        project_fixture(cas_names, surf)
+    }?
+    assert third.blocked_rules.len() == 3
+    assert cas_plan.block_rules(third.blocked_rules.view_of()) { _ => [] }
+    let a_file = cas_plan.run_file("namespace t\npub fn A() -> u64 { 1 }\n", test_unit("a.blood"), mut session) { surf, _ =>
+        project_fixture(cas_names, surf)
+    }?
+    assert a_file.edits.len() == 0
+    assert a_file.blocking_notes.len() == 1 && a_file.blocking_notes[0].note.message.contains("retained")
+    let ext_file = cas_plan.run_file("namespace t\npub fn u() -> u64 { ext.X() }\n", test_unit("u.blood"), mut session) { surf, _ =>
+        project_fixture(cas_names, surf)
+    }?
+    assert ext_file.edits.len() == 0
+    assert ext_file.blocking_notes.len() == 1 && ext_file.blocking_notes[0].note.symbol == "ext.X"
+    assert ext_file.blocking_notes[0].note.message.contains("retained")
+
+    // Invalid `name_span` emits a blocking note rather than blocking silently.
+    let bad_names = test_names(["t.A"])
+    let bad_h = bad_names.bindings.get_cloned("t.A") ?? blood.zero_hash()
+    let bad_mig = Migration.parse("Migration { schema_version: 1, rules: [.Rename { from: \"t.A\", to: \"t.B\" }] }")?
+    let bad_plan = Migration.Plan.new(
+        bad_mig,
+        { full => if full == "t.A" { .Some(Migration.Symbol { target: bad_h, origin: .Workspace, scope: .Local }) } else { .None } },
+        { _ => [] },
+    )?
+    let bad_src = "namespace t\npub fn A() -> u64 { 1 }\n"
+    let bad_tree = parse_unit(bad_src, test_unit("a.blood"))?
+    let bad_item = bad_tree.items[0].clone()
+    bad_item.name_span = blood.TextSpan { lo: 5, hi: 5 }
+    let bad_cands: Vec<CandidateEdit> = []
+    let bad_sink = RuleSink {}
+    collect_decl_candidate(bad_plan, bad_src, bad_item, 0, "t", .Some(bad_h), mut bad_cands, mut bad_sink)
+    assert bad_cands.len() == 0 && bad_sink.blocked.contains(0)
+    assert bad_sink.blocking_notes.len() == 1 && bad_sink.blocking_notes[0].note.message.contains("could not isolate")
+
+    // `overlay_post_names` keeps `by_hash` exact when populated and empty on minimal projections.
+    let populated = bad_names.clone()
+    let priv_h = blood.Hash { a: 777, b: 0x50524956u64, c: 0, d: 0 }
+    populated.bindings.insert(blood.resolve.unqual_key("t", "priv_only"), priv_h)
+    let empty_skip: std.BTreeSet<u64> = std.BTreeSet.new()
+    let empty_blk: std.BTreeMap<u64, Option<str>> = std.BTreeMap.new()
+    overlay_post_names(bad_plan, empty_skip, empty_blk, mut populated)
+    assert !populated.bindings.contains("t.A")
+    assert populated.bindings.get_cloned("t.B") == .Some(bad_h)
+    assert populated.by_hash.get_cloned(bad_h) == .Some(["t.B"])
+    assert !populated.by_hash.contains(priv_h)
+    let minimal = blood.Names { bindings: bad_names.bindings.clone(), by_hash: Map.new(), prelude: Map.new() }
+    overlay_post_names(bad_plan, empty_skip, empty_blk, mut minimal)
+    assert minimal.by_hash.len() == 0 && minimal.bindings.get_cloned("t.B") == .Some(bad_h)
 }

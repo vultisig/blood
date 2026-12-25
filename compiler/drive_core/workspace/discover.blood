@@ -498,20 +498,7 @@ pub fn pkg_local_sources(mut disk: Disk, root: str) -> LocalSources
             pkg_walk_names(mut disk, clean, src, f.dir, .Checkout, .Strict)?
         // `visited` is empty iff `PkgListMode.Strict` excluded `src` itself (`target/` or `.git`).
         if visited.len() == 0 { continue }
-        let nested_ws_dirs = Set.new<str>()
-        let suffix = "/workspace.blood"
-        for ws_path in nested_ws {
-            if ws_path.ends_with(suffix) {
-                let _ = nested_ws_dirs.insert_str_view(ws_path[0..ws_path.len() - suffix.len()])
-            }
-        }
-        for dir in visited {
-            if dir != src {
-                if nested_ws_dirs.contains(dir) { continue }
-                if pkg_is_nested_manifest(mut disk, clean, dir)? { continue }
-            }
-            walk_dirs.push(dir.clone())
-        }
+        append_local_walk_dirs_into(mut disk, clean, src, visited.view_of(), nested_ws.view_of(), mut walk_dirs)?
         let plan = pkg_plan(f, pkg_spec_base(clean, shape.vouched, f.dir), paths.view_of())
         unnameable.append_move(pkg_unnameable_kept(plan, unnamed, .Tool))
         try {
@@ -564,29 +551,57 @@ pub fn pkg_discover_for(mut disk: Disk, root: str, purpose: LoadPurpose) -> PkgP
 pub struct ToolDiscovery {
     pub program: PkgProgram
     pub lock: Option<PackageLock>
+    /// Local source directories visited by the strict walk, excluding nested workspace/package
+    /// roots (matching `pkg_local_sources.walk_dirs`).
+    pub local_walk_dirs: Vec<str>
+}
+
+priv fn append_local_walk_dirs_into(
+    mut disk: Disk,
+    clean: str,
+    src: str,
+    visited: [str],
+    nested_ws: [str],
+    mut out: Vec<str>,
+) needs { std.os.Libc } fails { WorkspaceFault } {
+    let nested_ws_dirs = Set.new<str>()
+    let suffix = "/workspace.blood"
+    for ws_path in nested_ws {
+        if ws_path.ends_with(suffix) {
+            let _ = nested_ws_dirs.insert_str_view(ws_path[0..ws_path.len() - suffix.len()])
+        }
+    }
+    for dir in visited {
+        if dir != src {
+            if nested_ws_dirs.contains(dir) { continue }
+            if pkg_is_nested_manifest(mut disk, clean, dir)? { continue }
+        }
+        out.push(dir.clone())
+    }
 }
 
 /// Discover the checkout under `LoadPurpose.Tool` using the same strict local walk as
 /// `pkg_local_sources` (pruning `target/` and nested `.git` trees) and read-only package-cache
 /// access so callers such as `blood rewrite` never write cache summaries or reopen `package.lock`.
 pub fn pkg_discover_tool(mut disk: Disk, root: str) -> ToolDiscovery needs { std.os.Libc } fails { WorkspaceFault, blood.drive.ManifestRefusal } {
-    pkg_discover_inner(mut disk, root, .Exact(.Tool), [], .Strict, .ReadOnly)?
+    let (program, lock, local_walk_dirs) = discover_program(mut disk, root, .Exact(.Tool), [], .Strict, .ReadOnly)?
+    ToolDiscovery { program, lock, local_walk_dirs }
 }
 
 /// `pkg_discover`'s one walk under `mode`.
 priv fn pkg_discover_purpose(mut disk: Disk, root: str, mode: DiscoveryPurpose, overlays: [str]) -> PkgProgram needs { std.os.Libc } fails { WorkspaceFault, blood.drive.ManifestRefusal } {
-    let out = pkg_discover_inner(mut disk, root, mode, overlays, .Lenient, .ReadWrite)?
-    out.program
+    let (program, _, _) = discover_program(mut disk, root, mode, overlays, .Lenient, .ReadWrite)?
+    program
 }
 
-priv fn pkg_discover_inner(
+priv fn discover_program(
     mut disk: Disk,
     root: str,
     mode: DiscoveryPurpose,
     overlays: [str],
     list_mode: PkgListMode,
     access: blood.host.CacheAccess,
-) -> ToolDiscovery needs { std.os.Libc } fails { WorkspaceFault, blood.drive.ManifestRefusal } {
+) -> (PkgProgram, Option<PackageLock>, Vec<str>) needs { std.os.Libc } fails { WorkspaceFault, blood.drive.ManifestRefusal } {
     let clean = pkg_clean(root)
     let shape = pkg_shape(mut disk, clean)?
     let checked = pkg_found_checked(mut disk, clean, shape, true, false, access)?
@@ -624,6 +639,7 @@ priv fn pkg_discover_inner(
     let local_claims = Claims { owners: Map.new<str, str>() }
     let unnameable: Vec<str> = []
     let walk_dirs: Vec<str> = []
+    let local_walk_dirs: Vec<str> = []
     let nested_manifests: Vec<str> = []
     let external: Vec<ManifestFile> = []
     for f in found {
@@ -649,7 +665,10 @@ priv fn pkg_discover_inner(
         } else {
             pkg_walk_names(mut disk, clean, src, f.dir, .Checkout, list_mode)?
         }
-        if !is_external && list_mode is .Strict && visited.len() == 0 { continue }
+        if !is_external && list_mode is .Strict {
+            if visited.len() == 0 { continue }
+            append_local_walk_dirs_into(mut disk, clean, src, visited.view_of(), nested_ws.view_of(), mut local_walk_dirs)?
+        }
         walk_dirs.append_move(move visited)
         pkg_append_unique_dirs(mut nested_manifests, move nested_ws)
         if !(disk.is_system() && is_external) && !pkg_at_root(f.dir) {
@@ -676,6 +695,7 @@ priv fn pkg_discover_inner(
     pkg_check_selected_paths(files)?
     unnameable.sort()
     nested_manifests.sort()
+    local_walk_dirs.sort()
     let program = PkgProgram { root: root_pkg, files, purpose, pkgs, dependencies, names, unnameable, walk_dirs, member_dirs: shape.dirs, wildcard_dirs: shape.wildcard_dirs, nested_manifests, package_cache }
-    ToolDiscovery { program, lock }
+    (program, lock, local_walk_dirs)
 }

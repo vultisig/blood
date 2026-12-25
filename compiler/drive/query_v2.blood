@@ -866,7 +866,7 @@ priv fn qv2_checkout_root(mut disk: blood.drive_core.Disk, inv: CliInvocation) -
     }
 }
 
-priv fn qv2_open_std(mut disk: blood.drive_core.Disk, db: str, image: blood.Hash) -> QueryStd needs { std.os.Libc } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+priv fn open_query_std(mut disk: blood.drive_core.Disk, db: str, image: blood.Hash) -> QueryStd needs { std.os.Libc } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     match resolve_std_store(mut disk, db)? {
         .Some(dir) => query_std(mut disk, dir, image)?
         .None => QueryStd {}
@@ -874,7 +874,7 @@ priv fn qv2_open_std(mut disk: blood.drive_core.Disk, db: str, image: blood.Hash
 }
 
 priv fn qv2_load_std(mut disk: blood.drive_core.Disk, inv: CliInvocation, image: blood.Hash) -> QueryStd needs { std.os.Libc } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
-    let lib = qv2_open_std(mut disk, inv.db, image)?
+    let lib = open_query_std(mut disk, inv.db, image)?
     if inv.frozen { lib.frozen = true }
     lib
 }
