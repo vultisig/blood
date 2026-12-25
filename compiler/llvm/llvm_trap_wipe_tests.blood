@@ -286,7 +286,7 @@ test "the host's LLVM accepts the trap wipe in every runtime mode" {
         assert cc != ""
         for mode in [RtMode.Program, RtMode.Library, RtMode.HostExport] {
             let host = unit_rt_ir(RtInput { target: ir_judge_host_target(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode })?
-            ir_judge(cc.clone(), "trap_wipe_rt", host)?
+            ir_judge(cc, "trap_wipe_rt", host)?
         }
     }
 }

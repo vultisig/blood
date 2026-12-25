@@ -4,6 +4,7 @@
 /// Counts are relative to the thread's own list and stay `0` under the BIR VM, which links nothing.
 namespace std.rt;
 
+@derive(Copy)
 priv struct TrapWipeRefused {}
 
 /// How many regions `n` live secrets add to this thread's list.
