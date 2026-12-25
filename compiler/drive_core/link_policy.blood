@@ -881,6 +881,26 @@ priv fn link_ld_flag_single_safe_elf(f: str) -> bool {
     false
 }
 
+/// LLVM options that keep a choice written with a mask or a carry from becoming a branch. Loop
+/// unswitching turns `x & mask`, the mask the same in every turn, into two copies of the loop and
+/// a branch on the mask; the x86 cmov converter turns a conditional move in a loop into a jump. On
+/// a secret each is a timing leak that the source does not show. This removes the two causes that
+/// were seen: it is no promise that no other pass makes one.
+priv const NO_UNSWITCH_FLAG: str = "-unswitch-threshold=0"
+priv const NO_X86_CMOV_JUMP_FLAG: str = "-x86-cmov-converter=false"
+pub const NO_MASK_BRANCH_FLAGS: [str; 2] = [NO_UNSWITCH_FLAG, NO_X86_CMOV_JUMP_FLAG]
+
+/// The [[NO_MASK_BRANCH_FLAGS]] that Release code for `target` is compiled with.
+pub fn no_mask_branch_flags(target: Target) -> Vec<str> {
+    if target.arch() is .X86_64 { [NO_UNSWITCH_FLAG, NO_X86_CMOV_JUMP_FLAG] } else { [NO_UNSWITCH_FLAG] }
+}
+
+/// The same for the linker that generates the code of an LTO build.
+priv fn link_no_mask_branch_args(target: Target) -> Vec<str> {
+    let coff = target.is_coff()
+    [if coff { "-Wl,/mllvm:$f" } else { "-Wl,-mllvm,$f" } for f in no_mask_branch_flags(target)]
+}
+
 /// The ThinLTO backend's target CPU and feature switches for `target`'s linker:
 /// - ELF (`ld.lld`) and Apple (`ld64`): `-Wl,-mllvm,-mcpu=<cpu>` and
 ///   `-Xlinker -mllvm -Xlinker -mattr=<features>` (`-Xlinker` preserves commas in feature lists).
@@ -933,6 +953,7 @@ pub fn link_lto_args_for(plan: LinkPlan, lld: LinkLld, mode: LtoMode) -> Vec<str
         for a in link_thinlto_tuning_args(target, has_cache, plan.knobs.thinlto_jobs, plan.knobs.thinlto_cache_shared) { out.push(a.clone()) }
     }
     for a in link_lto_target_args(target, plan.lto_cpu, plan.lto_features) { out.push(a.clone()) }
+    for a in link_no_mask_branch_args(target) { out.push(a.clone()) }
     out
 }
 
