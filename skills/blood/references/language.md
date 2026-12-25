@@ -449,8 +449,8 @@ pub fn mix(key: [u8; 32], mut out: [u8; 32]) {
   of moved values) with volatile stores, then every caller-saved register that does not carry the
   result. `volatile_zero` clears only the place it names; copies the optimizer made stay.
 - **Not wiped:** frames of the functions it calls, unless LLVM inlines them or they are `@scrub`
-  too, so mark each non-inlined callee that handles the secret; the returned value, which belongs to
-  the caller; arguments passed on the stack; on arm64 `x18` and the upper halves of `v8`-`v15`; heap
+  too, so mark each non-inlined callee that handles the secret; the returned value, which lands in
+  the caller's frame and stays there unless the caller is `@scrub` too; arguments passed on the stack; on arm64 `x18` and the upper halves of `v8`-`v15`; heap
   buffers. A trap skips it.
 - It keeps the function out of line, so `@inline`, `@inline(never)`, `@inline(always)` and `@cold`
   beside it are refused, and it takes no arguments. An `@intrinsic` cannot take it.

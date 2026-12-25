@@ -33,7 +33,7 @@ fn entry() -> u8 {
 }
 """
         let closed = sec_close(src, "scr_ret.entry", 997)?
-        assert sec_run_vm(closed.clone())? == 0u64
+        assert sec_run_vm(closed)? == 0u64
         let ir = sec_emit_all_ir(closed)?
         assert std.text.count(ir, "\"zero-call-used-regs\"=\"all\"") == 7
         assert std.text.count(ir, "store volatile i64 0, ptr %__scrub_at") == 7
