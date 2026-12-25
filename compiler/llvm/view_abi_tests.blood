@@ -503,6 +503,8 @@ test "store_le into a slice held in a slot loads the slot's { ptr, len } pair" {
     assert vz_out.contains("call void @llvm.memset.p0.i64(ptr writeonly align 1 ")
     assert vz_out.contains(", i8 0, i64 ")
     assert vz_out.contains(", i1 true)")
+    // The barrier that keeps a call of a helper whose only work is this wipe.
+    assert vz_out.contains(", i1 true)\n  call void asm sideeffect \"\", \"r,~{memory}\"(ptr ")
     let m_bb = empty_module()
     m_bb.types = [BirTypeNode.Bool, ty_scalar(BirScalar.U64)]
     let f_bb = view_fn(0, [], 1, [], [0, 0, 1, 1], [], 0)
