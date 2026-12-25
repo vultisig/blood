@@ -267,7 +267,8 @@ pub const ROOT_LIBLLVM_STATE_HI: u64 = 428u64;
 pub const ROOT_DARWIN_TLS_LOCK: u64 = 432u64;
 pub const ROOT_DARWIN_TLS_OWNER: u64 = 440u64;
 /// Line 7: cached Linux `struct sigaction` ABI (`u32` at `448`, `std/rt/linux_sigaction.blood`;
-/// `0` unset, `1` glibc/musl, `2` Bionic LP64), bytes `452..456` free, the accept-turns table
+/// `0` unset, `1` glibc/musl, `2` Bionic LP64), the trap-wipe lock (`u32` at `452`,
+/// [[ROOT_TRAP_WIPE_LOCK]]), the accept-turns table
 /// pointer (`u64` at `456`, `std/sys/net.blood`), then Windows' lock-free descriptor table root,
 /// lazily resolved `ntdll.dll` entry points (`std/os/win_fd_table.blood`,
 /// `std/sys/pal/win/fs.blood`), Winsock2 `WSAStartup` once-init state
@@ -276,6 +277,9 @@ pub const ROOT_DARWIN_TLS_OWNER: u64 = 440u64;
 /// (`std/rt/term_exit/win_exit.blood`), and Windows' per-thread FLS slot latch + index
 /// (`std/rt/win32.blood`: low `u32` state, high `u32` raw FLS index).
 priv const ROOT_LINUX_SIGACTION_ABI: u64 = 448
+/// Spin lock over every thread's list of trap-wiped regions (`u32`, `0` free, `1` held,
+/// `std/rt/trap_wipe.blood`): the emitted `@__blood_trap_wipe` walk takes it at this offset too.
+pub const ROOT_TRAP_WIPE_LOCK: u64 = 452
 /// The address of the table of accept turns (`u64`, `0` until first use, `std/sys/net.blood`).
 pub const ROOT_NET_TURNS: u64 = 456
 pub const ROOT_WIN_FD_TABLE: u64 = 464u64;
@@ -374,7 +378,7 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// Per-thread opt-in lockdep state pointer (word 30; `std/rt/lockdep.blood`): `0` unsettled,
 /// `1` (`LOCKDEP_TLS_OFF`) disabled, else pointer to a 4 KiB `LockdepThreadState` whose word 0
 /// is `unwind_epoch` and word 1 is `unwind_min_depth` (updated by `@__blood_mutex_unwind`).
-/// Reserved slots in the 512-byte `RtTls` (words 31..43; words 44..63 are free):
+/// Reserved slots in the 512-byte `RtTls` (words 31..45; words 46..63 are free):
 /// - word 31 (`248u64`): `TLS_TEMP_SIGBLOCK`
 /// - word 32 (`256u64`): [[TLS_DET_SCHED]]
 /// - word 33 (`264u64`): `TLS_HELD_HOT_LEASE`
@@ -388,6 +392,8 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// - word 41 (`328u64`): [[TLS_BOX_DEPTH_16]]
 /// - word 42 (`336u64`): [[TLS_CONT_END]]
 /// - word 43 (`344u64`): [[TLS_PREEMPT_PTR]]
+/// - word 44 (`352u64`): [[TLS_TRAP_WIPE_ANCHOR]]
+/// - word 45 (`360u64`): [[TLS_TRAP_WIPE_OPEN]]
 pub const TLS_LOCKDEP: u64 = 240u64;
 /// Address of this thread's [[DetTlsSlot]] while it runs as a deterministic worker (word 32,
 /// `std/rt/det/runtime.blood`), else `0`. Read it through [[det_sched_slot]].

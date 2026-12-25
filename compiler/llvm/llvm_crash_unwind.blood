@@ -1067,7 +1067,10 @@ pub fn export_frame_sentinel_ir(pal: u64, sentinel: u64) -> str {
 /// `write_mutex_unwind`), word 33 ([[std.hot.TLS_HELD_HOT_LEASE]]) heads the scoped hot-box
 /// borrows held `BUSY` (see `write_hot_unwind`), and word 34 ([[std.hot.TLS_HOT_LEASE_UNWIND_ABI]])
 /// is stamped with [[std.hot.HOT_LEASE_UNWIND_ABI]] by `@__blood_export_enter` before raising word
-/// 8 so `std.hot` rejects a mismatched host runtime before publishing a lease.
+/// 8 so `std.hot` rejects a mismatched host runtime before publishing a lease. Words 44 and 45
+/// ([[std.rt.TLS_TRAP_WIPE_ANCHOR]], [[std.rt.TLS_TRAP_WIPE_OPEN]]) hold the secret regions a trap
+/// zeroes: `@__blood_trap_wipe` runs once per popped frame, and a leave with word 45 set hands the
+/// frame's surviving regions to its caller (see `write_trap_wipe_runtime`).
 @derive(Copy)
 pub enum ExportFrameMode {
     /// A program: it owns every thread it runs on and traps to `_exit(101)`, so no frame is kept and
