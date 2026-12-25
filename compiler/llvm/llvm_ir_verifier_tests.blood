@@ -96,13 +96,13 @@ pub fn ir_judge_cc() -> str needs { std.os.Libc } {
     ""
 }
 
-/// [[ir_judge_cc]], else any working `clang` on `PATH`. Only for a test whose IR uses nothing newer
-/// than LLVM 16, the oldest clang Blood builds with: an old clang then parses, compiles and runs it
-/// as LLVM 23 does. A test of a construct LLVM 23 judges differently calls [[ir_judge_cc]]. Empty
-/// when the box has no clang at all, which the caller fails on.
+/// [[ir_judge_cc]], else any working `clang` on `PATH`; empty when the box has neither, which a
+/// caller must fail on. For tests whose own subject is IR that means the same to every clang (plain
+/// loads, stores, `cmpxchg`, `memset`) and mostly what the built code does when it runs. Whether
+/// LLVM 23 accepts the rest of the module stays with the tests that use [[ir_judge_cc]].
 pub fn ir_judge_any_cc() -> str needs { std.os.Libc } {
-    let cc = ir_judge_cc()
-    if cc != "" { return cc }
+    let judge = ir_judge_cc()
+    if judge != "" { return judge }
     if ir_judge_major("clang") > 0 { "clang" } else { "" }
 }
 

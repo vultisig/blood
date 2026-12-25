@@ -21,7 +21,9 @@ priv fn scrub_leaky_def(sym: str, scrub: FrameScrub) -> IrFnDef {
 }
 
 /// The module both end-to-end tests build: one leaky body under a plain definition and under a
-/// `@scrub` one, each behind a C-callable entry.
+/// `@scrub` one, each behind a C-callable entry. Every clang Blood builds with reads its IR the
+/// same way (loads, stores, `llvm.stacksave`, `"zero-call-used-regs"`), so [[ir_judge_any_cc]]
+/// may judge it.
 priv fn scrub_module(triple: str) -> str {
     let ir: str = "target triple = \"$triple\"\ndeclare void @scrub_seen(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n$DECL_STACKSAVE\n"
     ir.push(ir_fn_text(scrub_leaky_def("@leak_plain", FrameScrub.Off), false, FnPlacement.Normal))
