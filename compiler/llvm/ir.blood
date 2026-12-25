@@ -91,17 +91,28 @@ priv const SCRUB_LOW: str = "%__scrub_low"
 /// `declare`s the one intrinsic a `@scrub` definition calls.
 pub const DECL_STACKSAVE: str = "declare ptr @llvm.stacksave.p0() nounwind"
 
+/// The type of an [[IrFnDef]] `ret` without the attributes a signature may put before it
+/// ([[render_ret_signature]]): what a `ret` or `call` instruction spells.
+priv fn ir_ret_type(ret: str) -> str {
+    let ty: str = ret.clone()
+    for word in ["noundef ", "zeroext ", "signext "] {
+        if ty.starts_with(word) { ty = ty[word.len..ty.len].clone() }
+    }
+    ty
+}
+
 /// The wrapper a `@scrub` definition's own symbol names (see [[FrameScrub]]). `d.attrs` already
 /// says `noinline`, and the attribute group carries the target's CPU and frame-pointer facts.
 priv fn push_ir_scrub_wrapper(mut out: str, d: IrFnDef) {
-    let void = d.ret == "void"
+    let ty = ir_ret_type(d.ret)
+    let void = ty == "void"
     out.push("define "); out.push(ir_linkage_word(d.linkage)); out.push("fastcc "); out.push(d.ret); out.push(" "); out.push(d.sym); out.push("("); out.push(d.params); out.push(") noinline noredzone \"zero-call-used-regs\"=\"all\" ")
     if d.attr_group == 0u16 { out.push("#0") } else { out.push("#"); out.push_u64(d.attr_group.to_u64()) }
     out.push(" {\n")
     out.push(ENTRY_ANCHOR)
     out.push("  "); out.push(SCRUB_LOW); out.push(" = alloca ptr, align 8\n  ")
     if !void { out.push("%__scrub_ret = ") }
-    out.push("call fastcc "); out.push(d.ret); out.push(" "); out.push(scrub_body_sym(d.sym)); out.push("("); out.push(d.params)
+    out.push("call fastcc "); out.push(ty); out.push(" "); out.push(scrub_body_sym(d.sym)); out.push("("); out.push(d.params)
     if d.params.len > 0 { out.push(", ") }
     out.push("ptr "); out.push(SCRUB_LOW); out.push(")\n")
     out.push("  %__scrub_from = load ptr, ptr "); out.push(SCRUB_LOW); out.push(", align 8\n")
@@ -111,7 +122,7 @@ priv fn push_ir_scrub_wrapper(mut out: str, d: IrFnDef) {
     out.push("scrub_word:\n  store volatile i64 0, ptr %__scrub_at, align 8\n")
     out.push("  %__scrub_next = getelementptr inbounds i8, ptr %__scrub_at, i64 8\n  br label %scrub_test\n")
     out.push("scrub_done:\n  ret ")
-    if void { out.push("void") } else { out.push(d.ret); out.push(" %__scrub_ret") }
+    if void { out.push("void") } else { out.push(ty); out.push(" %__scrub_ret") }
     out.push("\n}\n")
 }
 

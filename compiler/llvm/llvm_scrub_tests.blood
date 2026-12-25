@@ -15,7 +15,7 @@ priv fn scrub_leaky_def(sym: str, scrub: FrameScrub) -> IrFnDef {
     for i in 1u64..16u64 { body.push("  %x$i = xor i64 %x${i - 1}, %w$i\n") }
     body.push("  ret i64 %x15\n}\n")
     IrFnDef {
-        sym: sym.clone(), linkage: IrLinkage.Hidden, ret: "i64", params: "ptr noundef %arg_0", decl_params: "ptr noundef",
+        sym: sym.clone(), linkage: IrLinkage.Hidden, ret: "noundef i64", params: "ptr noundef %arg_0", decl_params: "ptr noundef",
         attrs: "noinline ", dbg: "", allocas: [IrAlloca { name: "%buf", ty: "[128 x i8]", align: 16 }], body, looped: false, scrub,
     }
 }
@@ -29,6 +29,8 @@ priv fn scrub_module(triple: str) -> str {
     for name in ["plain", "scrub"] {
         ir.push("define i64 @call_$name(ptr %k) noinline #0 {\n  %r = call fastcc i64 @leak_$name(ptr noundef %k)\n  ret i64 %r\n}\n")
     }
+    // An attributed narrow result: `ret` and `call` take the bare type.
+    ir.push(ir_fn_text(IrFnDef { sym: "@narrow", linkage: IrLinkage.Hidden, ret: "noundef zeroext i8", params: "i8 noundef %x", decl_params: "i8 noundef", attrs: "noinline ", dbg: "", allocas: [], body: "  ret i8 %x\n}\n", looped: false, scrub: FrameScrub.Wipe }, false, FnPlacement.Normal))
     ir.push("attributes #0 = { nounwind \"frame-pointer\"=\"non-leaf\" }\n")
     ir
 }
@@ -55,17 +57,17 @@ priv fn scrub_last_at(text: str, needle: str) -> u64 {
 
 test "a @scrub definition is a wrapper over an internal body that reports its stack pointer" {
     let plain = ir_fn_text(scrub_leaky_def("@leak", FrameScrub.Off), false, FnPlacement.Normal)
-    assert plain.starts_with("define hidden fastcc i64 @leak(ptr noundef %arg_0) noinline #0 {\nentry_alloca:\n  %buf = alloca [128 x i8], align 16\n  call void @llvm.memcpy")
+    assert plain.starts_with("define hidden fastcc noundef i64 @leak(ptr noundef %arg_0) noinline #0 {\nentry_alloca:\n  %buf = alloca [128 x i8], align 16\n  call void @llvm.memcpy")
     assert !plain.contains(".scrub") && !plain.contains("__scrub") && !plain.contains("stacksave")
 
     let text = ir_fn_text(scrub_leaky_def("@leak", FrameScrub.Wipe), false, FnPlacement.Normal)
     // The wrapper keeps the symbol, linkage and signature callers and declarations name.
-    assert text.starts_with("define hidden fastcc i64 @leak(ptr noundef %arg_0) noinline noredzone \"zero-call-used-regs\"=\"all\" #0 {\nentry_alloca:\n  %__scrub_low = alloca ptr, align 8\n  %__scrub_ret = call fastcc i64 @leak.scrub(ptr noundef %arg_0, ptr %__scrub_low)\n")
+    assert text.starts_with("define hidden fastcc noundef i64 @leak(ptr noundef %arg_0) noinline noredzone \"zero-call-used-regs\"=\"all\" #0 {\nentry_alloca:\n  %__scrub_low = alloca ptr, align 8\n  %__scrub_ret = call fastcc i64 @leak.scrub(ptr noundef %arg_0, ptr %__scrub_low)\n")
     assert text.contains("  %__scrub_from = load ptr, ptr %__scrub_low, align 8\n  %__scrub_to = call ptr @llvm.stacksave.p0()\n")
     assert std.text.count(text, "store volatile i64 0, ptr %__scrub_at, align 8") == 1
     assert text.contains("scrub_done:\n  ret i64 %__scrub_ret\n}\n")
     // The body is internal, takes the extra pointer last, and stores its stack pointer first.
-    assert text.contains("}\ndefine internal fastcc i64 @leak.scrub(ptr noundef %arg_0, ptr noundef nonnull writeonly nocapture %__scrub_low) noredzone noinline #0 {\nentry_alloca:\n  %buf = alloca [128 x i8], align 16\n  %__scrub_sp = call ptr @llvm.stacksave.p0()\n  store ptr %__scrub_sp, ptr %__scrub_low, align 8\n  call void @llvm.memcpy")
+    assert text.contains("}\ndefine internal fastcc noundef i64 @leak.scrub(ptr noundef %arg_0, ptr noundef nonnull writeonly nocapture %__scrub_low) noredzone noinline #0 {\nentry_alloca:\n  %buf = alloca [128 x i8], align 16\n  %__scrub_sp = call ptr @llvm.stacksave.p0()\n  store ptr %__scrub_sp, ptr %__scrub_low, align 8\n  call void @llvm.memcpy")
     assert std.text.count(text, "define ") == 2 && std.text.count(text, "\n}\n") == 2
 
     // No parameters, no result, and a quoted symbol: the extra pointer stands alone and `.scrub`
@@ -76,6 +78,7 @@ test "a @scrub definition is a wrapper over an internal body that reports its st
     assert unit_text.contains("  call fastcc void @\"t.f$1.scrub\"(ptr %__scrub_low)\n") && !unit_text.contains("%__scrub_ret")
     assert unit_text.contains("scrub_done:\n  ret void\n}\ndefine internal fastcc void @\"t.f$1.scrub\"(ptr noundef nonnull writeonly nocapture %__scrub_low) noredzone noinline #3 {\n")
     assert scrub_body_sym("@plain") == "@plain.scrub"
+    assert ir_ret_type("noundef zeroext i8") == "i8" && ir_ret_type("{ i64, i64 }") == "{ i64, i64 }" && ir_ret_type("void") == "void"
 }
 
 test "a @scrub function is refused where its wrapper cannot exist" {

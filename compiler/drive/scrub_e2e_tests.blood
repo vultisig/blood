@@ -1,0 +1,46 @@
+/// `@scrub` from source to emitted IR: every return shape a signature can state.
+namespace blood.drive;
+
+/// Scalar and `bool` returns are `noundef` in a signature, unit and a large struct return nothing in
+/// a register, a word pair is coerced, and a failing function returns through its result carrier.
+test "e2e strict: @scrub functions of every return shape run and emit IR clang accepts" {
+    provide { std.os.Libc } {
+        let src = """
+namespace scr_ret;
+struct Fault { code: u64 }
+@derive(Copy) struct Wide { a: [u64; 6] }
+@derive(Copy) struct Pair { a: u64, b: u64 }
+@scrub fn word(x: u64) -> u64 { x * 3u64 }
+@scrub fn small(x: u64) -> u8 { if x == 7u64 { 7u8 } else { 0u8 } }
+@scrub fn flag(x: u64) -> bool { x > 2u64 }
+@scrub fn pair(x: u64) -> Pair { Pair { a: x, b: x + 1u64 } }
+@scrub fn wide(x: u64) -> Wide { Wide { a: [x; 6] } }
+@scrub fn unit(mut out: [u64; 4], x: u64) { out[1] = x }
+@scrub fn may_fail(x: u64) -> u64 fails { Fault } {
+    if x == 0u64 { fail Fault { code: 9u64 } }
+    x
+}
+fn entry() -> u8 {
+    if word(5u64) != 15u64 || small(7u64) != 7u8 || !flag(3u64) { return 1u8 }
+    let p = pair(4u64)
+    if p.a + p.b != 9u64 || wide(6u64).a[5] != 6u64 { return 2u8 }
+    let out: [u64; 4] = [0u64; 4]
+    unit(mut out, 8u64)
+    if out[1] != 8u64 { return 3u8 }
+    let failed = try { may_fail(0u64)? } catch { Fault { code } => code }
+    if failed != 9u64 { return 4u8 }
+    0u8
+}
+"""
+        let closed = sec_close(src, "scr_ret.entry", 997)?
+        assert sec_run_vm(closed.clone())? == 0u64
+        let ir = sec_emit_all_ir(closed)?
+        assert std.text.count(ir, "\"zero-call-used-regs\"=\"all\"") == 7
+        assert std.text.count(ir, "store volatile i64 0, ptr %__scrub_at") == 7
+        // An instruction spells the bare type: an attribute there does not parse.
+        assert ir.contains("  ret i64 %__scrub_ret\n") && !ir.contains("ret noundef") && !ir.contains("= call fastcc noundef")
+        let cc = compiler.ir_judge_cc()
+        std.r#test.assert_msg(cc != "", "no clang to judge emitted IR with")
+        compiler.ir_judge(cc, "scr_ret", ir)?
+    }
+}
