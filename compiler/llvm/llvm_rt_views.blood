@@ -729,6 +729,10 @@ pub fn push_rt_view(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
                     ir_id("%vznb_", n)
                 }
                 inst_push(mut out, fe, "  call void @llvm.memset.p0.i64(ptr writeonly align $align $base, i8 0, i64 $bytes, i1 true)")
+                // LLVM ignores `volatile` on a memset of the function's own stack when it decides
+                // whether the function has an effect, and then deletes calls of a helper that only
+                // wipes. An empty asm that takes the pointer is an effect it does not look past.
+                inst_push(mut out, fe, "  call void asm sideeffect \"\", \"r,~{memory}\"(ptr $base)")
                 inst_push(mut out, fe, "  br label %vzdone_$n")
                 out.push("vzdone_$n:\n")
             }
