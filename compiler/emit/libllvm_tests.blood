@@ -762,7 +762,7 @@ test "libllvm_pass_pipeline names default<O<level>> and the cold tier's minimal 
     assert libllvm_loop_unroll_flag(0i32) == 0i32 && libllvm_loop_unroll_flag(1i32) == 0i32
     assert libllvm_loop_unroll_flag(2i32) == 0i32 && libllvm_loop_unroll_flag(3i32) == 1i32
     assert libllvm_loop_unroll_flag(LIBLLVM_LEVEL_COLD) == 0i32
-    assert LIBLLVM_RECIPE == "25"
+    assert LIBLLVM_RECIPE == "26"
 }
 
 /// The `BLOOD_LIBLLVM_TRACE=1` summary totals every tile's phases and level, then names at most
@@ -2021,5 +2021,48 @@ test "libllvm places DSO-local offset-only ELF constants in .rodata and keeps .d
                 assert run_out.status is .Code(0)
             }
         }
+    }
+}
+
+/// A loop whose turns all use one mask, the shape loop unswitching turns into a branch on the mask.
+/// It counts to a constant, so its one conditional jump is the counter.
+test "a mask the same in every turn of a loop stays free of branches at -O3" {
+    provide { std.os.Libc } {
+        if !libllvm_host().triple.starts_with("x86_64") { return }
+        let Option.Some(l) = libllvm_loaded() else { assert !std.os.linux(); return }
+        let o = ObjOptions { level: 3, cpu: "x86-64-v3", asm: true, ..libllvm_host() }
+        let ir = """
+target triple = "${o.triple}"
+define void @mask(i64 %s, ptr noalias %d, ptr noalias %m) nounwind {
+entry:
+  %k = ashr i64 %s, 63
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %j, %loop ]
+  %c = phi i64 [ 0, %entry ], [ %c2, %loop ]
+  %dp = getelementptr i64, ptr %d, i64 %i
+  %mp = getelementptr i64, ptr %m, i64 %i
+  %x = load i64, ptr %dp
+  %y = load i64, ptr %mp
+  %z = and i64 %y, %k
+  %t = add i64 %x, %z
+  %u = add i64 %t, %c
+  %v = and i64 %u, 4611686018427387903
+  store i64 %v, ptr %dp
+  %c2 = ashr i64 %u, 62
+  %j = add nuw nsw i64 %i, 1
+  %e = icmp eq i64 %j, 500
+  br i1 %e, label %out, label %loop
+out:
+  ret void
+}
+"""
+        let text = libllvm_compile_one(l, ir, "mask", o)?
+        let jumps: u64 = 0
+        for line in (std.text.from_utf8_lossy(text)).split("\n") {
+            let t = line.trim()
+            if t.starts_with("j") && !t.starts_with("jmp") { jumps += 1 }
+        }
+        std.r#test.assert_msg(jumps == 1, "conditional jumps: $jumps")
     }
 }

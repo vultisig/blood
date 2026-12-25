@@ -256,8 +256,23 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
         if (wasm || apple) && f == "-faddrsig" { continue }
         out.push(f.clone())
     }
+    if purpose is .Release {
+        for f in NO_MASK_BRANCH_FLAGS {
+            if f == X86_CMOV_FLAG && !target.starts_with("x86_64") { continue }
+            out.push("-mllvm")
+            out.push(f.clone())
+        }
+    }
     out
 }
+
+/// LLVM options that keep a choice written with a mask or a carry from becoming a branch. Loop
+/// unswitching turns `x & mask`, the mask the same in every turn, into two copies of the loop and
+/// a branch on the mask; the x86 cmov converter turns a conditional move in a loop into a jump. On
+/// a secret each is a timing leak that the source does not show. This removes the two causes that
+/// were seen: it is no promise that no other pass makes one.
+pub const NO_MASK_BRANCH_FLAGS: [str; 2] = ["-unswitch-threshold=0", X86_CMOV_FLAG]
+priv const X86_CMOV_FLAG: str = "-x86-cmov-converter=false"
 
 /// `BLOOD_CPU` as given, or `""` when unset.
 priv fn cc_cpu_override() -> str {

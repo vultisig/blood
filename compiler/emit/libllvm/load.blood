@@ -192,6 +192,37 @@ priv fn libllvm_unlock_root_bit(slot: u64, unlock_mask: u32, publish_bit: u32) {
     std.rt.wake_all_u32(slot)
 }
 
+/// Hands [[NO_MASK_BRANCH_FLAGS]] to LLVM as a command line, once in a process and before any
+/// compile: these options have no other door in the C API. A libLLVM without the entry point is
+/// left as it is.
+priv fn libllvm_set_options(l: Llvm) {
+    let fp = libllvm_sym_opt(l.lib, "ParseCommandLineOptions")
+    if fp == 0u64 { return }
+    let words: [str; 3] = ["blood", NO_MASK_BRANCH_FLAGS[0], NO_MASK_BRANCH_FLAGS[1]]
+    // The pointers, a null, then each word zero-padded to 8-byte steps (a NUL always among them).
+    let head = (words.len() + 1u64) * 8u64
+    let size = head
+    for w in words { size += (w.len / 8u64 + 1u64) * 8u64 }
+    let cell = std.rt.cell_alloc_native(size, 8u64)
+    if cell == 0u64 { return }
+    let at = cell + head
+    for i in 0u64..words.len() {
+        std.rt.atomic_store_at<u64>(cell + i * 8u64, at, .Relaxed)
+        let b = std.bytes.of_str(words[i])
+        for k in 0u64..(b.len() / 8u64 + 1u64) {
+            let word: u64 = 0
+            for j in 0u64..8u64 {
+                if k * 8u64 + j < b.len() { word = word | (b[k * 8u64 + j].to_u64() << (8u64 * j)) }
+            }
+            std.rt.atomic_store_at<u64>(at, word, .Relaxed)
+            at += 8u64
+        }
+    }
+    std.rt.atomic_store_at<u64>(cell + words.len() * 8u64, 0u64, .Relaxed)
+    provide { LlvmC } { LlvmC.v3(fp, words.len(), cell, 0u64) }
+    std.rt.cell_free_native(cell)
+}
+
 /// libLLVM opened dynamically (`dlopen` on POSIX, `LoadLibraryExW` on Windows), checked to be
 /// LLVM `>= 18` with this host's target table registered. Non-`shareable` loader services statically
 /// forbid calling `libllvm_load` inside `PoolTasks` workers.
@@ -286,6 +317,7 @@ pub fn libllvm_load() -> Llvm needs { std.os.Libc } fails { LlvmFault } {
             }
             match (try libllvm_ensure_target(llvm, "")) {
                 .Ok(_) => {
+                    libllvm_set_options(llvm)
                     libllvm_store_loaded_state_ptr(cell)
                     libllvm_unlock_root_bit(slot, LIBLLVM_LOAD_UNLOCK_MASK, LIBLLVM_LOAD_READY)
                     llvm

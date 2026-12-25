@@ -323,7 +323,8 @@ priv fn emit_backing_is_cpu_sep_flag(f: str) -> bool {
 
 /// Whether `f` is a forwarded cc1/backend/offload/config or plugin flag that can carry arbitrary
 /// options (such as `-fsanitize=address` or `-flto=thin`) past top-level driver flag checks.
-/// Default Blood `clang` and `libLLVM` builds emit none of these.
+/// Default Blood `clang` and `libLLVM` builds emit none of these but [[NO_MASK_BRANCH_FLAGS]], which
+/// the scan takes first.
 priv fn emit_backing_flag_is_forwarded(f: str) -> bool {
     if f == "-Xclang" || f.starts_with("-Xclang=") { return true }
     if f == "-Xclangas" || f.starts_with("-Xclangas=") { return true }
@@ -564,6 +565,11 @@ pub fn emit_backing_spec_from_cc(cc: CcIdentity, purpose: blood.drive_core.EmitP
             // unsupported; exclude trailing positional input paths from `ordered_flags`.
             scan.has_unsupported_flag = true
             break
+        } else if f == "-mllvm" && i + 1u64 < flags.len() && (flags[i + 1u64] == NO_MASK_BRANCH_FLAGS[0] || flags[i + 1u64] == NO_MASK_BRANCH_FLAGS[1]) {
+            // Blood's own two, the same for every Release object: not an option a user forwards.
+            scan.ordered_flags.push(f.clone())
+            scan.ordered_flags.push(flags[i + 1u64].clone())
+            i += 2u64
         } else if emit_backing_flag_is_forwarded(f) {
             i += emit_backing_scan_forwarded(mut scan, flags, i, f)
         } else if emit_backing_scan_output_or_pair(mut scan, flags, i, f) is Option.Some(step) {
