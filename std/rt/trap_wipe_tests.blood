@@ -1,0 +1,77 @@
+/// Tests for the Blood half of trap-time wiping (`std/rt/trap_wipe.blood`): what is linked while a
+/// secret lives, and that every path that does not trap unlinks it. The trap itself is judged by
+/// `compiler/llvm/llvm_trap_wipe_tests.blood` and `compiler/drive/trap_wipe_e2e_tests.blood`.
+/// Counts are relative to the thread's own list and stay `0` under the BIR VM, which links nothing.
+namespace std.rt;
+
+priv struct TrapWipeRefused {}
+
+/// How many regions `n` live secrets add to this thread's list.
+priv fn trap_wipe_expect(n: u64) -> u64 {
+    if std.perf.steps() != 0u64 { 0u64 } else { n }
+}
+
+priv fn trap_wipe_body(refuse: bool, base: u64) -> u8 fails { TrapWipeRefused } {
+    let key: [u8; 32] = [0x11u8; 32]
+    std.crypto.wipe_on_trap(mut key) { k =>
+        assert trap_wipe_linked() == base + trap_wipe_expect(1)
+        k[0] = 0x22u8
+        if refuse { fail TrapWipeRefused {} }
+        k[0]
+    }
+}
+
+test "wipe_on_trap links its bytes for the body and unlinks them when the body returns or fails" {
+    let base = trap_wipe_linked()
+    assert trap_wipe_body(false, base)? == 0x22u8
+    assert trap_wipe_linked() == base
+    let refused = try { let _ = trap_wipe_body(true, base)?; false } catch { TrapWipeRefused {} => true }
+    assert refused
+    assert trap_wipe_linked() == base
+}
+
+test "nested wipe_on_trap scopes link innermost first, leave the bytes to the caller, and skip an empty slice" {
+    let base = trap_wipe_linked()
+    let outer: [u8; 32] = [0u8; 32]
+    let inner: [u8; 16] = [0u8; 16]
+    std.crypto.wipe_on_trap(mut outer) { o =>
+        o[31] = 1u8
+        std.crypto.wipe_on_trap(mut inner) { i =>
+            i[15] = 2u8
+            assert trap_wipe_linked() == base + trap_wipe_expect(2)
+        }
+        assert trap_wipe_linked() == base + trap_wipe_expect(1)
+    }
+    assert trap_wipe_linked() == base
+    assert outer[31] == 1u8 && inner[15] == 2u8
+    let none: Vec<u8> = []
+    std.crypto.wipe_on_trap(mut none) { n => assert n.len() == 0 && trap_wipe_linked() == base }
+    assert trap_wipe_linked() == base
+}
+
+test "a Secret is linked from every constructor until it is wiped, in any order" {
+    let base = trap_wipe_linked()
+    let a = std.crypto.Secret.new<[u8; 32]>([1u8; 32])
+    let b = std.crypto.Secret.init_with<[u8; 32]>([0u8; 32]) { k => k[0] = 2u8 }
+    let raw: [u8; 32] = [3u8; 32]
+    let c = std.crypto.Secret.from_mut<[u8; 32]>(mut raw)
+    assert trap_wipe_linked() == base + trap_wipe_expect(3)
+    // The middle one first, then the newest, then the oldest.
+    b.wipe()
+    assert trap_wipe_linked() == base + trap_wipe_expect(2)
+    c.wipe_with() { k => k[0] = 0u8 }
+    assert trap_wipe_linked() == base + trap_wipe_expect(1)
+    // Zeroizing in place keeps the secret, and so its link.
+    a.zeroize()
+    assert trap_wipe_linked() == base + trap_wipe_expect(1)
+    a.wipe()
+    assert trap_wipe_linked() == base
+}
+
+test "trap_wipe_node_free of an unlinked node and trap_wipe_node_new of an empty region do nothing" {
+    let base = trap_wipe_linked()
+    trap_wipe_node_free(0u64)
+    trap_wipe_leave(0u64)
+    assert trap_wipe_node_new(0u64, 32u64) == 0u64 && trap_wipe_node_new(4096u64, 0u64) == 0u64
+    assert trap_wipe_linked() == base
+}
