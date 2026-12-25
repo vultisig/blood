@@ -899,6 +899,36 @@ test "migration rename guards new dot companions, bindings, reverse owners, obse
     assert pref_out.contains("pub fn kept() -> u64 { 1 }")
     assert pref_notes.any { n => n.symbol == "app.old" && n.message.contains("capture") }
 
+    // An opaque parenthesized generic type `(Wrap<Old>)` enclosing an edited child `Old` fails
+    // closed by dropping the enclosed edit so the outer `Wrap` is still verified against capture
+    // by `app.Other -> app.Wrap`, while unrelated moves (and unparenthesized `Wrap<Old>`) proceed.
+    let wrap_names = test_names(["Wrap", "app.Other", "app.Old", "app.Holder", "app.Keep"])
+    let wrap_src = "namespace app\npub struct Other<T> { pub value: T }\npub struct Old {}\npub struct Holder { pub value: (Wrap<Old>) }\npub fn Keep() -> u64 { 1 }\n"
+    let (wrap_out, wrap_notes, wrap_blocked) = run_plan_fixture(
+        "Migration { schema_version: 1, rules: [.Rename { from: \"app.Other\", to: \"app.Wrap\" }, .Rename { from: \"app.Old\", to: \"app.Fresh\" }, .Rename { from: \"app.Keep\", to: \"app.Kept\" }] }",
+        wrap_src, wrap_names, origins,
+    )?
+    assert wrap_blocked.len() == 2
+    assert wrap_out.contains("pub struct Other<T> { pub value: T }")
+    assert wrap_out.contains("pub struct Old {}")
+    assert wrap_out.contains("pub struct Holder { pub value: (Wrap<Old>) }")
+    assert wrap_out.contains("pub fn Kept() -> u64 { 1 }")
+    assert wrap_notes.any { n => n.symbol == "app.Old" && n.message.contains("opaque reference span") }
+    assert wrap_notes.any { n => n.symbol == "app.Other" && n.message.contains("capture") }
+
+    let wmerge_names = test_names(["Wrap", "app.Other", "app.Old", "app.Existing", "app.Holder", "app.Plain"])
+    let wmerge_src = "namespace app\npub struct Other<T> { pub value: T }\npub struct Old {}\npub struct Existing {}\npub struct Holder { pub value: (Wrap<Old>) }\npub struct Plain { pub value: Wrap<Old> }\n"
+    let (wmerge_out, wmerge_notes, wmerge_blocked) = run_plan_fixture(
+        "Migration { schema_version: 1, rules: [.Rename { from: \"app.Other\", to: \"app.Wrap\" }, .Rename { from: \"app.Old\", to: \"app.Existing\" }] }",
+        wmerge_src, wmerge_names, origins,
+    )?
+    assert wmerge_blocked.len() == 1
+    assert wmerge_out.contains("pub struct Other<T> { pub value: T }")
+    assert wmerge_out.contains("pub struct Holder { pub value: (Wrap<Old>) }")
+    assert wmerge_out.contains("pub struct Plain { pub value: Wrap<Existing> }")
+    assert wmerge_notes.any { n => n.symbol == "app.Old" && n.message.contains("opaque reference span") }
+    assert wmerge_notes.any { n => n.symbol == "app.Other" && n.message.contains("capture") }
+
     // Casing change turning a field read `point.X` into an enum constructor `Point.X` is blocked.
     let role_names = test_names(["app.Row", "app.point", "app.keep"])
     let role_src = "namespace app\npub struct Row { X: u64 }\npub const point: Row = Row { X: 7u64 }\npub fn read() -> u64 { point.X }\npub fn keep() -> u64 { 1 }\n"

@@ -807,9 +807,10 @@ test "rewrite migration respects strict discovery boundaries, rejects stale dige
         assert mf_err.text.contains("\"committed\":[]")
         assert b2b_read(ws, "a.blood") == a_src
 
-        // An unchanged mixed-case `src/Package.blood` with zero planned edits is skipped (matching
-        // pass-only runs) rather than aborting a resolved migration; one with planned edits is
-        // still refused with `path_denied` before publishing `a.blood`.
+        // An unchanged mixed-case `src/Package.blood` with zero planned edits is validated
+        // read-only (size, identity, digest, and notes; passes and writes skipped) rather than
+        // aborting a resolved migration; one with planned edits is still refused with `path_denied`
+        // before publishing `a.blood`.
         b2b_put(ws, "src/workspace.blood", "namespace r\npub fn ws_ok() -> u64 { 0 }\n")
         b2b_put(ws, "src/Package.blood", "namespace r\npub fn pkg_mod_ok() -> u64 { 0 }\n")
         let mc_ok = run_rewrite_with(mut disk, .Json, RewriteOptions {

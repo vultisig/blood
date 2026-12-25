@@ -253,6 +253,7 @@ priv struct RecordedRef {
     priv span_hi: u64
     priv target: blood.Hash
     priv role: RefRole
+    priv opaque: bool
 }
 
 priv struct RecordedDot {
@@ -862,13 +863,13 @@ priv fn encode_def_opt(def: blood.Def) -> Option<Vec<u8>> {
 /// Span used when comparing untouched `RefSite`s: the isolated path when `extract_ref_path`
 /// succeeds, or the raw `site.span` for opaque source-backed sites (such as parenthesized `(dbg)`
 /// or `(foo)`) that remain uneditable yet must still be guarded against capture or role shifts.
-priv fn ref_compare_span(text: str, site: blood.resolve.RefSite) -> Option<SpanKey> {
+priv fn ref_compare_span(text: str, site: blood.resolve.RefSite) -> Option<(SpanKey, bool)> {
     if extract_ref_path(text, site) is .Some(ps) {
-        return .Some(SpanKey { lo: ps.lo, hi: ps.hi })
+        return .Some((SpanKey { lo: ps.lo, hi: ps.hi }, false))
     }
     let lo = site.span.lo.to_u64()
     let hi = site.span.hi.to_u64()
-    if lo < hi && hi <= text.len() { .Some(SpanKey { lo, hi }) } else { .None }
+    if lo < hi && hi <= text.len() { .Some((SpanKey { lo, hi }, true)) } else { .None }
 }
 
 priv fn record_item_refs(
@@ -881,10 +882,10 @@ priv fn record_item_refs(
     for site in sites {
         let resolved = if site.self_ref { self_target } else { site.target }
         let .Some(target) = resolved else { continue }
-        let .Some(sp) = ref_compare_span(text, site) else { continue }
+        let .Some((sp, opaque)) = ref_compare_span(text, site) else { continue }
         let span_hi = site.span.hi.to_u64()
         let role = ref_site_role(def, site)
-        out.push(RecordedRef { lo: sp.lo, hi: sp.hi, span_hi, target, role })
+        out.push(RecordedRef { lo: sp.lo, hi: sp.hi, span_hi, target, role, opaque })
     }
     out
 }
@@ -1745,8 +1746,10 @@ priv fn overlaps_active_new(active: [ActiveSpan], lo: u64, hi: u64) -> bool {
 /// Detect untouched references in one re-resolved item whose target, role, or resolved path extent
 /// shifted under `post_names`, as well as newly introduced `RefSite`s at untouched spans (such as a
 /// builtin `dbg(x)` fallback or bare variant pattern turning into a direct reference), failing
-/// closed on any unexplained shift. Blocks capturing `.Local` moves (returning `true` to trigger
-/// re-verification) and records notes for `.External` moves.
+/// closed on any unexplained shift. Any active edit overlapping an opaque `RefSite` (such as `Old`
+/// inside `(Wrap<Old>)`) is dropped so the enclosing reference is re-verified untouched on the next
+/// round. Blocks capturing `.Local` moves (returning `true` to trigger re-verification) and records
+/// notes for `.External` moves.
 priv fn check_untouched_captures(
     plan: Migration.Plan,
     text: str,
@@ -1757,6 +1760,7 @@ priv fn check_untouched_captures(
     post_sites: [blood.resolve.RefSite],
     self_target: Option<blood.Hash>,
     round_blocked_len: u64,
+    mut candidates: Vec<CandidateEdit>,
     mut sink: RuleSink,
 ) -> bool {
     let blocked_any = false
@@ -1765,9 +1769,21 @@ priv fn check_untouched_captures(
     for r in post_refs { post_by_lo.push_entry(r.lo, r) }
     let pre_by_lo: Map<u64, Vec<RecordedRef>> = Map.new()
     let blamed_spans: std.BTreeSet<SpanKey> = std.BTreeSet.new()
+    let opaque_reason = "enclosed by an opaque reference span"
     for pre in pre_refs {
-        let .Some((new_lo, new_hi)) = shift_untouched_span(active, pre.lo, pre.hi) else { continue }
-        pre_by_lo.push_entry(new_lo, RecordedRef { lo: new_lo, hi: new_hi, span_hi: new_hi, target: pre.target, role: pre.role })
+        let .Some((new_lo, new_hi)) = shift_untouched_span(active, pre.lo, pre.hi) else {
+            if pre.opaque {
+                for sp in active {
+                    if sp.old_hi <= pre.lo { continue }
+                    if sp.old_lo >= pre.hi { break }
+                    blocked_any = true
+                    if candidates[sp.index].state is .Dropped { continue }
+                    advance_failed(plan, mut candidates[sp.index], .Drop, opaque_reason, mut sink)
+                }
+            }
+            continue
+        }
+        pre_by_lo.push_entry(new_lo, RecordedRef { lo: new_lo, hi: new_hi, span_hi: new_hi, target: pre.target, role: pre.role, opaque: pre.opaque })
         if has_recorded_ref(post_by_lo, new_lo, new_hi, pre.target, pre.role) { continue }
         let _ = blamed_spans.insert(SpanKey { lo: new_lo, hi: new_hi })
         let overlapping = find_overlapping_ref_targets(post_refs.view_of(), new_lo, new_hi)
@@ -1777,7 +1793,18 @@ priv fn check_untouched_captures(
         }
     }
     for post in post_refs {
-        if overlaps_active_new(active, post.lo, post.hi) { continue }
+        if overlaps_active_new(active, post.lo, post.hi) {
+            if post.opaque {
+                for sp in active {
+                    if sp.new_hi <= post.lo { continue }
+                    if sp.new_lo >= post.hi { break }
+                    blocked_any = true
+                    if candidates[sp.index].state is .Dropped { continue }
+                    advance_failed(plan, mut candidates[sp.index], .Drop, opaque_reason, mut sink)
+                }
+            }
+            continue
+        }
         if has_recorded_ref(pre_by_lo, post.lo, post.hi, post.target, post.role) { continue }
         if blamed_spans.contains(SpanKey { lo: post.lo, hi: post.hi }) { continue }
         let targets: Vec<blood.Hash> = [post.target]
@@ -2047,8 +2074,10 @@ priv fn verify_candidates(
                     let notes_before_refs = sink.notes.len()
                     if check_untouched_captures(
                         plan, text, cand_text, orig_items[item].refs.view_of(), active.view_of(),
-                        pres.draft.def, pres.ref_sites.view_of(), self_target, round_blocked_len, mut sink,
+                        pres.draft.def, pres.ref_sites.view_of(), self_target, round_blocked_len,
+                        mut candidates, mut sink,
                     ) {
+                        if !recheck_items.contains(item) { recheck_items.push(item) }
                         need_rerun = true
                     }
                     let ref_noted = sink.notes.len() > notes_before_refs
