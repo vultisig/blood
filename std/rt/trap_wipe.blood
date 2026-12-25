@@ -58,7 +58,7 @@ pub const TRAP_WIPE_NODE_BYTES: u64 = 40u64;
 pub struct TrapWipeNode { priv next: u64, priv prev: u64, priv addr: u64, priv len: u64, priv depth: u64 }
 
 @inline priv fn trap_wipe_node_addr(node: TrapWipeNode) -> u64 = @intrinsic("atomic_addr");
-priv fn trap_wipe_slice_ptr(mut bytes: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+priv fn trap_wipe_slice_ptr(bytes: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
 
 /// A zeroed [[TrapWipeNode]] for the caller's frame. Declare it in the scope that owns the secret
 /// so its address stays live until [[trap_wipe_leave]] runs.
@@ -154,10 +154,10 @@ priv fn trap_wipe_unlink(node: u64) {
 /// Links `node`, a [[trap_wipe_blank]] in the caller's frame, over `bytes` and returns the token
 /// for [[trap_wipe_leave]]: `0` under the VM, where nothing is linked.
 @inline
-pub fn trap_wipe_enter(node: TrapWipeNode, mut bytes: [u8]) -> u64 {
+pub fn trap_wipe_enter(node: TrapWipeNode, bytes: [u8]) -> u64 {
     if std.perf.steps() != 0u64 { return 0u64 }
     let node_a = trap_wipe_node_addr(node)
-    trap_wipe_link(node_a, trap_wipe_slice_ptr(mut bytes), bytes.len())
+    trap_wipe_link(node_a, trap_wipe_slice_ptr(bytes), bytes.len())
     node_a
 }
 

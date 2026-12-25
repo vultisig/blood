@@ -49,6 +49,25 @@ test "nested wipe_on_trap scopes link innermost first, leave the bytes to the ca
     assert trap_wipe_linked() == base
 }
 
+priv fn trap_wipe_bump(mut k: [u8; 32]) { k[0] = k[0] + 1u8 }
+
+test "wipe_array_on_trap hands the block the caller's own array and unlinks it on return and on failure" {
+    let base = trap_wipe_linked()
+    let key: [u8; 32] = [7u8; 32]
+    let first = std.crypto.wipe_array_on_trap(mut key) { k =>
+        assert trap_wipe_linked() == base + trap_wipe_expect(1)
+        trap_wipe_bump(mut k)
+        k[0]
+    }
+    assert first == 8u8 && key[0] == 8u8 && key[31] == 7u8
+    assert trap_wipe_linked() == base
+    let refused = try {
+        std.crypto.wipe_array_on_trap(mut key) { k => if k[0] == 8u8 { fail TrapWipeRefused {} } }
+        false
+    } catch { TrapWipeRefused {} => true }
+    assert refused && trap_wipe_linked() == base
+}
+
 test "a Secret is linked from every constructor until it is wiped, in any order" {
     let base = trap_wipe_linked()
     let a = std.crypto.Secret.new<[u8; 32]>([1u8; 32])
