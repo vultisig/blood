@@ -1,0 +1,176 @@
+/// Per-file `blood.Names` projection over a staged `NameIndex`, reusing ingest's existing name
+/// tables, dot index, and own-pin helpers for callers that resolve `RefSite`s outside `stage_v3`.
+namespace blood.ingest
+
+/// Reusable read-only projector built once from a staged `NameIndex`.
+pub struct NameProjector {
+    priv index: NameIndex
+    priv table: Option<BatchNameTable>
+    priv dots: DotIndex
+    priv implicit: BatchImplicitNames
+}
+
+/// Build a `NameProjector` from a staged `NameIndex` (such as `Candidate.index`).
+pub fn NameProjector.new(move index: NameIndex) -> NameProjector {
+    let dots = build_dot_index(index)
+    let table = batch_name_table_build(index)
+    let implicit = match table {
+        .Some(tbl) => batch_implicit_names(BatchNameLookup { ix: index, tbl })
+        .None => batch_implicit_names(index)
+    }
+    NameProjector { index, table, dots, implicit }
+}
+
+/// Find a public symbol by canonical dotted name, returning its `Lineage` and defining file path
+/// (`.None` when the entry is backed only by a frozen table without an owner path).
+pub fn NameProjector.find_public(p: NameProjector, full: str) -> Option<(Lineage, Option<str>)> {
+    let (ns, short) = ing_split_qualified(full)
+    let key = BindKey.Item { scope: .Public, ns: ns.clone(), name: short.clone() }
+    if p.index.entries.index_of_opt(key) is .Some(i) {
+        let entry = p.index.entries.values_view()[i]
+        return .Some((entry.lineage, .Some(origin_path(entry.owner))))
+    }
+    if p.index.frozen.keys.slots.len() > 0 && p.index.frozen.keys.probe(key) is .Some(lineage) {
+        return .Some((lineage, .None))
+    }
+    let .Some((ans, ashort)) = testing_alias_parts(ns, short) else { return .None }
+    let alt = BindKey.Item { scope: .Public, ns: ans, name: ashort }
+    if p.index.entries.index_of_opt(alt) is .Some(i) {
+        let entry = p.index.entries.values_view()[i]
+        return .Some((entry.lineage, .Some(origin_path(entry.owner))))
+    }
+    if p.index.frozen.keys.slots.len() > 0 && p.index.frozen.keys.probe(alt) is .Some(lineage) {
+        return .Some((lineage, .None))
+    }
+    .None
+}
+
+/// Package trust for `path` according to the staged package table, or `.None` when absent.
+pub fn NameProjector.trust(p: NameProjector, path: str) -> Option<blood.PackageTrust> {
+    sv3_owner_trust(p.index.pkgs, path)
+}
+
+/// Project the `blood.Names` needed to resolve `s` at `path`, alongside each top-level item's
+/// `slot_target_handle` when that item is present in the staged `NameIndex` (`.None` for renamed
+/// or newly introduced items in a candidate surface).
+pub fn NameProjector.project(
+    p: NameProjector,
+    s: blood.Surface,
+    path: str,
+) -> (blood.Names, Vec<Option<blood.Hash>>) {
+    let n = s.items.len()
+    let found: Vec<Option<Lineage>> = Vec.with_capacity(n)
+    let self_targets: Vec<Option<blood.Hash>> = Vec.with_capacity(n)
+    let present: Set<Lineage> = Set.new()
+    let has_missing = false
+    for k in 0..n {
+        let it = s.items[k]
+        let lin_opt = find_item_lineage(p.index, s, path, it)
+        match lin_opt {
+            .Some(lin) => {
+                let _ = present.insert(lin)
+                self_targets.push(.Some(slot_target_handle(.Follow { lineage: lin })))
+                found.push(.Some(lin))
+            }
+            .None => {
+                has_missing = true
+                self_targets.push(.None)
+                found.push(.None)
+            }
+        }
+    }
+    let sentinel = if has_missing { unused_lineage(present) } else { Lineage { hi: 0, lo: 0 } }
+    let lins: Vec<Lineage> = [opt ?? sentinel for opt in found]
+    let raw_pins = fb_own_unquals(s, lins)
+    let own_pins: Vec<ProjectedName> = if has_missing {
+        let kept: Vec<ProjectedName> = Vec.with_capacity(raw_pins.len())
+        for pin in move raw_pins {
+            if pin.lineage != sentinel { kept.push(move pin) }
+        }
+        kept
+    } else {
+        raw_pins
+    }
+    append_synth_private_pins(p.index, s, path, mut own_pins)
+    let refs = collect_surface_refs(s)
+    if has_missing {
+        // Include candidate declaration names so sibling-file private shadows are projected even
+        // when the file does not reference the new name.
+        for k in 0..n {
+            if found[k] is .Some { continue }
+            let it = s.items[k]
+            if it.private_item || it.kind is .Test | .Impl | .DerivedImpl { continue }
+            if it.name != "" { refs.paths.push(it.name.clone()) }
+        }
+    }
+    let trust = sv3_owner_trust(p.index.pkgs, path)
+    let names = match p.table {
+        .Some(tbl) => project_file_names_batch(
+            refs, path, own_pins, p.index, tbl, p.dots, p.implicit, trust, true,
+        )
+        .None => names_from_projected(
+            project_file_packed(refs, path, own_pins, p.index, p.dots, p.implicit, trust),
+        )
+    }
+    (names, self_targets)
+}
+
+priv fn origin_path(owner: UnitOrigin) -> str {
+    match owner {
+        .File { path, .. } => path.clone()
+        .Snippet { file } => file.clone()
+    }
+}
+
+priv fn find_item_lineage(
+    index: NameIndex,
+    s: blood.Surface,
+    path: str,
+    it: blood.SurfaceItem,
+) -> Option<Lineage> {
+    let .Ok((_, store_name)) = (try item_store_names(s, path, it)) else { return .None }
+    let key = fb_item_key(s, path, it, store_name) ?? bind_key_of_store_name(store_name)
+    match lookup_key(index, key) {
+        .Hit { lineage } => .Some(lineage)
+        .Missing => .None
+    }
+}
+
+priv fn unused_lineage(present: Set<Lineage>) -> Lineage {
+    loop (n: u64 = 0) {
+        let cand = Lineage { hi: 0, lo: n }
+        if !present.contains(cand) { break cand }
+        continue(n + 1)
+    }
+}
+
+priv fn surface_has_ns(s: blood.Surface, ns: str) -> bool {
+    if s.ns == ns { return true }
+    for scope in s.scopes {
+        if scope.ns == ns { return true }
+    }
+    false
+}
+
+priv fn append_synth_private_pins(
+    index: NameIndex,
+    s: blood.Surface,
+    path: str,
+    mut out: Vec<ProjectedName>,
+) {
+    let .Some(si) = index.synth_by_file.index_of_str_opt(path) else { return }
+    for key in index.synth_by_file.values_view()[si] {
+        let .Item { scope: .Private, ns, name } = key else { continue }
+        let .Hit { lineage } = lookup_key(index, key) else { continue }
+        let full = blood.declared_join(ns, name)
+        if surface_has_ns(s, ns) {
+            out.push(ProjectedName {
+                key: .Unqual { key: blood.resolve.UnqualKey { ns: ns.clone(), short: name.clone() } },
+                lineage,
+            })
+        }
+        if full.contains(".") {
+            out.push(ProjectedName { key: .Qualified { name: full }, lineage })
+        }
+    }
+}

@@ -1,0 +1,443 @@
+/// Migration-file loading, workspace staging for `RefSite`-backed `blood rewrite RULES.blood`,
+/// `Migration.Origin` classification, and cold-path `UnboundName` hint enrichment from a
+/// toolchain's `share/migrations/to-*.blood` directory.
+namespace blood.drive
+
+priv const MIGRATION_HINT_MAX_FILES: u64 = 256
+priv const MIGRATION_HINT_MAX_BYTES: u64 = 1024 * 1024
+
+priv struct LoadedMigration {
+    priv path: str
+    priv migration: blood.rewrite.Migration
+    priv identity: Option<std.sys.FileId>
+}
+
+priv struct RewriteResolver {
+    priv projector: blood.ingest.NameProjector
+    priv plan: blood.rewrite.Migration.Plan
+    priv batches: std.BTreeMap<str, str>
+    priv sess: Option<blood.resolve.Session>
+}
+
+/// Open `path` with `O_NOFOLLOW | O_NONBLOCK`, verify it is a regular UTF-8 file within
+/// `max_bytes`, capture its `FileId` from the same descriptor, and parse `Migration { ... }`.
+priv fn read_migration_file(
+    path: str,
+    max_bytes: u64,
+) -> Result<LoadedMigration, (str, str)> needs { std.os.Libc } {
+    let flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = try { std.os.open(path, flags, 0)? } catch {
+        std.os.Errno { code } => {
+            let why = if code == std.os.ENOENT { "file not found" }
+                else if code == std.os.ELOOP { "symbolic links are not accepted" }
+                else if code == std.os.EISDIR { "path is a directory" }
+                else { "cannot open file" }
+            return .Err(("read_failed", "cannot read migration `$path`: $why"))
+        }
+    }
+    let st_res = provide { std.sys.SystemFs } { try std.sys.Fs.stat_fd(fd) }
+    let identity: Option<std.sys.FileId> = match st_res {
+        .Ok(st) => st.file_id()
+        .Err => {
+            std.os.close_quiet(move fd)
+            return .Err(("read_failed", "cannot stat migration `$path`"))
+        }
+    }
+    let bytes = match read_regular_fd(move fd, .Some(max_bytes)) {
+        .Bytes { bytes } => bytes
+        .TooBig => return .Err(("file_too_large", "migration `$path` exceeds $max_bytes bytes"))
+        .NotRegular => return .Err(("read_failed", "migration `$path` is not a regular file"))
+        .Changed => return .Err(("read_failed", "migration `$path` changed while being read"))
+        .StatFailed | .ReadFailed => return .Err(("read_failed", "cannot read migration `$path`"))
+    }
+    let text = try { std.bytes.to_str(bytes.view_of())? } catch {
+        std.Malformed { .. } => return .Err(("read_failed", "migration `$path` is not valid UTF-8"))
+    }
+    let migration = try { blood.rewrite.Migration.parse(text)? } catch {
+        blood.rewrite.Error { message, .. } => {
+            return .Err(("invalid_migration", "`$path`: $message"))
+        }
+    }
+    .Ok(LoadedMigration { path: path.clone(), migration, identity })
+}
+
+priv fn local_file_id(root: str, rel: str) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    let full = if root == "" || root == "." { rel.clone() } else { "$root/$rel" }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if std.os.lstat_code(full, mut st) != 0 { return .None }
+    std.sys.stat_meta(st).file_id()
+}
+
+priv fn load_rewrite_std(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+) -> Result<QueryStd, str> needs { std.os.Libc } {
+    if cli_read_text_opt(mut disk, "$root/std/package.blood") is .Some {
+        return .Ok(QueryStd {})
+    }
+    let dir_opt = try { resolve_std_store(mut disk, "")? } catch {
+        blood.drive_core.IoFailed { path, code } => {
+            return .Err(blood.drive_core.io_code_text(path, code))
+        }
+    }
+    let .Some(dir) = dir_opt else { return .Ok(QueryStd {}) }
+    let id = match (try blood.emit.resolve_image_identity_cached()) {
+        .Ok(v) => v
+        .Err(err) => {
+            return .Err("cannot resolve compiler image identity: ${blood.emit.emit_fault_to_fault(err, "emitter").item}")
+        }
+    }
+    let lib = try { query_std(mut disk, dir, id.image)? } catch {
+        blood.drive_core.IoFailed { path, code } => {
+            return .Err(blood.drive_core.io_code_text(path, code))
+        }
+        blood.drive_core.BackingRefused { dir: bad, .. } => {
+            return .Err("the std store at `$bad` was refused")
+        }
+    }
+    let pack = lib.pack_path(.Incremental)
+    try { lib.load(mut disk, pack)? } catch {
+        blood.drive_core.IoFailed { path, code } => {
+            return .Err(blood.drive_core.io_code_text(path, code))
+        }
+        blood.drive_core.BackingRefused { dir: bad, .. } => {
+            return .Err("the std store at `$bad` was refused")
+        }
+    }
+    .Ok(lib)
+}
+
+priv fn build_package_origins_from_lock(
+    pkgs: [blood.PkgMeta],
+    names: Map<blood.PackageId, str>,
+    lock: Option<blood.drive_core.PackageLock>,
+) -> Map<blood.PackageId, blood.rewrite.Migration.Origin> {
+    let official: std.BTreeSet<str> = std.BTreeSet.new()
+    if lock is .Some(lk) {
+        for dep in lk.deps {
+            if pkg_is_official_url(dep.url) { let _ = official.insert(dep.name.clone()) }
+        }
+    }
+    let out: Map<blood.PackageId, blood.rewrite.Migration.Origin> = Map.with_capacity(pkgs.len())
+    for p in pkgs {
+        let origin: blood.rewrite.Migration.Origin = if p.trust is .Std {
+            .Std
+        } else if p.is_external {
+            let pname = names.get_cloned(p.id) ?? p.name.clone()
+            if official.contains(pname) { .Blood } else { .Git }
+        } else {
+            .Workspace
+        }
+        out.insert(p.id, origin)
+    }
+    out
+}
+
+priv fn load_package_origins(
+    root: str,
+    pkgs: [blood.PkgMeta],
+    names: Map<blood.PackageId, str>,
+) -> Result<Map<blood.PackageId, blood.rewrite.Migration.Origin>, str> needs { std.os.Libc } {
+    let has_external = for p in pkgs { if p.is_external { break true } } else { false }
+    if !has_external {
+        return .Ok(build_package_origins_from_lock(pkgs, names, .None))
+    }
+    let lock_path = "$root/package.lock"
+    let bytes = match ws_read_regular(lock_path) {
+        .Bytes { bytes } => bytes
+        _ => return .Err("cannot read `package.lock` to classify external package origins")
+    }
+    let text = try { std.bytes.to_str(bytes.view_of())? } catch {
+        std.Malformed { .. } => return .Err("`package.lock` is not valid UTF-8")
+    }
+    let lock_opt: Option<blood.drive_core.PackageLock> = try blood.drive_core.parse_package_lock(text)
+    let .Some(lock) = lock_opt else {
+        return .Err("cannot parse `package.lock` to classify external package origins")
+    }
+    .Ok(build_package_origins_from_lock(pkgs, names, .Some(lock)))
+}
+
+priv fn classify_symbol_origin(
+    pkgs: Vec<blood.PkgMeta>,
+    origins: Map<blood.PackageId, blood.rewrite.Migration.Origin>,
+    frozen_origin: blood.rewrite.Migration.Origin,
+    def_path: Option<str>,
+) -> blood.rewrite.Migration.Origin {
+    let .Some(path) = def_path else { return frozen_origin }
+    let pid = blood.ingest.pkg_id_of_path(pkgs, path)
+    origins.get_cloned(pid) ?? .Workspace
+}
+
+/// Stage the workspace in memory (without creating or writing a `.blood` store) so `.Rename` and
+/// `.Note` rules resolve against the exact `NameIndex` produced by `blood.ingest`.
+priv fn build_rewrite_resolver(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    migration: blood.rewrite.Migration,
+    exclude_id: Option<std.sys.FileId>,
+    fmt: blood.diag.RenderFormat,
+) -> Result<RewriteResolver, blood.diag.Rendered> needs { std.os.Libc } {
+    let program = match query_v2_discover_for(mut disk, root, true) {
+        .Ok(p) => p
+        .Err(msg) => return .Err(rewrite_error("discover_failed", msg, fmt, 1))
+    }
+    if exclude_id is .Some(eid) {
+        let kept: Vec<blood.drive_core.ManifestFile> = Vec.with_capacity(program.files.len())
+        for mf in move program.files {
+            if !blood.drive_core.pkg_external_dir(mf.path)
+                && local_file_id(root, mf.path) is .Some(fid)
+                && fid == eid
+            {
+                continue
+            }
+            kept.push(move mf)
+        }
+        program.files = move kept
+    }
+    let lib = match load_rewrite_std(mut disk, root) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(rewrite_error("resolve_failed", msg, fmt, 1))
+    }
+    if lib.mount(mut program) is .Some(reason) {
+        return .Err(rewrite_error("discover_failed", reason, fmt, 1))
+    }
+    let frozen_origin: blood.rewrite.Migration.Origin = if lib.paths.len() != 0 { .Std } else { .Workspace }
+    let origins = match load_package_origins(root, program.pkgs.view_of(), program.names) {
+        .Ok(map) => map
+        .Err(msg) => return .Err(rewrite_error("discover_failed", msg, fmt, 1))
+    }
+    let batches: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for mf in program.files {
+        batches.insert(mf.path.clone(), mf.batch.clone())
+    }
+    let stats = StatCacheV3 {}
+    let capture = query_v2_capture(mut disk, root, program, mut stats, false)
+    if capture.faults.len() > 0 {
+        let msg = qv2_import_text(.Rejected(capture.faults.clone()), capture.delta, .Compact).trim()
+        return .Err(rewrite_error("resolve_failed", msg, fmt, 1))
+    }
+    let cand = try { lib.stage(capture.delta, .WhenClean, ingest_workers())? } catch {
+        blood.drive_core.Corrupt { what, .. } => {
+            return .Err(rewrite_error("resolve_failed", "staging failed: $what", fmt, 1))
+        }
+        blood.Unsupported { .. } => {
+            return .Err(rewrite_error("resolve_failed", "staging hit an unsupported construct", fmt, 1))
+        }
+    }
+    if cand.faults.len() > 0 {
+        let msg = qv2_import_text(.Rejected(cand.faults.clone()), capture.delta, .Compact).trim()
+        return .Err(rewrite_error("resolve_failed", msg, fmt, 1))
+    }
+    let pkgs = move program.pkgs
+    let index = std.mem.replace(mut cand.index, blood.ingest.NameIndex.empty())
+    let projector = blood.ingest.NameProjector.new(move index)
+    let plan = match (try blood.rewrite.Migration.Plan.new(migration) { full =>
+        match projector.find_public(full) {
+            .Some((lin, def_path)) => .Some(blood.rewrite.Migration.Symbol {
+                target: blood.ingest.slot_target_handle(.Follow { lineage: lin }),
+                origin: classify_symbol_origin(pkgs, origins, frozen_origin, def_path),
+            })
+            .None => .None
+        }
+    }) {
+        .Ok(p) => p
+        .Err(blood.rewrite.Error { message, .. }) => {
+            return .Err(rewrite_error("invalid_migration", message, fmt, 2))
+        }
+    }
+    .Ok(RewriteResolver { projector, plan, batches, sess: .None })
+}
+
+priv fn run_resolver_on_file(
+    mut resolver: Option<RewriteResolver>,
+    rel: str,
+    text: str,
+) -> Result<Option<blood.rewrite.Migration.FileOutcome>, blood.rewrite.Error> {
+    let .Some(res) = std.mem.replace(mut resolver, .None) else { return .Ok(.None) }
+    if !res.plan.may_match(text) {
+        resolver = .Some(move res)
+        return .Ok(.None)
+    }
+    let unit = blood.rewrite.Migration.Unit {
+        path: rel.clone(),
+        batch: res.batches.get_cloned(rel) ?? "",
+        default_ns: "",
+        trust: res.projector.trust(rel),
+    }
+    let sess = std.mem.replace(mut res.sess, .None)
+    let out = try res.plan.run_file(text, unit, mut sess) { surf =>
+        res.projector.project(surf, rel)
+    }
+    res.sess = move sess
+    resolver = .Some(move res)
+    match out {
+        .Ok(outcome) => .Ok(.Some(outcome))
+        .Err(err) => .Err(err)
+    }
+}
+
+/// Candidate `share/migrations` directories beside a compiler binary (POSIX tarball layout
+/// `<bin>/share/migrations`, and FHS/Windows layout `<bin>/../share/blood/migrations`).
+priv fn toolchain_migration_dirs(exe_path: str) -> Vec<str> {
+    let pref = std_store_prefixes(exe_path)
+    let sep = if pref.bin_prefix.contains("\\") && !pref.bin_prefix.contains("/") { "\\" } else { "/" }
+    [
+        "${pref.bin_prefix}share${sep}migrations",
+        "${pref.share_prefix}migrations",
+    ]
+}
+
+priv fn parse_version_triple(stem: str) -> Option<(u64, u64, u64, str)> {
+    let (core, pre) = match (try stem.find("-")) {
+        .Ok(dash) => (stem[0..dash].clone(), stem[dash + 1..stem.len()].clone())
+        .Err => (stem.clone(), "")
+    }
+    let parts = core.split(".")
+    if parts.len() != 3 { return .None }
+    let maj_opt: Option<u64> = try std.num.parse_u64(parts[0])
+    let min_opt: Option<u64> = try std.num.parse_u64(parts[1])
+    let pat_opt: Option<u64> = try std.num.parse_u64(parts[2])
+    let (.Some(maj), .Some(min), .Some(pat)) = (maj_opt, min_opt, pat_opt) else { return .None }
+    .Some((maj, min, pat, pre))
+}
+
+priv fn compare_migration_names(a: str, b: str) -> Ordering {
+    let sa = a[3..a.len() - 6]
+    let sb = b[3..b.len() - 6]
+    match (parse_version_triple(sa), parse_version_triple(sb)) {
+        (.Some((a0, a1, a2, ap)), .Some((b0, b1, b2, bp))) => {
+            let c0 = a0.cmp(b0)
+            if !(c0 is .Equal) { return c0 }
+            let c1 = a1.cmp(b1)
+            if !(c1 is .Equal) { return c1 }
+            let c2 = a2.cmp(b2)
+            if !(c2 is .Equal) { return c2 }
+            // SemVer: a prerelease sorts before the matching final release.
+            if ap == "" && bp != "" { return .Greater }
+            if ap != "" && bp == "" { return .Less }
+            let cp = ap.cmp(bp)
+            if !(cp is .Equal) { return cp }
+            a.cmp(b)
+        }
+        (.Some, .None) => .Less
+        (.None, .Some) => .Greater
+        (.None, .None) => a.cmp(b)
+    }
+}
+
+/// Load `to-*.blood` migration files from `dir` in ascending release-version order for optional
+/// diagnostic hints. Skips symlinks, non-regular entries, and malformed files so a damaged hint
+/// file never blocks `blood check`.
+priv fn load_migrations_dir(dir: str) -> Vec<blood.rewrite.Migration> needs { std.os.Libc } {
+    let .Ok(entries) = (provide { std.sys.SystemFs } { try std.sys.Fs.list(dir) }) else { return [] }
+    let names: Vec<str> = []
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        if entry.name.len() > 9 && entry.name.starts_with("to-") && entry.name.ends_with(".blood") {
+            names.push(entry.name.clone())
+        }
+    }
+    if names.len() == 0 { return [] }
+    names.sort_by { a, b => compare_migration_names(a, b) }
+    if names.len() > MIGRATION_HINT_MAX_FILES { names.truncate(MIGRATION_HINT_MAX_FILES) }
+    let out: Vec<blood.rewrite.Migration> = Vec.with_capacity(names.len())
+    for name in names {
+        let path = std.path.join(dir, name)
+        if read_migration_file(path, MIGRATION_HINT_MAX_BYTES) is .Ok(loaded) {
+            out.push(loaded.migration)
+        }
+    }
+    out
+}
+
+priv fn import_fault_has_unbound(fault: ImportFault) -> bool {
+    let .Rejected(rows) = fault else { return false }
+    for lf in rows {
+        for d in lf.diags {
+            if d.code is .UnboundName && !blood.resolve.unbound_means_local(d) { return true }
+        }
+    }
+    false
+}
+
+priv fn enrich_unbound_diag(
+    d: blood.Diag,
+    migrations: [blood.rewrite.Migration],
+) -> blood.Diag {
+    if !(d.code is .UnboundName) || blood.resolve.unbound_means_local(d) { return d.clone() }
+    if d.args.len() == 0 || d.args.len() > 2 { return d.clone() }
+    let .Word { text: missed } = d.args[0] else { return d.clone() }
+    let .Some(raw_hint) = blood.rewrite.Migration.hint_for(migrations, missed) else {
+        return d.clone()
+    }
+    let dollar_note = blood.resolve.bare_dollar_note(missed)
+    let dollar_suffix = "; $dollar_note"
+    let layer_prefix = blood.resolve.unknown_layer_message(missed, "")
+    let near_prefix = "$missed is not bound; did you mean "
+    let has_dollar = false
+    let is_layer = false
+    if d.args.len() == 2 {
+        let .Word { text: prev } = d.args[1] else { return d.clone() }
+        if prev == dollar_note {
+            has_dollar = true
+        } else {
+            let core = if prev.ends_with(dollar_suffix) {
+                has_dollar = true
+                prev[0..prev.len() - dollar_suffix.len()].clone()
+            } else {
+                prev.clone()
+            }
+            if core == layer_prefix || core.starts_with("$layer_prefix; did you mean ") {
+                is_layer = true
+            } else if !core.starts_with(near_prefix) {
+                // Keep more specific diagnostics (such as private-binding explanations) intact.
+                return d.clone()
+            }
+        }
+    }
+    let hint = k2_sanitize_terminal_text(raw_hint, false)
+    let base = if is_layer { "$layer_prefix; $hint" } else { "$missed is not bound; $hint" }
+    let msg = if has_dollar { "$base; $dollar_note" } else { base }
+    blood.Diag {
+        code: d.code,
+        site: d.site,
+        args: [.Word { text: missed.clone() }, .Word { text: msg }],
+    }
+}
+
+/// Replace generic `UnboundName` hints in `fault` with exact release-migration hints from
+/// `migrations` (ordered oldest to newest).
+priv fn enrich_import_fault_with_migrations(
+    fault: ImportFault,
+    migrations: [blood.rewrite.Migration],
+) -> ImportFault {
+    if migrations.len() == 0 { return fault.clone() }
+    let .Rejected(rows) = fault else { return fault.clone() }
+    let out: Vec<blood.ingest.LocatedFault> = Vec.with_capacity(rows.len())
+    for lf in rows {
+        let diags: Vec<blood.Diag> = [enrich_unbound_diag(d, migrations) for d in lf.diags]
+        out.push(blood.ingest.LocatedFault {
+            path: lf.path.clone(),
+            span: lf.span,
+            diags,
+            whole_file: lf.whole_file,
+        })
+    }
+    .Rejected(move out)
+}
+
+/// Cold-path wrapper: probes the running toolchain's `share/migrations/` only when `fault` contains
+/// at least one non-local `UnboundName` diagnostic.
+priv fn enrich_import_fault_from_toolchain(
+    fault: ImportFault,
+) -> ImportFault needs { std.os.Libc } {
+    if !import_fault_has_unbound(fault) { return fault.clone() }
+    let .Some(exe) = blood.drive_core.self_image_path() else { return fault.clone() }
+    for dir in toolchain_migration_dirs(exe) {
+        let migrations = load_migrations_dir(dir)
+        if migrations.len() > 0 {
+            return enrich_import_fault_with_migrations(fault, migrations.view_of())
+        }
+    }
+    fault.clone()
+}

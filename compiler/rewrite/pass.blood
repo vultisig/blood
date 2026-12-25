@@ -1,12 +1,15 @@
 /// Built-in rewrite passes and validated span-edit splicing.
 namespace blood.rewrite
 
-/// Category of failure returned by `Pass.run` or `apply_span_edits`.
+/// Category of failure returned by `Pass.run`, `Migration.parse`, `Migration.Plan`,
+/// or `apply_span_edits`.
 @derive(Copy, Eq)
 pub enum Error.Kind {
     Syntax
     InvalidSpan
     OverlappingSpan
+    InvalidMigration
+    Resolve
 }
 
 /// Structured failure from running a rewrite pass or splicing span edits.

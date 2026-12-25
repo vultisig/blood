@@ -1,4 +1,4 @@
-/// `blood rewrite --pass NAME [--apply] [--allow-dirty] [--in DIR]...`:
+/// `blood rewrite (--pass NAME | RULES.blood) [--apply] [--allow-dirty] [--in DIR]...`:
 /// enumerate local workspace sources via `pkg_local_sources` on Linux/macOS, process one `.blood`
 /// file at a time (never retaining multiple source texts or parsed trees in memory), and either
 /// preview sanitized unified diffs via `pkg/diff` (buffered into `Rendered.text`, or `files` under
@@ -19,12 +19,26 @@ priv struct RewriteFileJson {
 }
 
 @derive(std.Json)
+priv struct RewriteNoteJson {
+    pub path: str
+    pub line: u64
+    pub col: u64
+    pub symbol: str
+    pub message: str
+}
+
+@derive(std.Json)
 priv struct RewriteSummaryJson {
     pub ok: bool
-    pub pass: str
+    @std.Json(omit_empty: true)
+    pub pass: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub migration: Option<str> = .None
     pub applied: bool
     pub files_scanned: u64
     pub files: Vec<RewriteFileJson>
+    @std.Json(omit_empty: true)
+    pub notes: Vec<RewriteNoteJson> = []
 }
 
 @derive(std.Json)
@@ -36,7 +50,7 @@ priv struct RewriteErrorJson {
 }
 
 priv struct RewriteOptions {
-    priv pass: blood.rewrite.Pass
+    priv target: RewriteTarget
     priv apply: Apply
     priv dirty: DirtyPolicy
     priv in_dirs: Vec<str>
@@ -50,6 +64,7 @@ priv struct RewriteSweep {
     priv committed: Vec<str> = []
     priv diff_out: str = ""
     priv json_files: Vec<RewriteFileJson> = []
+    priv notes: Vec<RewriteNoteJson> = []
 }
 
 priv fn rewrite_error(
@@ -328,6 +343,9 @@ priv fn rewrite_process_file(
     root: str,
     rel: str,
     opts: RewriteOptions,
+    passes: [blood.rewrite.Pass],
+    exclude_id: Option<std.sys.FileId>,
+    mut resolver: Option<RewriteResolver>,
     fmt: blood.diag.RenderFormat,
     mut sweep: RewriteSweep,
 ) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
@@ -344,21 +362,60 @@ priv fn rewrite_process_file(
             sweep, "read_failed", "cannot read `$rel` as a regular UTF-8 file", fmt,
         ))
     }
+    if exclude_id is .Some(eid) {
+        if snap.identity == .Some(eid) { return .Ok(()) }
+    }
     sweep.files_scanned += 1
-    let edits = match (try opts.pass.run(snap.text)) {
-        .Ok(list) => list
+    let updated: Option<str> = .None
+    let edit_count: u64 = 0
+    match run_resolver_on_file(mut resolver, rel, snap.text) {
+        .Ok(.Some(outcome)) => {
+            for note in outcome.notes {
+                let lc = blood.drive_core.byte_to_line_col(snap.text, note.at)
+                sweep.notes.push(RewriteNoteJson {
+                    path: rel.clone(),
+                    line: lc.line,
+                    col: lc.col,
+                    symbol: note.symbol.clone(),
+                    message: note.message.clone(),
+                })
+            }
+            if outcome.edits.len() > 0 {
+                edit_count += outcome.edits.len()
+                match (try blood.rewrite.apply_span_edits(snap.text, move outcome.edits)) {
+                    .Ok(spliced) => updated = .Some(spliced)
+                    .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_sweep_error(
+                        sweep, "invalid_edit", "`$rel`: $message", fmt,
+                    ))
+                }
+            }
+        }
+        .Ok(.None) => ()
         .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_sweep_error(
-            sweep, "pass_failed", "`$rel`: $message", fmt,
+            sweep, "resolve_failed", "`$rel`: $message", fmt,
         ))
     }
-    let edit_count = edits.len()
-    if edit_count == 0 { return .Ok(()) }
-    let next = match (try blood.rewrite.apply_span_edits(snap.text, move edits)) {
-        .Ok(updated) => updated
-        .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_sweep_error(
-            sweep, "invalid_edit", "`$rel`: $message", fmt,
-        ))
+    for pass in passes {
+        let cur: str = match updated {
+            .Some(text) => text
+            .None => snap.text
+        }
+        let edits = match (try pass.run(cur)) {
+            .Ok(list) => list
+            .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_sweep_error(
+                sweep, "pass_failed", "`$rel`: $message", fmt,
+            ))
+        }
+        if edits.len() == 0 { continue }
+        edit_count += edits.len()
+        match (try blood.rewrite.apply_span_edits(cur, move edits)) {
+            .Ok(spliced) => updated = .Some(spliced)
+            .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_sweep_error(
+                sweep, "invalid_edit", "`$rel`: $message", fmt,
+            ))
+        }
     }
+    let .Some(next) = updated else { return .Ok(()) }
     if next == snap.text { return .Ok(()) }
     let patch_opt: Option<str> = if opts.apply is .DryRun {
         let base_bytes: [u8] = snap.text
@@ -418,6 +475,31 @@ priv fn run_rewrite_with(
             "usage", "`blood rewrite` requires Linux or macOS on a live filesystem", fmt, 2,
         )
     }
+    let pass_label: Option<str> = .None
+    let migration_label: Option<str> = .None
+    let loaded: Option<LoadedMigration> = .None
+    let passes: Vec<blood.rewrite.Pass> = []
+    match opts.target {
+        .Pass(pass) => {
+            pass_label = .Some(pass.name())
+            passes.push(pass)
+        }
+        .File(path) => {
+            let lm = match read_migration_file(path, opts.max_file_bytes) {
+                .Ok(v) => v
+                .Err((kind, msg)) => return rewrite_error(kind, msg, fmt, 2)
+            }
+            for rule in lm.migration.rules {
+                if rule is .Pass { pass } { passes.push(pass) }
+            }
+            migration_label = .Some(lm.path.clone())
+            loaded = .Some(move lm)
+        }
+    }
+    let exclude_id: Option<std.sys.FileId> = match loaded {
+        .Some(lm) => lm.identity
+        .None => .None
+    }
     let root = match opts.root_override {
         .Some(dir) => dir.clone()
         .None => match blood.drive_core.pkg_root_above(mut disk, ".", .GitRepo) {
@@ -457,12 +539,23 @@ priv fn run_rewrite_with(
             return rewrite_error("dirty_worktree", msg, fmt, 2)
         }
     }
+    let resolver: Option<RewriteResolver> = match loaded {
+        .Some(lm) if lm.migration.needs_resolve() => {
+            match build_rewrite_resolver(mut disk, root, lm.migration, exclude_id, fmt) {
+                .Ok(res) => .Some(res)
+                .Err(err) => return err
+            }
+        }
+        _ => .None
+    }
     let sweep = RewriteSweep {}
     let sweep_res = provide { std.sys.SystemFs } {
         let failed: Option<blood.diag.Rendered> = .None
         for rel in sources.files {
             if !matches_any_filter(rel, filters.view_of()) { continue }
-            if rewrite_process_file(mut disk, root, rel, opts, fmt, mut sweep) is .Err(err) {
+            if rewrite_process_file(
+                mut disk, root, rel, opts, passes.view_of(), exclude_id, mut resolver, fmt, mut sweep,
+            ) is .Err(err) {
                 failed = .Some(err)
                 break
             }
@@ -475,24 +568,44 @@ priv fn run_rewrite_with(
         return blood.diag.Rendered.json(
             RewriteSummaryJson {
                 ok: true,
-                pass: opts.pass.name(),
+                pass: pass_label,
+                migration: migration_label,
                 applied,
                 files_scanned: sweep.files_scanned,
                 files: move sweep.json_files,
+                notes: move sweep.notes,
             },
             0,
         )
     }
     let out = move sweep.diff_out
+    let note_count = sweep.notes.len()
+    if note_count > 0 {
+        if out.len() > 0 { out.push("\n") }
+        out.push("notes (not edited automatically):\n")
+        for n in sweep.notes {
+            let sp = k2_sanitize_terminal_text(n.path.clone(), false)
+            let ss = k2_sanitize_terminal_text(n.symbol.clone(), false)
+            let sm = k2_sanitize_terminal_text(n.message.clone(), false)
+            out.push("  $sp:${n.line}:${n.col}: $ss: $sm\n")
+        }
+    }
     let count = sweep.files_changed
     let noun = if count == 1 { "file" } else { "files" }
+    let note_part = if note_count == 0 {
+        ""
+    } else if note_count == 1 {
+        ", 1 note"
+    } else {
+        ", $note_count notes"
+    }
     if out.len() > 0 { out.push("\n") }
     if applied {
-        out.push("$count $noun changed.\n")
+        out.push("$count $noun changed$note_part.\n")
     } else if count > 0 {
-        out.push("$count $noun would change. Nothing written (re-run with --apply).\n")
+        out.push("$count $noun would change$note_part. Nothing written (re-run with --apply).\n")
     } else {
-        out.push("0 files would change.\n")
+        out.push("0 files would change$note_part.\n")
     }
     blood.diag.Rendered { text: move out, code: 0 }
 }
@@ -501,10 +614,10 @@ priv fn run_rewrite_with(
 priv fn exec_rewrite(
     mut disk: blood.drive_core.Disk,
     fmt: blood.diag.RenderFormat,
-    pass: blood.rewrite.Pass,
+    move target: RewriteTarget,
     apply: Apply,
     dirty: DirtyPolicy,
     move in_dirs: Vec<str>,
 ) -> blood.diag.Rendered needs { std.os.Libc } {
-    run_rewrite_with(mut disk, fmt, RewriteOptions { pass, apply, dirty, in_dirs })
+    run_rewrite_with(mut disk, fmt, RewriteOptions { target, apply, dirty, in_dirs })
 }

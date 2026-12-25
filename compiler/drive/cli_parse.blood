@@ -91,7 +91,7 @@ pub const VERB_SPECS: [VerbSpec; 19] = [
     VerbSpec {
         kind: .Rewrite,
         verb: "rewrite",
-        args_help: "--pass NAME [--apply] [--allow-dirty] [--in DIR]...",
+        args_help: "(--pass NAME | RULES.blood) [--apply] [--allow-dirty] [--in DIR]...",
         flags: "--pass= --apply --allow-dirty --in=+",
         store_policy: .NoStore,
         stage: .Check,
@@ -109,6 +109,13 @@ pub enum Apply { Commit, DryRun }
 /// Whether `blood rewrite --apply` requires a clean git working tree.
 @derive(Copy, Eq)
 pub enum DirtyPolicy { RequireClean, AllowDirty }
+
+/// What `blood rewrite` executes: a built-in pass or a declarative `Migration` file.
+@derive(Eq)
+pub enum RewriteTarget {
+    Pass(blood.rewrite.Pass)
+    File(str)
+}
 
 /// What `blood show` prints for each matched definition: full source, signature header only,
 /// signature with full stripped `///` docs and member docs, callers, or `@derive`-generated code.
@@ -158,7 +165,7 @@ pub enum Command {
     Query { cmd: QueryCmd }
     Guide { topic: str = "" }
     Rewrite {
-        pass: blood.rewrite.Pass
+        target: RewriteTarget
         apply: Apply
         dirty: DirtyPolicy
         in_dirs: Vec<str>
@@ -1051,16 +1058,35 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
             Command.Guide { topic }
         }
         .Rewrite => {
-            expect_done(mut pos, verb)?
-            let .Some(pass_name) = split.values.lookup("--pass") else {
-                fail .MissingOperand { verb: verb.clone(), what: "--pass NAME" }
-            }
-            let .Some(pass) = blood.rewrite.Pass.from_name(pass_name) else {
-                let names = blood.rewrite.Pass.names()
-                fail .BadOperand {
-                    verb: verb.clone(),
-                    arg: pass_name,
-                    want: "a built-in pass ($names)",
+            let target: RewriteTarget = match split.values.lookup("--pass") {
+                .Some(pass_name) => {
+                    expect_done(mut pos, verb)?
+                    let .Some(pass) = blood.rewrite.Pass.from_name(pass_name) else {
+                        let names = blood.rewrite.Pass.names()
+                        fail .BadOperand {
+                            verb: verb.clone(),
+                            arg: pass_name,
+                            want: "a built-in pass ($names)",
+                        }
+                    }
+                    .Pass(pass)
+                }
+                .None => {
+                    let .Some(rules_path) = cursor_next(mut pos) else {
+                        fail .MissingOperand {
+                            verb: verb.clone(),
+                            what: "--pass NAME or RULES.blood",
+                        }
+                    }
+                    expect_done(mut pos, verb)?
+                    if rules_path == "" {
+                        fail .BadOperand {
+                            verb: verb.clone(),
+                            arg: rules_path,
+                            want: "a non-empty migration file path",
+                        }
+                    }
+                    .File(rules_path)
                 }
             }
             let in_dirs = split.repeats.lookup("--in") ?? []
@@ -1079,7 +1105,7 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
             } else {
                 .RequireClean
             }
-            .Rewrite { pass, apply, dirty, in_dirs }
+            .Rewrite { target, apply, dirty, in_dirs }
         }
     }
 }

@@ -1,0 +1,362 @@
+/// Unit tests for `Migration.parse`, `Migration.hint_for`, and `Migration.Plan` (`RefSite` renames,
+/// origin scoping, simultaneous swaps/chains, shadow re-qualification, and notes).
+namespace blood.rewrite
+
+priv fn test_names(extra: Vec<str>) -> blood.Names {
+    let full = blood.resolve.implicit_std_names()
+    for name in blood.resolve.quote_std_names() { full.push(name.clone()) }
+    for name in extra { full.push(name.clone()) }
+    let names = blood.Names {
+        bindings: Map.new(),
+        by_hash: Map.new(),
+        prelude: blood.resolve.std_prelude(),
+    }
+    for i in 0..full.len() {
+        let key = full[i]
+        if !names.bindings.contains_str(key) {
+            let h = blood.Hash { a: i + 1, b: 0x4d494752u64, c: 0, d: 0 }
+            blood.Names.bind(mut names, key, h)
+        }
+    }
+    names
+}
+
+priv fn test_unit(path: str) -> Migration.Unit {
+    Migration.Unit { path: path.clone(), batch: "", default_ns: "", trust: .Some(.User) }
+}
+
+priv fn run_plan_fixture(
+    mig_src: str,
+    src: str,
+    names: blood.Names,
+    origins: Map<str, Migration.Origin>,
+) -> (str, Vec<Migration.Note>) fails { Error } {
+    let mig = Migration.parse(mig_src)?
+    let plan = Migration.Plan.new(mig) { full =>
+        match names.bindings.get_cloned(full) {
+            .Some(target) => {
+                let origin = origins.get_cloned(full) ?? .Workspace
+                .Some(Migration.Symbol { target, origin })
+            }
+            .None => .None
+        }
+    }?
+    let sess: Option<blood.resolve.Session> = .None
+    let outcome = plan.run_file(src, test_unit("src/app.blood"), mut sess) { surf =>
+        let selfs: Vec<Option<blood.Hash>> = []
+        for it in surf.items {
+            if it.private_item || it.name == "" || it.kind is .Test | .Impl | .DerivedImpl {
+                selfs.push(.None)
+            } else {
+                let full = blood.surface_binding(surf, it)
+                selfs.push(names.bindings.get_cloned(full))
+            }
+        }
+        (names.clone(), selfs)
+    }?
+    let next = apply_span_edits(src, move outcome.edits)?
+    (next, outcome.notes)
+}
+
+test "migration parse accepts valid schema and rejects malformed data" {
+    let src = """
+        Migration {
+            schema_version: 1
+            to: "0.0.23"
+            rules: [
+                .Rename { from: "cache.LoadingConfig", to: "cache.Loading.Config", origin: .Blood }
+                .Rename { from: "cache.LoadingConfig", to: "cache.LocalConfig", origin: .Workspace }
+                .Rename { from: "std.r#test.Old", to: "std.r#test.New", origin: .Std }
+                .Note { symbol: "std.meta.value_stack", message: "removed in 0.0.21", origin: .Std }
+                .Pass { name: "namespace-semicolon" }
+            ]
+        }
+    """
+    let m = Migration.parse(src)?
+    assert m.schema_version == MIGRATION_SCHEMA_VERSION
+    assert m.to is .Some(v) && v == "0.0.23"
+    assert m.rules.len() == 5
+    assert m.needs_resolve()
+    assert m.rules[2] is .Rename { from, to, origin: .Some(.Std) }
+        && from == "std.test.Old" && to == "std.r#test.New"
+
+    let pass_only = Migration.parse("Migration { schema_version: 1, rules: [.Pass { name: \"attribute-syntax\" }] }")?
+    assert pass_only.to is .None
+    assert !pass_only.needs_resolve()
+
+    let bad: Vec<str> = [
+        "Package { name: \"x\" }",
+        "Migration { rules: [] }",
+        "Migration { schema_version: 2, rules: [] }",
+        "Migration { schema_version: 1u64, rules: [] }",
+        "Migration { schema_version: \"1\", rules: [] }",
+        "Migration { schema_version: 1, to: \"\", rules: [] }",
+        "Migration { schema_version: 1, to: \"0.0.23 rc1\", rules: [] }",
+        "Migration { schema_version: 1, bridge: true, rules: [] }",
+        "Migration { schema_version: 1, schema_version: 1, rules: [] }",
+        "Migration { schema_version: 1, rules: [Rename { from: \"a.B\", to: \"a.C\" }] }",
+        "Migration { schema_version: 1, rules: [.Replace { pattern: \"x\", to: \"y\" }] }",
+        "Migration { schema_version: 1, rules: [.Rename { from: \"a.B\", to: \"a.B\" }] }",
+        "Migration { schema_version: 1, rules: [.Rename { from: \"a.B\", to: \"a.r#B\" }] }",
+        "Migration { schema_version: 1, rules: [.Rename { from: \"a.B\", to: \"a.C\" }, .Rename { from: \"a.B\", to: \"a.D\", origin: .Std }] }",
+        "Migration { schema_version: 1, rules: [.Rename { from: \"a.B\", to: \"a.C\", origin: .Official }] }",
+        "Migration { schema_version: 1, rules: [.Rename { from: \"a.B\", to: \"a.C\", origin: Std }] }",
+        "Migration { schema_version: 1, rules: [.Rename { from: \"a. B\", to: \"a.C\" }] }",
+        "Migration { schema_version: 1, rules: [.Rename { from: \"a.0\", to: \"a.C\" }] }",
+        "Migration { schema_version: 1, rules: [.Rename { from: \"a.B\", to: \"Self\" }] }",
+        "Migration { schema_version: 1, rules: [.Rename { from: \"a.B\", to: \"fn.C\" }] }",
+        "Migration { schema_version: 1, rules: [.Note { symbol: \"a.B\", message: \"   \" }] }",
+        "Migration { schema_version: 1, rules: [.Note { symbol: \"a.B\", message: \"hi $$x\" }] }",
+        "Migration { schema_version: 1, rules: [.Pass { name: \"no-such-pass\" }] }",
+        "Migration { schema_version: 1, rules: [], ..base }",
+        "Migration { schema_version: 1, rules: [] } 1",
+    ]
+    for case in bad {
+        assert (try Migration.parse(case)) is .Err(Error { kind: .InvalidMigration, .. })
+    }
+}
+
+test "migration hint_for chains renames, stops on cycles, and preserves notes" {
+    let m1 = Migration.parse("""
+        Migration {
+            schema_version: 1
+            to: "0.0.21"
+            rules: [
+                .Rename { from: "a.One", to: "a.Two" }
+                .Rename { from: "a.Two", to: "a.Three" }
+                .Rename { from: "a.Ping", to: "a.Pong" }
+                .Rename { from: "a.Amb", to: "a.X", origin: .Std }
+                .Rename { from: "a.Amb", to: "a.Y", origin: .Blood }
+                .Note { symbol: "a.Gone", message: "removed in 0.0.21" }
+            ]
+        }
+    """)?
+    let m2 = Migration.parse("""
+        Migration {
+            schema_version: 1
+            to: "0.0.22"
+            rules: [
+                .Rename { from: "a.Two", to: "a.Final" }
+                .Rename { from: "a.Pong", to: "a.Ping" }
+                .Note { symbol: "a.Three", message: "removed in 0.0.22" }
+            ]
+        }
+    """)?
+    let list: Vec<Migration> = [m1, m2]
+    assert Migration.hint_for(list.view_of(), "a.One") is .Some(h) && h == "renamed to a.Final in 0.0.22"
+    assert Migration.hint_for(list.view_of(), "a.Two") is .Some(h) && h == "renamed to a.Three in 0.0.21; removed in 0.0.22"
+    assert Migration.hint_for(list.view_of(), "a.Ping") is .None
+    assert Migration.hint_for(list.view_of(), "a.Amb") is .None
+    assert Migration.hint_for(list.view_of(), "a.Gone") is .Some(h) && h == "removed in 0.0.21"
+    assert Migration.hint_for(list.view_of(), "a.Unknown") is .None
+
+    let adhoc: Vec<Migration> = [Migration.parse("Migration { schema_version: 1, rules: [.Rename { from: \"a.X\", to: \"a.Y\" }] }")?]
+    assert Migration.hint_for(adhoc.view_of(), "a.X") is .Some(h) && h == "renamed to a.Y"
+}
+
+test "migration rename is simultaneous for chains and swaps and rewrites all RefSite shapes" {
+    let names = test_names([
+        "t.A", "t.B", "t.C", "t.Boxed", "t.E", "t.MyAttr", "t.Node",
+        "pkg.Old", "pkg.Gone", "other.Old",
+    ])
+    let origins: Map<str, Migration.Origin> = Map.new()
+    origins.insert("pkg.Old", .Blood)
+    origins.insert("pkg.Gone", .Blood)
+    origins.insert("other.Old", .Workspace)
+
+    let mig = """
+        Migration {
+            schema_version: 1
+            rules: [
+                .Rename { from: "t.A", to: "t.B" }
+                .Rename { from: "t.B", to: "t.A" }
+                .Rename { from: "t.Boxed", to: "t.Wrap" }
+                .Rename { from: "t.E", to: "t.Choice" }
+                .Rename { from: "t.MyAttr", to: "t.Tag" }
+                .Rename { from: "t.Node", to: "t.TreeNode" }
+                .Rename { from: "pkg.Old", to: "pkg.New.Item", origin: .Blood }
+                .Rename { from: "other.Old", to: "other.Nope", origin: .Blood }
+                .Note { symbol: "pkg.Gone", message: "use pkg.Fresh", origin: .Blood }
+            ]
+        }
+    """
+    let src = """
+        namespace t
+        pub fn A() -> u64 { B() }
+        pub fn B() -> u64 { A() }
+        pub struct Node { @MyAttr(flag: true) pub next: Option<Node>, pub b: Boxed<A> }
+        pub fn use_all(e: E, p: pkg.Old, o: other.Old) -> u64 {
+            // A pkg.Old
+            let _s = "A pkg.Old"
+            let _g = pkg.Gone()
+            let _x = Boxed<u64> { v: 1 }
+            let _y = match e {
+                E.V { x } => x
+                E.Unit => 0
+                .Unit => 1
+            }
+            let _ = t.A()
+            0
+        }
+    """
+    let (out, notes) = run_plan_fixture(mig, src, names, origins)?
+    assert out.contains("pub fn B() -> u64 { A() }")
+    assert out.contains("pub fn A() -> u64 { B() }")
+    assert out.contains("pub struct TreeNode { @Tag(flag: true) pub next: Option<TreeNode>, pub b: Wrap<B> }")
+    assert out.contains("pub fn use_all(e: Choice, p: pkg.New.Item, o: other.Old) -> u64")
+    assert out.contains("// A pkg.Old")
+    assert out.contains("let _s = \"A pkg.Old\"")
+    assert out.contains("let _x = Wrap<u64> { v: 1 }")
+    assert out.contains("Choice.V { x } => x")
+    assert out.contains("Choice.Unit => 0")
+    assert out.contains("let _ = t.B()")
+    assert notes.len() == 1
+    assert notes[0].symbol == "pkg.Gone" && notes[0].message == "use pkg.Fresh"
+}
+
+test "migration rename handles A->B, B->C simultaneously without collapsing A->C" {
+    let names = test_names(["t.A", "t.B"])
+    let origins: Map<str, Migration.Origin> = Map.new()
+    let mig = """
+        Migration {
+            schema_version: 1
+            rules: [
+                .Rename { from: "t.A", to: "t.B" }
+                .Rename { from: "t.B", to: "t.C" }
+            ]
+        }
+    """
+    let src = "namespace t\npub fn f() -> u64 { A() + B() }\n"
+    let (out, notes) = run_plan_fixture(mig, src, names, origins)?
+    assert out == "namespace t\npub fn f() -> u64 { B() + C() }\n"
+    assert notes.len() == 0
+}
+
+test "migration rename upgrades shadowed short names and skips unqualifiable or unsafe sites" {
+    let names = test_names([
+        "t.Foo", "t.Existing", "t.Keep", "t.Move",
+        "pkg.Old", "t.pkg.New",
+        "t.Vec", "t.Vec.cap",
+    ])
+    let origins: Map<str, Migration.Origin> = Map.new()
+    let mig = """
+        Migration {
+            schema_version: 1
+            rules: [
+                .Rename { from: "t.Foo", to: "t.Bar" }
+                .Rename { from: "t.Keep", to: "t.Existing" }
+                .Rename { from: "t.Move", to: "other.Move" }
+                .Rename { from: "pkg.Old", to: "pkg.New" }
+                .Rename { from: "t.Vec.cap", to: "t.Vec.capacity" }
+            ]
+        }
+    """
+    let src = """
+        namespace t
+        pub fn Keep() -> u64 { 1 }
+        pub fn Move() -> u64 { 2 }
+        pub fn local_shadow() -> u64 {
+            let Bar = 10
+            let _ = Bar
+            Foo()
+        }
+        pub fn type_shadow<Bar>(x: Foo) -> u64 { 0 }
+        pub fn both_shadowed(t: u64) -> u64 {
+            let Bar = 10
+            let _ = Bar + t
+            Foo()
+        }
+        pub fn ns_shadow() -> u64 { pkg.Old() }
+        pub fn merge_call() -> u64 { Keep() + Move() }
+        pub fn comment_path() -> u64 {
+            t. // keep comment
+            Foo()
+        }
+        pub fn dot_call(v: Vec) -> u64 { v.cap() + Vec.cap(v) }
+    """
+    let (out, notes) = run_plan_fixture(mig, src, names, origins)?
+    // Local and generic shadows qualify to `t.Bar`.
+    assert out.contains("let _ = Bar\n        t.Bar()")
+    assert out.contains("pub fn type_shadow<Bar>(x: t.Bar) -> u64")
+    // Both `Bar` and `t` shadowed: left untouched with a note.
+    assert out.contains("let _ = Bar + t\n        Foo()")
+    // `t.pkg.New` shadows `pkg.New` inside `namespace t`: left untouched with a note.
+    assert out.contains("pub fn ns_shadow() -> u64 { pkg.Old() }")
+    // Merge target keeps declaration (note) while rewriting caller; cross-ns keeps decl (note).
+    assert out.contains("pub fn Keep() -> u64 { 1 }")
+    assert out.contains("pub fn Move() -> u64 { 2 }")
+    assert out.contains("pub fn merge_call() -> u64 { Existing() + other.Move() }")
+    // Comment inside path is preserved with a note.
+    assert out.contains("t. // keep comment\n        Foo()")
+    // Direct companion call is renamed; receiver dot call gets a note.
+    assert out.contains("v.cap() + Vec.capacity(v)")
+    assert notes.len() == 6
+}
+
+test "migration rename catches private shadows, tagged strings, and conflicting aliases" {
+    let names = test_names(["t.Foo", "t.html.begin", "t.AliasA"])
+    let priv_h = blood.Hash { a: 9999, b: 0x50524956u64, c: 0, d: 0 }
+    names.bindings.insert(blood.resolve.unqual_key("t", "Bar"), priv_h)
+    let origins: Map<str, Migration.Origin> = Map.new()
+    let mig = """
+        Migration {
+            schema_version: 1
+            rules: [
+                .Rename { from: "t.Foo", to: "t.Bar" }
+                .Rename { from: "t.html.begin", to: "t.html.start" }
+            ]
+        }
+    """
+    let parsed = Migration.parse(mig)?
+    let plan = Migration.Plan.new(parsed) { full =>
+        match names.bindings.get_cloned(full) {
+            .Some(target) => .Some(Migration.Symbol { target, origin: .Workspace })
+            .None => .None
+        }
+    }?
+    assert plan.may_match("let _ = Foo()")
+    assert plan.may_match("let _ = html\"hi\"")
+    assert !plan.may_match("let _ = Unrelated()")
+
+    let src = "namespace t\npub fn Foo() -> u64 { 1 }\npub fn call() -> u64 { Foo() }\npub fn tag() { let _ = html\"hi\" }\n"
+    let (out, notes) = run_plan_fixture(mig, src, names, origins)?
+    // Sibling private `Bar` blocks declaration rename and qualifies caller to `t.Bar()`.
+    assert out.contains("pub fn Foo() -> u64 { 1 }")
+    assert out.contains("pub fn call() -> u64 { t.Bar() }")
+    // Tagged string `html"hi"` points at `t.html.begin` without spelling `begin`; keep untouched.
+    assert out.contains("html\"hi\"")
+    assert notes.len() == 2
+
+    let alias_h = names.bindings.get_cloned("t.AliasA") ?? blood.zero_hash()
+    let conflict = Migration.parse(
+        "Migration { schema_version: 1, rules: [.Rename { from: \"t.AliasA\", to: \"t.X\" }, .Rename { from: \"t.AliasB\", to: \"t.Y\" }] }",
+    )?
+    let res = try Migration.Plan.new(conflict) { _ =>
+        .Some(Migration.Symbol { target: alias_h, origin: .Workspace })
+    }
+    assert res is .Err(Error { kind: .InvalidMigration, .. })
+
+    let same_alias = Migration.parse(
+        "Migration { schema_version: 1, rules: [.Rename { from: \"t.AliasA\", to: \"t.X\" }, .Rename { from: \"t.AliasB\", to: \"t.X\" }] }",
+    )?
+    let alias_plan = Migration.Plan.new(same_alias) { full =>
+        if full == "t.AliasA" || full == "t.AliasB" {
+            .Some(Migration.Symbol { target: alias_h, origin: .Workspace })
+        } else {
+            .None
+        }
+    }?
+    let alias_src = "namespace t\npub fn AliasA() -> u64 { 1 }\npub fn mixed() -> u64 { t. // keep\n    AliasA() + AliasA() }\n"
+    let alias_sess: Option<blood.resolve.Session> = .None
+    let alias_unit = Migration.Unit { path: "t.blood", batch: "t", default_ns: "", trust: .None }
+    let alias_out = alias_plan.run_file(alias_src, alias_unit, mut alias_sess) { surf =>
+        let selfs: Vec<Option<blood.Hash>> = [
+            names.bindings.get_cloned(blood.surface_binding(surf, it)) for it in surf.items
+        ]
+        (names.clone(), selfs)
+    }?
+    let alias_text = apply_span_edits(alias_src, move alias_out.edits)?
+    assert alias_text.contains("pub fn X() -> u64 { 1 }")
+    assert alias_text.contains("t. // keep\n    AliasA() + X()")
+    assert alias_out.notes.len() == 1
+}

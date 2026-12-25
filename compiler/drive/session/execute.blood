@@ -280,7 +280,7 @@ priv fn qv2_project_frozen_ordinary(
     } catch {
         fault => {
             blood.drive_core.advance_span(mut prof, mut phase, .Render)
-            return .Err(qv2_refusal(fault, owner.owner(), capture_ord, request, fmt, errors))
+            return .Err(qv2_refusal(enrich_import_fault_from_toolchain(fault), owner.owner(), capture_ord, request, fmt, errors))
         }
     }
     if !qv2_manifest_and_members_match(mut disk, root, want_manifest, program_ord.member_dirs, program_ord.wildcard_dirs) {
@@ -466,10 +466,11 @@ priv fn qv2_refusal_for(
     fmt: blood.diag.RenderFormat,
     errors: blood.diag.ErrorLimit,
     ov: Option<ScriptSourceOverride>,
-) -> blood.diag.Rendered {
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    let enriched = enrich_import_fault_from_toolchain(fault)
     match ov {
-        .Some(s) => s.refusal(fault, pin, mut capture, request, fmt, errors)
-        .None => qv2_refusal(fault, pin, capture, request, fmt, errors)
+        .Some(s) => s.refusal(enriched, pin, mut capture, request, fmt, errors)
+        .None => qv2_refusal(enriched, pin, capture, request, fmt, errors)
     }
 }
 

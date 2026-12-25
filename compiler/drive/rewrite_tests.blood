@@ -39,7 +39,7 @@ test "rewrite CLI parses valid flags, hints, and rejects invalid combinations" {
     let parsed = parse_rewrite_args(["rewrite", "--pass", "namespace-semicolon"])
     assert parsed is .Ok(CliInvocation {
         cmd: .Rewrite {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .DryRun,
             dirty: .RequireClean,
             ..
@@ -59,6 +59,10 @@ test "rewrite CLI parses valid flags, hints, and rejects invalid combinations" {
         _ => assert false
     }
 
+    let file_arg = parse_rewrite_args(["rewrite", "rules.blood", "--in", "src"])
+    assert file_arg is .Ok(CliInvocation { cmd: .Rewrite { target: .File(p), .. }, .. }) && p == "rules.blood"
+    assert parse_rewrite_args(["rewrite", ""]) is .Err(.BadOperand)
+    assert parse_rewrite_args(["rewrite", "a.blood", "b.blood"]) is .Err(.ExtraOperand)
     assert parse_rewrite_args(["rewrite"]) is .Err(.MissingOperand)
     assert parse_rewrite_args(["rewrite", "--pass", "nope"]) is .Err(.BadOperand)
     assert parse_rewrite_args(["rewrite", "--pass", ""]) is .Err(.BadOperand)
@@ -168,7 +172,7 @@ test "rewrite reuses loader discovery, respects boundaries and batches, and reje
         let disk = blood.drive_core.system_disk()
 
         let prev = run_rewrite_with(mut disk, .Tty, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .DryRun,
             dirty: .AllowDirty,
             in_dirs: [],
@@ -191,7 +195,7 @@ test "rewrite reuses loader discovery, respects boundaries and batches, and reje
 
         // Scoped --in emits JSON with diffs in preview mode and never duplicates repeated roots.
         let scoped = run_rewrite_with(mut disk, .Json, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .DryRun,
             dirty: .AllowDirty,
             in_dirs: ["src/", "src"],
@@ -199,7 +203,7 @@ test "rewrite reuses loader discovery, respects boundaries and batches, and reje
         })
         assert scoped.code == 0
         let decoded = std.json.decode<RewriteSummaryJson>(scoped.text)?
-        assert decoded.ok && !decoded.applied && decoded.pass == "namespace-semicolon"
+        assert decoded.ok && !decoded.applied && decoded.pass == .Some("namespace-semicolon")
         assert decoded.files.len() == 2 && decoded.files_scanned == 2
         assert decoded.files[0].diff is .Some
 
@@ -209,7 +213,7 @@ test "rewrite reuses loader discovery, respects boundaries and batches, and reje
             "src/a.blood", "tools", "src/nested", "src/nested/sub", "src/subpkg", "src/subrepo",
         ] {
             let res = run_rewrite_with(mut disk, .Tty, RewriteOptions {
-                pass: .NamespaceSemicolon,
+                target: .Pass(.NamespaceSemicolon),
                 apply: .DryRun,
                 dirty: .AllowDirty,
                 in_dirs: [bad_in.clone()],
@@ -221,7 +225,7 @@ test "rewrite reuses loader discovery, respects boundaries and batches, and reje
         // ANSI escapes are sanitized in TTY preview via `k2_sanitize_terminal_text` (`\e`).
         b2b_put(ws, "src/ansi.blood", "namespace demo;\npub const ESC: str = \"\x1b[31mred\"\n")
         let ansi_prev = run_rewrite_with(mut disk, .Tty, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .DryRun,
             dirty: .AllowDirty,
             in_dirs: ["src"],
@@ -236,7 +240,7 @@ test "rewrite reuses loader discovery, respects boundaries and batches, and reje
         assert nl_err.code == 2 && nl_err.text.contains("\\n")
         assert !nl_err.text.contains("bad\nforged")
         let json_usage = run_rewrite_with(mut disk, .Json, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .DryRun,
             dirty: .AllowDirty,
             in_dirs: ["../outside"],
@@ -248,7 +252,7 @@ test "rewrite reuses loader discovery, respects boundaries and batches, and reje
 
         // Oversized file fails closed with typed `file_too_large` and `committed: []`.
         let big = run_rewrite_with(mut disk, .Json, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .DryRun,
             dirty: .AllowDirty,
             in_dirs: ["src"],
@@ -261,7 +265,7 @@ test "rewrite reuses loader discovery, respects boundaries and batches, and reje
         // Symlink inside an active member fails closed without reading outside target.
         std.os.symlink("$outside/secret.blood", "$ws/src/link.blood")?
         let sym = run_rewrite_with(mut disk, .Json, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .DryRun,
             dirty: .AllowDirty,
             in_dirs: ["src"],
@@ -281,7 +285,7 @@ test "rewrite reuses loader discovery, respects boundaries and batches, and reje
             }
             std.os.fchmod(lfd.raw_fd(), 0)?
             let fail_walk = run_rewrite_with(mut disk, .Json, RewriteOptions {
-                pass: .NamespaceSemicolon,
+                target: .Pass(.NamespaceSemicolon),
                 apply: .DryRun,
                 dirty: .AllowDirty,
                 in_dirs: [],
@@ -323,7 +327,7 @@ test "rewrite accepts --in on a nested member declaring its own src directory" {
         std.os.symlink("$root/root.blood", "$root/target/link.blood")?
 
         let scoped = run_rewrite_with(mut disk, .Json, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .DryRun,
             dirty: .AllowDirty,
             in_dirs: ["pkg"],
@@ -336,7 +340,7 @@ test "rewrite accepts --in on a nested member declaring its own src directory" {
         // Declared `src` under a nested `.git` is pruned before enqueueing (and `--in` rejects it).
         std.os.symlink("$root/root.blood", "$root/vpkg/vendor/src/link.blood")?
         let all_prev = run_rewrite_with(mut disk, .Json, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .DryRun,
             dirty: .AllowDirty,
             in_dirs: [],
@@ -345,7 +349,7 @@ test "rewrite accepts --in on a nested member declaring its own src directory" {
         assert all_prev.code == 0 && !all_prev.text.contains("vendor")
         assert !all_prev.text.contains("sub_pkg")
         let bad_vendor_in = run_rewrite_with(mut disk, .Tty, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .DryRun,
             dirty: .AllowDirty,
             in_dirs: ["vpkg/vendor/src"],
@@ -359,7 +363,7 @@ test "rewrite accepts --in on a nested member declaring its own src directory" {
         b2b_put(troot, "package.blood", "Package { name: \"t\", src: \"target\" }\n")
         std.os.symlink("$root/root.blood", "$troot/target/link.blood")?
         let t_prev = run_rewrite_with(mut disk, .Json, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .DryRun,
             dirty: .AllowDirty,
             in_dirs: [],
@@ -401,7 +405,7 @@ test "rewrite apply enforces git gate fail-closed, omits diff JSON, and reports 
 
         // Non-git directory and corrupt .git marker both fail closed without --allow-dirty.
         let nongit = run_rewrite_with(mut disk, .Json, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .Commit,
             dirty: .RequireClean,
             in_dirs: [],
@@ -411,7 +415,7 @@ test "rewrite apply enforces git gate fail-closed, omits diff JSON, and reports 
 
         b2b_put(ws, ".git", "gitdir: /nonexistent-rewrite-test-dir\n")
         let corrupt = run_rewrite_with(mut disk, .Json, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .Commit,
             dirty: .RequireClean,
             in_dirs: [],
@@ -423,7 +427,7 @@ test "rewrite apply enforces git gate fail-closed, omits diff JSON, and reports 
         init_git_repo(ws)?
         b2b_put(ws, "src/untracked.txt", "dirty\n")
         let dirty = run_rewrite_with(mut disk, .Json, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .Commit,
             dirty: .RequireClean,
             in_dirs: [],
@@ -434,7 +438,7 @@ test "rewrite apply enforces git gate fail-closed, omits diff JSON, and reports 
 
         // Clean apply omits the `diff` key entirely from serialized JSON.
         let applied = run_rewrite_with(mut disk, .Json, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .Commit,
             dirty: .RequireClean,
             in_dirs: [],
@@ -450,7 +454,7 @@ test "rewrite apply enforces git gate fail-closed, omits diff JSON, and reports 
         b2b_put(ws, "src/b.blood", "namespace demo;\npub fn b() {}\n")
         b2b_put(ws, "src/c.blood", "namespace broken;\npub fn (\n")
         let partial = run_rewrite_with(mut disk, .Json, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .Commit,
             dirty: .AllowDirty,
             in_dirs: ["src"],
@@ -496,7 +500,7 @@ test "rewrite apply enforces git gate fail-closed, omits diff JSON, and reports 
         b2b_put(inner, "a.blood", "namespace inner;\n")
         init_git_repo("$root/outer")?
         let empty_git = run_rewrite_with(mut disk, .Json, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .Commit,
             dirty: .RequireClean,
             in_dirs: [],
@@ -517,7 +521,7 @@ test "rewrite apply enforces git gate fail-closed, omits diff JSON, and reports 
             ["-C", wt_dirty.clone(), "config", "core.worktree", wt_clean.clone()], .None,
         )?
         let redirected = run_rewrite_with(mut disk, .Json, RewriteOptions {
-            pass: .NamespaceSemicolon,
+            target: .Pass(.NamespaceSemicolon),
             apply: .Commit,
             dirty: .RequireClean,
             in_dirs: [],
@@ -525,5 +529,155 @@ test "rewrite apply enforces git gate fail-closed, omits diff JSON, and reports 
         })
         assert redirected.code == 2 && redirected.text.contains("\"error\":\"dirty_worktree\"")
         assert b2b_read(wt_dirty, "a.blood") == "namespace dirty;\n"
+    }
+}
+
+test "rewrite runs declarative Migration file end to end, excludes itself, and scopes origins" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-mig")?
+        defer { let _ = try tmp.close() }
+        let ws = tmp.path.clone()
+        b2b_put(ws, "workspace.blood", "Workspace { members: [\"std\", \"app\"] }\n")
+        b2b_put(ws, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+        b2b_put(ws, "std/core.blood", "namespace std\npub struct Old { pub v: u64 }\npub fn gone() -> u64 { 1 }\n")
+        b2b_put(ws, "app/package.blood", "Package { name: \"app\" }\n")
+        b2b_put(ws, "app/priv_sib.blood", "namespace app\npriv fn Taken() -> u64 { 0 }\n")
+        b2b_put(ws, "app/main.blood", "namespace app;\npub struct Local { pub v: u64 }\npub fn Free() -> u64 { 1 }\npub fn run(x: std.Old, y: Local) -> u64 {\n    let _ = std.gone()\n    x.v + y.v\n}\n")
+        b2b_put(ws, "app/rules.blood", """
+            Migration {
+                schema_version: 1
+                to: "0.0.23"
+                rules: [
+                    .Rename { from: "std.Old", to: "std.New", origin: .Std }
+                    .Rename { from: "app.Local", to: "app.Wrong", origin: .Blood }
+                    .Rename { from: "app.Free", to: "app.Taken", origin: .Workspace }
+                    .Note { symbol: "std.gone", message: "removed\nuse fresh\x1b[31m", origin: .Std }
+                    .Pass { name: "namespace-semicolon" }
+                ]
+            }
+        """)
+        let rules = "$ws/app/rules.blood"
+        let disk = blood.drive_core.system_disk()
+
+        let prev = run_rewrite_with(mut disk, .Tty, RewriteOptions {
+            target: .File(rules.clone()),
+            apply: .DryRun,
+            dirty: .AllowDirty,
+            in_dirs: ["app"],
+            root_override: .Some(ws.clone()),
+        })
+        assert prev.code == 0
+        assert prev.text.contains("+namespace app")
+        assert prev.text.contains("std.New")
+        assert !prev.text.contains("app.Wrong")
+        assert prev.text.contains("notes (not edited automatically):")
+        assert prev.text.contains("app/main.blood:5:")
+        assert prev.text.contains("std.gone: removed\\nuse fresh\\e[31m")
+        assert prev.text.contains("1 file would change, 2 notes.")
+        assert b2b_read(ws, "app/main.blood").contains("std.Old")
+
+        let applied = run_rewrite_with(mut disk, .Json, RewriteOptions {
+            target: .File(rules.clone()),
+            apply: .Commit,
+            dirty: .AllowDirty,
+            in_dirs: [],
+            root_override: .Some(ws.clone()),
+        })
+        assert applied.code == 0
+        assert applied.text.contains("\"ok\":true")
+        assert applied.text.contains("\"migration\":")
+        assert !applied.text.contains("\"pass\":")
+        assert applied.text.contains("\"files_scanned\":3")
+        assert applied.text.contains("\"notes\":[")
+        assert b2b_read(ws, "std/core.blood").contains("pub struct New { pub v: u64 }")
+        assert b2b_read(ws, "app/main.blood").starts_with("namespace app\n")
+        assert b2b_read(ws, "app/main.blood").contains("x: std.New, y: Local")
+        assert b2b_read(ws, "app/main.blood").contains("pub fn Free() -> u64 { 1 }")
+        assert b2b_read(ws, "app/rules.blood").contains("schema_version: 1")
+
+        // Missing or invalid migration file fails closed with exit 2.
+        let missing = run_rewrite_with(mut disk, .Json, RewriteOptions {
+            target: .File("$ws/nope.blood"),
+            apply: .DryRun,
+            dirty: .AllowDirty,
+            in_dirs: [],
+            root_override: .Some(ws.clone()),
+        })
+        assert missing.code == 2 && missing.text.contains("\"read_failed\"")
+    }
+}
+
+test "rewrite classifies package origins from lockfile and enriches UnboundName hints in version order" {
+    let std_id = blood.PackageId { hi: 1, lo: 0 }
+    let ws_id = blood.PackageId { hi: 2, lo: 0 }
+    let blood_id = blood.PackageId { hi: 3, lo: 0 }
+    let git_id = blood.PackageId { hi: 4, lo: 0 }
+    let pkgs: Vec<blood.PkgMeta> = [
+        blood.PkgMeta { id: std_id, trust: .Std, allow_ffi: false, root: "std", entry: "", name: "std" },
+        blood.PkgMeta { id: ws_id, trust: .User, allow_ffi: false, root: "app", entry: "", name: "app" },
+        blood.PkgMeta { id: blood_id, trust: .User, allow_ffi: false, is_external: true, root: ".blood/pkgs/a", entry: "", name: "cache" },
+        blood.PkgMeta { id: git_id, trust: .User, allow_ffi: false, is_external: true, root: ".blood/pkgs/b", entry: "", name: "third" },
+    ]
+    let names: Map<blood.PackageId, str> = Map.new()
+    names.insert(blood_id, "cache")
+    names.insert(git_id, "third")
+    let lock = blood.drive_core.PackageLock {
+        deps: [
+            blood.drive_core.LockedDep { name: "cache", url: PKG_OFFICIAL_REPO_URL.clone(), hash: "blake3:00" },
+            blood.drive_core.LockedDep { name: "third", url: "https://example.test/third.git", hash: "blake3:01" },
+        ],
+    }
+    let origins = build_package_origins_from_lock(pkgs.view_of(), names, .Some(lock))
+    assert origins.get_cloned(std_id) is .Some(.Std)
+    assert origins.get_cloned(ws_id) is .Some(.Workspace)
+    assert origins.get_cloned(blood_id) is .Some(.Blood)
+    assert origins.get_cloned(git_id) is .Some(.Git)
+
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-mig-hints")?
+        defer { let _ = try tmp.close() }
+        let dir = tmp.path.clone()
+        b2b_put(dir, "to-0.0.9.blood", "Migration { schema_version: 1, to: \"0.0.9\", rules: [.Rename { from: \"ui.Old\", to: \"ui.Mid\" }] }\n")
+        b2b_put(dir, "to-0.0.10.blood", "Migration { schema_version: 1, to: \"0.0.10\", rules: [.Rename { from: \"ui.Mid\", to: \"ui.New\" }, .Note { symbol: \"std.Gone\", message: \"removed in 0.0.10\" }] }\n")
+        b2b_put(dir, "to-0.0.11.blood", "not valid data\n")
+        b2b_put(dir, "UPGRADE.md", "# ignored\n")
+        let loaded = load_migrations_dir(dir)
+        assert loaded.len() == 2
+
+        let fault = ImportFault.Rejected([
+            blood.ingest.LocatedFault {
+                path: "src/a.blood",
+                span: blood.TextSpan { lo: 0, hi: 6 },
+                diags: [
+                    blood.Diag {
+                        code: .UnboundName,
+                        site: .Text { lo: 0, hi: 6 },
+                        args: [.Word { text: "ui.Old" }, .Word { text: "ui.Old is not bound; did you mean ui.Odd?" }],
+                    },
+                    blood.Diag {
+                        code: .UnboundName,
+                        site: .Text { lo: 10, hi: 18 },
+                        args: [.Word { text: "std.Gone" }],
+                    },
+                    blood.Diag {
+                        code: .UnboundName,
+                        site: .Text { lo: 20, hi: 26 },
+                        args: [.Word { text: "ui.Old" }, .Word { text: "unknown layer `ui.Old` in `provide`" }],
+                    },
+                    blood.Diag {
+                        code: .UnboundName,
+                        site: .Text { lo: 30, hi: 36 },
+                        args: [.Word { text: "ui.Old" }, .Word { text: "`ui.Old` is private to other.blood" }],
+                    },
+                ],
+            },
+        ])
+        let enriched = enrich_import_fault_with_migrations(fault, loaded.view_of())
+        let .Rejected(rows) = enriched else { assert false; return }
+        let ds = rows[0].diags
+        assert ds[0].args[1] is .Word { text } && text == "ui.Old is not bound; renamed to ui.New in 0.0.10"
+        assert ds[1].args[1] is .Word { text } && text == "std.Gone is not bound; removed in 0.0.10"
+        assert ds[2].args[1] is .Word { text } && text == "unknown layer `ui.Old` in `provide`; renamed to ui.New in 0.0.10"
+        assert ds[3].args[1] is .Word { text } && text == "`ui.Old` is private to other.blood"
     }
 }
