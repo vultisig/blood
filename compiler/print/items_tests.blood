@@ -182,7 +182,7 @@ test "item fn prints @constant_time and its public parameters, and they parse ba
     let bare = blood.DefFn { type_params: [], budget: Option.None, todo: Option.None, params: [word.clone(), word.clone(), word], ret: std.meta.Ty { id: 1 }, from_clause: std.meta.FromClause { rows: [] }, errors: [], services: [], pre: [], post: [], body: std.meta.Expr { id: 0 }, overflow: std.meta.OverflowMode.Default, always_inline: false, constant_time: .Some(blood.DefConstantTime { public: [] }) }
     let names = blood.Presentation { name: "t.ct", docs: "", locals: ["a", "b", "c"], slots: [] }
     d.kind = blood.DefKind.Fn { func: bare.clone() }
-    let p_bare = print(d, names.clone())?
+    let p_bare = print(d, names)?
     assert p_bare.text.contains("@constant_time\n")
     let b_bare = blood.parse(p_bare.text)?
     assert b_bare.items[0].attrs.len() == 1 && b_bare.items[0].attrs[0].path == "constant_time" && b_bare.items[0].attrs[0].args.len() == 0

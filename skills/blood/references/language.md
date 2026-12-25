@@ -488,6 +488,30 @@ operator and its operand (`- x` / `| x`) to continue the line.
 `len()` is a method on `str`, `[T]`, `[T; N]`, `Vec` and `Map` (`s.len()`, `xs.len()`, `v.len()`);
 the older field form `s.len` still parses on `str` and slices. `v[i]` borrows and traps `bounds_check` out of range; `v.get(i)?` clones or fails `NotFound`.
 
+## Secret data: `@constant_time`
+
+`@constant_time` on a top-level function makes every parameter a secret, and the checker follows
+it through the body. Name the others with `@constant_time(public: [n, flags])`; a slice's length is
+always public. A secret may not reach an `if`, loop, `&&`, `||` or `match` condition, an index or
+slice bound, `/` or `%`, overflow-checked arithmetic (add `@overflow(wrap)`), an assertion, a
+closure capture, or a call to a function that is not `@constant_time` (`secret_flow`).
+
+```blood
+@constant_time(public: [n])
+@overflow(wrap)
+fn mix(key: [u8; 32], n: u64) -> u8 {
+    let acc: u8 = 0
+    for i in 0..n { acc = acc ^ key[i] }
+    acc
+}
+```
+
+Where a value is public by design, say so: `if std.crypto.declassify(bad == 0) { .. }`,
+`declassify_slice(key[0..32])`, `declassify_view(x)`; `std.crypto.classify(x)` marks a value the
+function made itself. The marks ignore program order, so a local that ever holds a secret is secret
+everywhere. The check reads the source, not the machine code: an optimizer can still turn a mask
+into a branch, so a function it accepts is not proven constant-time on any target.
+
 ## Tests
 
 `test "what it checks" { assert <bool> }` beside the code. Every `assert` is one check; failures
