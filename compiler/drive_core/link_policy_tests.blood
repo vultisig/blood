@@ -372,9 +372,9 @@ test "ThinLTO cache policy and jobs tuning args stay per-linker and per-mode" {
     assert link_knobs_for_driver(shared_knobs, true).thinlto_cache_shared
     assert !link_knobs_for_driver(shared_knobs, false).thinlto_cache_shared
     let shared_elf = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", purpose: EmitPurpose.Release, target: LINUX_X64, thinlto_cache_dir: Option.Some("/objs/thinlto/abc123"), knobs: LinkKnobs { lto: LtoMode.Thin, thinlto_cache_shared: true } }
-    assert link_lto_args_for(shared_elf, lld, LtoMode.Thin) == ["-flto=thin", "-Xlinker", "--thinlto-cache-dir=/objs/thinlto/abc123", "-Xlinker", "--thinlto-cache-policy=$THINLTO_SHARED_CACHE_POLICY"]
+    assert link_lto_args_for(shared_elf, lld, LtoMode.Thin) == ["-flto=thin", "-Xlinker", "--thinlto-cache-dir=/objs/thinlto/abc123", "-Xlinker", "--thinlto-cache-policy=$THINLTO_SHARED_CACHE_POLICY", "-Wl,-mllvm,-unswitch-threshold=0", "-Wl,-mllvm,-x86-cmov-converter=false"]
     let shared_win = LinkPlan { objects: ["/o/a.o"], out_path: "out/app.exe", purpose: EmitPurpose.Release, target: WINDOWS_X64, thinlto_cache_dir: Option.Some("objs\\thinlto\\abc123"), knobs: LinkKnobs { lto: LtoMode.Thin, thinlto_cache_shared: true } }
-    assert link_lto_args_for(shared_win, LinkLld.Absent, LtoMode.Thin) == ["-flto=thin", "-Xlinker", "/lldltocache:objs\\thinlto\\abc123", "-Xlinker", "/lldltocachepolicy:$THINLTO_SHARED_CACHE_POLICY"]
+    assert link_lto_args_for(shared_win, LinkLld.Absent, LtoMode.Thin) == ["-flto=thin", "-Xlinker", "/lldltocache:objs\\thinlto\\abc123", "-Xlinker", "/lldltocachepolicy:$THINLTO_SHARED_CACHE_POLICY", "-Wl,/mllvm:-unswitch-threshold=0", "-Wl,/mllvm:-x86-cmov-converter=false"]
 }
 
 /// `BLOOD_LTO` names the LTO flavor: every on-switch and `thin` keep ThinLTO, `full` asks for
