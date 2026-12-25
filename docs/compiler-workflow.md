@@ -97,9 +97,14 @@ blood build PKG --emit staticlib,ir --opt 3 --target ios-arm64 -o listing
 
 `listing/MANIFEST.txt` has one `listed:` line per unit: its `.s`, its `.opt.ll` and the name of the object a static
 library holds for it, as `ar t libfoo.a` prints it. A name in both means the library was compiled from that IR, by that
-Clang, with those flags. This holds where Clang compiles release builds: always on macOS, and on Linux with
-`BLOOD_RELEASE_CC=clang` (the default there is libLLVM in the compiler's own process, which the listing doesn't use). A
-program or a `cdylib` that links with LTO is optimized again when it links, so its listing shows each unit before that.
+Clang, with those flags.
+
+**On Linux, the listing doesn't describe a library built with the defaults.** Clang always makes the listing, but where
+libLLVM is installed, a Linux release build compiles in the compiler's own process instead, and its code can differ. The
+export then prints a `note:`, `MANIFEST.txt` has a `listed-note:` line, and no name matches. Build the library you ship
+with `BLOOD_RELEASE_CC=clang` to make it the one listed.
+
+A program or a `cdylib` that links with LTO is optimized again when it links, so its listing shows each unit before that.
 C sources of a package aren't listed.
 
 Static libraries build for Linux (GNU and musl) and for Apple arm64: macOS 15, iOS 17.4, Mac Catalyst 17.4,
