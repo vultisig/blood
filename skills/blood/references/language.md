@@ -433,6 +433,31 @@ Slices allocated inside `provide { std.mem.Arena } { .. }` (such as `std.slice.n
 `push_u64`, `to_str`, `to_str_range`, `into_vec`, `from_vec` (`Bytes.from_vec(move v)`), `view_span`, `view_range`, `consume`;
 decode non-UTF-8 byte slices with `std.text.from_utf8_lossy(bytes)`.
 
+## Wiping a function's frame
+
+`@scrub` on a function (free, method or `@export`) clears what one call of it leaves behind when it
+returns, by a value or a failure:
+
+```blood
+@scrub
+pub fn mix(key: [u8; 32], mut out: [u8; 32]) {
+    for i in 0..32 { out[i] = key[i] ^ 0x5a }
+}
+```
+
+- **Wiped:** the function's whole stack frame (locals, spill slots, saved registers, and the sources
+  of moved values) with volatile stores, then every caller-saved register that does not carry the
+  result. `volatile_zero` clears only the place it names; copies the optimizer made stay.
+- **Not wiped:** frames of the functions it calls, unless LLVM inlines them or they are `@scrub`
+  too, so mark each non-inlined callee that handles the secret; the returned value, which belongs to
+  the caller; arguments passed on the stack; on arm64 `x18` and the upper halves of `v8`-`v15`; heap
+  buffers. A trap skips it.
+- It keeps the function out of line, so `@inline`, `@inline(never)`, `@inline(always)` and `@cold`
+  beside it are refused, and it takes no arguments. An `@intrinsic` cannot take it.
+- It needs a 64-bit native target; a WebAssembly build of a `@scrub` function fails. The cost is an
+  extra call, a loop over the frame and the register zeroing: put it on the function that owns the
+  secret, not on a tiny helper in a hot loop.
+
 ## Numbers, operators, lengths
 
 `/` truncates toward zero and `%` takes the left operand's sign. `+ - *`, unary `-`,
