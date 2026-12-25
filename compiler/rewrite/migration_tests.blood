@@ -824,7 +824,7 @@ test "migration rename guards new dot companions, bindings, reverse owners, obse
     // Shorthand struct initializer expands `old` -> `old: fresh` (and `old: app.fresh` when
     // shadowed, including newline-separated fields) while keeping explicit `old: old` and
     // `old: // keep` + newline `old` un-duplicated; shorthand const patterns expand `OLD` -> `OLD: NEW`.
-    let sh_names = test_names(["app.Row", "app.old", "app.Tag", "app.OLD"])
+    let sh_names = test_names(["app.Row", "app.Outer", "app.old", "app.Tag", "app.OLD"])
     let sh_src = """
         namespace app
         pub struct Row { old: u64 = 0, fresh: u64 = 0 }
@@ -839,10 +839,12 @@ test "migration rename guards new dot companions, bindings, reverse owners, obse
         }
         pub fn make_multi() -> Row {
             Row {
-                fresh: 1
+                fresh: 1 // trailing comment before newline-separated shorthand
                 old
             }
         }
+        pub struct Outer { inner: Row, old: u64 = 0, fresh: u64 = 0 }
+        pub fn make_nested() -> Outer { Outer { inner: Row { old }, old } }
         pub fn make_shadow(fresh: u64) -> Row { let _ = fresh; Row { old } }
         pub struct Tag { OLD: u64 = 0, NEW: u64 = 0 }
         pub const OLD: u64 = 3
@@ -856,7 +858,8 @@ test "migration rename guards new dot companions, bindings, reverse owners, obse
     assert sh_out.contains("pub fn make() -> Row { Row { old: fresh } }")
     assert sh_out.contains("pub fn make_explicit() -> Row { Row { old: fresh, fresh: fresh } }")
     assert sh_out.contains("old: // keep\n                fresh")
-    assert sh_out.contains("fresh: 1\n            old: fresh")
+    assert sh_out.contains("fresh: 1 // trailing comment before newline-separated shorthand\n            old: fresh")
+    assert sh_out.contains("Outer { inner: Row { old: fresh }, old: fresh }")
     assert sh_out.contains("Row { old: app.fresh }")
     assert sh_out.contains("Tag { OLD: NEW, .. }")
 
@@ -871,6 +874,30 @@ test "migration rename guards new dot companions, bindings, reverse owners, obse
     assert dbg_out.contains("pub fn old(x: u64) -> u64 { 99 }")
     assert dbg_out.contains("pub fn kept() -> u64 { 1 }")
     assert dbg_notes.any { n => n.symbol == "app.old" && n.message.contains("capture") }
+
+    // Parenthesized builtin `(dbg)` inside an edited item and parenthesized `(target)` whose
+    // previous binding would be captured must also be blocked (opaque `RefSite` comparison).
+    let pdbg_src = "namespace app\npub fn old(x: u64) -> u64 { x + 1 }\npub fn keep() -> u64 { 1 }\npub fn read() -> u64 { (dbg)(old(5u64)) }\n"
+    let (pdbg_out, pdbg_notes, pdbg_blocked) = run_plan_fixture(
+        "Migration { schema_version: 1, rules: [.Rename { from: \"app.old\", to: \"app.dbg\" }, .Rename { from: \"app.keep\", to: \"app.kept\" }] }",
+        pdbg_src, dbg_names, origins,
+    )?
+    assert pdbg_blocked.len() == 1
+    assert pdbg_out.contains("pub fn old(x: u64) -> u64 { x + 1 }")
+    assert pdbg_out.contains("pub fn read() -> u64 { (dbg)(old(5u64)) }")
+    assert pdbg_out.contains("pub fn kept() -> u64 { 1 }")
+    assert pdbg_notes.any { n => n.symbol == "app.old" && n.message.contains("capture") }
+
+    let pref_names = test_names(["target", "app.old", "app.keep"])
+    let pref_src = "namespace app\npub fn old(x: u64) -> u64 { x + 1 }\npub fn keep() -> u64 { 1 }\npub fn read() -> u64 { (target)(old(5u64)) }\n"
+    let (pref_out, pref_notes, pref_blocked) = run_plan_fixture(
+        "Migration { schema_version: 1, rules: [.Rename { from: \"app.old\", to: \"app.target\" }, .Rename { from: \"app.keep\", to: \"app.kept\" }] }",
+        pref_src, pref_names, origins,
+    )?
+    assert pref_blocked.len() == 1
+    assert pref_out.contains("pub fn read() -> u64 { (target)(old(5u64)) }")
+    assert pref_out.contains("pub fn kept() -> u64 { 1 }")
+    assert pref_notes.any { n => n.symbol == "app.old" && n.message.contains("capture") }
 
     // Casing change turning a field read `point.X` into an enum constructor `Point.X` is blocked.
     let role_names = test_names(["app.Row", "app.point", "app.keep"])

@@ -296,6 +296,8 @@ fn QueryStd.load(mut lib: QueryStd, mut disk: blood.drive_core.Disk, location: O
     lib.files = .Some(files)
 }
 
+priv const STD_NAME_COLLISION: str = "standard-library name collision"
+
 /// Only the local checkout is input to M1/M2. Follow slots in the mounted
 /// forms still use the same lineage-to-K2 remapping and visibility checks.
 fn QueryStd.stage(lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, workers: u64) -> blood.ingest.Candidate fails { blood.drive_core.Corrupt, blood.Unsupported } {
@@ -320,12 +322,26 @@ fn QueryStd.stage(lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.in
         }
     }
     let cand = blood.ingest.stage_mounted(delta, rule, workers, move names)?
-    if cand.faults.len() != 0 { return cand }
+    if cand.faults.len() != 0 {
+        // Check mounted marker collisions (such as `BindKey.Impl` display names whose structural
+        // keys differ) even when an unrelated file has M2 resolution faults; M1 duplicate-declaration
+        // faults still return `cand` directly.
+        if cand.projections.len() != 0 && !blood.ingest.has_duplicate_declaration(cand.faults) {
+            for f in files {
+                for row in f.rows {
+                    if cand.projections.contains(row.binding.name) {
+                        fail blood.drive_core.Corrupt { what: STD_NAME_COLLISION, at: 0 }
+                    }
+                }
+            }
+        }
+        return cand
+    }
     for f in files {
         if f.checkout is .Some(checkout) { cand.checkout_files.push(checkout.clone()) }
         for row in f.rows {
             let b = row.binding
-            if cand.projections.contains(b.name) { fail blood.drive_core.Corrupt { what: "standard-library name collision", at: 0 } }
+            if cand.projections.contains(b.name) { fail blood.drive_core.Corrupt { what: STD_NAME_COLLISION, at: 0 } }
             cand.moves.push(.Set { binding: b.clone() })
             cand.projections.insert_str_view(b.name, row.projection.clone())
             cand.records.push(blood.ingest.Record { kind: .SlotForm, key: b.form, payload: row.form.clone() })

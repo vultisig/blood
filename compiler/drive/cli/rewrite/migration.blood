@@ -285,13 +285,6 @@ priv fn project_rewrite_surface(
     }
 }
 
-priv fn path_leaf(full: str) -> str {
-    match (try std.text.rfind(full, ".")) {
-        .Ok(dot) => full[dot + 1..full.len()].clone()
-        .Err => full.clone()
-    }
-}
-
 priv fn push_restage_block(
     mut out: Vec<blood.rewrite.Migration.RuleBlock>,
     mut seen: Set<blood.Hash>,
@@ -321,13 +314,95 @@ priv fn fault_decl_sites(fault: blood.ingest.LocatedFault) -> Option<blood.Decla
     .None
 }
 
+priv fn has_collision_label(faults: [blood.ingest.LocatedFault], label: str) -> bool {
+    for f in faults {
+        if fault_decl_sites(f) is .Some(sites) {
+            if sites.label == label { return true }
+        }
+    }
+    false
+}
+
+/// Confirm whether blocking `target` (and its cascading blocks) eliminates the duplicate-declaration
+/// collision on `label` in a reduced candidate, avoiding substring-based blame on unrelated moves
+/// that happened to edit the same file. Returns `false` on any trial error so callers fail closed.
+priv fn restage_clears_collision(
+    lib: QueryStd,
+    projector: blood.ingest.NameProjector,
+    local_owners: Map<blood.Hash, (blood.ingest.Lineage, str)>,
+    base_delta: blood.ingest.IngestDelta,
+    cand_delta: blood.ingest.IngestDelta,
+    plan: blood.rewrite.Migration.Plan,
+    outcomes: Map<u64, blood.rewrite.Migration.FileOutcome>,
+    filters: [(str, str)],
+    target: blood.Hash,
+    label: str,
+    mut session: Option<blood.resolve.Session>,
+) -> bool needs { std.os.Libc } {
+    let before: Set<blood.Hash> = Set.new()
+    for br in plan.blocked_rules() { let _ = before.insert(br.target) }
+    let trial = plan.clone()
+    let _ = trial.block_rules([blood.rewrite.Migration.RuleBlock { target, reason: .None }]) { moves =>
+        validate_local_moves(projector, local_owners, moves)
+    }
+    let newly_blocked: Set<blood.Hash> = Set.new()
+    for br in trial.blocked_rules() {
+        if !before.contains(br.target) { let _ = newly_blocked.insert(br.target) }
+    }
+    let trial_ops: Vec<blood.ingest.DeltaOp> = Vec.with_capacity(base_delta.ops.len())
+    for oi in 0..base_delta.ops.len() {
+        if base_delta.ops[oi] is .Upsert { unit } {
+            if matches_any_filter(unit.path, filters) {
+                if outcomes.get_view(oi) is .Some(out) {
+                    if out.edits.len() > 0 && out.edited_rules.any({ t => newly_blocked.contains(t) }) {
+                        let meta = blood.rewrite.Migration.Unit {
+                            path: unit.path.clone(),
+                            batch: unit.batch.clone(),
+                            trust: projector.trust(unit.path),
+                            scope: .Selected,
+                        }
+                        let .Ok(tout) = (try trial.run_file(unit.text, meta, mut session) { surf, mode =>
+                            project_rewrite_surface(projector, surf, unit.path, mode)
+                        }) else { return false }
+                        let .Ok(next) = (try blood.rewrite.apply_span_edits(unit.text, move tout.edits)) else {
+                            return false
+                        }
+                        trial_ops.push(.Upsert { unit: blood.ingest.SourceUnit {
+                            path: unit.path.clone(),
+                            batch: unit.batch.clone(),
+                            text: move next,
+                        } })
+                        continue
+                    }
+                }
+            }
+        }
+        trial_ops.push(cand_delta.ops[oi].clone())
+    }
+    let trial_delta = blood.ingest.IngestDelta { ops: move trial_ops, pkgs: base_delta.pkgs.clone() }
+    let staged = try { lib.stage(trial_delta, .WhenClean, ingest_workers())? } catch {
+        blood.drive_core.Corrupt { .. } => return false
+        blood.Unsupported { .. } => return false
+    }
+    !has_collision_label(staged.faults.view_of(), label)
+}
+
 priv fn blame_restage_fault(
+    lib: QueryStd,
+    projector: blood.ingest.NameProjector,
+    local_owners: Map<blood.Hash, (blood.ingest.Lineage, str)>,
+    base_delta: blood.ingest.IngestDelta,
+    cand_delta: blood.ingest.IngestDelta,
+    plan: blood.rewrite.Migration.Plan,
+    outcomes: Map<u64, blood.rewrite.Migration.FileOutcome>,
+    filters: [(str, str)],
     local_moves: [blood.rewrite.Migration.Move],
     edited_by_path: Map<str, Vec<blood.Hash>>,
     fault: blood.ingest.LocatedFault,
+    mut session: Option<blood.resolve.Session>,
     mut seen: Set<blood.Hash>,
     mut out: Vec<blood.rewrite.Migration.RuleBlock>,
-) {
+) needs { std.os.Libc } {
     if fault_decl_sites(fault) is .Some(sites) {
         let label_s = blood.print.escape_path(sites.label)
         let why = if sites.first == sites.second {
@@ -335,34 +410,41 @@ priv fn blame_restage_fault(
         } else {
             "rewritten declaration `$label_s` collides between `${sites.first}` and `${sites.second}`"
         }
-        let matched = false
+        let exact = false
         for mv in local_moves {
-            let touches = file_edits_rule(edited_by_path, sites.first, mv.target)
-                || file_edits_rule(edited_by_path, sites.second, mv.target)
-            let names_label = mv.to == sites.label || sites.label.contains(path_leaf(mv.to))
-            if touches && names_label {
+            if mv.to == sites.label {
                 push_restage_block(mut out, mut seen, mv, why)
-                matched = true
+                exact = true
             }
         }
-        if matched { return }
-        for mv in local_moves {
-            if file_edits_rule(edited_by_path, sites.first, mv.target)
-                || file_edits_rule(edited_by_path, sites.second, mv.target)
+        if exact { return }
+        let suspects: Vec<u64> = []
+        for i in 0..local_moves.len() {
+            let t = local_moves[i].target
+            if file_edits_rule(edited_by_path, sites.first, t)
+                || file_edits_rule(edited_by_path, sites.second, t)
             {
-                push_restage_block(mut out, mut seen, mv, why)
-                matched = true
+                suspects.push(i)
             }
         }
-        if matched { return }
-        for mv in local_moves {
-            if mv.to == sites.label || sites.label.contains(path_leaf(mv.to)) {
-                push_restage_block(mut out, mut seen, mv, why)
-                matched = true
-            }
+        if suspects.len() == 0 {
+            for i in 0..local_moves.len() { suspects.push(i) }
         }
-        if matched { return }
-        for mv in local_moves { push_restage_block(mut out, mut seen, mv, why) }
+        if suspects.len() > 1 {
+            let confirmed = false
+            for si in suspects {
+                let mv = local_moves[si]
+                if restage_clears_collision(
+                    lib, projector, local_owners, base_delta, cand_delta, plan, outcomes,
+                    filters, mv.target, sites.label, mut session,
+                ) {
+                    push_restage_block(mut out, mut seen, mv, why)
+                    confirmed = true
+                }
+            }
+            if confirmed { return }
+        }
+        for si in suspects { push_restage_block(mut out, mut seen, local_moves[si], why) }
         return
     }
     let why = "rewritten workspace failed staging in `${fault.path}`"
@@ -385,12 +467,14 @@ priv fn blame_restage_fault(
 /// package's new symbol is not yet present; in every other file, every staging fault is enforced.
 priv fn collect_restage_blocks(
     lib: QueryStd,
+    projector: blood.ingest.NameProjector,
+    local_owners: Map<blood.Hash, (blood.ingest.Lineage, str)>,
     base_delta: blood.ingest.IngestDelta,
     plan: blood.rewrite.Migration.Plan,
     outcomes: Map<u64, blood.rewrite.Migration.FileOutcome>,
     filters: [(str, str)],
-    ext_move_targets: Set<blood.Hash>,
     fmt: blood.diag.RenderFormat,
+    mut session: Option<blood.resolve.Session>,
 ) -> Result<Vec<blood.rewrite.Migration.RuleBlock>, blood.diag.Rendered> needs { std.os.Libc } {
     let any_edit = false
     let ext_move_paths: Set<str> = Set.new()
@@ -405,7 +489,7 @@ priv fn collect_restage_blocks(
         if !matches_any_filter(unit.path, filters) { continue }
         any_edit = true
         for t in out.edited_rules {
-            if ext_move_targets.contains(t) { let _ = ext_move_paths.insert(unit.path.clone()) }
+            if plan.is_external_move(t) { let _ = ext_move_paths.insert(unit.path.clone()) }
         }
         edited_by_path.insert(unit.path.clone(), out.edited_rules.clone())
     }
@@ -438,7 +522,7 @@ priv fn collect_restage_blocks(
     let local_moves = plan.local_moves()
     let staged = try { lib.stage(cand_delta, .WhenClean, ingest_workers())? } catch {
         blood.drive_core.Corrupt { what, .. } => {
-            if local_moves.len() > 0 && what == "standard-library name collision" {
+            if local_moves.len() > 0 && what == STD_NAME_COLLISION {
                 let blocks: Vec<blood.rewrite.Migration.RuleBlock> = []
                 let seen: Set<blood.Hash> = Set.new()
                 for mv in local_moves {
@@ -470,7 +554,10 @@ priv fn collect_restage_blocks(
     let blocks: Vec<blood.rewrite.Migration.RuleBlock> = []
     let seen: Set<blood.Hash> = Set.new()
     for f in relevant {
-        blame_restage_fault(local_moves.view_of(), edited_by_path, f, mut seen, mut blocks)
+        blame_restage_fault(
+            lib, projector, local_owners, base_delta, cand_delta, plan, outcomes, filters,
+            local_moves.view_of(), edited_by_path, f, mut session, mut seen, mut blocks,
+        )
     }
     if blocks.len() == 0 {
         let msg = qv2_import_text(.Rejected(move relevant), cand_delta, .Compact).trim()
@@ -582,30 +669,6 @@ priv fn build_rewrite_plan(
         return .Ok(RewritePlan { digests, files: std.BTreeMap.new(), extra_notes: [] })
     }
 
-    let matched_targets: Set<blood.Hash> = Set.new()
-    let ext_candidates: Vec<(blood.Hash, str)> = []
-    for rule in migration.rules {
-        let .Rename { from, to, origin } = rule else { continue }
-        let .Some(sym) = projector.find_public(from) else { continue }
-        let sym_origin = classify_symbol_origin(pkgs, origins, frozen_origin, sym.owner_path)
-        if origin is .Some(want) {
-            if want != sym_origin { continue }
-        }
-        let target = blood.ingest.slot_target_handle(.Follow { lineage: sym.lineage })
-        let _ = matched_targets.insert(target)
-        if !local_owners.contains(target) {
-            ext_candidates.push((target, to.clone()))
-        }
-    }
-    let ext_move_targets: Set<blood.Hash> = Set.new()
-    for (target, to) in ext_candidates {
-        let is_merge = match projector.find_public(to) {
-            .Some(ex) => !matched_targets.contains(blood.ingest.slot_target_handle(.Follow { lineage: ex.lineage }))
-            .None => false
-        }
-        if !is_merge { let _ = ext_move_targets.insert(target) }
-    }
-
     let to_run: Vec<u64> = []
     for oi in 0..capture.delta.ops.len() {
         if capture.delta.ops[oi] is .Upsert { unit } {
@@ -655,7 +718,9 @@ priv fn build_rewrite_plan(
             pending_blocks = collect_workspace_blocks(plan, capture.delta.ops.view_of(), outcomes, filters)
         }
         if pending_blocks.len() == 0 {
-            match collect_restage_blocks(lib, capture.delta, plan, outcomes, filters, ext_move_targets, fmt) {
+            match collect_restage_blocks(
+                lib, projector, local_owners, capture.delta, plan, outcomes, filters, fmt, mut session,
+            ) {
                 .Ok(rb) => pending_blocks = rb
                 .Err(err) => return .Err(err)
             }

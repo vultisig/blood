@@ -482,6 +482,13 @@ pub fn Migration.Plan.local_moves(plan: Migration.Plan) -> Vec<Migration.Move> {
     collect_local_moves(plan.rename_list.view_of())
 }
 
+/// Whether `target` is a currently active external-package `.Move` rule (not a `.Merge` or blocked).
+pub fn Migration.Plan.is_external_move(plan: Migration.Plan, target: blood.Hash) -> bool {
+    let .Some(ri) = plan.renames.get_cloned(target) else { return false }
+    let entry = plan.rename_list[ri]
+    entry.scope is .External && entry.mode is .Move
+}
+
 /// All currently blocked `.Rename` rules (including rules blocked during `Plan.new`) in plan order.
 pub fn Migration.Plan.blocked_rules(plan: Migration.Plan) -> Vec<Migration.BlockedRule> {
     let out: Vec<Migration.BlockedRule> = []
@@ -852,6 +859,18 @@ priv fn encode_def_opt(def: blood.Def) -> Option<Vec<u8>> {
     out
 }
 
+/// Span used when comparing untouched `RefSite`s: the isolated path when `extract_ref_path`
+/// succeeds, or the raw `site.span` for opaque source-backed sites (such as parenthesized `(dbg)`
+/// or `(foo)`) that remain uneditable yet must still be guarded against capture or role shifts.
+priv fn ref_compare_span(text: str, site: blood.resolve.RefSite) -> Option<SpanKey> {
+    if extract_ref_path(text, site) is .Some(ps) {
+        return .Some(SpanKey { lo: ps.lo, hi: ps.hi })
+    }
+    let lo = site.span.lo.to_u64()
+    let hi = site.span.hi.to_u64()
+    if lo < hi && hi <= text.len() { .Some(SpanKey { lo, hi }) } else { .None }
+}
+
 priv fn record_item_refs(
     text: str,
     def: blood.Def,
@@ -862,10 +881,10 @@ priv fn record_item_refs(
     for site in sites {
         let resolved = if site.self_ref { self_target } else { site.target }
         let .Some(target) = resolved else { continue }
-        let .Some(ps) = extract_ref_path(text, site) else { continue }
+        let .Some(sp) = ref_compare_span(text, site) else { continue }
         let span_hi = site.span.hi.to_u64()
         let role = ref_site_role(def, site)
-        out.push(RecordedRef { lo: ps.lo, hi: ps.hi, span_hi, target, role })
+        out.push(RecordedRef { lo: sp.lo, hi: sp.hi, span_hi, target, role })
     }
     out
 }
@@ -964,58 +983,83 @@ priv fn collect_decl_candidate(
     })
 }
 
-priv fn is_shorthand_before(text: str, outer_lo: u64, field_lo: u64) -> bool {
-    if outer_lo >= field_lo || field_lo > text.len() { return false }
-    let .Ok(toks) = (try lex_slice(text, outer_lo, field_lo)) else { return false }
+@derive(Copy, Eq)
+priv enum GapStart { ConstructHead, AfterField }
+
+/// Check whether the gap `[gap_lo, field_lo)` immediately preceding a candidate field value or
+/// pattern contains no `:` or `(` label separator. Advancing `gap_lo` past each prior field's end
+/// ensures each inter-field gap is lexed at most once (even across nested constructors).
+priv fn is_shorthand_gap(text: str, gap_lo: u64, field_lo: u64, start: GapStart) -> bool {
+    if gap_lo >= field_lo || field_lo > text.len() { return false }
+    let .Ok(toks) = (try lex_slice(text, gap_lo, field_lo)) else { return false }
     let n = non_end_len(toks.view_of())
-    if n == 0 { return false }
+    if n == 0 { return start is .AfterField }
     !(toks[n - 1].kind is .Punct { p: .Colon | .LParen })
 }
 
-/// Index shorthand field initializers (`Row { old }`) and shorthand field patterns
-/// (`Row { CONST }`) from the pre-resolution `Surface` so renaming the referenced value expands
-/// `old` to `old: <new>` instead of silently renaming the field label.
+/// Index shorthand field initializers (`Row { old }`) and braced shorthand field patterns
+/// (`Row { CONST }`) matching a planned rename's source leaf from the pre-resolution `Surface`, so
+/// renaming the referenced value expands `old` to `old: <new>` instead of renaming the field label.
 priv fn build_shorthand_spans(
+    plan: Migration.Plan,
     text: str,
     surf: blood.Surface,
     orig_expr_count: u64,
     orig_pat_count: u64,
 ) -> std.BTreeSet<SpanKey> {
+    let from_leaves: Set<str> = Set.new()
+    for entry in plan.rename_list {
+        if entry.from_segs.len() > 0 {
+            let _ = from_leaves.insert(entry.from_segs[entry.from_segs.len() - 1].clone())
+        }
+        if blood.testing_alias(entry.from) is .Some(alt) {
+            let segs = alt.split(".")
+            if segs.len() > 0 { let _ = from_leaves.insert(segs[segs.len() - 1].clone()) }
+        }
+    }
     let out: std.BTreeSet<SpanKey> = std.BTreeSet.new()
     let elim = if orig_expr_count < surf.exprs.len() { orig_expr_count } else { surf.exprs.len() }
     for i in 0..elim {
         let e = surf.exprs[i]
         let .Construct { fields, .. } = e.kind else { continue }
-        let outer_lo = e.span.lo.to_u64()
+        let prev_hi = e.span.lo.to_u64()
+        let start: GapStart = .ConstructHead
         for f in fields {
             let vi = f.value.index()
             if vi >= elim { continue }
             let ve = surf.exprs[vi]
-            let .Path { name } = ve.kind else { continue }
-            if name != f.name { continue }
             let lo = ve.span.lo.to_u64()
             let hi = ve.span.hi.to_u64()
-            if lo < hi && is_shorthand_before(text, outer_lo, lo) {
-                let _ = out.insert(SpanKey { lo, hi })
+            if ve.kind is .Path { name } {
+                if name == f.name && from_leaves.contains(name) && lo < hi
+                    && is_shorthand_gap(text, prev_hi, lo, start)
+                {
+                    let _ = out.insert(SpanKey { lo, hi })
+                }
             }
+            if hi > prev_hi && hi <= text.len() { prev_hi = hi; start = .AfterField }
         }
     }
     let plim = if orig_pat_count < surf.pats.len() { orig_pat_count } else { surf.pats.len() }
     for i in 0..plim {
         let p = surf.pats[i]
         let .Variant { fields, braced: true, .. } = p.kind else { continue }
-        let outer_lo = p.span.lo.to_u64()
+        let prev_hi = p.span.lo.to_u64()
+        let start: GapStart = .ConstructHead
         for f in fields {
             let pi = f.pat.index()
             if pi >= plim { continue }
             let fp = surf.pats[pi]
-            let .Name { path } = fp.kind else { continue }
-            if path != f.name { continue }
             let lo = fp.span.lo.to_u64()
             let hi = fp.span.hi.to_u64()
-            if lo < hi && is_shorthand_before(text, outer_lo, lo) {
-                let _ = out.insert(SpanKey { lo, hi })
+            if fp.kind is .Name { path } {
+                if path == f.name && from_leaves.contains(path) && lo < hi
+                    && is_shorthand_gap(text, prev_hi, lo, start)
+                {
+                    let _ = out.insert(SpanKey { lo, hi })
+                }
             }
+            if hi > prev_hi && hi <= text.len() { prev_hi = hi; start = .AfterField }
         }
     }
     out
@@ -1067,7 +1111,7 @@ priv fn collect_ref_candidates(
         let (preferred, is_short) = choose_replacement(entry, ps.segs.len(), lex, plan.prelude)
         let is_shorthand = if ps.segs.len() == 1 {
             if shorthand_spans is .None {
-                shorthand_spans = .Some(build_shorthand_spans(text, surf, orig_expr_count, orig_pat_count))
+                shorthand_spans = .Some(build_shorthand_spans(plan, text, surf, orig_expr_count, orig_pat_count))
             }
             match shorthand_spans {
                 .Some(spans) => spans.contains(SpanKey { lo: ps.lo, hi: ps.hi })
@@ -1555,25 +1599,32 @@ priv fn find_ref_match(
     .None
 }
 
-/// Collect resolved targets of every `RefSite` whose extracted path overlaps `[new_lo, new_hi)`,
-/// catching captures where the resolved path grew (e.g. `E` in `E.Red` becoming `app.E.Red`) or
-/// shrank.
+priv fn has_recorded_ref(
+    by_lo: Map<u64, Vec<RecordedRef>>,
+    lo: u64,
+    hi: u64,
+    target: blood.Hash,
+    role: RefRole,
+) -> bool {
+    let .Some(list) = by_lo.get_view(lo) else { return false }
+    for r in list.view_of() {
+        if r.hi == hi && r.target == target && r.role == role { return true }
+    }
+    false
+}
+
+/// Collect resolved targets of every recorded `RefSite` whose comparison span overlaps
+/// `[new_lo, new_hi)`, catching captures where the resolved path grew (e.g. `E` in `E.Red`
+/// becoming `app.E.Red`), shrank, or sits inside an opaque parenthesized span.
 priv fn find_overlapping_ref_targets(
-    cand_text: str,
-    sites: [blood.resolve.RefSite],
-    self_target: Option<blood.Hash>,
+    post_refs: [RecordedRef],
     new_lo: u64,
     new_hi: u64,
 ) -> Vec<blood.Hash> {
     let out: Vec<blood.Hash> = []
-    for site in sites {
-        let slo = site.span.lo.to_u64()
-        let shi = site.span.hi.to_u64()
-        if slo >= new_hi || shi <= new_lo { continue }
-        let .Some(ps) = extract_ref_path(cand_text, site) else { continue }
-        if ps.lo >= new_hi || ps.hi <= new_lo { continue }
-        let resolved = if site.self_ref { self_target } else { site.target }
-        if resolved is .Some(h) && !out.contains(h) { out.push(h) }
+    for r in post_refs {
+        if r.lo >= new_hi || r.hi <= new_lo { continue }
+        if !out.contains(r.target) { out.push(r.target) }
     }
     out
 }
@@ -1709,30 +1760,29 @@ priv fn check_untouched_captures(
     mut sink: RuleSink,
 ) -> bool {
     let blocked_any = false
-    let shifted_pre: std.BTreeSet<SpanKey> = std.BTreeSet.new()
+    let post_refs = record_item_refs(cand_text, post_def, post_sites, self_target)
+    let post_by_lo: Map<u64, Vec<RecordedRef>> = Map.new()
+    for r in post_refs { post_by_lo.push_entry(r.lo, r) }
+    let pre_by_lo: Map<u64, Vec<RecordedRef>> = Map.new()
+    let blamed_spans: std.BTreeSet<SpanKey> = std.BTreeSet.new()
     for pre in pre_refs {
         let .Some((new_lo, new_hi)) = shift_untouched_span(active, pre.lo, pre.hi) else { continue }
-        let _ = shifted_pre.insert(SpanKey { lo: new_lo, hi: new_hi })
-        let same = match find_ref_match(cand_text, post_def, post_sites, self_target, new_lo, new_hi) {
-            .Some(m) => m.target == pre.target && m.role == pre.role
-            .None => false
-        }
-        if same { continue }
-        let overlapping = find_overlapping_ref_targets(cand_text, post_sites, self_target, new_lo, new_hi)
+        pre_by_lo.push_entry(new_lo, RecordedRef { lo: new_lo, hi: new_hi, span_hi: new_hi, target: pre.target, role: pre.role })
+        if has_recorded_ref(post_by_lo, new_lo, new_hi, pre.target, pre.role) { continue }
+        let _ = blamed_spans.insert(SpanKey { lo: new_lo, hi: new_hi })
+        let overlapping = find_overlapping_ref_targets(post_refs.view_of(), new_lo, new_hi)
         let end = if pre.span_hi >= pre.hi && pre.span_hi <= text.len() { pre.span_hi } else { pre.hi }
         if blame_ref_shift(plan, text, pre.lo, end, overlapping.view_of(), round_blocked_len, mut sink) {
             blocked_any = true
         }
     }
-    for site in post_sites {
-        let .Some(ps) = extract_ref_path(cand_text, site) else { continue }
-        if overlaps_active_new(active, ps.lo, ps.hi) { continue }
-        if shifted_pre.contains(SpanKey { lo: ps.lo, hi: ps.hi }) { continue }
-        let resolved = if site.self_ref { self_target } else { site.target }
-        let .Some(target) = resolved else { continue }
-        let targets: Vec<blood.Hash> = [target]
-        let orig_lo = unshift_offset(active, ps.lo)
-        let orig_hi = unshift_offset(active, ps.hi)
+    for post in post_refs {
+        if overlaps_active_new(active, post.lo, post.hi) { continue }
+        if has_recorded_ref(pre_by_lo, post.lo, post.hi, post.target, post.role) { continue }
+        if blamed_spans.contains(SpanKey { lo: post.lo, hi: post.hi }) { continue }
+        let targets: Vec<blood.Hash> = [post.target]
+        let orig_lo = unshift_offset(active, post.lo)
+        let orig_hi = unshift_offset(active, post.hi)
         if blame_ref_shift(plan, text, orig_lo, orig_hi, targets.view_of(), round_blocked_len, mut sink) {
             blocked_any = true
         }

@@ -820,6 +820,48 @@ test "rewrite migration respects strict discovery boundaries, rejects stale dige
             root_override: .Some(ws.clone()),
         })
         assert mc_ok.code == 0 && mc_ok.text.contains("pub fn New()")
+
+        // Changing an unedited mixed-case `src/Package.blood` between planning and sweep must abort
+        // with `stale_file` before publishing `a.blood`, and planned notes on it must be retained.
+        let .Ok(disc_mc) = discover_rewrite_program(mut disk, ws) else { assert false; return }
+        let .Ok(rp_mc) = build_rewrite_plan(mut disk, ws, move disc_mc, rules, mig, .None, [], .Json) else { assert false; return }
+        let files_mc = rp_mc.digests.keys_cloned()
+        let slot_mc: Option<RewritePlan> = .Some(move rp_mc)
+        b2b_put(ws, "src/Package.blood", "namespace r\npub fn pkg_mod_call() -> u64 { Old() }\n")
+        let mc_stale = rewrite_sweep_files(mut disk, ws, files_mc.view_of(), [], commit_opts, [], .None, mut slot_mc, .Json)
+        let .Err(mc_stale_err) = mc_stale else { assert false; return }
+        assert mc_stale_err.code == 1
+        assert mc_stale_err.text.contains("\"error\":\"stale_file\"")
+        assert mc_stale_err.text.contains("\"committed\":[]")
+        assert b2b_read(ws, "a.blood") == a_src
+
+        let pkg_semi = "namespace r;\npub fn pkg_mod_call() -> u64 { Old() }\n"
+        b2b_put(ws, "src/Package.blood", pkg_semi)
+        let note_rules = "${rules_dir.path}/pkg_note.blood"
+        b2b_put(rules_dir.path, "pkg_note.blood", "Migration { schema_version: 1, rules: [.Note { symbol: \"r.Old\", message: \"check caller\" }, .Pass { name: \"namespace-semicolon\" }] }\n")
+        let mc_note = run_rewrite_with(mut disk, .Json, RewriteOptions {
+            target: .File(note_rules),
+            apply: .Commit,
+            dirty: .AllowDirty,
+            in_dirs: [],
+            root_override: .Some(ws.clone()),
+        })
+        assert mc_note.code == 0
+        assert mc_note.text.contains("src/Package.blood") && mc_note.text.contains("check caller")
+        assert b2b_read(ws, "src/Package.blood") == pkg_semi
+
+        // A blocking note originating in an unedited `src/Package.blood` must also surface.
+        b2b_put(ws, "src/Package.blood", "namespace r\npub fn pkg_mod_paren() -> u64 { (Old)() }\n")
+        let mc_blk = run_rewrite_with(mut disk, .Json, RewriteOptions {
+            target: .File(rules.clone()),
+            apply: .DryRun,
+            dirty: .AllowDirty,
+            in_dirs: [],
+            root_override: .Some(ws.clone()),
+        })
+        assert mc_blk.code == 0
+        assert mc_blk.text.contains("src/Package.blood") && mc_blk.text.contains("could not isolate path")
+
         b2b_put(ws, "src/Package.blood", "namespace r\npub fn pkg_mod_call() -> u64 { Old() }\n")
         let mc_deny = run_rewrite_with(mut disk, .Json, RewriteOptions {
             target: .File(rules.clone()),
@@ -1117,7 +1159,7 @@ test "rewrite migration guards cross-package private capture, scoped merge maski
                     .Rename { from: "std.testing.AliasMove", to: "std.test.AliasMoved", origin: .Std }
                     .Rename { from: "imp.old_marker", to: "imp.Show_for_Row" }
                     .Rename { from: "imp.MoveRow", to: "imp.NewRow" }
-                    .Rename { from: "imp.imp_keep", to: "imp.imp_kept" }
+                    .Rename { from: "imp.imp_keep", to: "imp.ow" }
                     .Rename { from: "sh.old", to: "sh.fresh" }
                     .Rename { from: "sh.old_dbg", to: "sh.dbg" }
                     .Rename { from: "sh.point", to: "sh.Point" }
@@ -1152,7 +1194,7 @@ test "rewrite migration guards cross-package private capture, scoped merge maski
         assert a_impls.contains("pub fn old_marker() -> u64 { 1 }")
         assert a_impls.contains("pub struct MoveRow { pub n: u64 }")
         assert a_impls.contains("impl Show for MoveRow")
-        assert a_impls.contains("pub fn imp_kept() -> u64 { 3 }")
+        assert a_impls.contains("pub fn ow() -> u64 { 3 }")
         let a_sh = b2b_read(ws, "a/shorthand.blood")
         assert a_sh.contains("pub const fresh: u64 = 7")
         assert a_sh.contains("pub fn make() -> Row { Row { old: fresh } }")
@@ -1226,5 +1268,113 @@ test "rewrite migration guards cross-package private capture, scoped merge maski
         let root_size_h = blood.ingest.slot_target_handle(.Follow { lineage: root_size.lineage })
         let (_, other_refs) = resolve_item_ref_targets(s_proj, "other/use.blood", "other", other_after, 0u32)?
         assert other_refs == [.Some(root_size_h)]
+
+        // Mounted K2 stdlib: a local rewritten `impl` marker colliding with a mounted `std` impl
+        // marker (`std.Iter_u64_for_Range`, distinct structural `BindKey.Impl`) must still be
+        // caught when an unrelated `.External` `.Move` in another file produces an expected
+        // unresolved-name fault during `QueryStd.stage`.
+        let std_pkg = blood.PkgMeta {
+            id: blood.PackageId.of_root("std"), trust: .Std, allow_ffi: false,
+            root: "std", entry: "", name: "std",
+        }
+        let app_pkg = blood.PkgMeta {
+            id: blood.PackageId.of_root("app"), trust: .User, allow_ffi: false,
+            is_root: true, root: "app", entry: "", name: "app",
+        }
+        let std_delta = blood.ingest.IngestDelta {
+            pkgs: [std_pkg.clone()],
+            ops: [.Upsert { unit: blood.ingest.SourceUnit {
+                path: "std/iter.blood",
+                batch: "std",
+                text: "namespace std\npub trait Iter<T> {}\npub struct Range {}\nimpl Iter<u64> for Range {}\npub struct NotFound {}\npub struct OldAlias {}\n",
+            } }],
+        }
+        let std_cand = blood.ingest.stage_projected(std_delta, .WhenClean, 1)?
+        assert std_cand.faults.len() == 0
+        let shipped: Set<str> = Set.new()
+        let _ = shipped.insert("std/iter.blood")
+        let .Some(std_files) = k2_std_files(mut std_cand, shipped) else { assert false; return }
+        let mounted_lib = QueryStd {
+            packages: [std_pkg.clone()],
+            paths: ["std/iter.blood"],
+            files: .Some(std_files),
+            k2: true,
+        }
+        let iter_src = "namespace std\npub trait MyIter {}\nimpl MyIter for std.Range {}\n"
+        let caller_src = "namespace app\npub fn hold(x: std.NotFound) -> std.NotFound { x }\n"
+        let local_delta = blood.ingest.IngestDelta {
+            pkgs: [std_pkg, app_pkg],
+            ops: [
+                .Upsert { unit: blood.ingest.SourceUnit { path: "app/iter.blood", batch: "app", text: iter_src } },
+                .Upsert { unit: blood.ingest.SourceUnit { path: "app/caller.blood", batch: "app", text: caller_src } },
+            ],
+        }
+        let m_base = mounted_lib.stage(local_delta, .WhenClean, 1)?
+        assert m_base.faults.len() == 0
+        let m_proj = blood.ingest.NameProjector.new(move m_base)
+        let .Some(my_iter_sym) = m_proj.find_public("std.MyIter") else { assert false; return }
+        let .Some(nf_sym) = m_proj.find_public("std.NotFound") else { assert false; return }
+        let .Some(alias_sym) = m_proj.find_public("std.OldAlias") else { assert false; return }
+        let my_iter_h = blood.ingest.slot_target_handle(.Follow { lineage: my_iter_sym.lineage })
+        let nf_h = blood.ingest.slot_target_handle(.Follow { lineage: nf_sym.lineage })
+        let alias_h = blood.ingest.slot_target_handle(.Follow { lineage: alias_sym.lineage })
+        let m_owners: Map<blood.Hash, (blood.ingest.Lineage, str)> = Map.new()
+        m_owners.insert(my_iter_h, (my_iter_sym.lineage, "app/iter.blood"))
+        let m_mig = blood.rewrite.Migration.parse("""
+            Migration {
+                schema_version: 1
+                rules: [
+                    .Rename { from: "std.MyIter", to: "std.Iter_u64" }
+                    .Rename { from: "std.NotFound", to: "std.FutureMissing" }
+                    .Rename { from: "std.OldAlias", to: "std.Range" }
+                ]
+            }
+        """)?
+        let m_plan = blood.rewrite.Migration.Plan.new(
+            m_mig,
+            { full =>
+                match m_proj.find_public(full) {
+                    .Some(sym) => {
+                        let is_local = sym.owner_path is .Some(p) && p.starts_with("app/")
+                        let scope: blood.rewrite.Migration.DeclScope = if is_local { .Local } else { .External }
+                        let origin: blood.rewrite.Migration.Origin = if is_local { .Workspace } else { .Std }
+                        .Some(blood.rewrite.Migration.Symbol {
+                            target: blood.ingest.slot_target_handle(.Follow { lineage: sym.lineage }),
+                            origin,
+                            scope,
+                        })
+                    }
+                    .None => .None
+                }
+            },
+            { moves => validate_local_moves(m_proj, m_owners, moves) },
+        )?
+        assert m_plan.is_external_move(nf_h)
+        assert !m_plan.is_external_move(my_iter_h)
+        assert !m_plan.is_external_move(alias_h)
+        let m_session: Option<blood.resolve.Session> = .None
+        let m_outcomes: Map<u64, blood.rewrite.Migration.FileOutcome> = Map.new()
+        for oi in 0..local_delta.ops.len() {
+            let .Upsert { unit } = local_delta.ops[oi] else { continue }
+            let meta = blood.rewrite.Migration.Unit {
+                path: unit.path.clone(), batch: unit.batch.clone(), trust: m_proj.trust(unit.path), scope: .Selected,
+            }
+            let out = m_plan.run_file(unit.text, meta, mut m_session) { surf, mode =>
+                project_rewrite_surface(m_proj, surf, unit.path, mode)
+            }?
+            assert out.edits.len() > 0
+            m_outcomes.insert(oi, move out)
+        }
+        let .Ok(m_blocks) = collect_restage_blocks(
+            mounted_lib, m_proj, m_owners, local_delta, m_plan, m_outcomes, [], .Json, mut m_session,
+        ) else { assert false; return }
+        assert m_blocks.len() == 1 && m_blocks[0].target == my_iter_h
+        assert m_blocks[0].reason is .Some(why) && why.contains("mounted `std`")
+        assert m_plan.block_rules(m_blocks.view_of()) { moves => validate_local_moves(m_proj, m_owners, moves) }
+        let _ = m_outcomes.remove(0u64)
+        let .Ok(m_after) = collect_restage_blocks(
+            mounted_lib, m_proj, m_owners, local_delta, m_plan, m_outcomes, [], .Json, mut m_session,
+        ) else { assert false; return }
+        assert m_after.len() == 0
     }
 }

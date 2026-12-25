@@ -354,28 +354,34 @@ priv fn rewrite_process_file(
     fmt: blood.diag.RenderFormat,
     mut sweep: RewriteSweep,
 ) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
-    let snap = match read_checkout_snapshot(mut disk, root, rel, .Some(opts.max_file_bytes)) {
-        .Ready { snap } => FileSnapshot { text: snap.text.clone(), identity: snap.identity }
+    let read_only_manifest = false
+    let snap_read = match move read_checkout_snapshot(mut disk, root, rel, .Some(opts.max_file_bytes)) {
         .PathDenied { reason: .ManifestDenied } => {
-            if rewrite_plan is .Some(rp) {
-                let has_edits = match rp.files.get_view(rel) {
-                    .Some(pf) => pf.edits.len() > 0
-                    .None => false
-                }
-                // `check_edit_path` rejects manifest names case-insensitively (such as an unchanged
-                // `src/Package.blood` on Linux that case-sensitive discovery staged). A path-only
-                // denial cannot change classification after staging, so only abort it when the plan
-                // edits that file; a content-based denial (such as `src/workspace.blood` turning
-                // into `Workspace { ... }`) means the staged file drifted and always aborts.
-                let path_only = check_edit_path(rel) is .Err(.ManifestDenied)
-                if has_edits || !path_only {
-                    return .Err(rewrite_sweep_error(
-                        sweep, "path_denied", "`$rel` ${edit_path_error_text(.ManifestDenied)}", fmt,
-                    ))
-                }
+            let .Some(rp) = rewrite_plan else { return .Ok(()) }
+            let has_edits = match rp.files.get_view(rel) {
+                .Some(pf) => pf.edits.len() > 0
+                .None => false
             }
-            return .Ok(())
+            // `check_edit_path` rejects manifest names case-insensitively (such as `src/Package.blood`
+            // on Linux that case-sensitive discovery staged) only after all path-safety, Windows-name,
+            // dot-segment, and `.blood`-suffix checks pass. Refuse if the plan edits it or if the
+            // denial was content-based (such as `src/workspace.blood` turning into `Workspace { ... }`);
+            // otherwise snapshot it read-only (bounded, no-follow) so identity, size, staged digest,
+            // and planned notes are still checked while edits and `.Pass` runs stay prohibited.
+            let path_only = check_edit_path(rel) is .Err(.ManifestDenied)
+            if has_edits || !path_only {
+                return .Err(rewrite_sweep_error(
+                    sweep, "path_denied", "`$rel` ${edit_path_error_text(.ManifestDenied)}", fmt,
+                ))
+            }
+            read_only_manifest = true
+            let parts = rel.split("/")
+            read_snapshot_parts(mut disk, root, rel, parts.view_of(), edit_io_mode(disk), .Some(opts.max_file_bytes))
         }
+        other => move other
+    }
+    let snap = match snap_read {
+        .Ready { snap } => FileSnapshot { text: snap.text.clone(), identity: snap.identity }
         .PathDenied { reason } => return .Err(rewrite_sweep_error(
             sweep, "path_denied", "`$rel` ${edit_path_error_text(reason)}", fmt,
         ))
@@ -400,7 +406,7 @@ priv fn rewrite_process_file(
             return .Ok(())
         }
     }
-    sweep.files_scanned += 1
+    if !read_only_manifest { sweep.files_scanned += 1 }
     let updated: Option<str> = .None
     let edit_count: u64 = 0
     match take_planned_file(mut rewrite_plan, rel, snap.text) {
@@ -421,6 +427,7 @@ priv fn rewrite_process_file(
         .Ok(.None) => ()
         .Err(msg) => return .Err(rewrite_sweep_error(sweep, "stale_file", msg, fmt))
     }
+    if read_only_manifest { return .Ok(()) }
     for pass in passes {
         let cur: str = match updated {
             .Some(text) => text
