@@ -96,6 +96,16 @@ pub fn ir_judge_cc() -> str needs { std.os.Libc } {
     ""
 }
 
+/// [[ir_judge_cc]], else any working `clang` on `PATH`. Only for a test whose IR uses nothing newer
+/// than LLVM 16, the oldest clang Blood builds with: an old clang then parses, compiles and runs it
+/// as LLVM 23 does. A test of a construct LLVM 23 judges differently calls [[ir_judge_cc]]. Empty
+/// when the box has no clang at all, which the caller fails on.
+pub fn ir_judge_any_cc() -> str needs { std.os.Libc } {
+    let cc = ir_judge_cc()
+    if cc != "" { return cc }
+    if ir_judge_major("clang") > 0 { "clang" } else { "" }
+}
+
 /// Target triple to hand `cc` before `-x ir`: the module's own `target triple = "..."` when
 /// present, else `x86_64-unknown-linux-gnu` for ELF-only fixtures (`comdat` or `.blood_blame`).
 pub fn ir_judge_triple(ir: str) -> str {

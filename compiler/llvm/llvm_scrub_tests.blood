@@ -103,7 +103,7 @@ test "a @scrub function is refused where its wrapper cannot exist" {
 /// the result register left alone.
 test "clang zeroes the caller-saved registers before a @scrub wrapper's ret" {
     provide { std.os.Libc } {
-        let cc: str = ir_judge_cc()
+        let cc: str = ir_judge_any_cc()
         std.r#test.assert_msg(cc.len() > 0u64, "no clang to judge emitted IR with")
         if std.os.target_os() < 2u8 {
             let triple = if std.os.linux() { "x86_64-unknown-linux-gnu" } else { "aarch64-apple-darwin" }
@@ -147,7 +147,7 @@ test "clang zeroes the caller-saved registers before a @scrub wrapper's ret" {
 /// memory only: it does not see registers, and frames of functions the body calls are theirs.
 test "a @scrub definition leaves no word of a secret on the dead stack" {
     provide { std.os.Libc } {
-        let cc: str = ir_judge_cc()
+        let cc: str = ir_judge_any_cc()
         std.r#test.assert_msg(cc.len() > 0u64, "no clang to judge emitted IR with")
         if std.os.target_os() < 2u8 {
             let triple = if std.os.linux() { "x86_64-unknown-linux-gnu" } else { "aarch64-apple-darwin" }

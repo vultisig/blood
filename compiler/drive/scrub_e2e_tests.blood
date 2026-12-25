@@ -39,7 +39,7 @@ fn entry() -> u8 {
         assert std.text.count(ir, "store volatile i64 0, ptr %__scrub_at") == 7
         // An instruction spells the bare type: an attribute there does not parse.
         assert ir.contains("  ret i64 %__scrub_ret\n") && !ir.contains("ret noundef") && !ir.contains("= call fastcc noundef")
-        let cc = compiler.ir_judge_cc()
+        let cc = compiler.ir_judge_any_cc()
         std.r#test.assert_msg(cc != "", "no clang to judge emitted IR with")
         compiler.ir_judge(cc, "scr_ret", ir)?
     }
