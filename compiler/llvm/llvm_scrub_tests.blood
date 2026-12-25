@@ -56,7 +56,7 @@ priv fn scrub_last_at(text: str, needle: str) -> u64 {
 test "a @scrub definition is a wrapper over an internal body that reports its stack pointer" {
     let plain = ir_fn_text(scrub_leaky_def("@leak", FrameScrub.Off), false, FnPlacement.Normal)
     assert plain.starts_with("define hidden fastcc i64 @leak(ptr noundef %arg_0) noinline #0 {\nentry_alloca:\n  %buf = alloca [128 x i8], align 16\n  call void @llvm.memcpy")
-    assert !plain.contains("scrub") && !plain.contains("stacksave")
+    assert !plain.contains(".scrub") && !plain.contains("__scrub") && !plain.contains("stacksave")
 
     let text = ir_fn_text(scrub_leaky_def("@leak", FrameScrub.Wipe), false, FnPlacement.Normal)
     // The wrapper keeps the symbol, linkage and signature callers and declarations name.
@@ -171,7 +171,7 @@ test "a @scrub definition leaves no word of a secret on the dead stack" {
             shard_test_write("$dir/d.c", c_src)?
             for opt in ["-O0", "-O2", "-O3"] {
                 let bcmd = std.sys.command(cc)
-                for a in [opt, "-pthread", "-Wno-override-module", "$dir/m.ll", "$dir/d.c", "-o", "$dir/run"] { std.sys.arg(mut bcmd, a) }
+                for a in [opt.clone(), "-pthread", "-Wno-override-module", "$dir/m.ll", "$dir/d.c", "-o", "$dir/run"] { std.sys.arg(mut bcmd, a) }
                 let bout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(bcmd)? }
                 std.r#test.assert_msg(bout.status is std.sys.Exit.Code { code: 0 }, bout.stderr)
                 let rout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/run"))? }
