@@ -532,7 +532,7 @@ test "rewrite apply enforces git gate fail-closed, omits diff JSON, and reports 
     }
 }
 
-priv fn restage_rewrite_ws(
+priv fn restage_rewrite_workspace(
     mut disk: blood.drive_core.Disk,
     ws: str,
     exclude_id: Option<std.sys.FileId>,
@@ -630,7 +630,7 @@ test "rewrite runs declarative Migration file end to end, blocks unsafe local mo
         assert main_scoped.contains("std.new_api() + InnerNew()")
         assert main_scoped.contains("pub fn InnerNew() -> u64 { 5 }")
         let scoped_id = local_file_id(ws, "app/rules.blood")
-        let scoped_cand = restage_rewrite_ws(mut disk, ws, scoped_id)?
+        let scoped_cand = restage_rewrite_workspace(mut disk, ws, scoped_id)?
         assert scoped_cand.faults.len() == 0
 
         let applied = run_rewrite_with(mut disk, .Json, RewriteOptions {
@@ -662,7 +662,7 @@ test "rewrite runs declarative Migration file end to end, blocks unsafe local mo
         assert b2b_read(ws, "std/core.blood").contains("pub fn use_old_api() -> u64 { new_api() }")
         assert b2b_read(ws, "std/core.blood").contains("pub fn std_free() -> u64 { 2 }")
         // Re-stage the rewritten workspace with real ingest and confirm zero faults.
-        let restaged = restage_rewrite_ws(mut disk, ws, scoped_id)?
+        let restaged = restage_rewrite_workspace(mut disk, ws, scoped_id)?
         assert restaged.faults.len() == 0
 
         // Missing migration file fails closed with exit 2.
@@ -772,6 +772,40 @@ test "rewrite migration respects strict discovery boundaries, rejects stale dige
         assert stale_err.text.contains("\"error\":\"stale_file\"")
         assert stale_err.text.contains("\"committed\":[]")
         assert b2b_read(ws, "a.blood") == a_src
+
+        // Replacing a staged caller with the migration file's inode after planning must abort with
+        // `stale_file` instead of skipping it via `exclude_id`.
+        b2b_put(ws, "z.blood", z_src)
+        b2b_put(ws, "in_rules.blood", "Migration { schema_version: 1, rules: [.Rename { from: \"r.Old\", to: \"r.New\" }] }\n")
+        let in_rules = "$ws/in_rules.blood"
+        let .Some(in_rules_id) = local_file_id(ws, "in_rules.blood") else { assert false; return }
+        let .Ok(disc_id) = discover_rewrite_program(mut disk, ws) else { assert false; return }
+        let .Ok(rp_id) = build_rewrite_plan(mut disk, ws, move disc_id, in_rules, mig, .Some(in_rules_id), [], .Json) else { assert false; return }
+        let files_id = rp_id.digests.keys_cloned()
+        let slot_id: Option<RewritePlan> = .Some(move rp_id)
+        std.sys.Fs.rename(in_rules, "$ws/z.blood")?
+        let id_res = rewrite_sweep_files(mut disk, ws, files_id.view_of(), [], commit_opts, [], .Some(in_rules_id), mut slot_id, .Json)
+        let .Err(id_err) = id_res else { assert false; return }
+        assert id_err.code == 1
+        assert id_err.text.contains("\"error\":\"stale_file\"")
+        assert id_err.text.contains("\"committed\":[]")
+        assert b2b_read(ws, "a.blood") == a_src
+
+        // A staged source file with zero planned edits turning into a workspace manifest after
+        // planning must abort with `path_denied` before publishing `a.blood`.
+        b2b_put(ws, "z.blood", z_src)
+        b2b_put(ws, "src/workspace.blood", "namespace r\npub fn ws_ok() -> u64 { 0 }\n")
+        let .Ok(disc_mf) = discover_rewrite_program(mut disk, ws) else { assert false; return }
+        let .Ok(rp_mf) = build_rewrite_plan(mut disk, ws, move disc_mf, rules, mig, .None, [], .Json) else { assert false; return }
+        let files_mf = rp_mf.digests.keys_cloned()
+        let slot_mf: Option<RewritePlan> = .Some(move rp_mf)
+        b2b_put(ws, "src/workspace.blood", "Workspace { members: [] }\n")
+        let mf_res = rewrite_sweep_files(mut disk, ws, files_mf.view_of(), [], commit_opts, [], .None, mut slot_mf, .Json)
+        let .Err(mf_err) = mf_res else { assert false; return }
+        assert mf_err.code == 1
+        assert mf_err.text.contains("\"error\":\"path_denied\"")
+        assert mf_err.text.contains("\"committed\":[]")
+        assert b2b_read(ws, "a.blood") == a_src
     }
 }
 
@@ -804,6 +838,13 @@ test "rewrite migration validates joint member claims, companions, derivers, own
         blood.ingest.NameProjector.Move { lineage: fn_sym.lineage, owner_path: "app/a.blood", from: "app.helper", to: "app.cache" },
     ])
     assert fn_conflicts.len() == 0
+    // `validate_local_moves` fails closed when a `.Local` move lacks a recorded local owner.
+    let empty_owners: Map<blood.Hash, (blood.ingest.Lineage, str)> = Map.new()
+    let fn_handle = blood.ingest.slot_target_handle(.Follow { lineage: fn_sym.lineage })
+    let missing_owner = validate_local_moves(ext_proj, empty_owners, [
+        blood.rewrite.Migration.Move { target: fn_handle, from: "app.helper", to: "app.other" },
+    ])
+    assert missing_owner.len() == 1 && missing_owner[0].target == fn_handle && missing_owner[0].reason is .Some
 
     provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-sound")?
@@ -916,14 +957,14 @@ test "rewrite migration validates joint member claims, companions, derivers, own
         assert res.text.contains("app.take_red: cannot rename to `app.HoldA.Red`: name is already reserved")
 
         // Re-stage with real ingest and confirm zero faults AND that `read()` still resolves `E.Red` to root `E`.
-        let restaged = restage_rewrite_ws(mut disk, ws, .None)?
+        let restaged = restage_rewrite_workspace(mut disk, ws, .None)?
         assert restaged.faults.len() == 0
         let proj = blood.ingest.NameProjector.new(move restaged)
         let .Some(e_sym) = proj.find_public("E") else { assert false; return }
         let e_handle = blood.ingest.slot_target_handle(.Follow { lineage: e_sym.lineage })
         let read_src = b2b_read(ws, "app/read_enum.blood")
         let read_tree = blood.resolve.parse_for_unit("app/read_enum.blood", "app", read_src, "")?
-        let (read_names, _) = proj.project(read_tree, "app/read_enum.blood", [])
+        let (read_names, _) = proj.project(read_tree, "app/read_enum.blood")
         let docs: Map<u32, Vec<u64>> = Map.new()
         let snap = blood.resolve.DotSnapshot { names: move read_names, path: "app/read_enum.blood", trust: proj.trust("app/read_enum.blood") }
         let session = blood.resolve.resolve_session_new(move docs, move snap)
@@ -934,5 +975,177 @@ test "rewrite migration validates joint member claims, companions, derivers, own
         for site in pres.ref_sites {
             assert site.target == .Some(e_handle)
         }
+    }
+}
+
+priv fn resolve_item_ref_targets(
+    proj: blood.ingest.NameProjector,
+    path: str,
+    batch: str,
+    src: str,
+    item_idx: u32,
+) -> (Vec<Option<blood.Hash>>, Vec<Option<blood.Hash>>) fails { blood.Rejected } {
+    let tree = blood.resolve.parse_for_unit(path, batch, src, "")?
+    let (names, selfs) = proj.project(tree, path)
+    let docs: Map<u32, Vec<u64>> = Map.new()
+    let snap = blood.resolve.DotSnapshot { names: move names, path: path.clone(), trust: proj.trust(path) }
+    let session = blood.resolve.resolve_session_new(move docs, move snap)
+    session.record_refs = true
+    let slot: Vec<blood.Surface> = [move tree]
+    let .Ok { pres } = blood.resolve.resolve_session_item(mut session, mut slot, item_idx) else {
+        assert false
+        return (selfs, [])
+    }
+    let targets: Vec<Option<blood.Hash>> = [site.target for site in pres.ref_sites]
+    (selfs, targets)
+}
+
+test "rewrite migration guards cross-package private capture, scoped merge masking, dot takeover, and owner shifts" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-guards")?
+        defer { let _ = try tmp.close() }
+        let ws = tmp.path.clone()
+        b2b_put(ws, "workspace.blood", "Workspace { members: [\"std\", \"a\", \"b\"] }\n")
+        b2b_put(ws, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+        b2b_put(ws, "std/core.blood", "namespace std\npub fn ok() -> u64 { 0 }\n")
+        b2b_put(ws, "std/test_mod.blood", "namespace std.r#test\npub fn AliasMove() -> u64 { 2 }\n")
+        b2b_put(ws, "a/package.blood", "Package { name: \"a\" }\n")
+        b2b_put(ws, "b/package.blood", "Package { name: \"b\" }\n")
+
+        // Cross-package `pub` beats same-file `priv` for qualified `p.helper_qual()`, while bare
+        // `helper_bare()` stays pinned to `b`'s private declaration.
+        b2b_put(ws, "a/one.blood", "namespace p\npub fn old_qual() -> u64 { 2 }\npub fn old_bare() -> u64 { 3 }\n")
+        b2b_put(ws, "b/one.blood", """
+            namespace p
+            priv fn helper_qual() -> u64 { 1 }
+            priv fn helper_bare() -> u64 { 4 }
+            pub fn read_qual() -> u64 { p.helper_qual() }
+            pub fn read_bare() -> u64 { helper_bare() }
+        """)
+
+        // New exact companion shadowing a trait-dispatched receiver call vs an unused companion name.
+        b2b_put(ws, "a/dot.blood", """
+            namespace app
+            pub trait Norm { fn norm(x: Self) -> u64 }
+            pub struct Box {}
+            impl Norm for Box { fn norm(x: Self) -> u64 { let _ = x; 1 } }
+            pub fn box_norm(b: Box) -> u64 { 7 }
+            pub fn box_free(b: Box) -> u64 { 8 }
+            pub fn use_box(b: Box) -> u64 { b.norm() }
+        """)
+
+        // Unrelated dotted declaration rebinding (`mark_local_companions`).
+        b2b_put(ws, "a/rebind.blood", "namespace app\npub struct Old {}\npub fn foo.bar() -> u64 { 1 }\npub fn Keep() -> u64 { 2 }\n")
+
+        // Reverse-owner `clone` declarations (both nominal owner via `check_moves` and function
+        // owner via `rename.blood` capture selection outside `it.span`).
+        b2b_put(ws, "a/owners.blood", "namespace app\npub struct OldOwner {}\npub fn old_fn_owner() -> u64 { 0 }\n")
+        b2b_put(ws, "a/new_box_clone.blood", "namespace app.NewBox\npub fn clone() -> u64 { 1 }\n")
+        b2b_put(ws, "a/fn_box_clone.blood", "namespace app.FnBox\npub fn clone() -> u64 { 1 }\n")
+
+        // Alternate `std.test` / `std.testing` spelling caller.
+        b2b_put(ws, "a/alias_call.blood", "namespace app\npub fn call_alias() -> u64 { std.test.AliasMove() + std.testing.AliasMove() }\n")
+
+        let rules_dir = std.r#test.TempDir.with_prefix("blood-rewrite-guards-rules")?
+        defer { let _ = try rules_dir.close() }
+        b2b_put(rules_dir.path, "rules.blood", """
+            Migration {
+                schema_version: 1
+                rules: [
+                    .Rename { from: "p.old_qual", to: "p.helper_qual" }
+                    .Rename { from: "p.old_bare", to: "p.helper_bare" }
+                    .Rename { from: "app.box_norm", to: "app.Box.norm" }
+                    .Rename { from: "app.box_free", to: "app.Box.fresh" }
+                    .Rename { from: "app.Old", to: "app.foo" }
+                    .Rename { from: "app.Keep", to: "app.Kept" }
+                    .Rename { from: "app.OldOwner", to: "app.NewBox" }
+                    .Rename { from: "app.old_fn_owner", to: "app.FnBox" }
+                    .Rename { from: "std.testing.AliasMove", to: "std.test.AliasMoved", origin: .Std }
+                ]
+            }
+        """)
+        let disk = blood.drive_core.system_disk()
+        let res = run_rewrite_with(mut disk, .Compact, RewriteOptions {
+            target: .File("${rules_dir.path}/rules.blood"),
+            apply: .Commit,
+            dirty: .AllowDirty,
+            in_dirs: [],
+            root_override: .Some(ws.clone()),
+        })
+        assert res.code == 0
+        let a_one = b2b_read(ws, "a/one.blood")
+        assert a_one.contains("pub fn old_qual() -> u64 { 2 }")
+        assert a_one.contains("pub fn helper_bare() -> u64 { 3 }")
+        let a_dot = b2b_read(ws, "a/dot.blood")
+        assert a_dot.contains("pub fn box_norm(b: Box) -> u64 { 7 }")
+        assert a_dot.contains("pub fn Box.fresh(b: Box) -> u64 { 8 }")
+        let a_rebind = b2b_read(ws, "a/rebind.blood")
+        assert a_rebind.contains("pub struct Old {}")
+        assert a_rebind.contains("pub fn Kept() -> u64 { 2 }")
+        let a_owners = b2b_read(ws, "a/owners.blood")
+        assert a_owners.contains("pub struct OldOwner {}")
+        assert a_owners.contains("pub fn old_fn_owner() -> u64 { 0 }")
+        assert b2b_read(ws, "std/test_mod.blood").contains("pub fn AliasMoved() -> u64 { 2 }")
+        assert b2b_read(ws, "a/alias_call.blood").contains("std.test.AliasMoved() + std.test.AliasMoved()")
+        assert res.text.contains("companion candidate")
+        assert res.text.contains("unrelated declaration `foo.bar`")
+
+        let restaged = restage_rewrite_workspace(mut disk, ws, .None)?
+        assert restaged.faults.len() == 0
+        let proj = blood.ingest.NameProjector.new(move restaged)
+        let .Some(pub_bare) = proj.find_public("p.helper_bare") else { assert false; return }
+        let pub_bare_h = blood.ingest.slot_target_handle(.Follow { lineage: pub_bare.lineage })
+        let .Some(pub_old_qual) = proj.find_public("p.old_qual") else { assert false; return }
+        let pub_old_qual_h = blood.ingest.slot_target_handle(.Follow { lineage: pub_old_qual.lineage })
+        assert proj.find_public("foo.bar") is .Some
+        let b_src = b2b_read(ws, "b/one.blood")
+        let (b_selfs, qual_refs) = resolve_item_ref_targets(proj, "b/one.blood", "b", b_src, 2u32)?
+        let (_, bare_refs) = resolve_item_ref_targets(proj, "b/one.blood", "b", b_src, 3u32)?
+        assert b_selfs[0] is .Some && b_selfs[1] is .Some
+        assert qual_refs == [b_selfs[0]] && qual_refs[0] != .Some(pub_old_qual_h)
+        assert bare_refs == [b_selfs[1]] && bare_refs[0] != .Some(pub_bare_h)
+
+        // Scoped `--apply --in selected`: an unapplied out-of-scope `.Merge` (`size -> fresh`)
+        // must not mask capture of `other/use.blood`'s `size()` by in-scope `app.old -> app.size`.
+        let scoped_tmp = std.r#test.TempDir.with_prefix("blood-rewrite-scope-mask")?
+        defer { let _ = try scoped_tmp.close() }
+        let sws = scoped_tmp.path.clone()
+        b2b_put(sws, "workspace.blood", "Workspace { members: [\"std\", \"selected\", \"other\"] }\n")
+        b2b_put(sws, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+        b2b_put(sws, "std/core.blood", "namespace std\npub fn ok() -> u64 { 0 }\n")
+        b2b_put(sws, "selected/package.blood", "Package { name: \"selected\" }\n")
+        b2b_put(sws, "other/package.blood", "Package { name: \"other\" }\n")
+        b2b_put(sws, "other/root.blood", "pub fn size() -> u64 { 1 }\npub fn fresh() -> u64 { 2 }\n")
+        b2b_put(sws, "selected/one.blood", "namespace app\npub fn old() -> u64 { 3 }\npub fn call_size() -> u64 { size() }\n")
+        b2b_put(sws, "other/use.blood", "namespace app\npub fn read() -> u64 { size() }\n")
+        b2b_put(rules_dir.path, "scoped.blood", """
+            Migration {
+                schema_version: 1
+                rules: [
+                    .Rename { from: "size", to: "fresh" }
+                    .Rename { from: "app.old", to: "app.size" }
+                ]
+            }
+        """)
+        let sres = run_rewrite_with(mut disk, .Compact, RewriteOptions {
+            target: .File("${rules_dir.path}/scoped.blood"),
+            apply: .Commit,
+            dirty: .AllowDirty,
+            in_dirs: ["selected"],
+            root_override: .Some(sws.clone()),
+        })
+        assert sres.code == 0
+        let sel_after = b2b_read(sws, "selected/one.blood")
+        assert sel_after.contains("pub fn old() -> u64 { 3 }")
+        assert sel_after.contains("pub fn call_size() -> u64 { fresh() }")
+        let other_after = b2b_read(sws, "other/use.blood")
+        assert other_after.contains("pub fn read() -> u64 { size() }")
+        let s_cand = restage_rewrite_workspace(mut disk, sws, .None)?
+        assert s_cand.faults.len() == 0
+        let s_proj = blood.ingest.NameProjector.new(move s_cand)
+        let .Some(root_size) = s_proj.find_public("size") else { assert false; return }
+        let root_size_h = blood.ingest.slot_target_handle(.Follow { lineage: root_size.lineage })
+        let (_, other_refs) = resolve_item_ref_targets(s_proj, "other/use.blood", "other", other_after, 0u32)?
+        assert other_refs == [.Some(root_size_h)]
     }
 }

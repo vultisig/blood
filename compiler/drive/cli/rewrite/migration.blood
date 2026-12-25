@@ -187,9 +187,17 @@ priv fn validate_local_moves(
     local_owners: Map<blood.Hash, (blood.ingest.Lineage, str)>,
     moves: [blood.rewrite.Migration.Move],
 ) -> Vec<blood.rewrite.Migration.RuleBlock> {
+    let missing: Vec<blood.rewrite.Migration.RuleBlock> = []
     let proposed: Vec<blood.ingest.NameProjector.Move> = Vec.with_capacity(moves.len())
     for mv in moves {
-        let .Some((lineage, owner_path)) = local_owners.get_cloned(mv.target) else { continue }
+        let .Some((lineage, owner_path)) = local_owners.get_cloned(mv.target) else {
+            let from_s = blood.print.escape_path(mv.from)
+            missing.push(blood.rewrite.Migration.RuleBlock {
+                target: mv.target,
+                reason: .Some("cannot rename `$from_s`: no staged local defining file was recorded"),
+            })
+            continue
+        }
         proposed.push(blood.ingest.NameProjector.Move {
             lineage,
             owner_path,
@@ -197,6 +205,7 @@ priv fn validate_local_moves(
             to: mv.to.clone(),
         })
     }
+    if missing.len() > 0 { return missing }
     let conflicts = projector.check_moves(proposed.view_of())
     let out: Vec<blood.rewrite.Migration.RuleBlock> = Vec.with_capacity(conflicts.len())
     for c in move conflicts {
@@ -242,11 +251,38 @@ priv fn collect_workspace_blocks(
         } else if outside_edits.contains(mv.target) {
             blocks.push(blood.rewrite.Migration.RuleBlock {
                 target: mv.target,
-                reason: .Some("cannot rename to `$to_s`: local move touches files outside `--in` (run without `--in` to apply it)"),
+                reason: .Some("cannot rename to `$to_s`: local move touches files outside `--in` (re-run only the remaining rules without `--in`, or preview first if earlier swaps already applied)"),
             })
         }
     }
     blocks
+}
+
+priv fn project_rewrite_surface(
+    projector: blood.ingest.NameProjector,
+    surf: blood.Surface,
+    path: str,
+    mode: blood.rewrite.Migration.ProjectMode,
+) -> Option<(blood.Names, Vec<Option<blood.Hash>>)> {
+    match mode {
+        .Initial => .Some(projector.project(surf, path))
+        .Candidate { item_targets, rebinds } => {
+            let mapped: Vec<blood.ingest.NameProjector.Rebind> = Vec.with_capacity(rebinds.len())
+            for rb in rebinds {
+                mapped.push(blood.ingest.NameProjector.Rebind {
+                    target: rb.target,
+                    expected: rb.expected,
+                    from: rb.from.clone(),
+                    to: rb.to.clone(),
+                    retain_from: rb.retain_from,
+                })
+            }
+            match projector.project_candidate(surf, path, item_targets.view_of(), mapped.view_of()) {
+                .Some(names) => .Some((names, []))
+                .None => .None
+            }
+        }
+    }
 }
 
 /// Stage the already-discovered workspace in memory (no `.blood` store writes) and plan
@@ -367,13 +403,19 @@ priv fn build_rewrite_plan(
         let pending_blocks: Vec<blood.rewrite.Migration.RuleBlock> = []
         for oi in to_run {
             let .Upsert { unit } = capture.delta.ops[oi] else { continue }
+            let scope: blood.rewrite.Migration.FileScope = if matches_any_filter(unit.path, filters) {
+                .Selected
+            } else {
+                .ObserveOnly
+            }
             let meta = blood.rewrite.Migration.Unit {
                 path: unit.path.clone(),
                 batch: unit.batch.clone(),
                 trust: projector.trust(unit.path),
+                scope,
             }
-            let out = match (try plan.run_file(unit.text, meta, mut session) { surf, targets =>
-                projector.project(surf, unit.path, targets)
+            let out = match (try plan.run_file(unit.text, meta, mut session) { surf, mode =>
+                project_rewrite_surface(projector, surf, unit.path, mode)
             }) {
                 .Ok(v) => v
                 .Err(blood.rewrite.Error { message, .. }) => {

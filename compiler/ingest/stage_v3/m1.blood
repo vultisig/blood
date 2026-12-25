@@ -146,6 +146,50 @@ priv fn sv3_resolve_m1_entry(
     }
 }
 
+@derive(Copy, Eq)
+priv enum DeclNameKind {
+    Callable
+    NonFn
+}
+
+/// Per-file package context for `decl_name_rule_diag`, computed once per file in M1.
+priv struct DeclFileScope {
+    priv has_external: bool
+    priv external_name: Option<str>
+    priv pkg_slot: u64
+}
+
+/// Ordered M1 declaration-name eligibility checks: reserved private prefix, external-package
+/// foreign namespace, local namespace claimed by an external package, and non-function head clash
+/// with an external package. Shared by `sv3_apply_m1_infos` and `NameProjector.check_moves`.
+priv fn decl_name_rule_diag(
+    pkgs: view Vec<blood.PkgMeta>,
+    scope: DeclFileScope,
+    key: BindKey,
+    store_name: str,
+    kind: DeclNameKind,
+    span: blood.TextSpan,
+) -> Option<blood.Diag> {
+    if is_spoofed_private_key(key, store_name) {
+        return .Some(reserved_priv_prefix_diag(span))
+    }
+    if scope.external_name is .Some(pkg_name) {
+        if external_foreign_ns_diag(pkg_name, key, store_name, span) is .Some(diag) {
+            return .Some(diag)
+        }
+    } else if scope.has_external {
+        if local_taken_ns_diag(pkgs, key, store_name, span) is .Some(diag) {
+            return .Some(diag)
+        }
+    }
+    if scope.has_external && kind is .NonFn {
+        if external_head_clash_diag(pkgs, scope.pkg_slot, key, span) is .Some(diag) {
+            return .Some(diag)
+        }
+    }
+    .None
+}
+
 /// M1 applies declared names in source order within the path-sorted files.
 /// A collision refuses the whole declaration set before any body can bind
 /// against an accidental winner. Only the first row has a lineage.
@@ -186,35 +230,20 @@ priv fn sv3_apply_m1_infos(
         for f in info.faults { faults.push(f.clone()) }
         let file = UnitOrigin.path(info.origin)
         let trust = sv3_owner_trust(pkgs, file)
-        let ext_name = external_pkg_name(pkgs, file)
-        let may_be_taken = any_ext && ext_name is .None
-        let decl_pkg_slot = if any_ext { dir_pkg_slot(pkgs, file) } else { 0u64 }
+        let name_scope = DeclFileScope {
+            has_external: any_ext,
+            external_name: external_pkg_name(pkgs, file),
+            pkg_slot: if any_ext { dir_pkg_slot(pkgs, file) } else { 0u64 },
+        }
         let file_pkg = pkg_id_of_path(ix.pkgs, file)
         let file_slot: Option<u64> = Option<u64>.None
         let flins: Vec<Lineage> = Vec.filled(info.lin_count.to_u64(), zero_lineage())
         for j in 0..info.decls.len() {
             let d = info.decls[j]
-            if is_spoofed_private_key(d.key, d.store_name) {
-                faults.push(LocatedFault { path: file.clone(), span: d.span, diags: [reserved_priv_prefix_diag(d.span)] })
+            let name_kind: DeclNameKind = if d.is_non_fn { .NonFn } else { .Callable }
+            if decl_name_rule_diag(pkgs, name_scope, d.key, d.store_name, name_kind, d.span) is .Some(diag) {
+                faults.push(LocatedFault { path: file.clone(), span: d.span, diags: [diag] })
                 continue
-            }
-            if ext_name is .Some(pkg_name) {
-                if external_foreign_ns_diag(pkg_name, d.key, d.store_name, d.span) is .Some(diag) {
-                    faults.push(LocatedFault { path: file.clone(), span: d.span, diags: [diag] })
-                    continue
-                }
-            }
-            if may_be_taken {
-                if local_taken_ns_diag(pkgs, d.key, d.store_name, d.span) is .Some(diag) {
-                    faults.push(LocatedFault { path: file.clone(), span: d.span, diags: [diag] })
-                    continue
-                }
-            }
-            if any_ext && d.is_non_fn {
-                if external_head_clash_diag(pkgs, decl_pkg_slot, d.key, d.span) is .Some(diag) {
-                    faults.push(LocatedFault { path: file.clone(), span: d.span, diags: [diag] })
-                    continue
-                }
             }
             if claim_declaration(mut claims, file_pkg, file, d.store_name, d.impl_slot) is .Some((label, first)) {
                 faults.push(duplicate_declaration(file, d.span, label, first))

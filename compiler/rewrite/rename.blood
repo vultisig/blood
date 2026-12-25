@@ -4,17 +4,20 @@
 /// Destination availability comes from the caller's joint move validator (backed by
 /// `blood.ingest.NameProjector.check_moves` in `blood rewrite`) plus one shared fixpoint over the
 /// rename graph (`propagate_blocks`). Workspace-local moves are atomic per rule: if a declaration
-/// cannot move, any reference is skipped, a source-backed receiver dot call may target it or its
-/// unrenamed companion, or an untouched reference would be captured or altered, the rule (and any
-/// `.Move` rule moving onto its retained name) is blocked with target-keyed diagnostics in
-/// `Migration.FileOutcome` so multi-file callers can re-plan to a fixpoint via
-/// `Migration.Plan.block_rules`. Merges into an existing non-moving public symbol and
+/// cannot move, any reference is skipped, a source-backed receiver dot call may target it, rely
+/// on its unrenamed companion, or gain a new exact-companion candidate from it, an unrelated
+/// declaration's `blood.surface_binding` would change, or an untouched `RefSite` would be captured
+/// or altered, the rule (and any `.Move` rule moving onto its retained name) is blocked with
+/// target-keyed diagnostics in `Migration.FileOutcome` so multi-file callers can re-plan to a
+/// fixpoint via `Migration.Plan.block_rules`. Merges into an existing non-moving public symbol and
 /// external-package renames keep clean caller edits and emit notes on skipped sites; an external
-/// `.Move` blocked by a retained destination reports its reason at each reference site.
+/// `.Move` blocked by a retained destination reports its reason at each reference or source-backed
+/// receiver dot-call site.
 ///
-/// Verification re-resolves edited items and items mentioning an active destination leaf against
-/// the post-rename `blood.Names` overlay (supplying original item identities for candidate own
-/// pins) until the exact surviving edit set stabilizes.
+/// Verification re-resolves edited items and items whose span, lexical namespace, or declaration
+/// binding mentions an active destination leaf against move-aware candidate `blood.Names` projected
+/// by the caller's `project` callback (using original item identities for own pins and active
+/// `Migration.Rebind` entries) until the exact surviving edit set stabilizes.
 ///
 /// Scope note: `RefSite` covers resolve-time references (not `@derive(...)` trait arguments or
 /// trait paths inside `@deriver(..., outputs: [...])` string literals, which `compiler/resolve`
@@ -71,11 +74,56 @@ pub struct Migration.BlockedNote {
     pub note: Migration.Note
 }
 
+/// Whether a file passed to `Migration.Plan.run_file` is selected for edits or only observed for
+/// workspace-wide safety checks (such as a file outside `--in`).
+@derive(Copy, Eq)
+pub enum Migration.FileScope {
+    /// Plan and verify edits for all active rules.
+    Selected
+    /// Suppress `.Merge` and `.External` candidate edits so verification checks the text that
+    /// stays on disk (preventing unapplied edits from masking captures by an in-scope `.Local`
+    /// `.Move`), while still planning `.Local` `.Move` edits and blocks so callers detect moves
+    /// touching files outside the selected scope.
+    ObserveOnly
+}
+
+/// One active public binding change supplied to `Migration.Plan.run_file`'s `project` callback for
+/// candidate surfaces. Kept separate from `blood.ingest.NameProjector.Rebind` so `blood.rewrite`
+/// stays independent of `blood.ingest`.
+@derive(Eq)
+pub struct Migration.Rebind {
+    /// Original target handle of the moving symbol (vacated from its old public spellings).
+    pub target: blood.Hash
+    /// Target handle bound at `to` (equals `target` except when external moves merge).
+    pub expected: blood.Hash
+    /// Canonical old public path.
+    pub from: str
+    /// Canonical new public path.
+    pub to: str
+    /// `true` when `from` stays bound to `target` if uncontested (for skipped `.External` move
+    /// sites or `.ObserveOnly` files whose `.External` calls stay on disk); `false` to vacate
+    /// `from`.
+    pub retain_from: bool
+}
+
+/// Projection request passed to `Migration.Plan.run_file`'s `project` callback.
+pub enum Migration.ProjectMode {
+    /// Project the original staged surface and return each top-level item's target handle.
+    Initial
+    /// Project a reparsed candidate surface using the original per-item target handles (aligned
+    /// 1:1 with `surface.items`) and the active `.Move` public binding changes.
+    Candidate {
+        item_targets: Vec<Option<blood.Hash>>
+        rebinds: Vec<Migration.Rebind>
+    }
+}
+
 /// Source-unit metadata passed to `Migration.Plan.run_file` so parsing and realm checks match ingest.
 pub struct Migration.Unit {
     pub path: str
     pub batch: str
     pub trust: Option<blood.PackageTrust>
+    pub scope: Migration.FileScope
 }
 
 /// Verified non-overlapping edits, non-editing notes, and target-keyed rule tracking produced for
@@ -185,6 +233,26 @@ priv struct RecordedRef {
     priv target: blood.Hash
 }
 
+priv struct RecordedDot {
+    priv member: str
+    priv owner: blood.DotOwner
+    priv target: blood.Hash
+}
+
+priv struct OrigItem {
+    priv span: blood.TextSpan
+    priv lex: str
+    priv binding: Option<str>
+    priv refs: Vec<RecordedRef>
+    priv dots: Vec<RecordedDot>
+}
+
+priv struct ExtDotSite {
+    priv rule_idx: u64
+    priv at: u64
+    priv member: str
+}
+
 @derive(Eq, Ord)
 priv struct DotSpanKey {
     priv lo: u32
@@ -199,6 +267,7 @@ priv struct RuleSink {
     priv blocked: std.BTreeMap<u64, Option<str>> = std.BTreeMap.new()
     priv notes: Vec<Migration.Note> = []
     priv blocking_notes: Vec<Migration.BlockedNote> = []
+    priv ext_dot_sites: Vec<ExtDotSite> = []
 }
 
 priv fn RuleSink.note(mut sink: RuleSink, at: u64, symbol: str, message: str) {
@@ -281,12 +350,12 @@ pub fn Migration.Plan.new(
             _ => {
                 let shared = (to_counts.get_cloned(r.to) ?? 0) > 1
                 if shared && to_has_local.contains(r.to) {
-                    (
-                        .Blocked {
-                            reason: .Some("cannot rename to `$to_spell`: multiple .Rename rules target a name that does not exist"),
-                        },
-                        r.target,
-                    )
+                    let why = if to_existing_rule is .Some {
+                        "cannot rename to `$to_spell`: multiple .Rename rules claim the same destination while its current declaration is moving"
+                    } else {
+                        "cannot rename to `$to_spell`: multiple .Rename rules claim the same destination, which does not exist"
+                    }
+                    (.Blocked { reason: .Some(why) }, r.target)
                 } else if shared {
                     (.Move, to_first.get_cloned(r.to) ?? r.target)
                 } else {
@@ -325,6 +394,10 @@ pub fn Migration.Plan.new(
     let to_leaves: Vec<str> = []
     for entry in rename_list {
         push_rule_needles(mut needle_set, mut needles, entry.from_segs.view_of())
+        if blood.testing_alias(entry.from) is .Some(alt) {
+            let alt_segs = alt.split(".")
+            push_rule_needles(mut needle_set, mut needles, alt_segs.view_of())
+        }
         if entry.mode is .Move {
             let to_segs = entry.to.split(".")
             push_rule_needles(mut needle_set, mut needles, to_segs.view_of())
@@ -416,29 +489,33 @@ pub fn Migration.Plan.may_match(plan: Migration.Plan, text: str) -> bool {
 }
 
 /// Resolve `text` with `record_refs = true`, plan simultaneous `.Rename` edits and `.Note`s, check
-/// untouched references for capture, and verify the exact surviving edit set against a post-rename
-/// `blood.Names` overlay. `project` receives `[]` for the initial surface and the original
-/// per-item target handles when projecting a candidate surface with renamed declarations.
-/// Does not mutate disk.
+/// untouched references, declaration bindings, and receiver dot candidates for capture, and verify
+/// the exact surviving edit set against move-aware candidate `blood.Names` returned by `project`.
+/// Fails closed with `Error.Kind.Resolve` if `project` returns `.None` or returns misaligned initial
+/// item targets. Does not mutate disk.
 pub fn Migration.Plan.run_file(
     plan: Migration.Plan,
     text: str,
     unit: Migration.Unit,
     mut session: Option<blood.resolve.Session>,
-    project: (blood.Surface, [Option<blood.Hash>]) -> (blood.Names, Vec<Option<blood.Hash>>),
+    project: (blood.Surface, Migration.ProjectMode) -> Option<(blood.Names, Vec<Option<blood.Hash>>)>,
 ) -> Migration.FileOutcome fails { Error } {
     if plan.is_empty() { return empty_outcome() }
     let tree = parse_unit(text, unit)?
     let item_count = tree.items.len()
     if item_count == 0 { return empty_outcome() }
     let orig_expr_count = tree.exprs.len()
-    let (pre_names, orig_self) = project(tree, [])
+    let .Some((pre_names, orig_self)) = project(tree, .Initial) else {
+        fail Error { kind: .Resolve, message: "initial name projection failed" }
+    }
+    if orig_self.len() != item_count {
+        fail Error { kind: .Resolve, message: "initial name projection returned misaligned item targets" }
+    }
     let active_session = open_recording_session(mut session, move pre_names, unit)
     let slot: Vec<blood.Surface> = [move tree]
     let candidates: Vec<CandidateEdit> = []
     let sink = RuleSink {}
-    let orig_refs: Vec<Vec<RecordedRef>> = Vec.with_capacity(item_count)
-    let orig_spans: Vec<blood.TextSpan> = Vec.with_capacity(item_count)
+    let orig_items: Vec<OrigItem> = Vec.with_capacity(item_count)
     let capture_items: Vec<u64> = []
     let dot_spans: Option<std.BTreeSet<DotSpanKey>> = .None
     let resolve_err: Option<Error> = .None
@@ -458,23 +535,22 @@ pub fn Migration.Plan.run_file(
                 break
             }
         }
-        let self_target: Option<blood.Hash> = if k < orig_self.len() { orig_self[k] } else { .None }
+        let self_target = orig_self[k]
         let it = slot[0].items[k]
         let lex = if it.ns != "" { it.ns.clone() } else { slot[0].ns.clone() }
+        let binding = item_binding_opt(slot[0], it)
         let before_cands = candidates.len()
         collect_decl_candidate(plan, text, it, k, lex, self_target, mut candidates, mut sink)
         collect_ref_candidates(
-            plan, text, k, lex, self_target, pres.ref_sites.view_of(), mut candidates, mut sink,
+            plan, text, k, lex, unit.scope, self_target, pres.ref_sites.view_of(), mut candidates, mut sink,
         )
         collect_open_dot_notes(plan, slot[0], orig_expr_count, pres, mut dot_spans, mut sink)
-        orig_spans.push(it.span)
-        let has_to_leaf = item_mentions_to_leaf(plan, text, it.span)
+        let has_to_leaf = item_mentions_to_leaf(plan, text, it.span, lex, binding)
         if has_to_leaf { capture_items.push(k) }
-        if candidates.len() > before_cands || has_to_leaf {
-            orig_refs.push(record_item_refs(text, pres.ref_sites.view_of(), self_target))
-        } else {
-            orig_refs.push([])
-        }
+        let track = candidates.len() > before_cands || has_to_leaf
+        let refs = if track { record_item_refs(text, pres.ref_sites.view_of(), self_target) } else { [] }
+        let dots = if track { record_item_dots(pres.draft.dots.view_of()) } else { [] }
+        orig_items.push(OrigItem { span: it.span, lex, binding, refs, dots })
         recycle_presented(mut active_session, move pres)
     }
     session = .Some(move active_session)
@@ -484,10 +560,9 @@ pub fn Migration.Plan.run_file(
     let _ = apply_local_blocks(plan, mut deduped, mut sink)
     if deduped.len() > 0 || capture_items.len() > 0 {
         verify_candidates(
-            plan, text, unit, item_count, orig_self.view_of(), orig_refs.view_of(),
-            orig_spans.view_of(), capture_items.view_of(), mut session, project,
-            mut deduped, mut sink,
-        )
+            plan, text, unit, orig_self.view_of(), orig_items.view_of(), capture_items.view_of(),
+            mut session, project, mut deduped, mut sink,
+        )?
     }
     let edits: Vec<SpanEdit> = []
     let edited_seen: std.BTreeSet<u64> = std.BTreeSet.new()
@@ -521,20 +596,12 @@ pub fn Migration.Plan.run_file(
     blocking_notes.sort_by { a, b =>
         let cn = a.note.cmp(b.note)
         if !(cn is .Equal) { return cn }
-        compare_hash(a.target, b.target)
+        let ai = plan.renames.get_cloned(a.target) ?? std.u64.MAX
+        let bi = plan.renames.get_cloned(b.target) ?? std.u64.MAX
+        ai.cmp(bi)
     }
     blocking_notes.dedup()
     Migration.FileOutcome { edits, notes, blocked_rules, blocking_notes, edited_rules, moved_decls }
-}
-
-priv fn compare_hash(x: blood.Hash, y: blood.Hash) -> std.Ordering {
-    let ca = x.a.cmp(y.a)
-    if !(ca is .Equal) { return ca }
-    let cb = x.b.cmp(y.b)
-    if !(cb is .Equal) { return cb }
-    let cc = x.c.cmp(y.c)
-    if !(cc is .Equal) { return cc }
-    x.d.cmp(y.d)
 }
 
 priv fn collect_local_moves(list: [RenameEntry]) -> Vec<Migration.Move> {
@@ -642,6 +709,18 @@ priv fn apply_local_blocks(
         candidates[i].state = .Dropped
         changed = true
     }
+    if !cascaded.is_empty() && sink.ext_dot_sites.len() > 0 {
+        for si in 0..sink.ext_dot_sites.len() {
+            let ri = sink.ext_dot_sites[si].rule_idx
+            if !cascaded.contains(ri) { continue }
+            let at = sink.ext_dot_sites[si].at
+            let member = sink.ext_dot_sites[si].member.clone()
+            if sink.blocked.get_cloned(ri) is .Some(.Some(msg)) {
+                let entry = plan.rename_list[ri]
+                sink.blocked_note(entry, at, blocked_dot_message(member, entry.from_spell, msg))
+            }
+        }
+    }
     changed
 }
 
@@ -681,13 +760,51 @@ priv fn entry_to_matches(entry: RenameEntry, slice: str) -> bool {
     }
 }
 
-priv fn item_mentions_to_leaf(plan: Migration.Plan, text: str, span: blood.TextSpan) -> bool {
+priv fn item_binding_opt(surf: blood.Surface, it: blood.SurfaceItem) -> Option<str> {
+    if it.name == "" || it.kind is .Test | .Impl | .DerivedImpl { return .None }
+    .Some(blood.surface_binding(surf, it))
+}
+
+priv fn item_mentions_to_leaf(
+    plan: Migration.Plan,
+    text: str,
+    span: blood.TextSpan,
+    lex: str,
+    binding: Option<str>,
+) -> bool {
     if plan.to_leaves.len() == 0 { return false }
     let lo = span.lo.to_u64()
     let hi = span.hi.to_u64()
     let slice = if lo < hi && hi <= text.len() { text[lo..hi] } else { text }
     for leaf in plan.to_leaves {
-        if slice.contains(leaf) { return true }
+        if slice.contains(leaf) || lex.contains(leaf) { return true }
+        if binding is .Some(b) && b.contains(leaf) { return true }
+    }
+    false
+}
+
+priv fn same_dot_owner(a: blood.DotOwner, b: blood.DotOwner) -> bool {
+    match (a, b) {
+        (.Nominal { hash: ah }, .Nominal { hash: bh }) => ah == bh
+        (.Builtin { head: ah }, .Builtin { head: bh }) => ah == bh
+        _ => false
+    }
+}
+
+priv fn record_item_dots(dots: [blood.DotCandidate]) -> Vec<RecordedDot> {
+    let out: Vec<RecordedDot> = Vec.with_capacity(dots.len())
+    for dc in dots {
+        if blood.resolve.dot_is_trait_fallback(dc) { continue }
+        out.push(RecordedDot { member: dc.member.clone(), owner: dc.owner, target: dc.target })
+    }
+    out
+}
+
+priv fn has_recorded_dot(dots: [RecordedDot], dc: blood.DotCandidate) -> bool {
+    for d in dots {
+        if d.target == dc.target && d.member == dc.member && same_dot_owner(d.owner, dc.owner) {
+            return true
+        }
     }
     false
 }
@@ -807,6 +924,7 @@ priv fn collect_ref_candidates(
     text: str,
     item: u64,
     lex: str,
+    scope: Migration.FileScope,
     self_target: Option<blood.Hash>,
     sites: [blood.resolve.RefSite],
     mut candidates: Vec<CandidateEdit>,
@@ -827,11 +945,12 @@ priv fn collect_ref_candidates(
             }
             continue
         }
+        if scope is .ObserveOnly && !is_local_move(entry) { continue }
         let .Some(ps) = extract_ref_path(text, site) else {
             sink.skip(plan, ri, site.span.lo.to_u64(), "skipped rename to `${entry.to_spell}`: could not isolate path in reference span")
             continue
         }
-        if !is_segment_suffix(ps.segs.view_of(), entry.from_segs.view_of()) {
+        if !matches_from_suffix(ps.segs.view_of(), entry) {
             sink.skip(plan, ri, ps.lo, "skipped rename to `${entry.to_spell}`: reference does not spell a direct path suffix")
             continue
         }
@@ -900,7 +1019,13 @@ priv fn collect_open_dot_notes(
     for di in 0..pres.draft.dots.len() {
         let dc = pres.draft.dots[di]
         let has_rename = match plan.renames.get_cloned(dc.target) {
-            .Some(ri) => !(plan.rename_list[ri].mode is .Blocked)
+            .Some(ri) => {
+                let entry = plan.rename_list[ri]
+                match entry.mode {
+                    .Blocked { reason } => entry.scope is .External && reason is .Some
+                    .Move | .Merge => true
+                }
+            }
             .None => false
         }
         let has_owner = stranded_dot_owner_rule(plan, dc) is .Some
@@ -928,12 +1053,21 @@ priv fn collect_open_dot_notes(
             if seen_targets.insert(dc.target) {
                 if plan.renames.get_cloned(dc.target) is .Some(ri) {
                     let entry = plan.rename_list[ri]
-                    if !(entry.mode is .Blocked) {
-                        let msg = "receiver dot call `.$member(...)` may target `${entry.from_spell}` (rename to `${entry.to_spell}` needs type-directed resolution)"
-                        if is_local_move(entry) {
-                            sink.block(plan, ri, at, msg)
-                        } else {
-                            sink.note(at, entry.from, msg)
+                    match entry.mode {
+                        .Blocked { reason: .Some(reason) } if entry.scope is .External => {
+                            sink.blocked_note(entry, at, blocked_dot_message(member, entry.from_spell, reason))
+                        }
+                        .Blocked => ()
+                        .Move | .Merge => {
+                            let msg = "receiver dot call `.$member(...)` may target `${entry.from_spell}` (rename to `${entry.to_spell}` needs type-directed resolution)"
+                            if is_local_move(entry) {
+                                sink.block(plan, ri, at, msg)
+                            } else {
+                                if entry.scope is .External && entry.mode is .Move {
+                                    sink.ext_dot_sites.push(ExtDotSite { rule_idx: ri, at, member: member.clone() })
+                                }
+                                sink.note(at, entry.from, msg)
+                            }
                         }
                     }
                 }
@@ -990,6 +1124,19 @@ priv fn extract_ref_path(text: str, site: blood.resolve.RefSite) -> Option<PathS
     }
     segs.truncate(keep)
     .Some(PathSlice { lo: start, hi: ends[keep - 1], segs })
+}
+
+priv fn blocked_dot_message(member: str, from_spell: str, reason: str) -> str {
+    "receiver dot call `.$member(...)` may target `$from_spell`: $reason"
+}
+
+priv fn matches_from_suffix(written: [str], entry: RenameEntry) -> bool {
+    if is_segment_suffix(written, entry.from_segs.view_of()) { return true }
+    if blood.testing_alias(entry.from) is .Some(alt) {
+        let alt_segs = alt.split(".")
+        return is_segment_suffix(written, alt_segs.view_of())
+    }
+    false
 }
 
 priv fn is_segment_suffix(written: [str], full: [str]) -> bool {
@@ -1132,66 +1279,121 @@ priv fn shift_untouched_span(active: [ActiveSpan], lo: u64, hi: u64) -> Option<(
     .Some((new_lo, new_lo + (hi - lo)))
 }
 
-/// Apply only active (non-blocked) `.Move` rules to `names`. `.Merge` and `.Blocked` rules keep
-/// their original declarations; skipped `.External` rules keep `from` when uncontested so sibling
-/// clean caller edits in the same item still resolve. Preserves an intentionally empty `by_hash`
-/// on minimal projections, and rebuilds a populated `by_hash` through `blood.Names.bind` (keeping
-/// `\n`-delimited unqualified keys out of `by_hash`, matching `compiler/resolve`).
-priv fn overlay_post_names(
+/// Map a byte offset in `cand_text` back to the corresponding offset in the original `text`
+/// (clamping positions inside an active replacement to `old_lo`).
+priv fn unshift_offset(active: [ActiveSpan], new_pos: u64) -> u64 {
+    let src_at: u64 = 0
+    let out_at: u64 = 0
+    for sp in active {
+        if sp.new_hi <= new_pos {
+            src_at = sp.old_hi
+            out_at = sp.new_hi
+            continue
+        }
+        if sp.new_lo <= new_pos { return sp.old_lo }
+        break
+    }
+    src_at + (new_pos - out_at)
+}
+
+/// Collect active (non-blocked) `.Move` rebinds for the caller's candidate name projector.
+/// `.Merge` and `.Blocked` rules keep their original declarations; skipped `.External` rules and
+/// `.External` moves in `.ObserveOnly` files retain `from` when uncontested so unchanged calls
+/// continue to resolve unless an active move claims or shadows them.
+priv fn build_rebinds(
     plan: Migration.Plan,
     skipped_rules: std.BTreeSet<u64>,
     blocked: std.BTreeMap<u64, Option<str>>,
-    mut names: blood.Names,
-) {
-    let had_inverse = names.by_hash.len() > 0
-    let to_remove: Vec<str> = []
-    let keys = names.bindings.keys_view()
-    let vals = names.bindings.values_view()
-    for i in 0..keys.len() {
-        if plan.renames.get_cloned(vals[i]) is .Some(ri) && is_active_move(plan, ri, blocked) {
-            to_remove.push(keys[i].clone())
-        }
-    }
-    for key in move to_remove { let _ = names.bindings.remove(key) }
+    scope: Migration.FileScope,
+) -> Vec<Migration.Rebind> {
+    let out: Vec<Migration.Rebind> = []
     for ri in 0..plan.rename_list.len() {
         if !is_active_move(plan, ri, blocked) { continue }
         let entry = plan.rename_list[ri]
-        // Leave any surviving binding (such as a file-private shadow) intact so re-resolution
-        // detects shadows instead of masking them.
-        if !names.bindings.contains(entry.to) {
-            names.bindings.insert(entry.to.clone(), entry.expected)
+        let retain_from = skipped_rules.contains(ri) || (scope is .ObserveOnly && entry.scope is .External)
+        out.push(Migration.Rebind {
+            target: entry.target,
+            expected: entry.expected,
+            from: entry.from.clone(),
+            to: entry.to.clone(),
+            retain_from,
+        })
+    }
+    out
+}
+
+priv fn binding_has_segment(binding: str, seg: str) -> bool {
+    if binding == "" || seg == "" { return false }
+    for part in binding.split(".") {
+        if part == seg { return true }
+    }
+    false
+}
+
+/// Verify that every named declaration in `cand_tree` keeps its original `blood.surface_binding`
+/// (or matches its active `.Decl` rule's destination), catching side effects such as
+/// `mark_local_companions` rebinding an unrelated `pub fn foo.bar()` when a type becomes `foo`.
+priv fn check_decl_bindings(
+    plan: Migration.Plan,
+    cand_tree: blood.Surface,
+    orig_items: [OrigItem],
+    active: [ActiveSpan],
+    mut candidates: Vec<CandidateEdit>,
+    mut sink: RuleSink,
+) -> bool {
+    if active.len() == 0 { return false }
+    let decl_by_item: Map<u64, u64> = Map.new()
+    let decl_cis: Vec<u64> = []
+    for sp in active {
+        let ci = sp.index
+        if candidates[ci].kind is .Decl {
+            decl_by_item.insert(candidates[ci].item, ci)
+            decl_cis.push(ci)
         }
     }
-    if skipped_rules.len() > 0 {
-        for ri in 0..plan.rename_list.len() {
-            if !skipped_rules.contains(ri) || !is_active_move(plan, ri, blocked) { continue }
-            let entry = plan.rename_list[ri]
-            if !names.bindings.contains(entry.from) {
-                names.bindings.insert(entry.from.clone(), entry.target)
+    let changed = false
+    for k in 0..orig_items.len() {
+        let orig_b = orig_items[k].binding
+        let post_b = item_binding_opt(cand_tree, cand_tree.items[k])
+        if decl_by_item.get_cloned(k) is .Some(ci) {
+            let want = plan.rename_list[candidates[ci].rule_idx].to
+            if !(post_b is .Some(got) && got == want) && !(candidates[ci].state is .Dropped) {
+                advance_failed(plan, mut candidates[ci], .Drop, "replacement does not produce the target declaration binding", mut sink)
+                changed = true
+            }
+            continue
+        }
+        if orig_b == post_b { continue }
+        let orig_s = match orig_b { .Some(s) => s.clone(), .None => "" }
+        let post_s = match post_b { .Some(s) => s.clone(), .None => "" }
+        let label = if orig_s != "" { blood.print.escape_path(orig_s) } else { blood.print.escape_path(post_s) }
+        let reason = "would change the binding of unrelated declaration `$label`"
+        let blamed = false
+        for ci in decl_cis {
+            let entry = plan.rename_list[candidates[ci].rule_idx]
+            let from_leaf = entry.from_segs[entry.from_segs.len() - 1]
+            let hits = binding_has_segment(orig_s, entry.to_leaf)
+                || binding_has_segment(post_s, entry.to_leaf)
+                || binding_has_segment(orig_s, from_leaf)
+                || binding_has_segment(post_s, from_leaf)
+            if !hits { continue }
+            blamed = true
+            if !(candidates[ci].state is .Dropped) {
+                advance_failed(plan, mut candidates[ci], .Drop, reason, mut sink)
+                changed = true
+            }
+        }
+        if !blamed {
+            let pool: Vec<u64> = if decl_cis.len() > 0 { decl_cis.clone() } else { [sp.index for sp in active] }
+            for ci in pool {
+                if !(candidates[ci].state is .Dropped) {
+                    advance_failed(plan, mut candidates[ci], .Drop, reason, mut sink)
+                    changed = true
+                }
             }
         }
     }
-    if had_inverse {
-        let old_bindings = std.mem.replace(mut names.bindings, Map.new())
-        let prelude = std.mem.replace(mut names.prelude, Map.new())
-        let rebuilt = blood.Names {
-            bindings: Map.with_capacity(old_bindings.len()),
-            by_hash: Map.with_capacity(old_bindings.len()),
-            prelude: move prelude,
-        }
-        let ok = old_bindings.keys_view()
-        let ov = old_bindings.values_view()
-        for i in 0..ok.len() {
-            let k = ok[i]
-            let v = ov[i]
-            if k.contains("\n") {
-                rebuilt.bindings.insert(k.clone(), v)
-            } else {
-                blood.Names.bind(mut rebuilt, k, v)
-            }
-        }
-        names = move rebuilt
-    }
+    changed
 }
 
 priv fn decl_shadowed_in(names: blood.Names, to: str, expected: blood.Hash) -> bool {
@@ -1362,15 +1564,91 @@ priv fn check_untouched_captures(
     blocked_any
 }
 
+priv fn blame_new_dot_expected(
+    plan: Migration.Plan,
+    want: blood.Hash,
+    member: str,
+    at: u64,
+    mut seen_rules: Set<u64>,
+    mut sink: RuleSink,
+) -> (bool, bool) {
+    let matched = false
+    let blocked_any = false
+    for ri in 0..plan.rename_list.len() {
+        let entry = plan.rename_list[ri]
+        if !(entry.mode is .Move) || entry.expected != want { continue }
+        matched = true
+        if sink.blocked.contains(ri) || !seen_rules.insert(ri) { continue }
+        if entry.scope is .Local {
+            sink.block(plan, ri, at, "skipped rename to `${entry.to_spell}`: would add a companion candidate for receiver dot call `.$member(...)`")
+            blocked_any = true
+        } else {
+            sink.note(at, entry.from, "rename to `${entry.to_spell}` would add a companion candidate for receiver dot call `.$member(...)`")
+        }
+    }
+    (matched, blocked_any)
+}
+
+/// Detect newly introduced exact-companion `DotCandidate`s on handwritten open `.member(...)`
+/// calls (for example moving a free function `app.box_norm -> app.Box.norm`, which could take over
+/// or make ambiguous an existing trait-dispatched `b.norm()`). Blocks `.Local` moves and records
+/// notes for `.External` moves.
+priv fn check_new_dot_candidates(
+    plan: Migration.Plan,
+    surf: blood.Surface,
+    cand_expr_count: u64,
+    pre_dots: [RecordedDot],
+    active: [ActiveSpan],
+    pres: blood.resolve.Presented,
+    mut cand_dot_spans: Option<std.BTreeSet<DotSpanKey>>,
+    mut sink: RuleSink,
+) -> bool {
+    if pres.draft.dots.len() == 0 || pres.draft.open.len() == 0 { return false }
+    let added: Vec<u64> = []
+    for di in 0..pres.draft.dots.len() {
+        let dc = pres.draft.dots[di]
+        if blood.resolve.dot_is_trait_fallback(dc) { continue }
+        if !has_recorded_dot(pre_dots, dc) { added.push(di) }
+    }
+    if added.len() == 0 { return false }
+    if cand_dot_spans is .None {
+        cand_dot_spans = .Some(build_source_dot_spans(surf, cand_expr_count))
+    }
+    let .Some(spans) = cand_dot_spans else { return false }
+    let blocked_any = false
+    for op in pres.draft.open {
+        let .DotCall { expr, member } = op else { continue }
+        let idx = expr.to_u64()
+        if idx >= pres.expr_offsets.len() || idx >= pres.expr_ends.len() { continue }
+        let lo = pres.expr_offsets[idx]
+        let hi = pres.expr_ends[idx]
+        if lo >= hi { continue }
+        if !spans.contains(DotSpanKey { lo, hi, member: member.clone() }) { continue }
+        let at = unshift_offset(active, lo.to_u64())
+        let seen_rules: Set<u64> = Set.new()
+        for di in added {
+            let dc = pres.draft.dots[di]
+            if dc.member != member { continue }
+            let (hit_target, blk_target) = blame_new_dot_expected(plan, dc.target, member, at, mut seen_rules, mut sink)
+            if blk_target { blocked_any = true }
+            if !hit_target && dc.owner is .Nominal { hash } {
+                let (_, blk_owner) = blame_new_dot_expected(plan, hash, member, at, mut seen_rules, mut sink)
+                if blk_owner { blocked_any = true }
+            }
+        }
+    }
+    blocked_any
+}
+
 priv fn block_capture_suspects(
     plan: Migration.Plan,
     text: str,
-    span: blood.TextSpan,
+    orig: OrigItem,
     round_blocked_len: u64,
     mut sink: RuleSink,
 ) -> bool {
-    let lo = span.lo.to_u64()
-    let hi = span.hi.to_u64()
+    let lo = orig.span.lo.to_u64()
+    let hi = orig.span.hi.to_u64()
     let at = if lo < text.len() { lo } else { 0 }
     let slice = if lo < hi && hi <= text.len() { text[lo..hi] } else { text }
     let matched = false
@@ -1378,7 +1656,13 @@ priv fn block_capture_suspects(
     for ri in 0..plan.rename_list.len() {
         if !is_active_move(plan, ri, sink.blocked) { continue }
         let entry = plan.rename_list[ri]
-        if !entry_to_matches(entry, slice) { continue }
+        let hits_binding = match orig.binding {
+            .Some(b) => entry_to_matches(entry, b)
+            .None => false
+        }
+        if !entry_to_matches(entry, slice) && !entry_to_matches(entry, orig.lex) && !hits_binding {
+            continue
+        }
         matched = true
         if entry.scope is .Local {
             sink.block(plan, ri, at, "skipped rename to `${entry.to_spell}`: would break resolution of an existing item")
@@ -1411,19 +1695,18 @@ priv fn verify_candidates(
     plan: Migration.Plan,
     text: str,
     unit: Migration.Unit,
-    item_count: u64,
     orig_self: [Option<blood.Hash>],
-    orig_refs: [Vec<RecordedRef>],
-    orig_spans: [blood.TextSpan],
+    orig_items: [OrigItem],
     capture_items: [u64],
     mut session: Option<blood.resolve.Session>,
-    project: (blood.Surface, [Option<blood.Hash>]) -> (blood.Names, Vec<Option<blood.Hash>>),
+    project: (blood.Surface, Migration.ProjectMode) -> Option<(blood.Names, Vec<Option<blood.Hash>>)>,
     mut candidates: Vec<CandidateEdit>,
     mut sink: RuleSink,
-) {
+) fails { Error } {
     // Rounds 0..2 may upgrade shadowed short spellings to full paths; later rounds only drop.
-    // Returns early only when the exact surviving edit set and active-rule overlay resolve cleanly
-    // with zero changes; otherwise every remaining edit is dropped after the loop.
+    // Returns early only when the exact surviving edit set and projected active moves resolve
+    // cleanly with zero changes; otherwise every remaining edit is dropped after the loop.
+    let item_count = orig_items.len()
     let resolve_reason = "replacement is shadowed or fails name resolution here"
     let recheck_items: Vec<u64> = []
     for round in 0u64..MAX_VERIFY_ROUNDS {
@@ -1449,9 +1732,19 @@ priv fn verify_candidates(
             drop_all_active(plan, "replacement changed item structure", mut candidates, mut sink)
             return
         }
-        let (post_names, _) = project(cand_tree, orig_self)
+        if check_decl_bindings(plan, cand_tree, orig_items, active.view_of(), mut candidates, mut sink) {
+            let _ = apply_local_blocks(plan, mut candidates, mut sink)
+            continue
+        }
         let round_blocked_len = sink.blocked.len()
-        overlay_post_names(plan, sink.skipped_rules, sink.blocked, mut post_names)
+        let rebinds = build_rebinds(plan, sink.skipped_rules, sink.blocked, unit.scope)
+        let mode = Migration.ProjectMode.Candidate {
+            item_targets: [t for t in orig_self],
+            rebinds,
+        }
+        let .Some((post_names, _)) = project(cand_tree, mode) else {
+            fail Error { kind: .Resolve, message: "candidate name projection failed" }
+        }
 
         let touched: Map<u64, Vec<u64>> = Map.new()
         let dropped_decl = false
@@ -1480,6 +1773,8 @@ priv fn verify_candidates(
         let item_order: Vec<u64> = [k for k in touched.keys_view()]
         item_order.sort()
 
+        let cand_expr_count = cand_tree.exprs.len()
+        let cand_dot_spans: Option<std.BTreeSet<DotSpanKey>> = .None
         let active_session = open_recording_session(mut session, move post_names, unit)
         let slot: Vec<blood.Surface> = [move cand_tree]
         let need_rerun = false
@@ -1507,8 +1802,14 @@ priv fn verify_candidates(
                         }
                     }
                     if check_untouched_captures(
-                        plan, text, cand_text, orig_refs[item].view_of(), active.view_of(),
+                        plan, text, cand_text, orig_items[item].refs.view_of(), active.view_of(),
                         pres.ref_sites.view_of(), self_target, round_blocked_len, mut sink,
+                    ) {
+                        need_rerun = true
+                    }
+                    if check_new_dot_candidates(
+                        plan, slot[0], cand_expr_count, orig_items[item].dots.view_of(),
+                        active.view_of(), pres, mut cand_dot_spans, mut sink,
                     ) {
                         need_rerun = true
                     }
@@ -1516,7 +1817,7 @@ priv fn verify_candidates(
                 }
                 .Rejected { diags } => {
                     if ais.len() == 0 {
-                        if block_capture_suspects(plan, text, orig_spans[item], round_blocked_len, mut sink) {
+                        if block_capture_suspects(plan, text, orig_items[item], round_blocked_len, mut sink) {
                             need_rerun = true
                         }
                     } else {
@@ -1539,7 +1840,7 @@ priv fn verify_candidates(
                 }
                 .Unsupported => {
                     if ais.len() == 0 {
-                        if block_capture_suspects(plan, text, orig_spans[item], round_blocked_len, mut sink) {
+                        if block_capture_suspects(plan, text, orig_items[item], round_blocked_len, mut sink) {
                             need_rerun = true
                         }
                     } else {

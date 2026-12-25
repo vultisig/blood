@@ -1,0 +1,143 @@
+/// Unit tests for `NameProjector`: `slice_dot_index` + frozen `std` dot merging,
+/// `project_candidate` alignment/precedence/alias checks, and `StageCoverage` enforcement.
+namespace blood.ingest
+
+test "name_projector slices dot index with aligned resolved rows and merges frozen std buckets" {
+    let l_std_buf = Lineage { hi: 10, lo: 1 }
+    let l_std_len = Lineage { hi: 10, lo: 2 }
+    let l_std_only = Lineage { hi: 10, lo: 3 }
+    let fkeys: Map<BindKey, Lineage> = Map.new()
+    fkeys.insert(.Item { scope: .Public, ns: "std", name: "Buf" }, l_std_buf)
+    fkeys.insert(.Item { scope: .Public, ns: "std.Buf", name: "len" }, l_std_len)
+    fkeys.insert(.Item { scope: .Public, ns: "std.Buf", name: "frozen_only" }, l_std_only)
+    let fords: Map<Lineage, u64> = Map.new()
+    fords.insert(l_std_buf, 0)
+    fords.insert(l_std_len, 1)
+    fords.insert(l_std_only, 2)
+    let base = NameIndex.empty()
+    base.frozen = freeze_names(fkeys, fords, Set.new())
+
+    let delta = IngestDelta {
+        ops: [
+            .Upsert { unit: SourceUnit {
+                path: "app/a.blood",
+                batch: "app",
+                text: "namespace app\npub struct Box {}\npub fn Box.len(b: Box) -> u64 { 1 }\npub fn Box.unused(b: Box) -> u64 { 2 }\npub fn use_dots(b: Box) -> u64 { b.len() + b.frozen_only() }\n",
+            } },
+        ],
+    }
+    let cand = stage_mounted(delta, .WhenClean, 1, move base)?
+    assert cand.faults.len() == 0
+    let proj = NameProjector.new(move cand)
+    assert proj.dots.pre_sorted
+    assert proj.dots.resolved.len() == proj.dots.by_member.len()
+
+    // Slice keeps only requested buckets (deduplicated), preserves `pre_sorted` and 1:1 `resolved`,
+    // and ignores members absent from the live base index.
+    let sliced = slice_dot_index(proj.dots, ["len", "len", "frozen_only", "missing", ""])
+    assert sliced.pre_sorted
+    assert sliced.by_member.len() == 1
+    assert sliced.resolved.len() == 1
+    assert sliced.by_member.contains_str("len")
+    assert !sliced.by_member.contains_str("unused")
+    assert !sliced.by_member.contains_str("frozen_only")
+
+    let info = M1FileInfo {
+        origin: .Snippet { file: "app/a.blood" },
+        ns: "app",
+        refs: SurfaceRefs { dot_members: ["len", "frozen_only", "missing"] },
+    }
+    add_frozen_dots(proj.index, [move info], mut sliced)
+    assert sliced.pre_sorted
+    assert sliced.by_member.len() == 2
+    assert sliced.resolved.len() == 2
+    let .Some(len_i) = sliced.by_member.index_of_str_opt("len") else { assert false; return }
+    assert sliced.by_member.values_view()[len_i] == ["app.Box.len", "std.Buf.len"]
+    assert sliced.resolved[len_i].len() == 2
+    assert sliced.resolved[len_i][0].name == "app.Box.len"
+    assert sliced.resolved[len_i][1].name == "std.Buf.len"
+    let .Some(fo_i) = sliced.by_member.index_of_str_opt("frozen_only") else { assert false; return }
+    assert sliced.by_member.values_view()[fo_i] == ["std.Buf.frozen_only"]
+    assert sliced.resolved[fo_i].len() == 1
+
+    // Full `project` and `project_candidate` include frozen-only and shared dot companions while
+    // omitting unreferenced `app.Box.unused` and keeping `by_hash` empty.
+    let src = "namespace app\npub fn call(b: Box) -> u64 { b.len() + b.frozen_only() }\n"
+    let surf = blood.resolve.parse_for_unit("app/call.blood", "app", src, "")?
+    let (names, targets) = proj.project(surf, "app/call.blood")
+    assert names.by_hash.len() == 0
+    assert names.bindings.get_cloned("std.Buf.len") == .Some(slot_target_handle(.Follow { lineage: l_std_len }))
+    assert names.bindings.get_cloned("std.Buf.frozen_only") == .Some(slot_target_handle(.Follow { lineage: l_std_only }))
+    assert names.bindings.contains_str("app.Box.len")
+    assert !names.bindings.contains_str("app.Box.unused")
+
+    // Misaligned `item_targets` and non-lineage handles fail closed with `.None`.
+    assert proj.project_candidate(surf, "app/call.blood", [], []) is .None
+    assert proj.project_candidate(surf, "app/call.blood", [.None, .None], []) is .None
+    let fake = blood.Hash { a: 1, b: 2, c: 3, d: 4 }
+    assert proj.project_candidate(surf, "app/call.blood", [.Some(fake)], []) is .None
+    assert proj.project_candidate(surf, "app/call.blood", targets.view_of(), [
+        NameProjector.Rebind { target: fake, expected: fake, from: "app.Box.len", to: "app.Box.size", retain_from: false },
+    ]) is .None
+
+    // Candidate rebind updates dot projection through `MovedNameLookup` without losing frozen `std`.
+    let .Some(box_len) = proj.find_public("app.Box.len") else { assert false; return }
+    let bl_h = slot_target_handle(.Follow { lineage: box_len.lineage })
+    let .Some(cand_names) = proj.project_candidate(surf, "app/call.blood", targets.view_of(), [
+        NameProjector.Rebind { target: bl_h, expected: bl_h, from: "app.Box.len", to: "app.Box.size", retain_from: false },
+    ]) else { assert false; return }
+    assert !cand_names.bindings.contains_str("app.Box.len")
+    assert cand_names.bindings.get_cloned("std.Buf.len") == .Some(slot_target_handle(.Follow { lineage: l_std_len }))
+    assert cand_names.bindings.get_cloned("std.Buf.frozen_only") == .Some(slot_target_handle(.Follow { lineage: l_std_only }))
+}
+
+test "name_projector rejects moves of unstaged declarations in incremental stage_mounted candidates" {
+    let pkgs: Vec<blood.PkgMeta> = [
+        blood.PkgMeta { id: blood.PackageId { hi: 1, lo: 0 }, trust: .Std, allow_ffi: false, root: "std", entry: "", name: "std" },
+        blood.PkgMeta { id: blood.PackageId { hi: 2, lo: 0 }, trust: .User, allow_ffi: false, root: "app", entry: "", name: "app" },
+        blood.PkgMeta { id: blood.PackageId { hi: 3, lo: 0 }, trust: .User, allow_ffi: false, is_external: true, root: ".blood/pkgs/c", entry: "", name: "cache" },
+    ]
+    let d1 = IngestDelta {
+        ops: [
+            .Upsert { unit: SourceUnit { path: "std/core.blood", batch: "std", text: "namespace std\npub fn ok() -> u64 { 0 }\n" } },
+            .Upsert { unit: SourceUnit { path: "app/a.blood", batch: "app", text: "namespace app\npub struct Item {}\n" } },
+            .Upsert { unit: SourceUnit { path: ".blood/pkgs/c/lib.blood", batch: "cache", text: "namespace cache\npub fn get() -> u64 { 0 }\n" } },
+        ],
+        pkgs: pkgs.clone(),
+    }
+    let c1 = stage_projected(d1, .WhenClean, 1)?
+    assert c1.faults.len() == 0
+    let d2 = IngestDelta {
+        ops: [
+            .Upsert { unit: SourceUnit { path: "app/b.blood", batch: "app", text: "namespace app\npub fn fresh() -> u64 { 1 }\npub struct FreshType {}\n" } },
+        ],
+        pkgs,
+    }
+    let c2 = stage_mounted(d2, .WhenClean, 1, move c1.index)?
+    assert c2.faults.len() == 0
+    let proj = NameProjector.new(move c2)
+    let .Some(item) = proj.find_public("app.Item") else { assert false; return }
+    let .Some(fresh) = proj.find_public("app.fresh") else { assert false; return }
+    let .Some(fresh_ty) = proj.find_public("app.FreshType") else { assert false; return }
+
+    // Retained `app.Item` (from `app/a.blood`, not staged in `d2`) is refused instead of bypassing `non_fn`.
+    let retained = proj.check_moves([
+        NameProjector.Move { lineage: item.lineage, owner_path: "app/a.blood", from: "app.Item", to: "app.cache" },
+    ])
+    assert retained.len() == 1 && retained[0].reason.contains("not staged")
+    // Supplying a staged `owner_path` for a retained lineage also fails closed.
+    let spoofed = proj.check_moves([
+        NameProjector.Move { lineage: item.lineage, owner_path: "app/b.blood", from: "app.Item", to: "app.cache" },
+    ])
+    assert spoofed.len() == 1 && spoofed[0].reason.contains("not a live public item owned by")
+
+    // Newly staged `app/b.blood` declarations are validated normally (including `non_fn`).
+    let ok_fn = proj.check_moves([
+        NameProjector.Move { lineage: fresh.lineage, owner_path: "app/b.blood", from: "app.fresh", to: "app.cache" },
+    ])
+    assert ok_fn.len() == 0
+    let bad_ty = proj.check_moves([
+        NameProjector.Move { lineage: fresh_ty.lineage, owner_path: "app/b.blood", from: "app.FreshType", to: "app.cache" },
+    ])
+    assert bad_ty.len() == 1
+}

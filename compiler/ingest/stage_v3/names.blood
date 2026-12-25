@@ -334,12 +334,26 @@ priv fn reserve_decl_row(
 
 /// A staged file contributes only its final M1 declarations. Reserve the rest first.
 fn reserve_declarations(ix: NameIndex, staged: Set<str>, total: u64, mut faults: Vec<LocatedFault>) -> Declarations {
+    reserve_declarations_except(ix, staged, Set.new(), total, mut faults)
+}
+
+/// Same as `reserve_declarations`, additionally skipping live entries whose lineage is in
+/// `excluded` so callers such as `NameProjector.check_moves` can vacate moving declarations and
+/// their reserved members before reclaiming destinations.
+priv fn reserve_declarations_except(
+    ix: NameIndex,
+    staged: Set<str>,
+    excluded: Set<Lineage>,
+    total: u64,
+    mut faults: Vec<LocatedFault>,
+) -> Declarations {
     let claims = Declarations {}
     let capacity = if total > ix.entries.len() { total } else { ix.entries.len() }
     claims.owners.reserve(capacity)
     claims.exports.reserve(capacity)
     // A file's rows sit together, so whether it is staged and its package are read once per run.
     let has_synth = ix.synth_by_file.len() > 0
+    let has_excluded = excluded.len() > 0
     let file = ""
     let pkg: Option<blood.PackageId> = .None
     let synth_idx: Option<u64> = .None
@@ -351,10 +365,11 @@ fn reserve_declarations(ix: NameIndex, staged: Set<str>, total: u64, mut faults:
             file = move path
         }
         let .Some(file_pkg) = pkg else { continue }
+        let lin = ix.entries.values.get(i).lineage
+        if has_excluded && excluded.contains(lin) { continue }
         let key = ix.entries.keys.get(i)
         let .Some(stored) = bind_store_name(key) else { continue }
         let is_synth = if synth_idx is .Some(si) { ix.synth_by_file.values.get(si).contains(key) } else { false }
-        let lin = ix.entries.values.get(i).lineage
         if is_synth {
             let scope_file = synth_scope_file(ix.pkgs, file_pkg, file, key)
             reserve_decl_row(ix, mut claims, file_pkg, file, scope_file, stored, lin, mut faults)

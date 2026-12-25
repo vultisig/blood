@@ -357,7 +357,9 @@ priv fn rewrite_process_file(
     let snap = match read_checkout_snapshot(mut disk, root, rel, .Some(opts.max_file_bytes)) {
         .Ready { snap } => FileSnapshot { text: snap.text.clone(), identity: snap.identity }
         .PathDenied { reason: .ManifestDenied } => {
-            if rewrite_plan is .Some(rp) && rp.files.get_view(rel) is .Some(pf) && pf.edits.len() > 0 {
+            // Planned migrations sweep only staged source files; a manifest classification here
+            // means a staged file drifted after planning, even when it has no planned edits.
+            if rewrite_plan is .Some {
                 return .Err(rewrite_sweep_error(
                     sweep, "path_denied", "`$rel` ${edit_path_error_text(.ManifestDenied)}", fmt,
                 ))
@@ -375,7 +377,18 @@ priv fn rewrite_process_file(
         ))
     }
     if exclude_id is .Some(eid) {
-        if snap.identity == .Some(eid) { return .Ok(()) }
+        if snap.identity == .Some(eid) {
+            // Planned migrations already excluded the migration file before staging; matching its
+            // identity during the sweep means a staged file was replaced with it after planning.
+            if rewrite_plan is .Some {
+                return .Err(rewrite_sweep_error(
+                    sweep, "stale_file",
+                    "`$rel` now matches the migration file after workspace staging; re-run `blood rewrite`",
+                    fmt,
+                ))
+            }
+            return .Ok(())
+        }
     }
     sweep.files_scanned += 1
     let updated: Option<str> = .None

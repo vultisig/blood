@@ -7,6 +7,17 @@ namespace blood.ingest;
 @derive(Eq, Copy)
 pub enum CommitRule { Always, WhenClean }
 
+/// Which live `NameIndex` files have complete per-delta `own_pins`, `synth_parents`, and `non_fn`
+/// metadata recorded on a `Candidate`.
+priv enum StageCoverage {
+    /// Early-return or default `Candidate` with no per-delta metadata.
+    Unstaged
+    /// Every live entry in `Candidate.index` was staged in this call (no prior live base entries).
+    Complete
+    /// Only the listed file paths were staged on top of a non-empty live base index.
+    Partial(Set<str>)
+}
+
 /// Pure staged transaction before any store writes: canonical `moves`, deduplicated
 /// and `Kind.SlotForm`/`Kind.Text`/`Kind.SourceMap` `records`.
 pub struct Candidate {
@@ -26,6 +37,8 @@ pub struct Candidate {
     priv synth_parents: Set<Lineage> = Set.new()
     /// Public non-function lineages staged while an external package is present (for M1 head-clash checks).
     priv non_fn: Set<Lineage> = Set.new()
+    /// Whether `synth_parents` and `non_fn` cover all live entries or only the staged delta files.
+    priv coverage: StageCoverage = .Unstaged
 }
 
 /// Max total source bytes for keeping M1's parsed `Surface`s alive into local M2 (zero re-parse).
@@ -846,12 +859,20 @@ priv fn sv3_fold_and_stage_records(
         for i in 0..infos.len() {
             for d in infos[i].decls {
                 if !d.is_non_fn || !(d.key is .Item { scope: .Public, .. }) { continue }
-                let pos = d.item_idx.to_u64()
-                if pos < own_lins[i].len() && own_lins[i][pos] != zero_lineage() {
-                    let _ = non_fn.insert(own_lins[i][pos])
-                }
+                let lin = sv3_decl_lineage(own_lins[i], d.item_idx)
+                if lin != zero_lineage() { let _ = non_fn.insert(lin) }
             }
         }
+    }
+    let coverage: StageCoverage = if flags.had_base_entries {
+        let staged: Set<str> = Set.with_capacity(infos.len())
+        for info in infos {
+            let fp = UnitOrigin.path(info.origin)
+            if fp != "" { let _ = staged.insert(fp) }
+        }
+        .Partial(staged)
+    } else {
+        .Complete
     }
     let own_pins: Map<str, Vec<ProjectedName>> = Map.new()
     for info in mut infos {
@@ -872,6 +893,7 @@ priv fn sv3_fold_and_stage_records(
     cand.own_pins = move own_pins
     cand.synth_parents = move synth_parents
     cand.non_fn = move non_fn
+    cand.coverage = move coverage
     cand
 }
 
