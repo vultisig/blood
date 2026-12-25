@@ -156,7 +156,7 @@ priv fn frame_scrub(f: BirFunction, target: LlvmTarget, cont: bool, linkage: IrL
     if !(target_ptr_width(target) is PtrWidth.B64) { fail BodyGap { reason: "@scrub is not available on this target: it needs a 64-bit native stack" } }
     if cont { fail BodyGap { reason: "a @scrub function cannot be split into a continuation" } }
     if linkage is IrLinkage.AvailableExternally { fail BodyGap { reason: "a @scrub function cannot be copied into another unit for inlining" } }
-    FrameScrub.Wipe
+    if is_x86_64_target(target) { FrameScrub.WipeX64 } else { FrameScrub.WipeArm64 }
 }
 
 /// The frame takes the unit's glue ids for its walk, and `emit_function` hands them back.
@@ -223,7 +223,11 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         clmul_override: run.clmul_override, clmul_twin_callees: run.clmul_twin_callees.clone(),
     }
     if !target_is_wasm(c.target) { fe.divisions = loop_divisions(f, m, ops, blocks) }
-    if scrub is FrameScrub.Wipe { fe.traps.sites.push(c_decl("llvm.stacksave.p0", DECL_STACKSAVE)) }
+    if !(scrub is FrameScrub.Off) { fe.traps.sites.push(c_decl("llvm.stacksave.p0", DECL_STACKSAVE)) }
+    if scrub is FrameScrub.WipeX64 {
+        fe.traps.sites.push(global_row("@__blood_scrub_vregs", SCRUB_VREGS_GLOBAL, true))
+        fe.traps.allocs.push(text_def_row("@__blood_scrub_vregs_probe", scrub_vregs_probe_ir(), true))
+    }
     run.state = fe
     let homes = home_function(m, mut e.memo, c, ops)
     if has_cont_req {

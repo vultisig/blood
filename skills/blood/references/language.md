@@ -447,11 +447,12 @@ pub fn mix(key: [u8; 32], mut out: [u8; 32]) {
 
 - **Wiped:** the function's whole stack frame (locals, spill slots, saved registers, and the sources
   of moved values) with volatile stores, then every caller-saved register that does not carry the
-  result. `volatile_zero` clears only the place it names; copies the optimizer made stay.
+  result: general, x87 and vector ones, on x86-64 also `zmm16`-`zmm31` and the mask registers when
+  the CPU it runs on has AVX-512, whatever CPU the build is for (libc's `memcpy` uses them). `volatile_zero` clears only the place it names; copies the optimizer made stay.
 - **Not wiped:** frames of the functions it calls, unless LLVM inlines them or they are `@scrub`
   too, so mark each non-inlined callee that handles the secret; the returned value, which lands in
   the caller's frame and stays there unless the caller is `@scrub` too; arguments passed on the
-  stack; on arm64 `x18` and the upper halves of `v8`-`v15`; heap buffers. A trap skips it.
+  stack; on arm64 `x18` and the SVE predicate registers; AMX tiles; heap buffers. A trap skips it.
 - It keeps the function out of line, so `@inline`, `@inline(never)`, `@inline(always)` and `@cold`
   beside it are refused, and it takes no arguments. An `@intrinsic` cannot take it.
 - It needs a 64-bit native target; a WebAssembly build of a `@scrub` function fails. The cost is an
