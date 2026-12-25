@@ -8291,6 +8291,10 @@ test "link_package_with_host shares cached vendor triple across shared ThinLTO f
         let clang = "$dir/bin/clang-25"
         let script = "#!/bin/sh\nif [ \"$$1\" = '-dumpmachine' ]; then\n"
         script.push("  echo DM >> '$dm_log'; echo 'x86_64-redhat-linux-gnu'; exit 0\nfi\n")
+        // Answer lp_prove_elf_lld's uncached -print-prog-name probe separately from dm_log
+        // (which counts -dumpmachine probes) and argv_log (which records the link invocation).
+        script.push("case \" $$* \" in *' -print-prog-name=ld.lld '*)\n")
+        script.push("  echo '$dir/bin/x86_64-redhat-linux-gnu-ld.lld'; exit 0 ;;\nesac\n")
         script.push("printf '%s\\n' \"$$*\" >> '$argv_log'\nout=\"\"; prev=\"\"\n")
         script.push("for a in \"$$@\"; do\n  if [ \"$$prev\" = '-o' ]; then out=\"$$a\"; fi\n")
         script.push("  prev=\"$$a\"\ndone\nif [ -n \"$$out\" ]; then : > \"$$out\"; fi\n")
@@ -8332,7 +8336,29 @@ test "link_package_with_host shares cached vendor triple across shared ThinLTO f
             },
             cc_canon.clone(), "$dir/o1", blood.drive_core.link_emit_relocs(),
         )
-        let want_dig = emit_thinlto_partition_digest(eff_p, cc_canon.clone(), .Lld, false)
+        let v_lld_real = provide { std.sys.SystemFs } { std.sys.Fs.resolve(v_lld)? }
+        let .Some(v_lld_hash) = tool_content(
+            emit_toolchain_cache_dir(), v_lld_real, "elf-lld",
+        ) else { assert false; return }
+        let want_key = ThinLtoPartitionKey {
+            cc_digest: cc_identity_digest(cc_canon.clone()),
+            target_triple: lx.triple(),
+            lto_cpu: eff_p.lto_cpu.clone(),
+            lto_features: eff_p.lto_features.clone(),
+            wasm_lto_features: eff_p.wasm_lto_features.clone(),
+            tlsdesc: false,
+            linker: ThinLtoLinkerIdentity {
+                lld_tag: lp_lld_tag(.Lld),
+                program: v_lld.clone(),
+                real_path: v_lld_real,
+                digest: v_lld_hash,
+            },
+            ld_flags: [],
+        }
+        let want_packed = blood.codec.pack(want_key)
+        let want_dig = blood.Hash.hex(
+            blood.digest("blood.thinlto.partition.v2", want_packed.view_of()),
+        )
         assert dig_buf.to_str()?.trim() == want_dig
 
         // 2. Warm repeat with poisoned shared partition hits stamp cache (0 probes) and keeps the
