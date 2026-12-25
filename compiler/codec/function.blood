@@ -21,15 +21,20 @@ pub const EXPORT_SIGNAL_SAFE: u8 = 128;
 pub const INTERPOLATOR_TRAILER: u8 = 73u8;
 /// When `(tail & TAIL_MODE) == TAIL_MODE` (`3`, unused by `OverflowMode`), one extension byte
 /// immediately follows `tail`: low 2 bits hold the real `OverflowMode` (`0..=2`), bit 2 holds
-/// `@inline(never)`, and bit 3 flags a trailing 2-byte LE `target_features` mask. Both are
-/// omitted from the interface projection (only own `stem` changes).
+/// `@inline(never)`, bit 3 flags a trailing 2-byte LE `target_features` mask, and bit 4 holds
+/// `@scrub`. All three are omitted from the interface projection (only own `stem` changes).
 pub const EXT_INLINE_NEVER: u8 = 4u8;
 pub const EXT_TARGET_FEATURES: u8 = 8u8;
-pub const EXT_KNOWN_MASK: u8 = TAIL_MODE | EXT_INLINE_NEVER | EXT_TARGET_FEATURES;
+pub const EXT_SCRUB: u8 = 16u8;
+pub const EXT_KNOWN_MASK: u8 = TAIL_MODE | EXT_INLINE_NEVER | EXT_TARGET_FEATURES | EXT_SCRUB;
 
-priv fn read_fn_tail_ext(bs: [u8], mut r: Reader, tail: u8, tail_at: u64) -> (std.meta.OverflowMode, u8, bool, u16) fails { Malformed } {
+/// What the tail byte and its optional extension byte say beyond the tail's own flags.
+@derive(Copy)
+priv struct FnTailExt { mode: std.meta.OverflowMode, mode_byte: u8, inline_never: bool = false, target_features: u16 = 0u16, scrub: bool = false }
+
+priv fn read_fn_tail_ext(bs: [u8], mut r: Reader, tail: u8, tail_at: u64) -> FnTailExt fails { Malformed } {
     let raw_mode = tail & TAIL_MODE
-    if raw_mode != TAIL_MODE { return (overflow_from_wire(raw_mode.to_u64(), tail_at)?, raw_mode, false, 0u16) }
+    if raw_mode != TAIL_MODE { return FnTailExt { mode: overflow_from_wire(raw_mode.to_u64(), tail_at)?, mode_byte: raw_mode } }
     let ext_at = r.at
     let ext = read_le(bs, mut r, 1)?.to_u8()
     if (ext & EXT_KNOWN_MASK) != ext { fail Malformed { at: ext_at } }
@@ -37,16 +42,18 @@ priv fn read_fn_tail_ext(bs: [u8], mut r: Reader, tail: u8, tail_at: u64) -> (st
     let mode = overflow_from_wire(mode_byte.to_u64(), ext_at)?
     let inline_never = (ext & EXT_INLINE_NEVER) != 0u8
     let has_tf = (ext & EXT_TARGET_FEATURES) != 0u8
-    if !inline_never && !has_tf { fail Malformed { at: ext_at } }
+    let scrub = (ext & EXT_SCRUB) != 0u8
+    if !inline_never && !has_tf && !scrub { fail Malformed { at: ext_at } }
     let target_features: u16 = if has_tf {
         let tf_at = r.at
         let v = read_le(bs, mut r, 2)?.to_u16()
         if v == 0u16 || (v & compiler.TARGET_FEATURE_ALL_MASK) != v { fail Malformed { at: tf_at } }
         v
     } else { 0u16 }
-    if inline_never && ((tail & TAIL_INLINE) != 0 || (tail & TAIL_COLD) != 0 || (tail & TAIL_INTRINSIC) != 0) { fail Malformed { at: tail_at } }
+    if (inline_never || scrub) && ((tail & TAIL_INLINE) != 0 || (tail & TAIL_COLD) != 0 || (tail & TAIL_INTRINSIC) != 0) { fail Malformed { at: tail_at } }
+    if inline_never && scrub { fail Malformed { at: ext_at } }
     if target_features != 0u16 && ((tail & TAIL_INLINE) != 0 || (tail & TAIL_INTRINSIC) != 0 || (tail & TAIL_EXPORT) != 0) { fail Malformed { at: tail_at } }
-    (mode, mode_byte, inline_never, target_features)
+    FnTailExt { mode, mode_byte, inline_never, target_features, scrub }
 }
 
 pub fn intrinsic_name_ok(name: str) -> bool {
@@ -85,7 +92,7 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
     let body = read_expr(bs, mut r, mut d)?
     let tail_at = r.at
     let tail = read_le(bs, mut r, 1)?.to_u8()
-    let (mode, mode_byte, inline_never, target_features) = read_fn_tail_ext(bs, mut r, tail, tail_at)?
+    let FnTailExt { mode, mode_byte, inline_never, target_features, scrub } = read_fn_tail_ext(bs, mut r, tail, tail_at)?
     if (tail & TAIL_TARGET) != 0 && (tail & TAIL_EXPORT) == 0 { fail Malformed { at: tail_at } }
     let inline_marked = (tail & TAIL_INLINE) != 0
     let inline_always = inline_marked && (tail & TAIL_COLD) != 0
@@ -137,7 +144,7 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
     if interpolator { iface.push(INTERPOLATOR_TRAILER) }
     r.locals = base; r.in_iface = true
     if site is FnSite.Member { r.type_params = ty_base }
-    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, export_name, intrinsic, target_mask, signal_safe, interpolator, target_features }
+    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, scrub, export_name, intrinsic, target_mask, signal_safe, interpolator, target_features }
 }
 
 @inline
@@ -171,7 +178,8 @@ pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fail
         TAIL_INTRINSIC
     } else { 0 }
     if (f.always_inline && f.inline_hint) || (f.cold && (f.always_inline || f.inline_hint || f.intrinsic is Option.Some)) { fail Malformed { at: out.len() } }
-    if f.inline_never && (f.always_inline || f.inline_hint || f.cold || f.intrinsic is Option.Some) { fail Malformed { at: out.len() } }
+    if (f.inline_never || f.scrub) && (f.always_inline || f.inline_hint || f.cold || f.intrinsic is Option.Some) { fail Malformed { at: out.len() } }
+    if f.inline_never && f.scrub { fail Malformed { at: out.len() } }
     if f.target_features != 0u16 {
         if (f.target_features & compiler.TARGET_FEATURE_ALL_MASK) != f.target_features { fail Malformed { at: out.len() } }
         if f.always_inline || f.inline_hint || f.intrinsic is Option.Some || f.export_name is Option.Some { fail Malformed { at: out.len() } }
@@ -183,11 +191,11 @@ pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fail
     let mode: u8 = WireOrdinal_for_overflow_tag(f.overflow).to_u8()
     let inline_flag: u8 = if f.always_inline || f.inline_hint { TAIL_INLINE } else { 0 }
     let cold_flag: u8 = if f.cold || f.always_inline { TAIL_COLD } else { 0 }
-    let has_ext = f.inline_never || f.target_features != 0u16
+    let has_ext = f.inline_never || f.target_features != 0u16 || f.scrub
     let tail_mode: u8 = if has_ext { TAIL_MODE } else { mode }
     out.push(tail_mode | inline_flag | cold_flag | (if annotated { TAIL_ANNOTATED } else { 0 }) | export_flag | intrinsic_flag | target_flag)
     if has_ext {
-        out.push(mode | (if f.inline_never { EXT_INLINE_NEVER } else { 0u8 }) | (if f.target_features != 0u16 { EXT_TARGET_FEATURES } else { 0u8 }))
+        out.push(mode | (if f.inline_never { EXT_INLINE_NEVER } else { 0u8 }) | (if f.target_features != 0u16 { EXT_TARGET_FEATURES } else { 0u8 }) | (if f.scrub { EXT_SCRUB } else { 0u8 }))
         if f.target_features != 0u16 {
             out.push((f.target_features & 0xFFu16).to_u8())
             out.push((f.target_features >> 8u16).to_u8())

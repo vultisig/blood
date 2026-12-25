@@ -533,6 +533,7 @@ priv fn item_fn(d: blood.Def, p: blood.Presentation, name: str, f: blood.DefFn, 
     item_overflow(overflow_text(f.overflow), mut o)
     if f.always_inline { put_word_attr("inline", "always", mut o) } else if f.inline_hint { put_flag_attr("inline", mut o) } else if f.inline_never { put_word_attr("inline", "never", mut o) }
     if f.cold { put_flag_attr("cold", mut o) }
+    if f.scrub { put_flag_attr("scrub", mut o) }
     if f.interpolator { put_flag_attr("interpolator", mut o) }
     target_mask_attr(mut o, f.target_mask, true)?
     target_features_attr(mut o, f.target_features)?

@@ -1536,6 +1536,47 @@ test "items more accepts @inline(never) and refuses @cold, @inline, repeats, bad
     }
 }
 
+/// `@scrub` marks a free function, a generic, an impl method or an exported function; it already
+/// keeps the body out of line, so every inline mark and `@cold` beside it is refused, in either
+/// order, and an `@intrinsic` has no frame to wipe.
+test "items more accepts @scrub and refuses inline marks, @cold, repeats, arguments and intrinsics" {
+    let free = spec_resolve("namespace t; @scrub fn f() -> u64 { 1 }", spec_names([]))?.def
+    assert match free.kind { blood.DefKind.Fn { func } => func.scrub && !func.inline_never && !func.always_inline && !func.inline_hint && !func.cold, _ => false }
+    let generic = spec_resolve("namespace t; @scrub fn id<T>(x: T) -> T { x }", spec_names([]))?.def
+    assert match generic.kind { blood.DefKind.Fn { func } => func.scrub && func.type_params.len() == 1, _ => false }
+    let method = spec_resolve("namespace t; impl T for u64 { @scrub fn a(x: Self) -> Self { x } }", spec_names(["t.T"]))?.def
+    assert match method.kind { blood.DefKind.Impl { ops, .. } => ops.len() == 1 && ops[0].func.scrub, _ => false }
+    let exported = spec_resolve("namespace t; @scrub @export(\"sym\") @overflow(wrap) fn f() -> u64 { 1 }", spec_names([]))?.def
+    assert match exported.kind { blood.DefKind.Fn { func } => func.scrub && func.export_name == Option<str>.Some { value: "sym" } && func.overflow is std.meta.OverflowMode.Wrap, _ => false }
+    let plain = spec_resolve("namespace t; fn f() -> u64 { 1 }", spec_names([]))?.def
+    assert match plain.kind { blood.DefKind.Fn { func } => !func.scrub, _ => false }
+    for src in [
+        "namespace t; @scrub @inline fn f() -> u64 { 1 }",
+        "namespace t; @inline @scrub fn f() -> u64 { 1 }",
+        "namespace t; @scrub @inline(always) fn f() -> u64 { 1 }",
+        "namespace t; @inline(never) @scrub fn f() -> u64 { 1 }",
+        "namespace t; @scrub @cold fn f() -> u64 { 1 }",
+        "namespace t; @cold @scrub fn f() -> u64 { 1 }",
+    ] {
+        assert try { spec_resolve(src, spec_names([]))?; false } catch {
+            blood.Rejected { diags } => diags.len() == 1 && diags[0].code is blood.Code.DuplicateDefinition && diags[0].args[0] is blood.DiagArg.Word { text } && text.contains("@scrub already keeps a function out of line")
+            blood.Unsupported {} => false
+        }
+    }
+    assert try { spec_resolve("namespace t; @scrub @scrub fn f() -> u64 { 1 }", spec_names([]))?; false } catch {
+        blood.Rejected { diags } => diags.len() == 1 && diags[0].code is blood.Code.DuplicateDefinition
+        blood.Unsupported {} => false
+    }
+    assert try { spec_resolve("namespace t; @scrub(all) fn f() -> u64 { 1 }", spec_names([]))?; false } catch {
+        blood.Rejected { diags } => diags.len() == 1 && diags[0].code is blood.Code.Syntax && diags[0].args[0] is blood.DiagArg.Word { text } && text.contains("@scrub takes no arguments")
+        blood.Unsupported {} => false
+    }
+    assert try { spec_resolve("namespace std.x; @scrub fn f(x: u64) -> u64 = @intrinsic(\"cast\")", spec_names([]))?; false } catch {
+        blood.Rejected { diags } => diags.len() == 1 && diags[0].code is blood.Code.InvalidIntrinsicSignature && diags[0].args.len() == 1 && diags[0].args[0] is blood.DiagArg.Word { text } && text.contains("@scrub")
+        blood.Unsupported {} => false
+    }
+}
+
 /// `@target_feature` is accepted only in the trusted std realm, composes with `@inline(never)` and
 /// `@cold`, and refuses bad keys, unknown or repeated features, inline or export marks and intrinsics.
 test "items more accepts @target_feature in the trusted std realm and refuses bad forms" {

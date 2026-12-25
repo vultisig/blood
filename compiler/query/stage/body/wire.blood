@@ -67,7 +67,7 @@ pub struct BodyMemberSealed {
 pub fn body_unit_cfg(move cfg: blood.cfg.Cfg, has_cl: bool) -> blood.cfg.Cfg {
     if has_cl { return cfg }
     let h = cfg.header
-    blood.cfg.Cfg { header: blood.cfg.FnHeader { hash: h.hash, param_count: h.param_count, overflow: h.overflow, always_inline: h.always_inline, inline_hint: h.inline_hint, cold: h.cold, inline_never: h.inline_never, target_features: h.target_features }, entry: blood.Ordinal.of(0) }
+    blood.cfg.Cfg { header: blood.cfg.FnHeader { hash: h.hash, param_count: h.param_count, overflow: h.overflow, always_inline: h.always_inline, inline_hint: h.inline_hint, cold: h.cold, inline_never: h.inline_never, scrub: h.scrub, target_features: h.target_features }, entry: blood.Ordinal.of(0) }
 }
 
 pub fn body_is_template(own_sig: blood.Sig, cfg: blood.cfg.Cfg, env: blood.Sigs, own_row: Option<u32>) -> bool {

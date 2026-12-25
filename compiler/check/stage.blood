@@ -311,7 +311,8 @@ priv fn check_pending_with_sig(move d: blood.Draft, move env: blood.Sigs, move o
             s.b.g.header.always_inline = func.always_inline
             s.b.g.header.inline_hint = func.inline_hint
             s.b.g.header.cold = func.cold
-            s.b.g.header.inline_never = func.inline_never
+            s.b.g.header.inline_never = func.inline_never || func.scrub
+            s.b.g.header.scrub = func.scrub
             s.b.g.header.target_features = func.target_features
             s.b.g.header.export_name = func.export_name.clone()
             s.b.g.header.target_mask = func.target_mask

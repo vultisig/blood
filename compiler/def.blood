@@ -66,6 +66,11 @@ pub struct DefFn {
     cold: bool = false
     /// `@inline(never)`: keep the function out of line (emits `noinline` without `cold`, retaining loop `align 64`, and is never mirrored or spliced as a leaf).
     inline_never: bool = false
+    /// `@scrub`: before the function returns, the stack its body used and the caller-saved
+    /// registers that carry no result are overwritten with zeros. The body stays out of line so the
+    /// frame is its own. Never set with `always_inline`, `inline_hint`, `inline_never` or `cold`
+    /// (resolve refuses each pair); only the LLVM backend emits it.
+    scrub: bool = false
     export_name: Option<str> = Option<str>.None
     intrinsic: Option<str> = Option<str>.None
     /// `@target(os = ..)` on an `@export`/`@c_fn`: the OSes the C entry exists on, one bit per

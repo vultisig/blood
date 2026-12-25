@@ -58,6 +58,61 @@ pub struct IrFnDef {
     cold: bool = false
     decl_attrs: str = ""
     attr_group: u16 = 0u16
+    scrub: FrameScrub = FrameScrub.Off
+}
+
+/// Whether a definition wipes what one call of it leaves behind (`@scrub`).
+///
+/// `Wipe` writes two functions. The body keeps every line it would have had and moves to
+/// [[scrub_body_sym]], an `internal noinline noredzone` function with one more parameter: on
+/// entry it stores its stack pointer through it. The definition's own symbol becomes a wrapper
+/// with the same signature: it calls the body, overwrites with volatile zero stores every byte
+/// from the body's stack pointer up to its own (the whole frame the body just left: locals, spill
+/// slots, saved registers and outgoing arguments), and returns under `"zero-call-used-regs"="all"`,
+/// which makes the backend zero each caller-saved general-purpose and vector register that does
+/// not carry the result. Callers, declarations and C entries name the wrapper and see no change.
+///
+/// The body's frame is a fixed size (every cell is an entry `alloca`), so its stack pointer after
+/// the prologue is the lowest address it writes; `noredzone` keeps a leaf body from writing below
+/// it. Frames of functions the body calls lie lower still and are not wiped unless those
+/// functions are `@scrub` themselves.
+@derive(Copy)
+pub enum FrameScrub { Off, Wipe }
+
+/// The symbol a `@scrub` definition's body is written under: `sym` (with its `@`) and `.scrub`
+/// inside the quotes a quoted symbol closes with.
+pub fn scrub_body_sym(sym: str) -> str {
+    if sym.ends_with("\"") { "${sym[0..sym.len - 1]}.scrub\"" } else { "${sym}.scrub" }
+}
+
+/// The parameter a `@scrub` body stores its stack pointer through, and the wrapper's cell for it.
+priv const SCRUB_LOW: str = "%__scrub_low"
+
+/// `declare`s the one intrinsic a `@scrub` definition calls.
+pub const DECL_STACKSAVE: str = "declare ptr @llvm.stacksave.p0() nounwind"
+
+/// The wrapper a `@scrub` definition's own symbol names (see [[FrameScrub]]). `d.attrs` already
+/// says `noinline`, and the attribute group carries the target's CPU and frame-pointer facts.
+priv fn push_ir_scrub_wrapper(mut out: str, d: IrFnDef) {
+    let void = d.ret == "void"
+    out.push("define "); out.push(ir_linkage_word(d.linkage)); out.push("fastcc "); out.push(d.ret); out.push(" "); out.push(d.sym); out.push("("); out.push(d.params); out.push(") noinline noredzone \"zero-call-used-regs\"=\"all\" ")
+    if d.attr_group == 0u16 { out.push("#0") } else { out.push("#"); out.push_u64(d.attr_group.to_u64()) }
+    out.push(" {\n")
+    out.push(ENTRY_ANCHOR)
+    out.push("  "); out.push(SCRUB_LOW); out.push(" = alloca ptr, align 8\n  ")
+    if !void { out.push("%__scrub_ret = ") }
+    out.push("call fastcc "); out.push(d.ret); out.push(" "); out.push(scrub_body_sym(d.sym)); out.push("("); out.push(d.params)
+    if d.params.len > 0 { out.push(", ") }
+    out.push("ptr "); out.push(SCRUB_LOW); out.push(")\n")
+    out.push("  %__scrub_from = load ptr, ptr "); out.push(SCRUB_LOW); out.push(", align 8\n")
+    out.push("  %__scrub_to = call ptr @llvm.stacksave.p0()\n  br label %scrub_test\n")
+    out.push("scrub_test:\n  %__scrub_at = phi ptr [ %__scrub_from, %entry_alloca ], [ %__scrub_next, %scrub_word ]\n")
+    out.push("  %__scrub_more = icmp ult ptr %__scrub_at, %__scrub_to\n  br i1 %__scrub_more, label %scrub_word, label %scrub_done\n")
+    out.push("scrub_word:\n  store volatile i64 0, ptr %__scrub_at, align 8\n")
+    out.push("  %__scrub_next = getelementptr inbounds i8, ptr %__scrub_at, i64 8\n  br label %scrub_test\n")
+    out.push("scrub_done:\n  ret ")
+    if void { out.push("void") } else { out.push(d.ret); out.push(" %__scrub_ret") }
+    out.push("\n}\n")
 }
 
 /// How a shard places a definition: ordinary `-O3` code, or the `cold minsize` budget a
@@ -78,7 +133,15 @@ priv fn push_ir_placement(mut out: str, placement: FnPlacement, cold: bool) {
 /// never straddles a cache line across unrelated edits. A `@cold` body is not hot, so it keeps the
 /// default alignment. An `available_externally` copy is never placed: it emits no code.
 priv fn push_ir_fn_def(mut out: str, d: IrFnDef, placed: bool, placement: FnPlacement) {
-    out.push("define "); out.push(ir_linkage_word(d.linkage)); out.push("fastcc "); out.push(d.ret); out.push(" "); out.push(d.sym); out.push("("); out.push(d.params); out.push(") "); out.push(d.attrs)
+    let scrub = d.scrub is FrameScrub.Wipe
+    if scrub {
+        push_ir_scrub_wrapper(mut out, d)
+        out.push("define internal fastcc "); out.push(d.ret); out.push(" "); out.push(scrub_body_sym(d.sym)); out.push("("); out.push(d.params)
+        if d.params.len > 0 { out.push(", ") }
+        out.push("ptr noundef nonnull writeonly nocapture "); out.push(SCRUB_LOW); out.push(") noredzone "); out.push(d.attrs)
+    } else {
+        out.push("define "); out.push(ir_linkage_word(d.linkage)); out.push("fastcc "); out.push(d.ret); out.push(" "); out.push(d.sym); out.push("("); out.push(d.params); out.push(") "); out.push(d.attrs)
+    }
     if d.cold { out.push("cold noinline ") }
     if placed && !(d.linkage is IrLinkage.AvailableExternally) {
         push_ir_placement(mut out, placement, d.cold)
@@ -88,6 +151,7 @@ priv fn push_ir_fn_def(mut out: str, d: IrFnDef, placed: bool, placement: FnPlac
     out.push(d.dbg); out.push(" {\n")
     out.push(ENTRY_ANCHOR)
     push_ir_allocas(mut out, d.allocas)
+    if scrub { out.push("  %__scrub_sp = call ptr @llvm.stacksave.p0()\n  store ptr %__scrub_sp, ptr "); out.push(SCRUB_LOW); out.push(", align 8\n") }
     out.push(d.body)
 }
 

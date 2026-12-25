@@ -224,6 +224,7 @@ priv fn check_unit_body_invariants(input: UnitInput, n_tys: u64) fails { BodyGap
     if f.always_inline && f.inline_hint { fail BodyGap { reason: "a function is both @inline and @inline(always)" } }
     if (f.always_inline || f.inline_hint) && f.cold { fail BodyGap { reason: "a function is both @inline and @cold" } }
     if f.inline_never && (f.always_inline || f.inline_hint || f.cold) { fail BodyGap { reason: "a function combines @inline(never) with @inline or @cold" } }
+    if f.scrub && !f.inline_never { fail BodyGap { reason: "a @scrub function is not marked never-inline" } }
     if (f.target_features & TARGET_FEATURE_ALL_MASK) != f.target_features { fail BodyGap { reason: "a function carries unknown @target_feature bits" } }
     if f.target_features != 0u16 && (f.always_inline || f.inline_hint) { fail BodyGap { reason: "a function is both @target_feature and @inline" } }
     if f.target_features != 0u16 && f.export_name is Option.Some { fail BodyGap { reason: "a function is both @target_feature and @export" } }

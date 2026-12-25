@@ -58,6 +58,8 @@ priv fn dev_type_route(ty: compiler.BirTypeNode) -> DevRoute {
 priv fn dev_route_gap(f: compiler.BirFunction) -> Option<str> {
     // A signal handler may run it: LLVM lowers its traps to `llvm.trap()` and its entry `hidden`.
     if f.signal_safe { return .Some("a signal_safe @c_fn lowers through LLVM") }
+    // Only LLVM writes the wrapper that wipes the frame and the caller-saved registers.
+    if f.scrub { return .Some("a @scrub function lowers through LLVM") }
     for block in f.blocks {
         for inst in block.insts {
             match dev_route(inst.op) {
