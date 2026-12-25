@@ -81,7 +81,7 @@ pub struct IrFnDef {
 /// `memcpy` by the CPU it runs on, so the wrapper clears the rest by itself ([[push_scrub_vregs]]):
 /// `WipeX64` or `WipeArm64` says how.
 @derive(Copy)
-pub enum FrameScrub { Off, WipeX64, WipeArm64 }
+pub enum FrameScrub { Off, WipeX64 { avx: bool }, WipeArm64 }
 
 /// The symbol a `@scrub` definition's body is written under: `sym` (with its `@`) and `.scrub`
 /// inside the quotes a quoted symbol closes with.
@@ -115,31 +115,54 @@ pub fn scrub_vregs_probe_ir() -> str {
     "define internal fastcc i8 @__blood_scrub_vregs_probe() noinline cold nounwind #0 {\nentry:\n  %c = call { i32, i32, i32, i32 } asm sideeffect \"cpuid\", \"={ax},={bx},={cx},={dx},{ax},{cx}\"(i32 1, i32 0)\n  %ecx = extractvalue { i32, i32, i32, i32 } %c, 2\n  %os = and i32 %ecx, 134217728\n  %has = icmp ne i32 %os, 0\n  br i1 %has, label %xcr, label %done\nxcr:\n  %x = call { i32, i32 } asm sideeffect \"xgetbv\", \"={ax},={dx},{cx}\"(i32 0)\n  %lo = extractvalue { i32, i32 } %x, 0\n  %a = and i32 %lo, 6\n  %avx = icmp eq i32 %a, 6\n  %z = and i32 %lo, 230\n  %avx512 = icmp eq i32 %z, 230\n  %s1 = select i1 %avx, i8 2, i8 1\n  %s2 = select i1 %avx512, i8 3, i8 %s1\n  br label %done\ndone:\n  %s = phi i8 [ 1, %entry ], [ %s2, %xcr ]\n  store atomic i8 %s, ptr @__blood_scrub_vregs monotonic, align 1\n  ret i8 %s\n}\n"
 }
 
-/// `vpxord zmm<r>, zmm<r>, zmm<r>` for 16 to 31 and `kxorw k<r>, k<r>, k<r>` for 0 to 7, in bytes: the
-/// assembler takes the names only in a function compiled for AVX-512.
+/// Register zeroing in bytes, since the assembler takes a name only in a function compiled for it:
+/// `vpxord` on `zmm16` to `zmm31` and `kxorw` on `k0` to `k7`; `vpxor` on `xmm0` to `xmm15`, which clears each
+/// to its full width; `pxor` on the same for a CPU without AVX.
 priv const SCRUB_AVX512: str = ".byte 0x62,0xa1,0x7d,0x40,0xef,0xc0,0x62,0xa1,0x75,0x40,0xef,0xc9,0x62,0xa1,0x6d,0x40,0xef,0xd2,0x62,0xa1,0x65,0x40,0xef,0xdb,0x62,0xa1,0x5d,0x40,0xef,0xe4,0x62,0xa1,0x55,0x40,0xef,0xed,0x62,0xa1,0x4d,0x40,0xef,0xf6,0x62,0xa1,0x45,0x40,0xef,0xff,0x62,0x01,0x3d,0x40,0xef,0xc0,0x62,0x01,0x35,0x40,0xef,0xc9,0x62,0x01,0x2d,0x40,0xef,0xd2,0x62,0x01,0x25,0x40,0xef,0xdb,0x62,0x01,0x1d,0x40,0xef,0xe4,0x62,0x01,0x15,0x40,0xef,0xed,0x62,0x01,0x0d,0x40,0xef,0xf6,0x62,0x01,0x05,0x40,0xef,0xff,0xc5,0xfc,0x47,0xc0,0xc5,0xf4,0x47,0xc9,0xc5,0xec,0x47,0xd2,0xc5,0xe4,0x47,0xdb,0xc5,0xdc,0x47,0xe4,0xc5,0xd4,0x47,0xed,0xc5,0xcc,0x47,0xf6,0xc5,0xc4,0x47,0xff"
+priv const SCRUB_AVX: str = ".byte 0xc5,0xf9,0xef,0xc0,0xc5,0xf1,0xef,0xc9,0xc5,0xe9,0xef,0xd2,0xc5,0xe1,0xef,0xdb,0xc5,0xd9,0xef,0xe4,0xc5,0xd1,0xef,0xed,0xc5,0xc9,0xef,0xf6,0xc5,0xc1,0xef,0xff,0xc4,0x41,0x39,0xef,0xc0,0xc4,0x41,0x31,0xef,0xc9,0xc4,0x41,0x29,0xef,0xd2,0xc4,0x41,0x21,0xef,0xdb,0xc4,0x41,0x19,0xef,0xe4,0xc4,0x41,0x11,0xef,0xed,0xc4,0x41,0x09,0xef,0xf6,0xc4,0x41,0x01,0xef,0xff"
+priv const SCRUB_SSE: str = ".byte 0x66,0x0f,0xef,0xc0,0x66,0x0f,0xef,0xc9,0x66,0x0f,0xef,0xd2,0x66,0x0f,0xef,0xdb,0x66,0x0f,0xef,0xe4,0x66,0x0f,0xef,0xed,0x66,0x0f,0xef,0xf6,0x66,0x0f,0xef,0xff,0x66,0x45,0x0f,0xef,0xc0,0x66,0x45,0x0f,0xef,0xc9,0x66,0x45,0x0f,0xef,0xd2,0x66,0x45,0x0f,0xef,0xdb,0x66,0x45,0x0f,0xef,0xe4,0x66,0x45,0x0f,0xef,0xed,0x66,0x45,0x0f,0xef,0xf6,0x66,0x45,0x0f,0xef,0xff"
 
-/// Clears, before a `@scrub` wrapper's `ret`, the vector state its own CPU level does not name. On
-/// x86-64: `zmm16` to `zmm31` and the mask registers where there is AVX-512, and with `vzeroupper` what
-/// lies above the low 128 bits of the first sixteen, unless the result (`ty`) is a vector. On arm64
-/// the upper halves of `v8` to `v15`, which belong to no one (the lower halves are the caller's).
-priv fn push_scrub_vregs(mut out: str, scrub: FrameScrub, ty: str) {
-    match scrub {
-        .Off => {}
-        .WipeArm64 => out.push("  call void asm sideeffect \"mov v8.d[1], xzr\\0Amov v9.d[1], xzr\\0Amov v10.d[1], xzr\\0Amov v11.d[1], xzr\\0Amov v12.d[1], xzr\\0Amov v13.d[1], xzr\\0Amov v14.d[1], xzr\\0Amov v15.d[1], xzr\", \"\"()\n")
-        .WipeX64 => {
-            out.push("  %__scrub_seen = load atomic i8, ptr @__blood_scrub_vregs monotonic, align 1\n  %__scrub_new = icmp eq i8 %__scrub_seen, 0\n  br i1 %__scrub_new, label %scrub_probe, label %scrub_known\n")
-            out.push("scrub_probe:\n  %__scrub_probed = call fastcc i8 @__blood_scrub_vregs_probe()\n  br label %scrub_known\n")
-            out.push("scrub_known:\n  %__scrub_state = phi i8 [ %__scrub_seen, %scrub_done ], [ %__scrub_probed, %scrub_probe ]\n")
-            out.push("  %__scrub_z = icmp eq i8 %__scrub_state, 3\n  br i1 %__scrub_z, label %scrub_avx512, label %scrub_upper\n")
-            out.push("scrub_avx512:\n  call void asm sideeffect \""); out.push(SCRUB_AVX512); out.push("\", \"~{xmm16},~{xmm17},~{xmm18},~{xmm19},~{xmm20},~{xmm21},~{xmm22},~{xmm23},~{xmm24},~{xmm25},~{xmm26},~{xmm27},~{xmm28},~{xmm29},~{xmm30},~{xmm31}\"()\n  br label %scrub_upper\n")
-            if ty.contains("<") { out.push("scrub_upper:\n") } else {
-                out.push("scrub_upper:\n  %__scrub_y = icmp uge i8 %__scrub_state, 2\n  br i1 %__scrub_y, label %scrub_avx, label %scrub_ret\n")
-                // `vzeroupper`, in bytes for the same reason.
-                out.push("scrub_avx:\n  call void asm sideeffect \".byte 0xc5,0xf8,0x77\", \"\"()\n  br label %scrub_ret\nscrub_ret:\n")
-            }
-        }
+/// Whether running `body` may enter code outside it: libc or another unit, which may use registers
+/// this build does not name. LLVM's own intrinsics expand in place, but for the memory ones; a call
+/// that never comes back (a trap) leaves nothing to clear.
+priv fn scrub_body_calls(body: str) -> bool {
+    let lines = body.split("\n")
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if !l.contains("call ") || l.contains(" asm ") { continue }
+        if l.contains("@llvm.") && !l.contains("@llvm.mem") { continue }
+        if i + 1 < lines.len() && lines[i + 1].trim().starts_with("unreachable") { continue }
+        return true
     }
+    false
+}
+
+/// Whether a result of type `ty` comes back in a vector register.
+priv fn scrub_ret_in_vector(ty: str) -> bool {
+    ty.contains("<") || ty.contains("float") || ty.contains("double") || ty.contains("half")
+}
+
+/// Clears, before a `@scrub` wrapper's `ret`, the vector state. On x86-64 `xmm0` to `xmm15` unless the
+/// result is in one (the backend clears those then), and when the body calls out also what only the
+/// CPU it runs on decides: with AVX-512 `zmm16` to `zmm31` and the mask registers, and in a build without
+/// AVX the upper halves. On arm64 the upper halves of `v8` to `v15`, which belong to no one (the
+/// lower halves are the caller's); the backend clears the rest.
+priv fn push_scrub_vregs(mut out: str, avx: bool, calls: bool, in_vector: bool) {
+    if !calls {
+        if !in_vector { out.push("  call void asm sideeffect \""); out.push(if avx { SCRUB_AVX } else { SCRUB_SSE }); out.push("\", \"\"()\n") }
+        return
+    }
+    out.push("  %__scrub_seen = load atomic i8, ptr @__blood_scrub_vregs monotonic, align 1\n  %__scrub_new = icmp eq i8 %__scrub_seen, 0\n  br i1 %__scrub_new, label %scrub_probe, label %scrub_known, !prof !{!\"branch_weights\", i32 1, i32 1000000}\n")
+    out.push("scrub_probe:\n  %__scrub_probed = call fastcc i8 @__blood_scrub_vregs_probe()\n  br label %scrub_known\n")
+    out.push("scrub_known:\n  %__scrub_state = phi i8 [ %__scrub_seen, %scrub_done ], [ %__scrub_probed, %scrub_probe ]\n")
+    out.push("  %__scrub_z = icmp eq i8 %__scrub_state, 3\n  br i1 %__scrub_z, label %scrub_avx512, label %scrub_low\n")
+    out.push("scrub_avx512:\n  call void asm sideeffect \""); out.push(SCRUB_AVX512); out.push("\", \"~{xmm16},~{xmm17},~{xmm18},~{xmm19},~{xmm20},~{xmm21},~{xmm22},~{xmm23},~{xmm24},~{xmm25},~{xmm26},~{xmm27},~{xmm28},~{xmm29},~{xmm30},~{xmm31}\"()\n  br label %scrub_low\n")
+    out.push("scrub_low:\n")
+    if in_vector { return }
+    if avx { out.push("  call void asm sideeffect \""); out.push(SCRUB_AVX); out.push("\", \"\"()\n"); return }
+    out.push("  %__scrub_y = icmp uge i8 %__scrub_state, 2\n  br i1 %__scrub_y, label %scrub_avx, label %scrub_sse\n")
+    out.push("scrub_avx:\n  call void asm sideeffect \""); out.push(SCRUB_AVX); out.push("\", \"\"()\n  br label %scrub_ret\n")
+    out.push("scrub_sse:\n  call void asm sideeffect \""); out.push(SCRUB_SSE); out.push("\", \"\"()\n  br label %scrub_ret\nscrub_ret:\n")
 }
 
 /// The wrapper a `@scrub` definition's own symbol names (see [[FrameScrub]]). `d.attrs` already
@@ -147,7 +170,8 @@ priv fn push_scrub_vregs(mut out: str, scrub: FrameScrub, ty: str) {
 priv fn push_ir_scrub_wrapper(mut out: str, d: IrFnDef) {
     let ty = ir_ret_type(d.ret)
     let void = ty == "void"
-    out.push("define "); out.push(ir_linkage_word(d.linkage)); out.push("fastcc "); out.push(d.ret); out.push(" "); out.push(d.sym); out.push("("); out.push(d.params); out.push(") noinline noredzone \"zero-call-used-regs\"=\"all\" ")
+    out.push("define "); out.push(ir_linkage_word(d.linkage)); out.push("fastcc "); out.push(d.ret); out.push(" "); out.push(d.sym); out.push("("); out.push(d.params); 
+    out.push(") noinline noredzone \"zero-call-used-regs\"=\""); out.push(if d.scrub is FrameScrub.WipeX64 { .. } && !scrub_ret_in_vector(ty) { "all-gpr" } else { "all" }); out.push("\" ")
     if d.attr_group == 0u16 { out.push("#0") } else { out.push("#"); out.push_u64(d.attr_group.to_u64()) }
     out.push(" {\n")
     out.push(ENTRY_ANCHOR)
@@ -158,12 +182,18 @@ priv fn push_ir_scrub_wrapper(mut out: str, d: IrFnDef) {
     out.push("ptr "); out.push(SCRUB_LOW); out.push(")\n")
     out.push("  %__scrub_from = load ptr, ptr "); out.push(SCRUB_LOW); out.push(", align 8\n")
     out.push("  %__scrub_to = call ptr @llvm.stacksave.p0()\n  br label %scrub_test\n")
-    out.push("scrub_test:\n  %__scrub_at = phi ptr [ %__scrub_from, %entry_alloca ], [ %__scrub_next, %scrub_word ]\n")
-    out.push("  %__scrub_more = icmp ult ptr %__scrub_at, %__scrub_to\n  br i1 %__scrub_more, label %scrub_word, label %scrub_done\n")
-    out.push("scrub_word:\n  store volatile i64 0, ptr %__scrub_at, align 8\n")
-    out.push("  %__scrub_next = getelementptr inbounds i8, ptr %__scrub_at, i64 8\n  br label %scrub_test\n")
+    // 64 bytes a turn, from the top: what is left of the last turn falls below the body's stack
+    // pointer, where the stack is dead.
+    out.push("scrub_test:\n  %__scrub_top = phi ptr [ %__scrub_to, %entry_alloca ], [ %__scrub_at, %scrub_word ]\n")
+    out.push("  %__scrub_more = icmp ugt ptr %__scrub_top, %__scrub_from\n  br i1 %__scrub_more, label %scrub_word, label %scrub_done\n")
+    out.push("scrub_word:\n  %__scrub_at = getelementptr inbounds i8, ptr %__scrub_top, i64 -64\n  %__scrub_mid = getelementptr inbounds i8, ptr %__scrub_top, i64 -32\n")
+    out.push("  store volatile <4 x i64> zeroinitializer, ptr %__scrub_mid, align 8\n  store volatile <4 x i64> zeroinitializer, ptr %__scrub_at, align 8\n  br label %scrub_test\n")
     out.push("scrub_done:\n")
-    push_scrub_vregs(mut out, d.scrub, ty)
+    match d.scrub {
+        .Off => {}
+        .WipeArm64 => out.push("  call void asm sideeffect \"mov v8.d[1], xzr\\0Amov v9.d[1], xzr\\0Amov v10.d[1], xzr\\0Amov v11.d[1], xzr\\0Amov v12.d[1], xzr\\0Amov v13.d[1], xzr\\0Amov v14.d[1], xzr\\0Amov v15.d[1], xzr\", \"\"()\n")
+        .WipeX64 { avx } => push_scrub_vregs(mut out, avx, scrub_body_calls(d.body), scrub_ret_in_vector(ty))
+    }
     out.push("  ret ")
     if void { out.push("void") } else { out.push(ty); out.push(" %__scrub_ret") }
     out.push("\n}\n")
