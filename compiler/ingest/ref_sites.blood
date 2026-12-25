@@ -1,46 +1,89 @@
-/// Per-file `blood.Names` projection over a staged `NameIndex`, reusing ingest's existing name
-/// tables, dot index, and own-pin helpers for callers that resolve `RefSite`s outside `stage_v3`.
+/// Per-file `blood.Names` projection and declaration-conflict queries over a staged `Candidate`,
+/// reusing ingest's existing lookup, name tables, dot index, own-pin, and reservation helpers for
+/// callers that resolve `RefSite`s outside `stage_v3`.
 namespace blood.ingest
 
-/// Reusable read-only projector built once from a staged `NameIndex`.
+/// A resolved public symbol and its defining file path (`.None` for frozen-table entries without
+/// an owner path).
+@derive(Eq)
+pub struct PublicSymbol {
+    pub lineage: Lineage
+    pub owner_path: Option<str>
+}
+
+/// Reusable read-only projector built once from a staged `Candidate`.
 pub struct NameProjector {
     priv index: NameIndex
+    priv own_pins: Map<str, Vec<ProjectedName>>
     priv table: Option<BatchNameTable>
     priv dots: DotIndex
     priv implicit: BatchImplicitNames
+    priv claims: Declarations
 }
 
-/// Build a `NameProjector` from a staged `NameIndex` (such as `Candidate.index`).
-pub fn NameProjector.new(move index: NameIndex) -> NameProjector {
+/// Build a `NameProjector` from a staged `Candidate`, retaining its `NameIndex`, exact R1
+/// synthetic-private `own_pins`, and `reserve_declarations` ownership table while dropping staged
+/// records and moves.
+pub fn NameProjector.new(move candidate: Candidate) -> NameProjector {
+    let index = std.mem.replace(mut candidate.index, NameIndex.empty())
+    let own_pins = std.mem.replace(mut candidate.own_pins, Map.new())
     let dots = build_dot_index(index)
     let table = batch_name_table_build(index)
     let implicit = match table {
         .Some(tbl) => batch_implicit_names(BatchNameLookup { ix: index, tbl })
         .None => batch_implicit_names(index)
     }
-    NameProjector { index, table, dots, implicit }
+    let ignored: Vec<LocatedFault> = []
+    let claims = reserve_declarations(index, Set.new(), 0, mut ignored)
+    NameProjector { index, own_pins, table, dots, implicit, claims }
 }
 
-/// Find a public symbol by canonical dotted name, returning its `Lineage` and defining file path
-/// (`.None` when the entry is backed only by a frozen table without an owner path).
-pub fn NameProjector.find_public(p: NameProjector, full: str) -> Option<(Lineage, Option<str>)> {
+/// Find a public symbol by canonical dotted name using ingest's live, frozen, and alias lookup.
+pub fn NameProjector.find_public(p: NameProjector, full: str) -> Option<PublicSymbol> {
     let (ns, short) = ing_split_qualified(full)
-    let key = BindKey.Item { scope: .Public, ns: ns.clone(), name: short.clone() }
-    if p.index.entries.index_of_opt(key) is .Some(i) {
-        let entry = p.index.entries.values_view()[i]
-        return .Some((entry.lineage, .Some(origin_path(entry.owner))))
+    match ix_lookup_public_slot(p.index, ns, short) {
+        .Some(.Live { index, lineage }) => .Some(PublicSymbol {
+            lineage,
+            owner_path: .Some(UnitOrigin.path(p.index.entries.values_view()[index].owner)),
+        })
+        .Some(.Frozen { lineage }) => .Some(PublicSymbol { lineage, owner_path: .None })
+        .None => .None
     }
-    if p.index.frozen.keys.slots.len() > 0 && p.index.frozen.keys.probe(key) is .Some(lineage) {
-        return .Some((lineage, .None))
+}
+
+/// Check whether renaming the declaration `lineage` (owned by `owner_path`) to canonical `to`
+/// collides with a same-package private binding (including file-only dotted companions) or a
+/// reserved service/trait/enum member name in ingest's `Declarations` table.
+/// An existing public symbol at `to` itself is left to the caller's rename-graph occupancy check.
+pub fn NameProjector.decl_conflict(
+    p: NameProjector,
+    owner_path: str,
+    lineage: Lineage,
+    to: str,
+) -> Option<str> {
+    let pkg = pkg_id_of_path(p.index.pkgs, owner_path)
+    let existing_pub = p.find_public(to)
+    if p.claims.owners.get_cloned(PackageName { pkg, full: to.clone() }) is .Some(fid) {
+        let holder = decl_path(p.claims, fid)
+        let is_same_pub = match existing_pub {
+            .Some(sym) => sym.owner_path is .Some(ep) && ep == holder
+            .None => false
+        }
+        if !is_same_pub {
+            return .Some("cannot rename to `${blood.print.escape_path(to)}`: name is already reserved in `$holder`")
+        }
     }
-    let .Some((ans, ashort)) = testing_alias_parts(ns, short) else { return .None }
-    let alt = BindKey.Item { scope: .Public, ns: ans, name: ashort }
-    if p.index.entries.index_of_opt(alt) is .Some(i) {
-        let entry = p.index.entries.values_view()[i]
-        return .Some((entry.lineage, .Some(origin_path(entry.owner))))
+    if existing_pub is .None {
+        if p.claims.exports.get_cloned(to) is .Some(fid) {
+            let holder = decl_path(p.claims, fid)
+            return .Some("cannot rename to `${blood.print.escape_path(to)}`: name is already reserved in `$holder`")
+        }
     }
-    if p.index.frozen.keys.slots.len() > 0 && p.index.frozen.keys.probe(alt) is .Some(lineage) {
-        return .Some((lineage, .None))
+    if p.index.service_ops.get_view(lineage) is .Some(ops) {
+        if find_member_conflict(p, pkg, to, ops.view_of()) is .Some(why) { return .Some(why) }
+    }
+    if p.index.reserved_members.get_view(lineage) is .Some(members) {
+        if find_member_conflict(p, pkg, to, members.view_of()) is .Some(why) { return .Some(why) }
     }
     .None
 }
@@ -59,67 +102,77 @@ pub fn NameProjector.project(
     path: str,
 ) -> (blood.Names, Vec<Option<blood.Hash>>) {
     let n = s.items.len()
-    let found: Vec<Option<Lineage>> = Vec.with_capacity(n)
     let self_targets: Vec<Option<blood.Hash>> = Vec.with_capacity(n)
-    let present: Set<Lineage> = Set.new()
-    let has_missing = false
+    let own_pins: Vec<ProjectedName> = Vec.with_capacity(n)
     for k in 0..n {
         let it = s.items[k]
-        let lin_opt = find_item_lineage(p.index, s, path, it)
-        match lin_opt {
+        match find_item_lineage(p.index, s, path, it) {
             .Some(lin) => {
-                let _ = present.insert(lin)
                 self_targets.push(.Some(slot_target_handle(.Follow { lineage: lin })))
-                found.push(.Some(lin))
+                fb_push_own_unqual(mut own_pins, s, it, lin)
             }
-            .None => {
-                has_missing = true
-                self_targets.push(.None)
-                found.push(.None)
-            }
+            .None => self_targets.push(.None)
         }
     }
-    let sentinel = if has_missing { unused_lineage(present) } else { Lineage { hi: 0, lo: 0 } }
-    let lins: Vec<Lineage> = [opt ?? sentinel for opt in found]
-    let raw_pins = fb_own_unquals(s, lins)
-    let own_pins: Vec<ProjectedName> = if has_missing {
-        let kept: Vec<ProjectedName> = Vec.with_capacity(raw_pins.len())
-        for pin in move raw_pins {
-            if pin.lineage != sentinel { kept.push(move pin) }
-        }
-        kept
-    } else {
-        raw_pins
+    if p.own_pins.get_view(path) is .Some(extra) {
+        for pin in extra.view_of() { own_pins.push(pin.clone()) }
     }
-    append_synth_private_pins(p.index, s, path, mut own_pins)
     let refs = collect_surface_refs(s)
-    if has_missing {
-        // Include candidate declaration names so sibling-file private shadows are projected even
-        // when the file does not reference the new name.
-        for k in 0..n {
-            if found[k] is .Some { continue }
-            let it = s.items[k]
-            if it.private_item || it.kind is .Test | .Impl | .DerivedImpl { continue }
-            if it.name != "" { refs.paths.push(it.name.clone()) }
-        }
-    }
     let trust = sv3_owner_trust(p.index.pkgs, path)
-    let names = match p.table {
-        .Some(tbl) => project_file_names_batch(
-            refs, path, own_pins, p.index, tbl, p.dots, p.implicit, trust, true,
-        )
-        .None => names_from_projected(
-            project_file_packed(refs, path, own_pins, p.index, p.dots, p.implicit, trust),
-        )
+    let names = if p.index.frozen.members.slots.len() > 0 && refs.dot_members.len() > 0 {
+        let dots = p.dots.clone()
+        let info = M1FileInfo {
+            origin: .Snippet { file: path.clone() },
+            ns: s.ns.clone(),
+            refs: SurfaceRefs { dot_members: refs.dot_members.clone() },
+        }
+        add_frozen_dots(p.index, [move info], mut dots)
+        project_with_dots(p, refs, path, own_pins, dots, trust)
+    } else {
+        project_with_dots(p, refs, path, own_pins, p.dots, trust)
     }
     (names, self_targets)
 }
 
-priv fn origin_path(owner: UnitOrigin) -> str {
-    match owner {
-        .File { path, .. } => path.clone()
-        .Snippet { file } => file.clone()
+priv fn project_with_dots(
+    p: NameProjector,
+    refs: SurfaceRefs,
+    path: str,
+    own_pins: Vec<ProjectedName>,
+    dots: DotIndex,
+    trust: Option<blood.PackageTrust>,
+) -> blood.Names {
+    match p.table {
+        .Some(tbl) => project_file_names_batch(
+            refs, path, own_pins, p.index, tbl, dots, p.implicit, trust, true,
+        )
+        .None => names_from_projected(
+            project_file_packed(refs, path, own_pins, p.index, dots, p.implicit, trust),
+        )
     }
+}
+
+priv fn find_member_conflict(
+    p: NameProjector,
+    pkg: blood.PackageId,
+    to: str,
+    members: [str],
+) -> Option<str> {
+    for member in members {
+        if member == "" { continue }
+        let full = "$to.$member"
+        let holder: Option<str> = match p.claims.owners.get_cloned(PackageName { pkg, full: full.clone() }) {
+            .Some(fid) => .Some(decl_path(p.claims, fid))
+            .None => match p.claims.exports.get_cloned(full) {
+                .Some(fid) => .Some(decl_path(p.claims, fid))
+                .None => if p.find_public(full) is .Some { .Some("mounted std") } else { .None }
+            }
+        }
+        if holder is .Some(where_path) {
+            return .Some("cannot rename to `${blood.print.escape_path(to)}`: member `${blood.print.escape_path(full)}` is already reserved in `$where_path`")
+        }
+    }
+    .None
 }
 
 priv fn find_item_lineage(
@@ -133,44 +186,5 @@ priv fn find_item_lineage(
     match lookup_key(index, key) {
         .Hit { lineage } => .Some(lineage)
         .Missing => .None
-    }
-}
-
-priv fn unused_lineage(present: Set<Lineage>) -> Lineage {
-    loop (n: u64 = 0) {
-        let cand = Lineage { hi: 0, lo: n }
-        if !present.contains(cand) { break cand }
-        continue(n + 1)
-    }
-}
-
-priv fn surface_has_ns(s: blood.Surface, ns: str) -> bool {
-    if s.ns == ns { return true }
-    for scope in s.scopes {
-        if scope.ns == ns { return true }
-    }
-    false
-}
-
-priv fn append_synth_private_pins(
-    index: NameIndex,
-    s: blood.Surface,
-    path: str,
-    mut out: Vec<ProjectedName>,
-) {
-    let .Some(si) = index.synth_by_file.index_of_str_opt(path) else { return }
-    for key in index.synth_by_file.values_view()[si] {
-        let .Item { scope: .Private, ns, name } = key else { continue }
-        let .Hit { lineage } = lookup_key(index, key) else { continue }
-        let full = blood.declared_join(ns, name)
-        if surface_has_ns(s, ns) {
-            out.push(ProjectedName {
-                key: .Unqual { key: blood.resolve.UnqualKey { ns: ns.clone(), short: name.clone() } },
-                lineage,
-            })
-        }
-        if full.contains(".") {
-            out.push(ProjectedName { key: .Qualified { name: full }, lineage })
-        }
     }
 }

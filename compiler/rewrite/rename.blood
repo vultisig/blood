@@ -1,45 +1,78 @@
 /// Simultaneous, identity- and origin-scoped `.Rename` and `.Note` execution over
 /// `blood.resolve.RefSite` (`record_refs = true`).
 ///
-/// Shadow checking re-resolves only edited items against the post-rename `blood.Names` overlay
-/// (instead of duplicating the resolver's scope rules): a shadowed short spelling is upgraded to
-/// its fully qualified `to` path, and any site that still does not resolve to the expected target
-/// is skipped with a `Migration.Note`.
+/// Destination availability comes from the caller's declaration-reservation callback (backed by
+/// `blood.ingest`'s `Declarations` in `blood rewrite`) plus a fixpoint over the rename graph.
+/// Workspace-local moves are atomic per rule: if a declaration cannot move, any reference is
+/// skipped, a source-backed receiver dot call may target it, or an untouched reference would be
+/// captured by the new name, the rule (and any rule moving onto its retained name) is blocked and
+/// reported in `Migration.FileOutcome.blocked_rules` so multi-file callers can re-plan to a
+/// fixpoint via `Migration.Plan.block_rules`. Merges into an existing non-moving public symbol
+/// and external-package renames keep clean caller edits and emit notes on skipped sites.
+///
+/// Verification re-resolves edited items and items mentioning an active destination leaf against
+/// the post-rename `blood.Names` overlay until the exact surviving edit set stabilizes.
 ///
 /// Scope note: `RefSite` covers resolve-time references (not `@derive(...)` trait arguments, which
 /// `compiler/resolve` checks without recording `RefSite`s, and not type-directed receiver dot calls
-/// `x.method()`, which are surfaced as `Migration.Note`s when a candidate matches a rule).
+/// `x.method()`, which are surfaced as `Migration.Note`s and block local moves).
 namespace blood.rewrite
 
-/// Resolved public symbol identity and owning package origin supplied to `Migration.Plan.new`.
+priv const MAX_VERIFY_ROUNDS: u64 = 4
+
+/// Whether a resolved symbol's declaration lives inside the workspace being rewritten.
+@derive(Copy, Eq)
+pub enum Migration.DeclScope {
+    Local
+    External
+}
+
+/// Resolved public symbol identity, package origin, and declaration scope for `Migration.Plan.new`.
 @derive(Copy, Eq)
 pub struct Migration.Symbol {
     pub target: blood.Hash
     pub origin: Migration.Origin
+    pub scope: Migration.DeclScope
 }
 
 /// Source-unit metadata passed to `Migration.Plan.run_file` so parsing and realm checks match ingest.
 pub struct Migration.Unit {
     pub path: str
     pub batch: str
-    pub default_ns: str
     pub trust: Option<blood.PackageTrust>
 }
 
-/// Verified non-overlapping edits and non-editing notes produced for one source file.
+/// Verified non-overlapping edits, non-editing notes, and newly blocked local-move rule targets
+/// produced for one source file.
 pub struct Migration.FileOutcome {
     pub edits: Vec<SpanEdit>
     pub notes: Vec<Migration.Note>
+    pub blocked_rules: Vec<blood.Hash>
+}
+
+@derive(Eq)
+priv enum RuleMode {
+    /// Declaration moves (when `.Local`) and references rewrite to `to`.
+    Move
+    /// `to` already exists and is not moving; references rewrite to `to`, declaration stays.
+    Merge
+    /// Rule cannot run safely; declaration and references stay untouched.
+    /// `.Some(reason)` is reported at the declaration; `.None` was already reported at a blocking site.
+    Blocked { reason: Option<str> }
 }
 
 priv struct RenameEntry {
     priv target: blood.Hash
     priv expected: blood.Hash
+    priv scope: Migration.DeclScope
     priv from: str
     priv to: str
-    priv to_canon: str
+    priv from_spell: str
+    priv to_spell: str
     priv from_segs: Vec<str>
-    priv to_occupied: bool
+    priv to_leaf: str
+    priv to_existing_rule: Option<u64>
+    priv mode: RuleMode
 }
 
 priv struct NoteEntry {
@@ -53,7 +86,8 @@ pub struct Migration.Plan {
     priv renames: Map<blood.Hash, u64>
     priv rename_list: Vec<RenameEntry>
     priv notes: Map<blood.Hash, Vec<NoteEntry>>
-    priv leaves: Vec<str>
+    priv needles: Vec<str>
+    priv to_leaves: Vec<str>
     priv prelude: Map<str, str>
 }
 
@@ -79,9 +113,9 @@ priv struct CandidateEdit {
 
 priv struct RawRename {
     priv target: blood.Hash
+    priv scope: Migration.DeclScope
     priv from: str
     priv to: str
-    priv to_canon: str
 }
 
 priv struct PathSlice {
@@ -93,66 +127,120 @@ priv struct PathSlice {
 @derive(Copy)
 priv struct ActiveSpan {
     priv index: u64
+    priv old_lo: u64
+    priv old_hi: u64
     priv new_lo: u64
     priv new_hi: u64
 }
 
-/// Bind `migration`'s `.Rename` and `.Note` rules against a workspace's public symbol lookup.
+@derive(Copy)
+priv struct RecordedRef {
+    priv lo: u64
+    priv hi: u64
+    priv target: blood.Hash
+}
+
+@derive(Eq, Ord)
+priv struct DotSpanKey {
+    priv lo: u32
+    priv hi: u32
+    priv member: str
+}
+
+/// Bind `migration`'s `.Rename` and `.Note` rules against a workspace's public symbol lookup and
+/// declaration-reservation check (`decl_conflict(target, to)` returns a reason when a `.Local`
+/// symbol cannot claim `to` due to a private binding or reserved member).
 /// Rules whose symbol is absent or belongs to a different `Migration.Origin` are skipped; two
 /// `.Rename` rules resolving to the same definition with different targets fail closed.
 pub fn Migration.Plan.new(
     migration: Migration,
     find_symbol: str -> Option<Migration.Symbol>,
+    decl_conflict: (blood.Hash, str) -> Option<str>,
 ) -> Migration.Plan fails { Error } {
     let raw: Vec<RawRename> = []
     let renames: Map<blood.Hash, u64> = Map.new()
     let to_counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let to_has_local: std.BTreeSet<str> = std.BTreeSet.new()
     let to_first: std.BTreeMap<str, blood.Hash> = std.BTreeMap.new()
     for rule in migration.rules {
         let .Rename { from, to, origin } = rule else { continue }
-        let from_canon = strip_raw_path(from)
-        let .Some(sym) = find_symbol(from_canon) else { continue }
+        let .Some(sym) = find_symbol(from) else { continue }
         if !origin_matches(origin, sym.origin) { continue }
-        let to_canon = strip_raw_path(to)
         if renames.get_cloned(sym.target) is .Some(prev_idx) {
-            if raw[prev_idx].to_canon != to_canon {
+            if raw[prev_idx].to != to {
                 fail invalid_migration(
-                    "conflicting .Rename rules resolve to the same symbol (`${raw[prev_idx].from}` and `$from_canon`)",
+                    "conflicting .Rename rules resolve to the same symbol (`${raw[prev_idx].from}` and `$from`)",
                 )
             }
             continue
         }
         renames.insert(sym.target, raw.len())
-        let count = (to_counts.get_cloned(to_canon) ?? 0) + 1
-        to_counts.insert(to_canon.clone(), count)
-        if !to_first.contains(to_canon) {
-            to_first.insert(to_canon.clone(), sym.target)
-        }
-        raw.push(RawRename { target: sym.target, from: from_canon, to: to.clone(), to_canon })
+        let count = (to_counts.get_cloned(to) ?? 0) + 1
+        to_counts.insert(to.clone(), count)
+        if sym.scope is .Local { let _ = to_has_local.insert(to.clone()) }
+        if !to_first.contains(to) { to_first.insert(to.clone(), sym.target) }
+        raw.push(RawRename { target: sym.target, scope: sym.scope, from: from.clone(), to: to.clone() })
     }
 
     let rename_list: Vec<RenameEntry> = Vec.with_capacity(raw.len())
-    let leaf_set: std.BTreeSet<str> = std.BTreeSet.new()
-    let leaves: Vec<str> = []
     for r in move raw {
-        let (expected, to_occupied) = match find_symbol(r.to_canon) {
-            .Some(existing) if !renames.contains(existing.target) => (existing.target, true)
-            _ => (
-                to_first.get_cloned(r.to_canon) ?? r.target,
-                (to_counts.get_cloned(r.to_canon) ?? 0) > 1,
-            )
+        let from_spell = blood.print.escape_path(r.from)
+        let to_spell = blood.print.escape_path(r.to)
+        let existing = find_symbol(r.to)
+        let to_existing_rule: Option<u64> = match existing {
+            .Some(ex) => renames.get_cloned(ex.target)
+            .None => .None
+        }
+        let (mode, expected): (RuleMode, blood.Hash) = match existing {
+            .Some(ex) if to_existing_rule is .None => (.Merge, ex.target)
+            _ => {
+                let shared = (to_counts.get_cloned(r.to) ?? 0) > 1
+                if shared && to_has_local.contains(r.to) {
+                    (
+                        .Blocked {
+                            reason: .Some("cannot rename to `$to_spell`: multiple .Rename rules target a name that does not exist"),
+                        },
+                        r.target,
+                    )
+                } else if r.scope is .Local && decl_conflict(r.target, r.to) is .Some(why) {
+                    (.Blocked { reason: .Some(why) }, r.target)
+                } else if shared {
+                    (.Move, to_first.get_cloned(r.to) ?? r.target)
+                } else {
+                    (.Move, r.target)
+                }
+            }
         }
         let from_segs = r.from.split(".")
-        push_rule_needles(mut leaf_set, mut leaves, from_segs.view_of())
+        let to_segs = r.to.split(".")
+        let to_leaf = to_segs[to_segs.len() - 1].clone()
         rename_list.push(RenameEntry {
             target: r.target,
             expected,
+            scope: r.scope,
             from: r.from,
             to: r.to,
-            to_canon: r.to_canon,
+            from_spell,
+            to_spell,
             from_segs,
-            to_occupied,
+            to_leaf,
+            to_existing_rule,
+            mode,
         })
+    }
+    let _ = propagate_plan_blocks(mut rename_list)
+
+    let needle_set: std.BTreeSet<str> = std.BTreeSet.new()
+    let needles: Vec<str> = []
+    let to_leaf_set: std.BTreeSet<str> = std.BTreeSet.new()
+    let to_leaves: Vec<str> = []
+    for entry in rename_list {
+        push_rule_needles(mut needle_set, mut needles, entry.from_segs.view_of())
+        if entry.mode is .Move {
+            let to_segs = entry.to.split(".")
+            push_rule_needles(mut needle_set, mut needles, to_segs.view_of())
+            push_rule_needles(mut to_leaf_set, mut to_leaves, to_segs.view_of())
+        }
     }
 
     let notes: Map<blood.Hash, Vec<NoteEntry>> = Map.new()
@@ -161,15 +249,31 @@ pub fn Migration.Plan.new(
         let .Some(sym) = find_symbol(symbol) else { continue }
         if !origin_matches(origin, sym.origin) { continue }
         let segs = symbol.split(".")
-        push_rule_needles(mut leaf_set, mut leaves, segs.view_of())
-        let entry = NoteEntry { symbol: symbol.clone(), message: message.clone() }
-        match notes.get_cloned(sym.target) {
-            .Some(list) => { list.push(move entry); notes.insert(sym.target, move list) }
-            .None => notes.insert(sym.target, [move entry])
-        }
+        push_rule_needles(mut needle_set, mut needles, segs.view_of())
+        notes.push_entry(sym.target, NoteEntry { symbol: symbol.clone(), message: message.clone() })
     }
 
-    Migration.Plan { renames, rename_list, notes, leaves, prelude: blood.resolve.std_prelude() }
+    Migration.Plan {
+        renames, rename_list, notes, needles, to_leaves, prelude: blood.resolve.std_prelude(),
+    }
+}
+
+/// Mark the `.Rename` rules identified by `targets` as blocked (because a site in another file
+/// could not be moved safely or would capture an existing reference) and propagate blocking to any
+/// rule moving onto a now-retained symbol. Returns `true` when at least one previously active rule was newly blocked.
+pub fn Migration.Plan.block_rules(mut plan: Migration.Plan, targets: [blood.Hash]) -> bool {
+    let changed = false
+    for t in targets {
+        let .Some(ri) = plan.renames.get_cloned(t) else { continue }
+        if plan.rename_list[ri].mode is .Move && plan.rename_list[ri].scope is .Local {
+            plan.rename_list[ri].mode = .Blocked { reason: .None }
+            changed = true
+        }
+    }
+    if changed {
+        let _ = propagate_plan_blocks(mut plan.rename_list)
+    }
+    changed
 }
 
 /// Whether no `.Rename` or `.Note` rule matched a symbol in the workspace.
@@ -177,34 +281,41 @@ pub fn Migration.Plan.is_empty(plan: Migration.Plan) -> bool {
     plan.rename_list.len() == 0 && plan.notes.len() == 0
 }
 
-/// Fast substring prefilter: returns `false` only when `text` cannot spell any active rule's leaf
-/// segment (Blood has no import aliases, and raw `r#leaf` still contains `leaf`).
+/// Fast substring prefilter: returns `false` only when `text` cannot spell any rule's source leaf
+/// (or tagged-string interpolator tag for `*.begin`) or any active move's destination leaf.
 pub fn Migration.Plan.may_match(plan: Migration.Plan, text: str) -> bool {
-    for leaf in plan.leaves {
-        if text.contains(leaf) { return true }
+    for needle in plan.needles {
+        if text.contains(needle) { return true }
     }
     false
 }
 
-/// Resolve `text` with `record_refs = true`, plan simultaneous `.Rename` edits and `.Note`s, and
-/// verify every edit against a post-rename `blood.Names` overlay. Does not mutate disk.
+/// Resolve `text` with `record_refs = true`, plan simultaneous `.Rename` edits and `.Note`s, check
+/// untouched references for capture, and verify the exact surviving edit set against a post-rename
+/// `blood.Names` overlay. Does not mutate disk.
 pub fn Migration.Plan.run_file(
     plan: Migration.Plan,
     text: str,
     unit: Migration.Unit,
-    mut sess: Option<blood.resolve.Session>,
+    mut session: Option<blood.resolve.Session>,
     project: blood.Surface -> (blood.Names, Vec<Option<blood.Hash>>),
 ) -> Migration.FileOutcome fails { Error } {
-    if plan.is_empty() { return Migration.FileOutcome { edits: [], notes: [] } }
+    if plan.is_empty() { return Migration.FileOutcome { edits: [], notes: [], blocked_rules: [] } }
     let tree = parse_unit(text, unit)?
     let item_count = tree.items.len()
-    if item_count == 0 { return Migration.FileOutcome { edits: [], notes: [] } }
+    if item_count == 0 { return Migration.FileOutcome { edits: [], notes: [], blocked_rules: [] } }
+    let orig_expr_count = tree.exprs.len()
     let (pre_names, orig_self) = project(tree)
-    let active_sess = open_recording_session(mut sess, move pre_names, unit)
+    let active_sess = open_recording_session(mut session, move pre_names, unit)
     let slot: Vec<blood.Surface> = [move tree]
     let candidates: Vec<CandidateEdit> = []
     let skipped_rules: std.BTreeSet<u64> = std.BTreeSet.new()
+    let blocked: std.BTreeSet<u64> = std.BTreeSet.new()
     let notes: Vec<Migration.Note> = []
+    let orig_refs: Vec<Vec<RecordedRef>> = Vec.with_capacity(item_count)
+    let orig_spans: Vec<blood.TextSpan> = Vec.with_capacity(item_count)
+    let capture_items: Vec<u64> = []
+    let dot_spans: Option<std.BTreeSet<DotSpanKey>> = .None
     let resolve_err: Option<Error> = .None
     for k in 0..item_count {
         let out = blood.resolve.resolve_session_item(mut active_sess, mut slot, k.to_u32())
@@ -225,17 +336,36 @@ pub fn Migration.Plan.run_file(
         let self_target: Option<blood.Hash> = if k < orig_self.len() { orig_self[k] } else { .None }
         let it = slot[0].items[k]
         let lex = if it.ns != "" { it.ns.clone() } else { slot[0].ns.clone() }
-        collect_decl_candidate(plan, text, it, k, lex, self_target, mut candidates, mut notes)
-        collect_ref_candidates(plan, text, k, lex, self_target, pres.ref_sites.view_of(), mut candidates, mut skipped_rules, mut notes)
-        collect_open_dot_notes(plan, pres, mut notes)
+        let before_cands = candidates.len()
+        collect_decl_candidate(plan, text, it, k, lex, self_target, mut candidates, mut blocked, mut notes)
+        collect_ref_candidates(
+            plan, text, k, lex, self_target, pres.ref_sites.view_of(),
+            mut candidates, mut skipped_rules, mut blocked, mut notes,
+        )
+        collect_open_dot_notes(
+            plan, slot[0], orig_expr_count, pres, mut dot_spans, mut blocked, mut notes,
+        )
+        orig_spans.push(it.span)
+        let has_to_leaf = item_mentions_to_leaf(plan, text, it.span)
+        if has_to_leaf { capture_items.push(k) }
+        if candidates.len() > before_cands || has_to_leaf {
+            orig_refs.push(record_item_refs(text, pres.ref_sites.view_of(), self_target))
+        } else {
+            orig_refs.push([])
+        }
         recycle_presented(mut active_sess, move pres)
     }
-    sess = .Some(move active_sess)
+    session = .Some(move active_sess)
     if resolve_err is .Some(err) { fail err }
 
-    let deduped = dedup_candidates(plan, move candidates, mut notes)
-    if deduped.len() > 0 {
-        verify_candidates(plan, text, unit, item_count, orig_self.view_of(), skipped_rules, mut sess, project, mut deduped, mut notes)
+    let deduped = dedup_candidates(plan, move candidates, mut skipped_rules, mut blocked, mut notes)
+    apply_local_blocks(plan, mut blocked, mut deduped, mut notes)
+    if deduped.len() > 0 || capture_items.len() > 0 {
+        verify_candidates(
+            plan, text, unit, item_count, orig_self.view_of(), orig_refs.view_of(),
+            orig_spans.view_of(), capture_items.view_of(), mut skipped_rules, mut blocked, mut session,
+            project, mut deduped, mut notes,
+        )
     }
     let edits: Vec<SpanEdit> = []
     for c in move deduped {
@@ -245,13 +375,103 @@ pub fn Migration.Plan.run_file(
             .Dropped => ()
         }
     }
-    sort_notes(mut notes)
-    Migration.FileOutcome { edits, notes }
+    let blocked_rules: Vec<blood.Hash> = []
+    for ri in 0..plan.rename_list.len() {
+        if blocked.contains(ri) { blocked_rules.push(plan.rename_list[ri].target) }
+    }
+    notes.sort()
+    notes.dedup()
+    Migration.FileOutcome { edits, notes, blocked_rules }
 }
 
-priv fn recycle_presented(mut sess: blood.resolve.Session, move pres: blood.resolve.Presented) {
+priv fn propagate_plan_blocks(mut list: Vec<RenameEntry>) -> bool {
+    let any = false
+    loop {
+        let changed = false
+        for i in 0..list.len() {
+            if !(list[i].mode is .Move) { continue }
+            let .Some(j) = list[i].to_existing_rule else { continue }
+            if !(list[j].mode is .Move) {
+                let to_s = list[i].to_spell.clone()
+                let dep_s = list[j].from_spell.clone()
+                list[i].mode = .Blocked {
+                    reason: .Some("cannot rename to `$to_s`: `$dep_s` is retained at that name"),
+                }
+                changed = true
+                any = true
+            }
+        }
+        if !changed { break }
+    }
+    any
+}
+
+priv fn is_local_move(entry: RenameEntry) -> bool {
+    entry.scope is .Local && entry.mode is .Move
+}
+
+priv fn is_active_move(plan: Migration.Plan, ri: u64, blocked: std.BTreeSet<u64>) -> bool {
+    plan.rename_list[ri].mode is .Move && !blocked.contains(ri)
+}
+
+priv fn mark_rule_skipped(
+    plan: Migration.Plan,
+    ri: u64,
+    mut skipped_rules: std.BTreeSet<u64>,
+    mut blocked: std.BTreeSet<u64>,
+) {
+    if is_local_move(plan.rename_list[ri]) {
+        let _ = blocked.insert(ri)
+    } else {
+        let _ = skipped_rules.insert(ri)
+    }
+}
+
+/// Propagate `blocked` through the rename graph and drop every candidate belonging to a newly
+/// blocked rule, returning `true` if any active candidate was dropped or a new rule was blocked.
+priv fn apply_local_blocks(
+    plan: Migration.Plan,
+    mut blocked: std.BTreeSet<u64>,
+    mut candidates: Vec<CandidateEdit>,
+    mut notes: Vec<Migration.Note>,
+) -> bool {
+    if blocked.len() == 0 { return false }
+    let changed = false
+    let cascaded: std.BTreeSet<u64> = std.BTreeSet.new()
+    loop {
+        let step = false
+        for i in 0..plan.rename_list.len() {
+            if blocked.contains(i) || !is_local_move(plan.rename_list[i]) { continue }
+            let .Some(j) = plan.rename_list[i].to_existing_rule else { continue }
+            if blocked.contains(j) || !(plan.rename_list[j].mode is .Move) {
+                let _ = blocked.insert(i)
+                let _ = cascaded.insert(i)
+                step = true
+                changed = true
+            }
+        }
+        if !step { break }
+    }
+    for i in 0..candidates.len() {
+        if candidates[i].state is .Dropped { continue }
+        let ri = candidates[i].rule_idx
+        if !blocked.contains(ri) { continue }
+        if candidates[i].kind is .Decl && cascaded.contains(ri) {
+            let entry = plan.rename_list[ri]
+            if entry.to_existing_rule is .Some(j) {
+                let dep = plan.rename_list[j].from_spell
+                push_note(mut notes, candidates[i].lo, entry.from, "cannot rename to `${entry.to_spell}`: `$dep` is retained at that name")
+            }
+        }
+        candidates[i].state = .Dropped
+        changed = true
+    }
+    changed
+}
+
+priv fn recycle_presented(mut session: blood.resolve.Session, move pres: blood.resolve.Presented) {
     blood.resolve.resolve_session_recycle(
-        mut sess,
+        mut session,
         move pres.draft.def,
         move pres.draft.dots,
         move pres.expr_offsets,
@@ -277,9 +497,35 @@ priv fn push_rule_needles(mut seen: std.BTreeSet<str>, mut out: Vec<str>, segs: 
     }
 }
 
+priv fn item_mentions_to_leaf(plan: Migration.Plan, text: str, span: blood.TextSpan) -> bool {
+    if plan.to_leaves.len() == 0 { return false }
+    let lo = span.lo.to_u64()
+    let hi = span.hi.to_u64()
+    let slice = if lo < hi && hi <= text.len() { text[lo..hi] } else { text }
+    for leaf in plan.to_leaves {
+        if slice.contains(leaf) { return true }
+    }
+    false
+}
+
+priv fn record_item_refs(
+    text: str,
+    sites: [blood.resolve.RefSite],
+    self_target: Option<blood.Hash>,
+) -> Vec<RecordedRef> {
+    let out: Vec<RecordedRef> = Vec.with_capacity(sites.len())
+    for site in sites {
+        let resolved = if site.self_ref { self_target } else { site.target }
+        let .Some(target) = resolved else { continue }
+        let .Some(ps) = extract_ref_path(text, site) else { continue }
+        out.push(RecordedRef { lo: ps.lo, hi: ps.hi, target })
+    }
+    out
+}
+
 priv fn parse_unit(text: str, unit: Migration.Unit) -> blood.Surface fails { Error } {
     try {
-        blood.resolve.parse_for_unit(unit.path, unit.batch, text, unit.default_ns)?
+        blood.resolve.parse_for_unit(unit.path, unit.batch, text, "")?
     } catch {
         blood.Rejected { .. } => fail syntax_error()
     }
@@ -320,6 +566,7 @@ priv fn collect_decl_candidate(
     lex: str,
     self_target: Option<blood.Hash>,
     mut candidates: Vec<CandidateEdit>,
+    mut blocked: std.BTreeSet<u64>,
     mut notes: Vec<Migration.Note>,
 ) {
     if it.private_item || it.kind is .Test | .Impl | .DerivedImpl { return }
@@ -328,27 +575,41 @@ priv fn collect_decl_candidate(
     let entry = plan.rename_list[ri]
     let lo = it.name_span.lo.to_u64()
     let hi = it.name_span.hi.to_u64()
-    if lo >= hi || hi > text.len() { return }
-    if entry.to_occupied {
-        push_note(mut notes, lo, entry.from, "cannot rename declaration to `${entry.to}`: target name is already bound or shared by multiple rules")
+    if lo >= hi || hi > text.len() {
+        if is_local_move(entry) { let _ = blocked.insert(ri) }
         return
     }
+    match entry.mode {
+        .Blocked { reason } => {
+            if reason is .Some(msg) { push_note(mut notes, lo, entry.from, msg) }
+            return
+        }
+        .Merge => {
+            push_note(mut notes, lo, entry.from, "cannot rename declaration to `${entry.to_spell}`: target already exists; merge or remove it manually")
+            return
+        }
+        .Move => ()
+    }
     if trivia_has_comment(text, lo, hi) {
-        push_note(mut notes, lo, entry.from, "skipped rename of declaration to `${entry.to}`: comment inside name")
+        let _ = blocked.insert(ri)
+        push_note(mut notes, lo, entry.from, "skipped rename to `${entry.to_spell}`: comment inside declaration name")
         return
     }
     let new_name: Option<str> = if lex == "" {
-        if blood.declared_full(it, lex, entry.to_canon) == entry.to_canon { .Some(entry.to.clone()) } else { .None }
-    } else if has_ns_prefix(entry.to_canon, lex) {
-        let drop_n = count_segments(lex)
-        let rel = drop_prefix_segments(entry.to, drop_n)
-        let rel_canon = drop_prefix_segments(entry.to_canon, drop_n)
-        if blood.declared_full(it, lex, rel_canon) == entry.to_canon { .Some(rel) } else { .None }
+        if blood.declared_full(it, lex, entry.to) == entry.to { .Some(entry.to_spell.clone()) } else { .None }
+    } else if has_ns_prefix(entry.to, lex) {
+        let rel = entry.to[lex.len() + 1..entry.to.len()].clone()
+        if blood.declared_full(it, lex, rel) == entry.to {
+            .Some(blood.print.escape_path(rel))
+        } else {
+            .None
+        }
     } else {
         .None
     }
     let .Some(after) = new_name else {
-        push_note(mut notes, lo, entry.from, "declaration moves to `${entry.to}` in another namespace; move it manually")
+        let _ = blocked.insert(ri)
+        push_note(mut notes, lo, entry.from, "skipped rename to `${entry.to_spell}`: declaration moves to another namespace; move it manually")
         return
     }
     candidates.push(CandidateEdit {
@@ -367,6 +628,7 @@ priv fn collect_ref_candidates(
     sites: [blood.resolve.RefSite],
     mut candidates: Vec<CandidateEdit>,
     mut skipped_rules: std.BTreeSet<u64>,
+    mut blocked: std.BTreeSet<u64>,
     mut notes: Vec<Migration.Note>,
 ) {
     for site in sites {
@@ -378,53 +640,98 @@ priv fn collect_ref_candidates(
         }
         let .Some(ri) = plan.renames.get_cloned(th) else { continue }
         let entry = plan.rename_list[ri]
+        if entry.mode is .Blocked { continue }
         let .Some(ps) = extract_ref_path(text, site) else {
-            let _ = skipped_rules.insert(ri)
-            push_note(mut notes, site.span.lo.to_u64(), entry.from, "skipped rename to `${entry.to}`: could not isolate path in reference span")
+            mark_rule_skipped(plan, ri, mut skipped_rules, mut blocked)
+            push_note(mut notes, site.span.lo.to_u64(), entry.from, "skipped rename to `${entry.to_spell}`: could not isolate path in reference span")
             continue
         }
         if !is_segment_suffix(ps.segs.view_of(), entry.from_segs.view_of()) {
-            let _ = skipped_rules.insert(ri)
-            push_note(mut notes, ps.lo, entry.from, "skipped rename to `${entry.to}`: reference does not spell a direct path suffix")
+            mark_rule_skipped(plan, ri, mut skipped_rules, mut blocked)
+            push_note(mut notes, ps.lo, entry.from, "skipped rename to `${entry.to_spell}`: reference does not spell a direct path suffix")
             continue
         }
         if trivia_has_comment(text, ps.lo, ps.hi) {
-            let _ = skipped_rules.insert(ri)
-            push_note(mut notes, ps.lo, entry.from, "skipped rename to `${entry.to}`: comment inside path")
+            mark_rule_skipped(plan, ri, mut skipped_rules, mut blocked)
+            push_note(mut notes, ps.lo, entry.from, "skipped rename to `${entry.to_spell}`: comment inside path")
             continue
         }
         let (preferred, is_short) = choose_replacement(entry, ps.segs.len(), lex, plan.prelude)
         candidates.push(CandidateEdit {
             item, rule_idx: ri, lo: ps.lo, hi: ps.hi,
-            short_after: preferred, full_after: entry.to.clone(),
+            short_after: preferred, full_after: entry.to_spell.clone(),
             kind: .Ref, state: if is_short { .Short } else { .Full },
         })
     }
 }
 
+/// Index handwritten dot calls (and receiverless `.member(...)` calls) from the pre-resolution
+/// `Surface` so compiler-synthesized `Open.DotCall`s (such as string-interpolation `push`/`lit`/
+/// `val`/`finish`) never emit misleading notes.
+priv fn build_source_dot_spans(surf: blood.Surface, orig_expr_count: u64) -> std.BTreeSet<DotSpanKey> {
+    let out: std.BTreeSet<DotSpanKey> = std.BTreeSet.new()
+    let limit = if orig_expr_count < surf.exprs.len() { orig_expr_count } else { surf.exprs.len() }
+    for i in 0..limit {
+        let e = surf.exprs[i]
+        if e.span.lo >= e.span.hi { continue }
+        match e.kind {
+            .DotCall { member, .. } => {
+                let _ = out.insert(DotSpanKey { lo: e.span.lo, hi: e.span.hi, member: member.clone() })
+            }
+            .Call { callee, .. } => {
+                if callee.index() < limit && surf.exprs[callee.index()].kind is .ImplicitVariant { name } {
+                    let _ = out.insert(DotSpanKey { lo: e.span.lo, hi: e.span.hi, member: name.clone() })
+                }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
 priv fn collect_open_dot_notes(
     plan: Migration.Plan,
+    surf: blood.Surface,
+    orig_expr_count: u64,
     pres: blood.resolve.Presented,
+    mut dot_spans: Option<std.BTreeSet<DotSpanKey>>,
+    mut blocked: std.BTreeSet<u64>,
     mut notes: Vec<Migration.Note>,
 ) {
     if pres.draft.dots.len() == 0 || pres.draft.open.len() == 0 { return }
     let matched: Vec<u64> = []
     for di in 0..pres.draft.dots.len() {
         let t = pres.draft.dots[di].target
-        if plan.renames.contains(t) || plan.notes.contains(t) { matched.push(di) }
+        let has_rename = match plan.renames.get_cloned(t) {
+            .Some(ri) => !(plan.rename_list[ri].mode is .Blocked)
+            .None => false
+        }
+        if has_rename || plan.notes.contains(t) { matched.push(di) }
     }
     if matched.len() == 0 { return }
+    if dot_spans is .None {
+        dot_spans = .Some(build_source_dot_spans(surf, orig_expr_count))
+    }
+    let .Some(spans) = dot_spans else { return }
     for op in pres.draft.open {
         let .DotCall { expr, member } = op else { continue }
         let idx = expr.to_u64()
-        let at = if idx < pres.expr_offsets.len() { pres.expr_offsets[idx].to_u64() } else { 0 }
+        if idx >= pres.expr_offsets.len() || idx >= pres.expr_ends.len() { continue }
+        let lo = pres.expr_offsets[idx]
+        let hi = pres.expr_ends[idx]
+        if lo >= hi { continue }
+        if !spans.contains(DotSpanKey { lo, hi, member: member.clone() }) { continue }
+        let at = lo.to_u64()
         let seen: Set<blood.Hash> = Set.new()
         for di in matched {
             let dc = pres.draft.dots[di]
             if dc.member != member || !seen.insert(dc.target) { continue }
             if plan.renames.get_cloned(dc.target) is .Some(ri) {
                 let entry = plan.rename_list[ri]
-                push_note(mut notes, at, entry.from, "receiver dot call `.$member(...)` may target `${entry.from}` (rename to `${entry.to}` needs type-directed resolution)")
+                if !(entry.mode is .Blocked) {
+                    if is_local_move(entry) { let _ = blocked.insert(ri) }
+                    push_note(mut notes, at, entry.from, "receiver dot call `.$member(...)` may target `${entry.from_spell}` (rename to `${entry.to_spell}` needs type-directed resolution)")
+                }
             }
             if plan.notes.get_view(dc.target) is .Some(nlist) {
                 for ne in nlist.view_of() {
@@ -484,84 +791,69 @@ priv fn has_ns_prefix(path: str, ns: str) -> bool {
     ns.len() > 0 && path.len() > ns.len() && path.starts_with(ns) && path.byte(ns.len()) == '.'
 }
 
-priv fn count_segments(path: str) -> u64 {
-    let n: u64 = 1
-    for i in 0..path.len() {
-        if path.byte(i) == '.' { n += 1 }
-    }
-    n
-}
-
-priv fn drop_prefix_segments(path: str, count: u64) -> str {
-    let seen: u64 = 0
-    for i in 0..path.len() {
-        if path.byte(i) == '.' {
-            seen += 1
-            if seen == count { return path[i + 1..path.len()].clone() }
-        }
-    }
-    path.clone()
-}
-
 priv fn choose_replacement(
     entry: RenameEntry,
     written_len: u64,
     lex: str,
     prelude: Map<str, str>,
 ) -> (str, bool) {
-    if written_len == entry.from_segs.len() { return (entry.to.clone(), false) }
-    if has_ns_prefix(entry.to_canon, lex) {
-        let drop_n = count_segments(lex)
-        let rel = drop_prefix_segments(entry.to, drop_n)
-        let rel_canon = drop_prefix_segments(entry.to_canon, drop_n)
+    if written_len == entry.from_segs.len() { return (entry.to_spell.clone(), false) }
+    if has_ns_prefix(entry.to, lex) {
+        let rel = entry.to[lex.len() + 1..entry.to.len()].clone()
         // Multi-segment heads starting with `std.` are always absolute in `blood.resolve`.
-        if !rel_canon.starts_with("std.") { return (rel, true) }
+        if !rel.starts_with("std.") { return (blood.print.escape_path(rel), true) }
     }
-    if has_ns_prefix(entry.to_canon, "std") {
-        let rel_canon = drop_prefix_segments(entry.to_canon, 1)
-        let head = match (try rel_canon.find(".")) {
-            .Ok(dot) => rel_canon[0..dot].clone()
-            .Err => rel_canon.clone()
+    if has_ns_prefix(entry.to, "std") {
+        let rel = entry.to[4..entry.to.len()].clone()
+        let head = match (try rel.find(".")) {
+            .Ok(dot) => rel[0..dot].clone()
+            .Err => rel.clone()
         }
         if prelude.get_view(head) is .Some(mapped) && mapped == "std.$head" {
-            return (drop_prefix_segments(entry.to, 1), true)
+            return (blood.print.escape_path(rel), true)
         }
     }
-    (entry.to.clone(), false)
+    (entry.to_spell.clone(), false)
 }
 
+/// Collapse identical duplicate `RefSite` candidates and drop every member of any connected
+/// conflicting or overlapping span group, recording all affected rules as skipped or blocked.
 priv fn dedup_candidates(
     plan: Migration.Plan,
     move raw: Vec<CandidateEdit>,
+    mut skipped_rules: std.BTreeSet<u64>,
+    mut blocked: std.BTreeSet<u64>,
     mut notes: Vec<Migration.Note>,
 ) -> Vec<CandidateEdit> {
     if raw.len() <= 1 { return raw }
     raw.sort_by { a, b => compare_spans(a.lo, a.hi, b.lo, b.hi) }
     let out: Vec<CandidateEdit> = Vec.with_capacity(raw.len())
+    let group_lo: u64 = 0
+    let group_hi: u64 = 0
+    let group_conflicted = false
     for cur in move raw {
-        if out.len() > 0 {
+        if out.len() > 0 && spans_overlap(group_lo, group_hi, cur.lo, cur.hi) {
             let last = out.len() - 1
-            if out[last].lo == cur.lo && out[last].hi == cur.hi {
-                let prev_e = plan.rename_list[out[last].rule_idx]
-                let cur_e = plan.rename_list[cur.rule_idx]
-                if prev_e.expected != cur_e.expected || out[last].full_after != cur.full_after {
-                    out[last].state = .Dropped
-                    push_note(mut notes, cur.lo, cur_e.from, "skipped conflicting renames at the same span")
-                }
+            let same_span = out[last].lo == cur.lo && out[last].hi == cur.hi
+            let prev_e = plan.rename_list[out[last].rule_idx]
+            let cur_e = plan.rename_list[cur.rule_idx]
+            if !group_conflicted && same_span && prev_e.expected == cur_e.expected && out[last].full_after == cur.full_after {
                 continue
             }
-            if spans_overlap(out[last].lo, out[last].hi, cur.lo, cur.hi) {
-                let j = out.len()
-                while j > 0 {
-                    j -= 1
-                    if !spans_overlap(out[j].lo, out[j].hi, cur.lo, cur.hi) { break }
-                    out[j].state = .Dropped
-                }
-                let cur_e = plan.rename_list[cur.rule_idx]
-                push_note(mut notes, cur.lo, cur_e.from, "skipped overlapping rename spans")
-                continue
+            if !group_conflicted {
+                out[last].state = .Dropped
+                mark_rule_skipped(plan, out[last].rule_idx, mut skipped_rules, mut blocked)
+                group_conflicted = true
             }
+            if cur.hi > group_hi { group_hi = cur.hi }
+            mark_rule_skipped(plan, cur.rule_idx, mut skipped_rules, mut blocked)
+            let msg = if same_span { "skipped conflicting renames at the same span" } else { "skipped overlapping rename spans" }
+            push_note(mut notes, cur.lo, cur_e.from, msg)
+            continue
         }
+        group_lo = cur.lo
+        group_hi = cur.hi
+        group_conflicted = false
         out.push(move cur)
     }
     out
@@ -585,40 +877,61 @@ priv fn splice_active(text: str, candidates: [CandidateEdit]) -> Option<(str, Ve
         let new_lo = out_len + (c.lo - src_at)
         let new_hi = new_lo + after.len()
         splicer.push(text, SpanEdit { lo: c.lo, hi: c.hi, after: after.clone() })
-        spans.push(ActiveSpan { index: i, new_lo, new_hi })
+        spans.push(ActiveSpan { index: i, old_lo: c.lo, old_hi: c.hi, new_lo, new_hi })
         src_at = c.hi
         out_len = new_hi
     }
     .Some((splicer.finish(text), spans))
 }
 
+/// Shift an untouched pre-edit span `[lo, hi)` through sorted non-overlapping `active` edits,
+/// returning `.None` when an active edit overlaps it.
+priv fn shift_untouched_span(active: [ActiveSpan], lo: u64, hi: u64) -> Option<(u64, u64)> {
+    let src_at: u64 = 0
+    let out_at: u64 = 0
+    for sp in active {
+        if sp.old_hi <= lo {
+            src_at = sp.old_hi
+            out_at = sp.new_hi
+            continue
+        }
+        if sp.old_lo < hi { return .None }
+        break
+    }
+    let new_lo = out_at + (lo - src_at)
+    .Some((new_lo, new_lo + (hi - lo)))
+}
+
+/// Apply only active (non-blocked) `.Move` rules to `names`. `.Merge` and `.Blocked` rules keep
+/// their original declarations; skipped `.External` rules keep `from` when uncontested so sibling
+/// clean caller edits in the same item still resolve.
 priv fn overlay_post_names(
     plan: Migration.Plan,
-    candidates: [CandidateEdit],
     skipped_rules: std.BTreeSet<u64>,
+    blocked: std.BTreeSet<u64>,
     mut names: blood.Names,
 ) {
-    let dropped_rules = skipped_rules.clone()
-    for c in candidates {
-        if c.state is .Dropped { let _ = dropped_rules.insert(c.rule_idx) }
-    }
     let to_remove: Vec<str> = []
     let keys = names.bindings.keys_view()
     let vals = names.bindings.values_view()
     for i in 0..keys.len() {
-        if plan.renames.contains(vals[i]) { to_remove.push(keys[i].clone()) }
-    }
-    for key in move to_remove { let _ = names.bindings.remove(key) }
-    for entry in plan.rename_list {
-        // Leave any surviving binding (such as a file-private shadow or existing public merge
-        // target) intact so re-resolution detects shadows instead of masking them.
-        if !names.bindings.contains(entry.to_canon) {
-            names.bindings.insert(entry.to_canon.clone(), entry.expected)
+        if plan.renames.get_cloned(vals[i]) is .Some(ri) && is_active_move(plan, ri, blocked) {
+            to_remove.push(keys[i].clone())
         }
     }
-    if dropped_rules.len() > 0 {
+    for key in move to_remove { let _ = names.bindings.remove(key) }
+    for ri in 0..plan.rename_list.len() {
+        if !is_active_move(plan, ri, blocked) { continue }
+        let entry = plan.rename_list[ri]
+        // Leave any surviving binding (such as a file-private shadow) intact so re-resolution
+        // detects shadows instead of masking them.
+        if !names.bindings.contains(entry.to) {
+            names.bindings.insert(entry.to.clone(), entry.expected)
+        }
+    }
+    if skipped_rules.len() > 0 {
         for ri in 0..plan.rename_list.len() {
-            if !dropped_rules.contains(ri) { continue }
+            if !skipped_rules.contains(ri) || !is_active_move(plan, ri, blocked) { continue }
             let entry = plan.rename_list[ri]
             if !names.bindings.contains(entry.from) {
                 names.bindings.insert(entry.from.clone(), entry.target)
@@ -627,36 +940,33 @@ priv fn overlay_post_names(
     }
 }
 
-priv fn decl_shadowed_in(names: blood.Names, to_canon: str, expected: blood.Hash) -> bool {
-    if names.bindings.get_cloned(to_canon) is .Some(h) && h != expected { return true }
-    let (ns, short) = match (try std.text.rfind(to_canon, ".")) {
-        .Ok(dot) => (to_canon[0..dot].clone(), to_canon[dot + 1..to_canon.len()].clone())
-        .Err => ("", to_canon.clone())
+priv fn decl_shadowed_in(names: blood.Names, to: str, expected: blood.Hash) -> bool {
+    if names.bindings.get_cloned(to) is .Some(h) && h != expected { return true }
+    let (ns, short) = match (try std.text.rfind(to, ".")) {
+        .Ok(dot) => (to[0..dot].clone(), to[dot + 1..to.len()].clone())
+        .Err => ("", to.clone())
     }
     let uk = blood.resolve.unqual_key(ns, short)
     names.bindings.get_cloned(uk) is .Some(h) && h != expected
 }
 
-priv fn ref_matches_expected(
+priv fn find_ref_target(
     cand_text: str,
     sites: [blood.resolve.RefSite],
     self_target: Option<blood.Hash>,
     new_lo: u64,
     new_hi: u64,
-    expected: blood.Hash,
-) -> bool {
+) -> Option<blood.Hash> {
     for site in sites {
         let slo = site.span.lo.to_u64()
         let shi = site.span.hi.to_u64()
         if slo > new_lo || shi < new_hi { continue }
         if slo != new_lo && (slo >= cand_text.len() || cand_text.byte(slo) != '@') { continue }
-        let resolved = if site.self_ref { self_target } else { site.target }
-        if !(resolved is .Some(h) && h == expected) { continue }
         if extract_ref_path(cand_text, site) is .Some(ps) && ps.lo == new_lo && ps.hi == new_hi {
-            return true
+            return if site.self_ref { self_target } else { site.target }
         }
     }
-    false
+    .None
 }
 
 priv fn advance_failed(
@@ -664,6 +974,8 @@ priv fn advance_failed(
     mut c: CandidateEdit,
     action: FailureAction,
     reason: str,
+    mut skipped_rules: std.BTreeSet<u64>,
+    mut blocked: std.BTreeSet<u64>,
     mut notes: Vec<Migration.Note>,
 ) {
     if action is .UpgradeOrDrop && c.state is .Short && c.short_after != c.full_after {
@@ -672,7 +984,8 @@ priv fn advance_failed(
     }
     let entry = plan.rename_list[c.rule_idx]
     c.state = .Dropped
-    push_note(mut notes, c.lo, entry.from, "skipped rename to `${entry.to}`: $reason")
+    mark_rule_skipped(plan, c.rule_idx, mut skipped_rules, mut blocked)
+    push_note(mut notes, c.lo, entry.from, "skipped rename to `${entry.to_spell}`: $reason")
 }
 
 priv fn fail_active_group(
@@ -682,12 +995,117 @@ priv fn fail_active_group(
     action: FailureAction,
     reason: str,
     mut candidates: Vec<CandidateEdit>,
+    mut skipped_rules: std.BTreeSet<u64>,
+    mut blocked: std.BTreeSet<u64>,
     mut notes: Vec<Migration.Note>,
 ) {
     for ai in ais {
         let ci = active[ai].index
-        advance_failed(plan, mut candidates[ci], action, reason, mut notes)
+        if candidates[ci].state is .Dropped { continue }
+        advance_failed(plan, mut candidates[ci], action, reason, mut skipped_rules, mut blocked, mut notes)
     }
+}
+
+priv fn drop_all_active(
+    plan: Migration.Plan,
+    reason: str,
+    mut candidates: Vec<CandidateEdit>,
+    mut skipped_rules: std.BTreeSet<u64>,
+    mut blocked: std.BTreeSet<u64>,
+    mut notes: Vec<Migration.Note>,
+) {
+    for i in 0..candidates.len() {
+        if candidates[i].state is .Dropped { continue }
+        advance_failed(plan, mut candidates[i], .Drop, reason, mut skipped_rules, mut blocked, mut notes)
+    }
+    let _ = apply_local_blocks(plan, mut blocked, mut candidates, mut notes)
+}
+
+/// Detect untouched references in one re-resolved item whose target shifted under `post_names`.
+/// Blocks capturing `.Local` moves (returning `true` to trigger re-verification) and records notes
+/// for capturing `.External` moves without forcing another round.
+priv fn check_untouched_captures(
+    plan: Migration.Plan,
+    text: str,
+    cand_text: str,
+    pre_refs: [RecordedRef],
+    active: [ActiveSpan],
+    post_sites: [blood.resolve.RefSite],
+    self_target: Option<blood.Hash>,
+    mut blocked: std.BTreeSet<u64>,
+    mut notes: Vec<Migration.Note>,
+) -> bool {
+    let blocked_any = false
+    for pre in pre_refs {
+        let .Some((new_lo, new_hi)) = shift_untouched_span(active, pre.lo, pre.hi) else { continue }
+        let post_t = find_ref_target(cand_text, post_sites, self_target, new_lo, new_hi)
+        if post_t is .Some(h) && h == pre.target { continue }
+        let blamed = false
+        if post_t is .Some(h) {
+            for ri in 0..plan.rename_list.len() {
+                if !is_active_move(plan, ri, blocked) { continue }
+                let entry = plan.rename_list[ri]
+                if entry.expected != h { continue }
+                blamed = true
+                if entry.scope is .Local {
+                    let _ = blocked.insert(ri)
+                    blocked_any = true
+                    push_note(mut notes, pre.lo, entry.from, "skipped rename to `${entry.to_spell}`: would capture an existing reference here")
+                } else {
+                    push_note(mut notes, pre.lo, entry.from, "rename to `${entry.to_spell}` would capture an existing reference here")
+                }
+            }
+        }
+        if !blamed {
+            let spelled = if pre.hi <= text.len() { text[pre.lo..pre.hi] } else { "" }
+            for ri in 0..plan.rename_list.len() {
+                if !is_active_move(plan, ri, blocked) { continue }
+                let entry = plan.rename_list[ri]
+                if !spelled.contains(entry.to_leaf) { continue }
+                if entry.scope is .Local {
+                    let _ = blocked.insert(ri)
+                    blocked_any = true
+                    push_note(mut notes, pre.lo, entry.from, "skipped rename to `${entry.to_spell}`: would alter an existing reference here")
+                } else {
+                    push_note(mut notes, pre.lo, entry.from, "rename to `${entry.to_spell}` would alter an existing reference here")
+                }
+            }
+        }
+    }
+    blocked_any
+}
+
+priv fn block_capture_suspects(
+    plan: Migration.Plan,
+    text: str,
+    span: blood.TextSpan,
+    mut blocked: std.BTreeSet<u64>,
+    mut notes: Vec<Migration.Note>,
+) -> bool {
+    let lo = span.lo.to_u64()
+    let hi = span.hi.to_u64()
+    let slice = if lo < hi && hi <= text.len() { text[lo..hi] } else { text }
+    let any = false
+    for ri in 0..plan.rename_list.len() {
+        if !is_active_move(plan, ri, blocked) { continue }
+        let entry = plan.rename_list[ri]
+        if !slice.contains(entry.to_leaf) { continue }
+        if entry.scope is .Local {
+            let _ = blocked.insert(ri)
+            any = true
+            if lo < text.len() {
+                push_note(mut notes, lo, entry.from, "skipped rename to `${entry.to_spell}`: would break resolution of an existing item")
+            }
+        }
+    }
+    any
+}
+
+priv fn has_any_active_move(plan: Migration.Plan, blocked: std.BTreeSet<u64>) -> bool {
+    for ri in 0..plan.rename_list.len() {
+        if is_active_move(plan, ri, blocked) { return true }
+    }
+    false
 }
 
 priv fn verify_candidates(
@@ -696,67 +1114,76 @@ priv fn verify_candidates(
     unit: Migration.Unit,
     item_count: u64,
     orig_self: [Option<blood.Hash>],
-    skipped_rules: std.BTreeSet<u64>,
-    mut sess: Option<blood.resolve.Session>,
+    orig_refs: [Vec<RecordedRef>],
+    orig_spans: [blood.TextSpan],
+    capture_items: [u64],
+    mut skipped_rules: std.BTreeSet<u64>,
+    mut blocked: std.BTreeSet<u64>,
+    mut session: Option<blood.resolve.Session>,
     project: blood.Surface -> (blood.Names, Vec<Option<blood.Hash>>),
     mut candidates: Vec<CandidateEdit>,
     mut notes: Vec<Migration.Note>,
 ) {
-    // At most 3 bounded rounds: rounds 0 and 1 may upgrade shadowed short spellings to full paths;
-    // round 2 only drops, so no unverified edit escapes.
+    // Rounds 0..2 may upgrade shadowed short spellings to full paths; later rounds only drop.
+    // Returns early only when the exact surviving edit set and active-rule overlay resolve cleanly
+    // with zero changes; otherwise every remaining edit is dropped after the loop.
     let resolve_reason = "replacement is shadowed or fails name resolution here"
-    for round in 0u64..3u64 {
+    for round in 0u64..MAX_VERIFY_ROUNDS {
         let action: FailureAction = if round < 2 { .UpgradeOrDrop } else { .Drop }
         let .Some((cand_text, active)) = splice_active(text, candidates.view_of()) else {
-            for i in 0..candidates.len() {
-                if !(candidates[i].state is .Dropped) {
-                    advance_failed(plan, mut candidates[i], .Drop, "invalid replacement span", mut notes)
-                }
-            }
+            drop_all_active(plan, "invalid replacement span", mut candidates, mut skipped_rules, mut blocked, mut notes)
             return
         }
-        if active.len() == 0 { return }
+        let check_captures = capture_items.len() > 0 && has_any_active_move(plan, blocked)
+        if active.len() == 0 && !check_captures { return }
         let .Ok(cand_tree) = (try parse_unit(cand_text, unit)) else {
-            let upgraded = false
+            let changed = false
             for sp in active {
-                let was_short = candidates[sp.index].state is .Short
-                advance_failed(plan, mut candidates[sp.index], action, "replacement does not parse cleanly here", mut notes)
-                if was_short && candidates[sp.index].state is .Full { upgraded = true }
+                if candidates[sp.index].state is .Dropped { continue }
+                advance_failed(plan, mut candidates[sp.index], action, "replacement does not parse cleanly here", mut skipped_rules, mut blocked, mut notes)
+                changed = true
             }
-            if !upgraded { return }
+            let _ = apply_local_blocks(plan, mut blocked, mut candidates, mut notes)
+            if !changed { return }
             continue
         }
         if cand_tree.items.len() != item_count {
-            for sp in active {
-                advance_failed(plan, mut candidates[sp.index], .Drop, "replacement changed item structure", mut notes)
-            }
+            drop_all_active(plan, "replacement changed item structure", mut candidates, mut skipped_rules, mut blocked, mut notes)
             return
         }
         let (post_names, _) = project(cand_tree)
-        overlay_post_names(plan, candidates.view_of(), skipped_rules, mut post_names)
+        overlay_post_names(plan, skipped_rules, blocked, mut post_names)
 
-        let touched: std.BTreeMap<u64, Vec<u64>> = std.BTreeMap.new()
+        let touched: Map<u64, Vec<u64>> = Map.new()
         let dropped_decl = false
         for ai in 0..active.len() {
             let ci = active[ai].index
             let entry = plan.rename_list[candidates[ci].rule_idx]
-            if candidates[ci].kind is .Decl && decl_shadowed_in(post_names, entry.to_canon, entry.expected) {
-                advance_failed(plan, mut candidates[ci], .Drop, "target declaration is shadowed by a private binding in scope", mut notes)
+            if candidates[ci].kind is .Decl && decl_shadowed_in(post_names, entry.to, entry.expected) {
+                advance_failed(plan, mut candidates[ci], .Drop, "target declaration is shadowed by a private binding in scope", mut skipped_rules, mut blocked, mut notes)
                 dropped_decl = true
                 continue
             }
-            let item = candidates[ci].item
-            match touched.get_cloned(item) {
-                .Some(list) => { list.push(ai); touched.insert(item, move list) }
-                .None => touched.insert(item, [ai])
+            touched.push_entry(candidates[ci].item, ai)
+        }
+        if dropped_decl {
+            let _ = apply_local_blocks(plan, mut blocked, mut candidates, mut notes)
+            continue
+        }
+        if check_captures {
+            for item in capture_items {
+                let _ = touched.ensure_default<u64, Vec<u64>>(item)
             }
         }
-        if dropped_decl && round < 2 { continue }
+        let item_order: Vec<u64> = [k for k in touched.keys_view()]
+        item_order.sort()
 
-        let active_sess = open_recording_session(mut sess, move post_names, unit)
+        let active_sess = open_recording_session(mut session, move post_names, unit)
         let slot: Vec<blood.Surface> = [move cand_tree]
         let need_rerun = false
-        for (item, ais) in touched.entries_cloned() {
+        for item in item_order {
+            let .Some(ais_view) = touched.get_view(item) else { continue }
+            let ais = ais_view.view_of()
             let self_target: Option<blood.Hash> = if item < orig_self.len() { orig_self[item] } else { .None }
             let out = blood.resolve.resolve_session_item(mut active_sess, mut slot, item.to_u32())
             match move out {
@@ -764,46 +1191,72 @@ priv fn verify_candidates(
                     for ai in ais {
                         let sp = active[ai]
                         let ci = sp.index
+                        if candidates[ci].state is .Dropped { continue }
                         let entry = plan.rename_list[candidates[ci].rule_idx]
                         let ok = match candidates[ci].kind {
-                            .Decl => blood.surface_binding(slot[0], slot[0].items[item]) == entry.to_canon
-                            .Ref => ref_matches_expected(
-                                cand_text, pres.ref_sites.view_of(), self_target,
-                                sp.new_lo, sp.new_hi, entry.expected,
-                            )
+                            .Decl => blood.surface_binding(slot[0], slot[0].items[item]) == entry.to
+                            .Ref => find_ref_target(
+                                cand_text, pres.ref_sites.view_of(), self_target, sp.new_lo, sp.new_hi,
+                            ) is .Some(h) && h == entry.expected
                         }
                         if !ok {
-                            advance_failed(plan, mut candidates[ci], action, "replacement is shadowed or does not resolve to the target here", mut notes)
+                            advance_failed(plan, mut candidates[ci], action, "replacement is shadowed or does not resolve to the target here", mut skipped_rules, mut blocked, mut notes)
                             need_rerun = true
                         }
+                    }
+                    if check_untouched_captures(
+                        plan, text, cand_text, orig_refs[item].view_of(), active.view_of(),
+                        pres.ref_sites.view_of(), self_target, mut blocked, mut notes,
+                    ) {
+                        need_rerun = true
                     }
                     recycle_presented(mut active_sess, move pres)
                 }
                 .Rejected { diags } => {
-                    let hit_any = false
-                    if round < 2 {
-                        for ai in ais {
-                            let sp = active[ai]
-                            if diags_touch_span(diags.view_of(), sp.new_lo, sp.new_hi) {
-                                advance_failed(plan, mut candidates[sp.index], action, resolve_reason, mut notes)
-                                hit_any = true
+                    if ais.len() == 0 {
+                        if block_capture_suspects(plan, text, orig_spans[item], mut blocked, mut notes) {
+                            need_rerun = true
+                        }
+                    } else {
+                        let hit_any = false
+                        if round < 2 {
+                            for ai in ais {
+                                let sp = active[ai]
+                                if diags_touch_span(diags.view_of(), sp.new_lo, sp.new_hi) {
+                                    advance_failed(plan, mut candidates[sp.index], action, resolve_reason, mut skipped_rules, mut blocked, mut notes)
+                                    hit_any = true
+                                }
                             }
                         }
+                        if !hit_any {
+                            fail_active_group(plan, ais, active.view_of(), action, resolve_reason, mut candidates, mut skipped_rules, mut blocked, mut notes)
+                            let _ = block_capture_suspects(plan, text, orig_spans[item], mut blocked, mut notes)
+                        }
+                        need_rerun = true
                     }
-                    if !hit_any {
-                        fail_active_group(plan, ais.view_of(), active.view_of(), action, resolve_reason, mut candidates, mut notes)
-                    }
-                    need_rerun = true
                 }
                 .Unsupported => {
-                    fail_active_group(plan, ais.view_of(), active.view_of(), action, resolve_reason, mut candidates, mut notes)
-                    need_rerun = true
+                    if ais.len() == 0 {
+                        if block_capture_suspects(plan, text, orig_spans[item], mut blocked, mut notes) {
+                            need_rerun = true
+                        }
+                    } else {
+                        fail_active_group(plan, ais, active.view_of(), action, resolve_reason, mut candidates, mut skipped_rules, mut blocked, mut notes)
+                        need_rerun = true
+                    }
                 }
             }
         }
-        sess = .Some(move active_sess)
+        session = .Some(move active_sess)
+        if apply_local_blocks(plan, mut blocked, mut candidates, mut notes) {
+            need_rerun = true
+        }
         if !need_rerun { return }
     }
+    drop_all_active(
+        plan, "could not verify replacement within bounded resolution rounds",
+        mut candidates, mut skipped_rules, mut blocked, mut notes,
+    )
 }
 
 priv fn diags_touch_span(diags: [blood.Diag], lo: u64, hi: u64) -> bool {
@@ -813,15 +1266,4 @@ priv fn diags_touch_span(diags: [blood.Diag], lo: u64, hi: u64) -> bool {
         }
     }
     false
-}
-
-priv fn sort_notes(mut notes: Vec<Migration.Note>) {
-    if notes.len() <= 1 { return }
-    notes.sort_by { a, b =>
-        let ca = a.at.cmp(b.at)
-        if !(ca is .Equal) { return ca }
-        let cs = a.symbol.cmp(b.symbol)
-        if !(cs is .Equal) { return cs }
-        a.message.cmp(b.message)
-    }
 }

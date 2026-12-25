@@ -532,7 +532,7 @@ test "rewrite apply enforces git gate fail-closed, omits diff JSON, and reports 
     }
 }
 
-test "rewrite runs declarative Migration file end to end, excludes itself, and scopes origins" {
+test "rewrite runs declarative Migration file end to end, blocks unsafe local moves, and re-ingests cleanly" {
     provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-mig")?
         defer { let _ = try tmp.close() }
@@ -541,8 +541,10 @@ test "rewrite runs declarative Migration file end to end, excludes itself, and s
         b2b_put(ws, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
         b2b_put(ws, "std/core.blood", "namespace std\npub struct Old { pub v: u64 }\npub fn gone() -> u64 { 1 }\n")
         b2b_put(ws, "app/package.blood", "Package { name: \"app\" }\n")
-        b2b_put(ws, "app/priv_sib.blood", "namespace app\npriv fn Taken() -> u64 { 0 }\n")
-        b2b_put(ws, "app/main.blood", "namespace app;\npub struct Local { pub v: u64 }\npub fn Free() -> u64 { 1 }\npub fn run(x: std.Old, y: Local) -> u64 {\n    let _ = std.gone()\n    x.v + y.v\n}\n")
+        b2b_put(ws, "app/priv_sib.blood", "namespace app\npriv fn Taken() -> u64 { 0 }\npub struct Box { pub v: u64 }\npriv fn Box.taken() -> u64 { 0 }\npub enum Color { Red }\npub fn call_free() -> u64 { Free() + Box.free() + to_variant() }\n")
+        b2b_put(ws, "app/root_fn.blood", "pub fn size() -> u64 { 7 }\n")
+        b2b_put(ws, "app/capture_user.blood", "namespace app\npub fn use_size() -> u64 { size() }\npub fn use_dot(b: Box) -> u64 { b.norm() }\n")
+        b2b_put(ws, "app/main.blood", "namespace app;\npub struct Local { pub v: u64 }\npub fn Free() -> u64 { 1 }\npub fn Box.free() -> u64 { 2 }\npub fn to_variant() -> u64 { 3 }\npub fn old_size() -> u64 { 4 }\npub fn Box.norm(b: Box) -> u64 { b.v }\npub fn run(x: std.Old, y: Local) -> u64 {\n    let _ = std.gone()\n    x.v + y.v\n}\n")
         b2b_put(ws, "app/rules.blood", """
             Migration {
                 schema_version: 1
@@ -551,6 +553,10 @@ test "rewrite runs declarative Migration file end to end, excludes itself, and s
                     .Rename { from: "std.Old", to: "std.New", origin: .Std }
                     .Rename { from: "app.Local", to: "app.Wrong", origin: .Blood }
                     .Rename { from: "app.Free", to: "app.Taken", origin: .Workspace }
+                    .Rename { from: "app.Box.free", to: "app.Box.taken", origin: .Workspace }
+                    .Rename { from: "app.to_variant", to: "app.Color.Red", origin: .Workspace }
+                    .Rename { from: "app.old_size", to: "app.size", origin: .Workspace }
+                    .Rename { from: "app.Box.norm", to: "app.Box.length", origin: .Workspace }
                     .Note { symbol: "std.gone", message: "removed\nuse fresh\x1b[31m", origin: .Std }
                     .Pass { name: "namespace-semicolon" }
                 ]
@@ -571,9 +577,9 @@ test "rewrite runs declarative Migration file end to end, excludes itself, and s
         assert prev.text.contains("std.New")
         assert !prev.text.contains("app.Wrong")
         assert prev.text.contains("notes (not edited automatically):")
-        assert prev.text.contains("app/main.blood:5:")
+        assert prev.text.contains("app/main.blood:9:")
         assert prev.text.contains("std.gone: removed\\nuse fresh\\e[31m")
-        assert prev.text.contains("1 file would change, 2 notes.")
+        assert prev.text.contains("1 file would change, 6 notes.")
         assert b2b_read(ws, "app/main.blood").contains("std.Old")
 
         let applied = run_rewrite_with(mut disk, .Json, RewriteOptions {
@@ -587,15 +593,41 @@ test "rewrite runs declarative Migration file end to end, excludes itself, and s
         assert applied.text.contains("\"ok\":true")
         assert applied.text.contains("\"migration\":")
         assert !applied.text.contains("\"pass\":")
-        assert applied.text.contains("\"files_scanned\":3")
+        assert applied.text.contains("\"files_scanned\":5")
         assert applied.text.contains("\"notes\":[")
         assert b2b_read(ws, "std/core.blood").contains("pub struct New { pub v: u64 }")
-        assert b2b_read(ws, "app/main.blood").starts_with("namespace app\n")
-        assert b2b_read(ws, "app/main.blood").contains("x: std.New, y: Local")
-        assert b2b_read(ws, "app/main.blood").contains("pub fn Free() -> u64 { 1 }")
+        let main_after = b2b_read(ws, "app/main.blood")
+        assert main_after.starts_with("namespace app\n")
+        assert main_after.contains("x: std.New, y: Local")
+        // Blocked local moves leave both declarations and cross-file callers untouched.
+        assert main_after.contains("pub fn Free() -> u64 { 1 }")
+        assert main_after.contains("pub fn Box.free() -> u64 { 2 }")
+        assert main_after.contains("pub fn to_variant() -> u64 { 3 }")
+        assert main_after.contains("pub fn old_size() -> u64 { 4 }")
+        assert main_after.contains("pub fn Box.norm(b: Box) -> u64 { b.v }")
+        assert b2b_read(ws, "app/priv_sib.blood").contains("Free() + Box.free() + to_variant()")
         assert b2b_read(ws, "app/rules.blood").contains("schema_version: 1")
 
-        // Missing or invalid migration file fails closed with exit 2.
+        // Re-stage the rewritten workspace with real ingest and confirm zero faults.
+        let rules_id = local_file_id(ws, "app/rules.blood")
+        let disc = blood.drive_core.pkg_discover_tool(mut disk, ws)?
+        let prog = move disc.program
+        let kept: Vec<blood.drive_core.ManifestFile> = []
+        for mf in move prog.files {
+            if rules_id is .Some(eid) {
+                if local_file_id(ws, mf.path) == .Some(eid) { continue }
+            }
+            kept.push(move mf)
+        }
+        prog.files = move kept
+        let stats = StatCacheV3 {}
+        let cap = query_v2_capture(mut disk, ws, prog, mut stats, false)
+        assert cap.faults.len() == 0
+        let lib = QueryStd {}
+        let restaged = lib.stage(cap.delta, .WhenClean, 1)?
+        assert restaged.faults.len() == 0
+
+        // Missing migration file fails closed with exit 2.
         let missing = run_rewrite_with(mut disk, .Json, RewriteOptions {
             target: .File("$ws/nope.blood"),
             apply: .DryRun,
@@ -607,7 +639,7 @@ test "rewrite runs declarative Migration file end to end, excludes itself, and s
     }
 }
 
-test "rewrite classifies package origins from lockfile and enriches UnboundName hints in version order" {
+test "rewrite migration respects strict discovery boundaries, rejects stale digests, and classifies lockfile origins" {
     let std_id = blood.PackageId { hi: 1, lo: 0 }
     let ws_id = blood.PackageId { hi: 2, lo: 0 }
     let blood_id = blood.PackageId { hi: 3, lo: 0 }
@@ -634,50 +666,42 @@ test "rewrite classifies package origins from lockfile and enriches UnboundName 
     assert origins.get_cloned(git_id) is .Some(.Git)
 
     provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("blood-mig-hints")?
+        let tmp = std.r#test.TempDir.with_prefix("blood-rewrite-strict")?
         defer { let _ = try tmp.close() }
-        let dir = tmp.path.clone()
-        b2b_put(dir, "to-0.0.9.blood", "Migration { schema_version: 1, to: \"0.0.9\", rules: [.Rename { from: \"ui.Old\", to: \"ui.Mid\" }] }\n")
-        b2b_put(dir, "to-0.0.10.blood", "Migration { schema_version: 1, to: \"0.0.10\", rules: [.Rename { from: \"ui.Mid\", to: \"ui.New\" }, .Note { symbol: \"std.Gone\", message: \"removed in 0.0.10\" }] }\n")
-        b2b_put(dir, "to-0.0.11.blood", "not valid data\n")
-        b2b_put(dir, "UPGRADE.md", "# ignored\n")
-        let loaded = load_migrations_dir(dir)
-        assert loaded.len() == 2
+        let ws = tmp.path.clone()
+        b2b_put(ws, "workspace.blood", "Workspace { members: [\".\", \"std\"] }\n")
+        b2b_put(ws, "package.blood", "Package { name: \"root\" }\n")
+        b2b_put(ws, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+        b2b_put(ws, "std/core.blood", "namespace std\npub fn unit_ok() -> u64 { 0 }\n")
+        b2b_put(ws, "root.blood", "namespace r\npub fn Old() -> u64 { 1 }\n")
+        // Symlink inside root `target/` and a nested `.git` repo must be pruned, matching `--pass`.
+        std.os.mkdir_all("$ws/target")?
+        std.os.symlink("$ws/root.blood", "$ws/target/link.blood")?
+        std.os.mkdir_all("$ws/nested/.git")?
+        b2b_put(ws, "nested/bad.blood", "not valid blood {{{\n")
+        let rules_dir = std.r#test.TempDir.with_prefix("blood-rewrite-rules")?
+        defer { let _ = try rules_dir.close() }
+        b2b_put(rules_dir.path, "rules.blood", "Migration { schema_version: 1, rules: [.Rename { from: \"r.Old\", to: \"r.New\" }] }\n")
+        let rules = "${rules_dir.path}/rules.blood"
+        let disk = blood.drive_core.system_disk()
 
-        let fault = ImportFault.Rejected([
-            blood.ingest.LocatedFault {
-                path: "src/a.blood",
-                span: blood.TextSpan { lo: 0, hi: 6 },
-                diags: [
-                    blood.Diag {
-                        code: .UnboundName,
-                        site: .Text { lo: 0, hi: 6 },
-                        args: [.Word { text: "ui.Old" }, .Word { text: "ui.Old is not bound; did you mean ui.Odd?" }],
-                    },
-                    blood.Diag {
-                        code: .UnboundName,
-                        site: .Text { lo: 10, hi: 18 },
-                        args: [.Word { text: "std.Gone" }],
-                    },
-                    blood.Diag {
-                        code: .UnboundName,
-                        site: .Text { lo: 20, hi: 26 },
-                        args: [.Word { text: "ui.Old" }, .Word { text: "unknown layer `ui.Old` in `provide`" }],
-                    },
-                    blood.Diag {
-                        code: .UnboundName,
-                        site: .Text { lo: 30, hi: 36 },
-                        args: [.Word { text: "ui.Old" }, .Word { text: "`ui.Old` is private to other.blood" }],
-                    },
-                ],
-            },
-        ])
-        let enriched = enrich_import_fault_with_migrations(fault, loaded.view_of())
-        let .Rejected(rows) = enriched else { assert false; return }
-        let ds = rows[0].diags
-        assert ds[0].args[1] is .Word { text } && text == "ui.Old is not bound; renamed to ui.New in 0.0.10"
-        assert ds[1].args[1] is .Word { text } && text == "std.Gone is not bound; removed in 0.0.10"
-        assert ds[2].args[1] is .Word { text } && text == "unknown layer `ui.Old` in `provide`; renamed to ui.New in 0.0.10"
-        assert ds[3].args[1] is .Word { text } && text == "`ui.Old` is private to other.blood"
+        let res = run_rewrite_with(mut disk, .Json, RewriteOptions {
+            target: .File(rules.clone()),
+            apply: .DryRun,
+            dirty: .AllowDirty,
+            in_dirs: [],
+            root_override: .Some(ws.clone()),
+        })
+        assert res.code == 0
+        assert res.text.contains("pub fn New()")
+
+        // Drift between staging and sweep fails closed instead of applying stale edits.
+        let mig = blood.rewrite.Migration.parse("Migration { schema_version: 1, rules: [.Rename { from: \"r.Old\", to: \"r.New\" }] }")?
+        let built = build_rewrite_plan(mut disk, ws, mig, .None, [], .Json)
+        let .Ok(rp) = built else { assert false; return }
+        let slot: Option<RewritePlan> = .Some(rp)
+        assert take_planned_file(mut slot, "root.blood", "namespace r\npub fn Old() -> u64 { 999 }\n") is .Err
+        assert take_planned_file(mut slot, "added.blood", "namespace r\n") is .Err
+        assert take_planned_file(mut slot, "root.blood", "namespace r\npub fn Old() -> u64 { 1 }\n") is .Ok(.Some)
     }
 }

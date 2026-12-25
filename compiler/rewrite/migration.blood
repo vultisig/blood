@@ -1,9 +1,8 @@
-/// Declarative `Migration` data-file schema, `blood.parse_data_expr` loader, and release-order
-/// `UnboundName` diagnostic hint lookup.
+/// Declarative `Migration` data-file schema and `blood.parse_data_expr` loader.
 namespace blood.rewrite
 
 /// Supported `Migration { schema_version: ... }` format version.
-pub const MIGRATION_SCHEMA_VERSION: u64 = 1
+priv const MIGRATION_SCHEMA_VERSION: u64 = 1
 
 /// Where a target symbol's defining package originates, matching `DepSource` vocabulary.
 @derive(Copy, Eq, Ord)
@@ -14,7 +13,17 @@ pub enum Migration.Origin {
     Git
 }
 
+priv const ALL_ORIGINS: [Migration.Origin; 4] = [.Std, .Blood, .Workspace, .Git]
+
+@derive(Eq, Ord)
+priv struct RenameKey {
+    priv from: str
+    priv origin: Migration.Origin
+}
+
 /// One declarative rule inside a `Migration` data file.
+/// Symbol paths (`from`, `to`, `symbol`) are stored in canonical form without `r#` prefixes;
+/// callers emitting source text format them with `blood.print.escape_path`.
 @derive(Eq)
 pub enum Migration.Rule {
     Rename { from: str, to: str, origin: Option<Migration.Origin> }
@@ -31,7 +40,7 @@ pub struct Migration {
 }
 
 /// One non-editing diagnostic note emitted at byte offset `at` in a scanned source file.
-@derive(Eq)
+@derive(Eq, Ord)
 pub struct Migration.Note {
     pub at: u64
     pub symbol: str
@@ -40,7 +49,7 @@ pub struct Migration.Note {
 
 /// Parse and validate one `Migration { ... }` data file using `blood.parse_data_expr`.
 /// Rejects interpolation, struct updates, unknown or duplicate fields, unsupported schema versions,
-/// invalid symbol paths, self-renames, and overlapping `Rename` rules.
+/// invalid symbol paths, self-renames, and overlapping `.Rename` rules.
 pub fn Migration.parse(source: str) -> Migration fails { Error } {
     let (tree, root) = try { blood.parse_data_expr(source)? } catch {
         blood.Rejected { diags } => {
@@ -67,23 +76,18 @@ pub fn Migration.parse(source: str) -> Migration fails { Error } {
     let rules_id = need_field(fields.view_of(), "Migration", "rules")?
     let rule_ids = parse_data_list(tree, rules_id, "rules")?
     let rules: Vec<Migration.Rule> = Vec.with_capacity(rule_ids.len())
-    let seen_renames: std.BTreeMap<str, u8> = std.BTreeMap.new()
+    let seen_renames: std.BTreeSet<RenameKey> = std.BTreeSet.new()
     for id in rule_ids {
         let rule = parse_rule(tree, id)?
         if rule is .Rename { from, origin, .. } {
-            let mask = origin_mask(origin)
-            let prev = seen_renames.get_cloned(from) ?? 0u8
-            if (prev & mask) != 0u8 {
-                fail invalid_migration("duplicate or overlapping .Rename rule for `$from`")
-            }
-            seen_renames.insert(from.clone(), prev | mask)
+            record_rename_origin(mut seen_renames, from, origin)?
         }
         rules.push(move rule)
     }
     Migration { schema_version, to, rules }
 }
 
-/// Whether running `m` requires name resolution (`Rename` or `Note` rules).
+/// Whether running `m` requires name resolution (`.Rename` or `.Note` rules).
 pub fn Migration.needs_resolve(m: Migration) -> bool {
     for rule in m.rules {
         if rule is .Rename | .Note { return true }
@@ -91,79 +95,29 @@ pub fn Migration.needs_resolve(m: Migration) -> bool {
     false
 }
 
-/// Look up a release-migration diagnostic hint for an unbound `symbol` across `migrations` ordered from
-/// oldest to newest release. Follows at most one unambiguous `.Rename` hop per migration, stops
-/// cleanly on cycles, and appends any later `.Note` matching the resulting symbol.
-pub fn Migration.hint_for(migrations: [Migration], symbol: str) -> Option<str> {
-    if migrations.len() == 0 || symbol == "" { return .None }
-    let start = strip_raw_path(symbol)
-    let cur = start.clone()
-    let seen: std.BTreeSet<str> = std.BTreeSet.new()
-    let _ = seen.insert(cur.clone())
-    let renamed = false
-    let last_to = ""
-    let last_ver: Option<str> = .None
-    let note_msg: Option<str> = .None
-    for m in migrations {
-        if find_unambiguous_rename(m, cur) is .Some(to) {
-            let next = strip_raw_path(to)
-            if seen.contains(next) {
-                if next == start { return .None }
-                break
-            }
-            let _ = seen.insert(next.clone())
-            cur = next
-            last_to = to
-            last_ver = m.to.clone()
-            renamed = true
-            note_msg = .None
-        }
-        for rule in m.rules {
-            if rule is .Note { symbol: sym, message, .. } && sym == cur {
-                note_msg = .Some(message.clone())
+priv fn record_rename_origin(
+    mut seen: std.BTreeSet<RenameKey>,
+    from: str,
+    origin: Option<Migration.Origin>,
+) fails { Error } {
+    match origin {
+        .Some(o) => {
+            if !seen.insert(RenameKey { from: from.clone(), origin: o }) {
+                fail invalid_migration("duplicate or overlapping .Rename rule for `$from`")
             }
         }
-    }
-    if renamed {
-        let head = match last_ver {
-            .Some(ver) => "renamed to $last_to in $ver"
-            .None => "renamed to $last_to"
-        }
-        return match note_msg {
-            .Some(msg) => .Some("$head; $msg")
-            .None => .Some(head)
-        }
-    }
-    note_msg
-}
-
-priv fn find_unambiguous_rename(m: Migration, from_canon: str) -> Option<str> {
-    let found: Option<str> = .None
-    for rule in m.rules {
-        if rule is .Rename { from, to, .. } && from == from_canon {
-            match found {
-                .None => found = .Some(to.clone())
-                .Some(prev) => {
-                    if strip_raw_path(prev) != strip_raw_path(to) { return .None }
+        .None => {
+            for o in ALL_ORIGINS {
+                if !seen.insert(RenameKey { from: from.clone(), origin: o }) {
+                    fail invalid_migration("duplicate or overlapping .Rename rule for `$from`")
                 }
             }
         }
     }
-    found
 }
 
 priv fn invalid_migration(message: str) -> Error {
     Error { kind: .InvalidMigration, message: message.clone() }
-}
-
-priv fn origin_mask(origin: Option<Migration.Origin>) -> u8 {
-    match origin {
-        .None => 0x0fu8
-        .Some(.Std) => 0x01u8
-        .Some(.Blood) => 0x02u8
-        .Some(.Workspace) => 0x04u8
-        .Some(.Git) => 0x08u8
-    }
 }
 
 priv fn origin_from_name(name: str) -> Option<Migration.Origin> {
@@ -219,12 +173,12 @@ priv fn parse_rule(tree: blood.Surface, id: blood.SurfaceExprId) -> Migration.Ru
             let raw_from = parse_data_text(tree, need_field(fields.view_of(), ".Rename", "from")?, "from")?
             let raw_to = parse_data_text(tree, need_field(fields.view_of(), ".Rename", "to")?, "to")?
             let from = validate_symbol_path(raw_from, "from")?
-            let to_canon = validate_symbol_path(raw_to, "to")?
-            if from == to_canon {
+            let to = validate_symbol_path(raw_to, "to")?
+            if from == to {
                 fail invalid_migration(".Rename rule for `$from` maps a symbol to itself")
             }
             let origin = parse_optional_origin(tree, fields.view_of())?
-            .Rename { from, to: raw_to, origin }
+            .Rename { from, to, origin }
         }
         "Note" => {
             check_fields(fields.view_of(), ".Note", ["symbol", "message", "origin"])?
@@ -288,8 +242,8 @@ priv fn parse_schema_version(tree: blood.Surface, id: blood.SurfaceExprId) -> u6
     let .Lit { spelling } = e.kind else {
         fail invalid_migration("field `schema_version` must be the integer $MIGRATION_SCHEMA_VERSION")
     }
-    if spelling.len() == 0 {
-        fail invalid_migration("field `schema_version` must be the integer $MIGRATION_SCHEMA_VERSION")
+    if spelling.len() == 0 || (spelling.len() > 1 && spelling.byte(0) == '0') {
+        fail invalid_migration("field `schema_version` must be an unsuffixed integer without leading zeros (expected $MIGRATION_SCHEMA_VERSION)")
     }
     for i in 0..spelling.len() {
         let b = spelling.byte(i)
@@ -399,20 +353,4 @@ priv fn path_segment_canon(
         .Escaped => .Some(tok.text[2..tok.text.len()].clone())
         .NotIdentifier | .WrongPosition => .None
     }
-}
-
-priv fn strip_raw_path(path: str) -> str {
-    if !path.contains("r#") { return path.clone() }
-    let out = std.text.with_capacity(path.len())
-    let parts = path.split(".")
-    for i in 0..parts.len() {
-        if i > 0 { out.push(".") }
-        let part = parts[i]
-        if part.len() > 2 && part.starts_with("r#") {
-            out.push(part[2..part.len()])
-        } else {
-            out.push(part)
-        }
-    }
-    out
 }

@@ -20,6 +20,8 @@ pub struct Candidate {
     /// The load's packages.
     pkgs: Vec<blood.PkgMeta> = []
     rule: CommitRule = CommitRule.WhenClean
+    /// Non-empty R1 same-file pins for private synthetic derive companions, keyed by file path.
+    priv own_pins: Map<str, Vec<ProjectedName>> = Map.new()
 }
 
 /// Max total source bytes for keeping M1's parsed `Surface`s alive into local M2 (zero re-parse).
@@ -772,9 +774,8 @@ priv fn sv3_bind_m2(
         let digests = fb_info_digests(infos)
         frozen_m2_par_inner_list(units, ix, dot_ix, own_lins, fb_info_pins(infos), digests.view_of(), workers, false, trusts)
     }
-    for info in mut infos {
-        if keep_surfs { info.refs = SurfaceRefs {} }
-        info.own_pins = []
+    if keep_surfs {
+        for info in mut infos { info.refs = SurfaceRefs {} }
     }
     bound
 }
@@ -830,6 +831,14 @@ priv fn sv3_fold_and_stage_records(
             }
         }
     }
+    let own_pins: Map<str, Vec<ProjectedName>> = Map.new()
+    for info in mut infos {
+        if info.own_pins.len() > 0 {
+            let file_path = UnitOrigin.path(info.origin)
+            let pins = std.mem.replace(mut info.own_pins, [])
+            if file_path != "" { own_pins.insert(file_path, move pins) }
+        }
+    }
     let cand = stage_records(move infos, move bound, move move_list, move faults, rule, move pkgs, true, workers)
     if !has_duplicate_declaration(cand.faults) && extra_projections.len() > 0 {
         for i in 0..extra_projections.len() {
@@ -838,6 +847,7 @@ priv fn sv3_fold_and_stage_records(
     }
     cand.index = move ix
     cand.diff = move diff
+    cand.own_pins = move own_pins
     cand
 }
 
