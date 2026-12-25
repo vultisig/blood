@@ -461,6 +461,9 @@ pub fn mix(key: [u8; 32], mut out: [u8; 32]) {
   secret, not on a tiny helper in a hot loop.
 - Build it at `--opt` 1, 2 or 3 (the default). At 0, `s` and `z` small helpers stay calls with frames
   of their own, and secrets stay in them: those levels are not supported for `@scrub` code.
+- A forgotten mark: an ELF `--emit staticlib` build warns with the name of each function a `@scrub` body
+  still calls that has no mark. It reads the finished code, so what was inlined is not named, and it cannot
+  tell whether a secret reaches the function. It sees no calls through a pointer, and only direct callees.
 - Link what uses it with `-z now` on ELF: the dynamic linker otherwise saves the argument and vector
   registers on the stack at the first call of each libc function.
 

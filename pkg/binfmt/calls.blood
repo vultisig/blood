@@ -1,0 +1,64 @@
+/// Which functions the finished code of an ELF object still calls, read from its relocations: what
+/// the optimizer inlined is gone, what it kept as a call is there.
+namespace binfmt
+
+/// One call, or tail jump, left in the code of `from` to `to`, both linker symbols.
+@derive(Eq, Show)
+pub struct ElfCall { pub from: str, pub to: str }
+
+priv const ELF_RELA_LEN: u64 = 24
+priv const SHT_RELA: u32 = 4
+priv const R_X86_64_PLT32: u32 = 4
+priv const R_AARCH64_JUMP26: u32 = 282
+priv const R_AARCH64_CALL26: u32 = 283
+priv const TEXT_PREFIX: str = ".text."
+
+/// Every call that the functions named `*suffix` of an ELF64 relocatable object still make, in
+/// relocation order and once a pair. Code must lie in a section for each function
+/// (`-ffunction-sections`). `None` when `bytes` is no such object or its tables are damaged.
+pub fn elf64_calls_from(bytes: [u8], suffix: str) -> Option<Vec<ElfCall>> {
+    let file = parse_elf64(bytes)?
+    if file.ehdr.e_type != ET_REL { return .None }
+    let out: Vec<ElfCall> = []
+    let index = find_section_by_type(file, SHT_SYMTAB) ?? return .Some(out)
+    let table = section_bytes(bytes, file, index)?
+    let names = section_bytes(bytes, file, file.shdrs[index].sh_link.to_u64())?
+    for s in 0..file.shdrs.len() {
+        if file.shdrs[s].sh_type != SHT_RELA { continue }
+        let home = section_name(bytes, file, file.shdrs[s].sh_info.to_u64())?
+        if !home.starts_with(TEXT_PREFIX) || !home.ends_with(suffix) { continue }
+        let from = home[TEXT_PREFIX.len..home.len].clone()
+        let rows = section_bytes(bytes, file, s)?
+        for i in 0..rows.len() / ELF_RELA_LEN {
+            let info = std.bytes.load_u64_le(rows, i * ELF_RELA_LEN + 8)
+            let kind = (info & 0xFFFF_FFFF).to_u32()
+            if kind != R_X86_64_PLT32 && kind != R_AARCH64_CALL26 && kind != R_AARCH64_JUMP26 { continue }
+            let at = (info >> 32) * ELF_SYM_LEN
+            if at + ELF_SYM_LEN > table.len() { return .None }
+            // A local callee may be named by its section instead of its symbol.
+            let to = if table[at + 4] & 15 == STT_SECTION {
+                let there = section_name(bytes, file, std.bytes.load_u16_le(table, at + 6).to_u64())?
+                if !there.starts_with(TEXT_PREFIX) { continue }
+                there[TEXT_PREFIX.len..there.len].clone()
+            } else {
+                exact_name(names, std.bytes.load_u32_le(table, at).to_u64())?
+            }
+            let call = ElfCall { from: from.clone(), to }
+            if !out.contains(call) { out.push(move call) }
+        }
+    }
+    .Some(out)
+}
+
+/// The functions of an ELF64 relocatable object named `*suffix`, by their sections. `None` as in
+/// [[elf64_calls_from]].
+pub fn elf64_functions_with(bytes: [u8], suffix: str) -> Option<Vec<str>> {
+    let file = parse_elf64(bytes)?
+    if file.ehdr.e_type != ET_REL { return .None }
+    let out: Vec<str> = []
+    for s in 0..file.shdrs.len() {
+        let name = section_name(bytes, file, s)?
+        if name.starts_with(TEXT_PREFIX) && name.ends_with(suffix) { out.push(name[TEXT_PREFIX.len..name.len].clone()) }
+    }
+    .Some(out)
+}
