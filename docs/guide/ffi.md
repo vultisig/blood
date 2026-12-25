@@ -45,7 +45,7 @@ pub struct Quad {
 
 `blood build`:
 - `PKG --emit cdylib --emit-header out.h -o libfoo.so`: shared lib, hidden runtime.
-- `PKG --emit staticlib --target ios-arm64 -o libfoo.a`: every native target (Apple per slice, Linux, Android, Windows), none for wasm32. Windows takes no `--lto` or `--rt-prefix`; Intel Mac, Android and Windows archives are not run in CI.
+- `PKG --emit staticlib --target ios-arm64 -o libfoo.a`: Apple arm64 per slice, Linux, Android and Windows; not Intel Mac or wasm32. Windows takes no `--lto` or `--rt-prefix`. Android and Windows archives are not run in CI.
 - `app.tick --dev --emit dylib --state-type app.State -o tick.dylib`: hot-reload for `--export-rt` host.
 - Apple: `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`; `tvos`/`visionos`/`watchos` + `-arm64`/`-sim-arm64`. SDKs: `BLOOD_IOS_SDK`, `BLOOD_XROS_SIMULATOR_SDK`, etc.
 - `--emit-header` roots `@export`s; declares `blood_thread_enter`/`leave`, `blood_last_trap_code`/`msg`, `blood_cdylib_last_trap` (`--rt-prefix NAME` renames).

@@ -390,10 +390,14 @@ pub fn apple_xcrun_find(tool: str, fallback: str) -> str needs { std.os.Libc } {
     apple_xcrun_find_opt(tool) ?? fallback
 }
 
-/// Why no static archive can be built for `target`: WebAssembly has none.
+/// Why no static archive can be built for `target`: WebAssembly has none, and Intel Mac library
+/// objects do not assemble. A trap record there holds its distance to a function name another
+/// object defines, which LLVM refuses to encode for x86-64 Mach-O (`--emit cdylib` fails alike).
 pub fn static_archive_target_refusal(target: Target) -> Option<str> {
     if target.obj_format() is compiler.ObjFormat.Wasm {
         .Some("static archives are supported for Apple, ELF and Windows targets only; '${target.triple()}' has no static archive writer")
+    } else if link_is_apple(target) && !link_is_apple_arm64(target) {
+        .Some("static archives for '${target.triple()}' do not build yet: LLVM cannot assemble a library's trap records for Intel Macs")
     } else {
         .None
     }
@@ -438,12 +442,10 @@ pub struct StaticlibPrelinkSpec {
     filelist: str,
     exp: str,
     out: str,
-    /// `ld -arch`'s name for the target's processor.
-    arch: str = "arm64",
 }
 
 pub fn staticlib_prelink_argv(spec: StaticlibPrelinkSpec) -> Vec<str> {
-    let argv: Vec<str> = ["-r", "-arch", spec.arch.clone(), "-exported_symbols_list", safe_arg_path(spec.exp)]
+    let argv: Vec<str> = ["-r", "-arch", "arm64", "-exported_symbols_list", safe_arg_path(spec.exp)]
     let renamed = cdylib_host_hooks_for(spec.pfx)
     for i in 0..renamed.len() {
         argv.push("-alias")
@@ -495,7 +497,7 @@ pub fn link_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str, scr
         let prelink_obj = link_apple_stage_out(scratch.rsp, "prelink.o")?
         created_stage_dir = true
         let ld = std.sys.command(apple_xcrun_find("ld", "/usr/bin/ld"))
-        let spec = StaticlibPrelinkSpec { pfx: move pfx, filelist: filelist.clone(), exp: prelink_exp.clone(), out: prelink_obj.clone(), arch: if link_is_apple_arm64(plan.target) { "arm64" } else { "x86_64" } }
+        let spec = StaticlibPrelinkSpec { pfx: move pfx, filelist: filelist.clone(), exp: prelink_exp.clone(), out: prelink_obj.clone() }
         for a in staticlib_prelink_argv(spec) { std.sys.arg(mut ld, a) }
         link_run_tool(ld, "prelink ${plan.out_path}", Option<Target>.None)?
         write_rsp(filelist, "${prelink_obj}\n")?

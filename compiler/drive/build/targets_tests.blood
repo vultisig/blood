@@ -875,9 +875,10 @@ test "K2 build targets admit wasm, Apple app, library, header, IR and state flag
     assert header_rule is Option.Some(why) && why == "--emit-header requires --cdylib or --staticlib"
     let app_rule = qv2_link_refusal(.Executable, "aarch64-apple-ios", Option.None)
     assert app_rule is Option.Some(why) && why == "Apple app targets build static archives only: pass --staticlib"
-    for ok in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "linux-x64", "linux-arm64", "android-arm64", "windows-x64", "macos-x64"] {
+    for ok in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "linux-x64", "linux-arm64", "android-arm64", "windows-x64", "windows-arm64"] {
         assert qv2_link_refusal(.StaticLib, ok, Option.None) is Option.None
     }
+    assert qv2_link_refusal(.StaticLib, "macos-x64", Option.None) is Option.Some(why) && why.contains("Intel Macs")
     let wasm_rule = qv2_link_refusal(.StaticLib, "wasm32-unknown-unknown", Option.None)
     assert wasm_rule is Option.Some(why) && why == "static archives are supported for Apple, ELF and Windows targets only; 'wasm32-unknown-unknown' has no static archive writer"
     assert qv2_link_refusal(.CDylib, "x86_64-unknown-linux-gnu", Option.Some("app.h")) is Option.None
