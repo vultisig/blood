@@ -160,17 +160,20 @@ test "emit_cc_flags_for_cpu: Release asks -flto=thin only when the linker can re
     assert cc_flags_eq(linux_rel, [
         "-O3", "-flto=thin", "-march=x86-64-v3",
         "-ffp-contract=off", "-Wno-override-module", "-ffunction-sections", "-fdata-sections", "-faddrsig", "-Werror=frame-larger-than",
+        "-mllvm", "-unswitch-threshold=0", "-mllvm", "-x86-cmov-converter=false",
     ])
     // `BLOOD_NO_LTO=1`, or an ELF host without `ld.lld`: same Release objects, no bitcode.
     let linux_rel_native = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "x86_64-pc-linux-gnu\n", "", blood.drive_core.LtoMode.Off)
     assert cc_flags_eq(linux_rel_native, [
         "-O3", "-march=x86-64-v3",
         "-ffp-contract=off", "-Wno-override-module", "-ffunction-sections", "-fdata-sections", "-faddrsig", "-Werror=frame-larger-than",
+        "-mllvm", "-unswitch-threshold=0", "-mllvm", "-x86-cmov-converter=false",
     ])
     let mac_rel = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "arm64-apple-darwin24.0.0\n", "", blood.drive_core.LtoMode.Thin)
     assert cc_flags_eq(mac_rel, [
         "-O3", "-flto=thin", "-mcpu=apple-m1",
         "-ffp-contract=off", "-Wno-override-module", "-ffunction-sections", "-fdata-sections", "-Werror=frame-larger-than",
+        "-mllvm", "-unswitch-threshold=0",
     ])
     let mac_aarch64 = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "aarch64-apple-darwin", "", blood.drive_core.LtoMode.Thin)
     assert mac_aarch64[0] == "-O3" && mac_aarch64[1] == "-flto=thin" && mac_aarch64[2] == "-mcpu=apple-m1" && !mac_aarch64.contains("-faddrsig")
@@ -178,11 +181,13 @@ test "emit_cc_flags_for_cpu: Release asks -flto=thin only when the linker can re
     assert cc_flags_eq(linux_arm64, [
         "-O3", "-flto=thin", "-march=armv8.2-a+dotprod+lse",
         "-ffp-contract=off", "-Wno-override-module", "-ffunction-sections", "-fdata-sections", "-faddrsig", "-Werror=frame-larger-than",
+        "-mllvm", "-unswitch-threshold=0",
     ])
     let linux_arm64_gen = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "aarch64-unknown-linux-gnu", "generic", blood.drive_core.LtoMode.Thin)
     assert cc_flags_eq(linux_arm64_gen, [
         "-O3", "-flto=thin",
         "-ffp-contract=off", "-Wno-override-module", "-ffunction-sections", "-fdata-sections", "-faddrsig", "-Werror=frame-larger-than",
+        "-mllvm", "-unswitch-threshold=0",
     ])
     // Dev and Test are byte-for-byte the plain native `-O0` objects the 29 ms inner loop links,
     // whatever `lto` says.
@@ -210,6 +215,7 @@ test "emit_cc_flags_for_cpu: full LTO asks -flto=full on Release including wasm 
     assert cc_flags_eq(full, [
         "-O3", "-flto=full", "-march=x86-64-v3",
         "-ffp-contract=off", "-Wno-override-module", "-ffunction-sections", "-fdata-sections", "-faddrsig", "-Werror=frame-larger-than",
+        "-mllvm", "-unswitch-threshold=0", "-mllvm", "-x86-cmov-converter=false",
     ])
     let mac_full = emit_cc_flags_for_cpu(blood.drive_core.EmitPurpose.Release, "arm64-apple-darwin", "", blood.drive_core.LtoMode.Full)
     assert mac_full[1] == "-flto=full" && mac_full[2] == "-mcpu=apple-m1" && !mac_full.contains("-flto=thin")
