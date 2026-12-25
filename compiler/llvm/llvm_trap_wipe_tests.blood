@@ -1,6 +1,3 @@
-/// DRAFT, never compiled or run. Intended home: compiler/llvm/llvm_trap_wipe_tests.blood
-/// (rename, then `blood check` it; expect small fixes).
-///
 /// A trap skips the `defer` that would have wiped a secret, so the trap path wipes the regions
 /// code linked for it (`std/rt/trap_wipe.blood`). This file is the outside judge of the emitted
 /// half: the runtime text, the LLVM that builds it for the host, and a C host that links regions
@@ -280,6 +277,9 @@ test "the emitted trap path wipes linked regions on every exit a trap takes, in 
     assert prog.contains("define hidden void @__blood_trap_wipe(i64 %depth) cold noinline nounwind #0 {")
     assert prog.contains("call void @__blood_trap_wipe(i64 0)\ncall void @blood_restore_abnormal_exit()\n")
     assert !prog.contains("call void @__blood_trap_wipe_retag(") && !prog.contains("call void @__blood_trap_wipe(i64 %mdc_v)")
+}
+
+test "the host's LLVM accepts the trap wipe in every runtime mode" {
     if std.os.target_os() == 2u8 { return }
     provide { std.os.Libc } {
         let cc = ir_judge_cc()
