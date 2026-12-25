@@ -1,0 +1,53 @@
+namespace tw
+
+extern service Note {
+    fn note(bytes: [u8], mut out: [u64]) = "tw_note";
+}
+
+fn fill(mut bytes: [u8], seed: u8) {
+    for i in 0..bytes.len() { bytes[i] = seed }
+}
+
+/// Traps on `at >= 4`.
+fn pick(at: u64) -> u64 {
+    let xs: [u64; 4] = [1, 2, 3, 4]
+    xs[at]
+}
+
+/// The host's own buffer is the secret: linked for the body, which traps when `at >= 4`.
+@export("tw_scoped")
+pub fn tw_scoped(mut key: [u8], at: u64) -> u64 {
+    std.crypto.wipe_on_trap(mut key) { k =>
+        fill(mut k, 0xA5)
+        pick(at)
+    }
+}
+
+/// Two nested regions, and a third the trap must leave alone because its scope ended.
+@export("tw_nested")
+pub fn tw_nested(mut outer: [u8], mut inner: [u8], mut done: [u8], at: u64) -> u64 {
+    std.crypto.wipe_on_trap(mut done) { d => fill(mut d, 0x11) }
+    std.crypto.wipe_on_trap(mut outer) { o =>
+        fill(mut o, 0x22)
+        std.crypto.wipe_on_trap(mut inner) { i =>
+            fill(mut i, 0x33)
+            pick(at)
+        }
+    }
+}
+
+/// A `Secret` made in the call: `slot_at[0]` gets the address of its heap slot.
+@export("tw_secret")
+pub fn tw_secret(mut slot_at: [u64], at: u64) -> u64 needs { Note } {
+    let s = std.crypto.Secret.new<[u8; 32]>([0x5Au8; 32])
+    Note.note(s.expose_bytes(), mut slot_at)
+    let r = pick(at)
+    s.wipe()
+    r
+}
+
+/// How many regions this thread still has linked.
+@export("tw_linked")
+pub fn tw_linked() -> u64 {
+    std.rt.trap_wipe_linked()
+}

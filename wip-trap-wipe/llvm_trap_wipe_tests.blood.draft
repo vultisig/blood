@@ -1,0 +1,317 @@
+/// DRAFT, never compiled or run. Intended home: compiler/llvm/llvm_trap_wipe_tests.blood
+/// (rename, then `blood check` it; expect small fixes).
+///
+/// A trap skips the `defer` that would have wiped a secret, so the trap path wipes the regions
+/// code linked for it (`std/rt/trap_wipe.blood`). This file is the outside judge of the emitted
+/// half: the runtime text, the LLVM that builds it for the host, and a C host that links regions
+/// the way `std` does, unwinds real `@export` frames and reads the bytes back.
+namespace compiler;
+
+/// The fixture's file name under the scratch directory the judge compiles and runs it in.
+priv const TRAP_WIPE_EXE: str = "trap_wipe_fixture"
+
+/// What the C host needs from the runtime module that C cannot name itself: this thread's
+/// `std.rt.RtTls` words, the armed jump buffer an `@export` frame is keyed by, and the lock word.
+priv fn trap_wipe_fixture_ir() -> str {
+    let lines: Vec<str> = [
+        "define i64 @tw_tls_get(i64 %w) {",
+        "entry:",
+        "  %tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+        "  %p = getelementptr inbounds [64 x i64], ptr %tp, i64 0, i64 %w",
+        "  %v = load i64, ptr %p, align 8",
+        "  ret i64 %v",
+        "}",
+        "define void @tw_tls_set(i64 %w, i64 %v) {",
+        "entry:",
+        "  %tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+        "  %p = getelementptr inbounds [64 x i64], ptr %tp, i64 0, i64 %w",
+        "  store i64 %v, ptr %p, align 8",
+        "  ret void",
+        "}",
+        "define void @tw_enter(ptr %jb, ptr %f) {",
+        "entry:",
+        "  %ja = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)",
+        "  store ptr %jb, ptr %ja, align 8",
+        "  call void @__blood_export_enter(ptr %f, ptr null, i64 0)",
+        "  ret void",
+        "}",
+        "define void @tw_leave(ptr %f) {",
+        "entry:",
+        "  call void @__blood_export_leave(ptr %f)",
+        "  ret void",
+        "}",
+        "define void @tw_trap(ptr %jb) {",
+        "entry:",
+        "  call void @__blood_export_unwind(ptr %jb)",
+        "  ret void",
+        "}",
+        "define void @tw_exit_wipe() {",
+        "entry:",
+        "  call void @__blood_trap_wipe(i64 0)",
+        "  ret void",
+        "}",
+        "define ptr @tw_lock_word() {",
+        "entry:",
+        "  %p = getelementptr inbounds i8, ptr @__blood_rt_root, i64 ${std.rt.ROOT_TRAP_WIPE_LOCK}",
+        "  ret ptr %p",
+        "}",
+    ]
+    let out: str = ""
+    for line in lines { out.push(line); out.push("\n") }
+    out
+}
+
+/// The host: `link_region` and `unlink_region` are `std.rt.trap_wipe_link` and
+/// `std.rt.trap_wipe_unlink` word for word, over the node layout `std/rt/trap_wipe.blood` states.
+/// `main` exits `0`, or prints the line of the first check that failed and exits `1`.
+priv fn trap_wipe_host_c() -> str {
+    """
+#include <pthread.h>
+#include <sched.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+enum { ANCHOR = ${std.rt.TLS_TRAP_WIPE_ANCHOR / 8u64}, OPEN = ${std.rt.TLS_TRAP_WIPE_OPEN / 8u64}, DEPTH = ${std.sync.TLS_EXPORT_DEPTH / 8u64}, FRAME = ${EXPORT_FRAME_WORDS} };
+extern uint64_t tw_tls_get(uint64_t);
+extern void tw_tls_set(uint64_t, uint64_t);
+extern void tw_enter(void *, void *);
+extern void tw_leave(void *);
+extern void tw_trap(void *);
+extern void tw_exit_wipe(void);
+extern uint32_t *tw_lock_word(void);
+typedef struct { uint64_t next, prev, addr, len, depth; } node;
+_Static_assert(sizeof(node) == ${std.rt.TRAP_WIPE_NODE_BYTES}, "node size");
+static void lock(void) {
+  uint32_t want = 0;
+  while (!__atomic_compare_exchange_n(tw_lock_word(), &want, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) want = 0;
+}
+static void unlock(void) { __atomic_store_n(tw_lock_word(), 0, __ATOMIC_RELEASE); }
+static node *anchor(void) {
+  node *a = (node *)tw_tls_get(ANCHOR);
+  if (!a) {
+    a = calloc(1, sizeof *a);
+    a->next = a->prev = (uint64_t)a;
+    tw_tls_set(ANCHOR, (uint64_t)a);
+  }
+  return a;
+}
+static void link_region(node *n, void *addr, uint64_t len) {
+  node *a = anchor();
+  uint64_t depth = tw_tls_get(DEPTH);
+  n->addr = (uint64_t)addr; n->len = len; n->depth = depth; n->prev = (uint64_t)a;
+  lock();
+  node *newest = (node *)a->next;
+  n->next = (uint64_t)newest; newest->prev = (uint64_t)n; a->next = (uint64_t)n;
+  unlock();
+  if (depth) tw_tls_set(OPEN, 1);
+}
+static void unlink_region(node *n) {
+  lock();
+  if (n->next) {
+    node *prev = (node *)n->prev, *next = (node *)n->next;
+    prev->next = (uint64_t)next; next->prev = (uint64_t)prev; n->next = 0;
+  }
+  unlock();
+}
+static uint64_t linked(void) {
+  node *a = (node *)tw_tls_get(ANCHOR);
+  uint64_t count = 0;
+  if (a) for (node *n = (node *)a->next; n != a; n = (node *)n->next) count++;
+  return count;
+}
+static int all(const uint8_t *p, uint8_t v) {
+  for (int i = 0; i < 32; i++) if (p[i] != v) return 0;
+  return 1;
+}
+static int failed;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\\n", __LINE__, #c); failed = 1; return; } } while (0)
+
+/* A frame inside a frame, three regions: the inner trap takes the inner frame's two and spares
+   the outer frame's; the outer trap then takes that one. */
+static void nested_frames(void) {
+  uint64_t f1[FRAME] = {0}, f2[FRAME] = {0};
+  char jb1[8], jb2[8];
+  uint8_t a[32], b[32], c[32];
+  node na, nb, nc;
+  memset(a, 0xA1, 32); memset(b, 0xB2, 32); memset(c, 0xC3, 32);
+  tw_enter(jb1, f1);
+  link_region(&na, a, 32);
+  tw_enter(jb2, f2);
+  link_region(&nb, b, 32);
+  link_region(&nc, c, 32);
+  CHECK(linked() == 3 && na.depth == 1 && nb.depth == 2 && nc.depth == 2 && tw_tls_get(OPEN) == 1);
+  tw_trap(jb2);
+  CHECK(all(b, 0) && all(c, 0) && all(a, 0xA1));
+  CHECK(nb.next == 0 && nc.next == 0 && linked() == 1 && tw_tls_get(DEPTH) == 1);
+  /* Unlinking what the trap already took is a no-op, as `Secret.wipe` after a trap would be. */
+  unlink_region(&nb);
+  CHECK(linked() == 1);
+  tw_trap(jb1);
+  CHECK(all(a, 0) && linked() == 0 && tw_tls_get(DEPTH) == 0 && tw_tls_get(OPEN) == 0);
+}
+
+/* The path that does not trap: a region unlinked before its frame returns leaves nothing behind. */
+static void no_trap(void) {
+  uint64_t f[FRAME] = {0};
+  char jb[8];
+  uint8_t a[32], b[32], c[32];
+  node na, nb, nc;
+  memset(a, 0xA1, 32); memset(b, 0xB2, 32); memset(c, 0xC3, 32);
+  tw_enter(jb, f);
+  link_region(&na, a, 32); link_region(&nb, b, 32); link_region(&nc, c, 32);
+  unlink_region(&nb);
+  CHECK(linked() == 2 && (node *)nc.next == &na && (node *)na.prev == &nc);
+  unlink_region(&nc); unlink_region(&na);
+  CHECK(linked() == 0);
+  tw_leave(f);
+  CHECK(linked() == 0 && tw_tls_get(DEPTH) == 0 && tw_tls_get(OPEN) == 0);
+  CHECK(all(a, 0xA1) && all(b, 0xB2) && all(c, 0xC3));
+}
+
+/* A region still linked when its frame returns belongs to the caller: the inner leave moves it to
+   depth 1, the outer leave to 0, and a later call's trap takes its own region and not that one.
+   A trap that ends the process takes everything. */
+static void survivor(void) {
+  uint64_t f1[FRAME] = {0}, f2[FRAME] = {0}, f3[FRAME] = {0};
+  char jb1[8], jb2[8], jb3[8];
+  uint8_t kept[32], later[32];
+  node nk, nl;
+  memset(kept, 0x4B, 32); memset(later, 0x4C, 32);
+  tw_enter(jb1, f1);
+  tw_enter(jb2, f2);
+  link_region(&nk, kept, 32);
+  CHECK(nk.depth == 2);
+  tw_leave(f2);
+  CHECK(nk.depth == 1 && tw_tls_get(OPEN) == 1);
+  tw_leave(f1);
+  CHECK(nk.depth == 0 && tw_tls_get(OPEN) == 0 && linked() == 1);
+  tw_enter(jb3, f3);
+  link_region(&nl, later, 32);
+  tw_trap(jb3);
+  CHECK(all(later, 0) && all(kept, 0x4B) && linked() == 1);
+  tw_exit_wipe();
+  CHECK(all(kept, 0) && linked() == 0);
+}
+
+/* Two threads inside their own frames, each with a region linked: one traps and its region is
+   zeroed while the other's is untouched; then the other traps. */
+static uint8_t thread_secret[2][32];
+static _Atomic int stage;
+static _Atomic int thread_bad;
+static void *in_frame(void *arg) {
+  int id = (int)(intptr_t)arg;
+  uint64_t f[FRAME] = {0};
+  char jb[8];
+  node n;
+  tw_enter(jb, f);
+  link_region(&n, thread_secret[id], 32);
+  if (id == 0) {
+    while (stage < 1) sched_yield();
+    tw_trap(jb);
+    if (!all(thread_secret[0], 0) || linked() != 0) thread_bad = 1;
+    stage = 2;
+  } else {
+    stage = 1;
+    while (stage < 2) sched_yield();
+    if (!all(thread_secret[1], 0x71) || linked() != 1) thread_bad = 1;
+    tw_trap(jb);
+    if (!all(thread_secret[1], 0) || linked() != 0) thread_bad = 1;
+  }
+  return 0;
+}
+/* A node unlinked by a thread that did not link it, as a `Secret` wiped on another thread is. */
+static void *unlink_elsewhere(void *arg) { unlink_region((node *)arg); return 0; }
+static void two_threads(void) {
+  pthread_t t0, t1, t2;
+  uint8_t mine[32];
+  node nm;
+  memset(thread_secret[0], 0x70, 32); memset(thread_secret[1], 0x71, 32); memset(mine, 0x72, 32);
+  link_region(&nm, mine, 32);
+  CHECK(pthread_create(&t0, 0, in_frame, (void *)(intptr_t)0) == 0);
+  CHECK(pthread_create(&t1, 0, in_frame, (void *)(intptr_t)1) == 0);
+  pthread_join(t0, 0); pthread_join(t1, 0);
+  CHECK(!thread_bad && all(thread_secret[0], 0) && all(thread_secret[1], 0));
+  CHECK(all(mine, 0x72) && linked() == 1);
+  CHECK(pthread_create(&t2, 0, unlink_elsewhere, &nm) == 0);
+  pthread_join(t2, 0);
+  CHECK(linked() == 0 && nm.next == 0 && all(mine, 0x72));
+}
+
+int main(void) {
+  /* A thread that never linked anything has no anchor: the walk does nothing. */
+  tw_exit_wipe();
+  nested_frames();
+  if (!failed) no_trap();
+  if (!failed) survivor();
+  if (!failed) two_threads();
+  if (!failed) puts("OK trap wipe");
+  return failed;
+}
+"""
+}
+
+priv fn trap_wipe_scratch() -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let tmp: str = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? ""
+    std.os.temp_dir(if tmp != "" { tmp } else { "/tmp" }, "blood-trap-wipe")?
+}
+
+test "the emitted trap path wipes linked regions on every exit a trap takes, in a program and in a library" {
+    let rt = test_rt_input()
+    rt.mode = RtMode.Library
+    let ir = unit_rt_ir(rt)?
+    let nw = std.rt.TRAP_WIPE_NODE_BYTES / 8u64
+    assert ir.contains("define hidden void @__blood_trap_wipe(i64 %depth) cold noinline nounwind #0 {")
+    assert ir.contains("define hidden void @__blood_trap_wipe_retag(i64 %depth) cold noinline nounwind #0 {")
+    assert ir.contains("  %aw = getelementptr inbounds [64 x i64], ptr %tp, i64 0, i64 ${std.rt.TLS_TRAP_WIPE_ANCHOR / 8u64}\n  %a = load i64, ptr %aw, align 8\n  %none = icmp eq i64 %a, 0\n  br i1 %none, label %done, label %take\n")
+    assert ir.contains("  %lk = getelementptr inbounds i8, ptr @__blood_rt_root, i64 ${std.rt.ROOT_TRAP_WIPE_LOCK}\n  br label %spin\nspin:\n  %cx = cmpxchg ptr %lk, i32 0, i32 1 acquire monotonic, align 4\n")
+    assert ir.contains("  %ndp = getelementptr inbounds [${nw} x i64], ptr %n, i64 0, i64 ${std.rt.TRAP_WIPE_NODE_DEPTH / 8u64}\n  %nd = load i64, ptr %ndp, align 8\n  %keep = icmp ult i64 %nd, %depth\n  br i1 %keep, label %unlock, label %wipe\n")
+    assert ir.contains("  call void @llvm.memset.p0.i64(ptr %rp, i8 0, i64 %rl, i1 true)\n")
+    assert ir.contains("unlock:\n  store atomic i32 0, ptr %lk release, align 4\n")
+    // Each popped frame wipes its own regions once its scopes are unwound and their workers joined.
+    assert ir.contains("  call void @__blood_scope_unwind(ptr %stop_p)\n  call void @__blood_trap_wipe(i64 %mdc_v)\n")
+    // A normal leave pays one load unless this thread linked a region inside a frame.
+    assert ir.contains("  br i1 %twopen, label %tw_retag, label %tw_done\ntw_retag:\n  %twd = load i64, ptr %mdw, align 8\n  call void @__blood_trap_wipe_retag(i64 %twd)\n  br label %tw_done\ntw_done:\n  %mdd = load i64, ptr %mdw, align 8\n")
+    // A trap nothing catches, and a trap inside trap handling, wipe everything before `_exit`.
+    assert ir.contains("retrap_exit:\n  call void @__blood_trap_wipe(i64 0)\n  call void @_exit(i32 101)\n")
+    assert ir.contains("call void @__blood_trap_wipe(i64 0)\ncall void @blood_restore_abnormal_exit()\n")
+    // A program has no frame to leave or unwind: every trap is the process's last, and takes all.
+    let prog = unit_rt_ir(test_rt_input())?
+    assert prog.contains("define hidden void @__blood_trap_wipe(i64 %depth) cold noinline nounwind #0 {")
+    assert prog.contains("call void @__blood_trap_wipe(i64 0)\ncall void @blood_restore_abnormal_exit()\n")
+    assert !prog.contains("call void @__blood_trap_wipe_retag(") && !prog.contains("call void @__blood_trap_wipe(i64 %mdc_v)")
+    if std.os.target_os() == 2u8 { return }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        for mode in [RtMode.Program, RtMode.Library, RtMode.HostExport] {
+            let host = unit_rt_ir(RtInput { target: ir_judge_host_target(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode })?
+            ir_judge(cc.clone(), "trap_wipe_rt", host)?
+        }
+    }
+}
+
+test "a real unwind zeroes the regions of the frames it pops, spares outer frames, other threads and survivors of earlier calls, and a normal return leaves nothing linked" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ir = unit_rt_ir(RtInput { target: ir_judge_host_target(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
+        let dir = trap_wipe_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/rt.ll", "${ir}\n${trap_wipe_fixture_ir()}")?
+        shard_test_write("$dir/host.c", trap_wipe_host_c())?
+        let build = std.sys.command(cc)
+        for arg in ["-Wno-override-module", "-O2", "-pthread", "-x", "ir", "$dir/rt.ll", "-x", "c", "-std=c11", "$dir/host.c", "-o", "$dir/$TRAP_WIPE_EXE"] { std.sys.arg(mut build, arg) }
+        std.sys.timeout(mut build, 60_000_000_000u64)
+        let built = provide { std.sys.SystemProcess } { std.sys.Process.run_status(build)? }
+        if !(built.status is std.sys.Exit.Code { code: 0 }) { std.os.print("clang refused the trap wipe fixture:\n${built.stderr}\n")? }
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let run = std.sys.command("$dir/$TRAP_WIPE_EXE")
+        std.sys.timeout(mut run, 20_000_000_000u64)
+        let ran = provide { std.sys.SystemProcess } { std.sys.Process.run_status(run)? }
+        if !ran.stdout.contains("OK trap wipe") { std.os.print("trap wipe fixture stdout:\n${ran.stdout}\n${ran.stderr}\n")? }
+        assert ran.stdout.contains("OK trap wipe")
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}

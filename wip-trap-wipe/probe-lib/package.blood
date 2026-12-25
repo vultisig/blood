@@ -1,0 +1,8 @@
+Package {
+    name: "tw"
+    src: "src"
+    ffi: Ffi {
+        symbols: ["tw_*"]
+        common: Link { c_sources: ["note.c"], c_flags: ["-std=c11"] }
+    }
+}
