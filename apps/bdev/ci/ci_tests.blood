@@ -1542,6 +1542,7 @@ priv fn ci_test_seed_merge_gate_env(skip_key: str) needs { std.sim.EnvCtrl } {
         "CLEAN_ROOM",
         "SEED_CHECK",
         "API_DIFF",
+        "OWN_FULL",
     ] {
         if k != skip_key {
             std.sim.EnvCtrl.set(k, "false")
@@ -1568,9 +1569,13 @@ priv fn ci_test_seed_merge_gate_env(skip_key: str) needs { std.sim.EnvCtrl } {
 }
 
 test "run_ci_merge_gate: env wiring for API_DIFF and OWN_FULL with PR_TESTS" {
-    // 1. Missing API_DIFF alone (with all other required env vars valid) fails closed.
+    // 1. Missing API_DIFF or OWN_FULL alone (with all other required env vars valid) fails closed.
     provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sys.Stdio.Null } {
         ci_test_seed_merge_gate_env("API_DIFF")
+        assert run_ci_merge_gate([]) == 1u8
+    }
+    provide { std.sim.SimEnvStore, std.sim.SimSysEnv, std.sys.Stdio.Null } {
+        ci_test_seed_merge_gate_env("OWN_FULL")
         assert run_ci_merge_gate([]) == 1u8
     }
 
@@ -1602,5 +1607,331 @@ test "run_ci_merge_gate: env wiring for API_DIFF and OWN_FULL with PR_TESTS" {
         std.sim.EnvCtrl.set("STAGE1_BUILD_RESULT", "success")
         std.sim.EnvCtrl.set("COMPILER_TESTS_RESULT", "success")
         assert run_ci_merge_gate([]) == 0u8
+    }
+}
+
+
+priv fn ci_test_repo_root() -> Result<str, str> needs { std.sys.Fs } {
+    for cand in [".", "..", "../.."] {
+        let sel_ok: bool = try {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("${cand}/tools/ci-select-compiler-tests.sh"))?.kind is .File
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let wf_ok: bool = try {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("${cand}/.github/workflows/ci.yml"))?.kind is .File
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if sel_ok && wf_ok { return .Ok(cand.clone()) }
+    }
+    .Err("repo root with tools/ci-select-compiler-tests.sh and .github/workflows/ci.yml not found")
+}
+
+/// Validates and expands a strict literal-or-single-group regex atom from
+/// `COMPILER_COVERED_OR_PROD_RE` (only escaped `\.`, path chars `[A-Za-z0-9_/-]`, optional single
+/// `(a|b)` group, and trailing `$` required on file entries / forbidden on `/` prefix entries).
+priv fn ci_test_expand_strict_regex_alt(
+    raw: str,
+    mut prefixes: Vec<str>,
+    mut files: Vec<str>,
+) -> Result<(), str> {
+    if raw.len() == 0u64 { return .Err("empty regex alternative") }
+    let has_dollar: bool = raw.ends_with("$")
+    let body: str = if has_dollar {
+        raw[0u64..raw.len() - 1u64].clone()
+    } else {
+        raw.clone()
+    }
+    if body.len() == 0u64 { return .Err("empty regex atom before '$'") }
+
+    // Validate strict grammar and unescape `\.` -> `.` while locating at most one `(...)` group.
+    let unescaped: str = ""
+    let open_pos: Option<u64> = .None
+    let close_pos: Option<u64> = .None
+    let bytes: [u8] = body
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '\\' {
+            if i + 1u64 >= bytes.len() || bytes[i + 1u64] != '.' {
+                return .Err("unsupported regex escape in '${raw}'")
+            }
+            unescaped.push(".")
+            i += 2u64
+            continue
+        }
+        if b == '.' {
+            return .Err("unescaped '.' in '${raw}'")
+        }
+        if b == '(' {
+            if open_pos is .Some(_) { return .Err("multiple '(' groups in '${raw}'") }
+            open_pos = .Some(unescaped.len())
+            unescaped.push("(")
+            i += 1u64
+            continue
+        }
+        if b == ')' {
+            if open_pos is .None || close_pos is .Some(_) {
+                return .Err("unbalanced ')' in '${raw}'")
+            }
+            close_pos = .Some(unescaped.len())
+            unescaped.push(")")
+            i += 1u64
+            continue
+        }
+        let in_group: bool = open_pos is .Some(_) && close_pos is .None
+        let is_ident: bool = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_' || b == '/' || b == '-'
+        if is_ident || (in_group && b == '|') {
+            unescaped.push(body[i..i + 1u64].clone())
+            i += 1u64
+            continue
+        }
+        return .Err("unsupported regex syntax in '${raw}'")
+    }
+
+    let expanded: Vec<str> = match (open_pos, close_pos) {
+        (.None, .None) => [unescaped],
+        (.Some(o), .Some(c)) => {
+            let before: str = unescaped[0u64..o].clone()
+            let inner: str = unescaped[o + 1u64..c].clone()
+            let after: str = unescaped[c + 1u64..unescaped.len()].clone()
+            let out: Vec<str> = []
+            for part in inner.split("|") {
+                if part.len() == 0u64 { return .Err("empty group alternative in '${raw}'") }
+                out.push("${before}${part}${after}")
+            }
+            out
+        },
+        (.Some(_), .None) | (.None, .Some(_)) => return .Err("unbalanced group in '${raw}'"),
+    }
+    for item in expanded {
+        if item.ends_with("/") {
+            if has_dollar { return .Err("prefix entry '${raw}' must not end with '$'") }
+            prefixes.push(item.clone())
+        } else {
+            if !has_dollar { return .Err("exact file entry '${raw}' must end with '$'") }
+            files.push(item.clone())
+        }
+    }
+    .Ok(())
+}
+
+/// Splits top-level `|` alternations (ignoring `|` inside `(...)`), rejecting unbalanced groups.
+priv fn ci_test_split_top_alt(expr: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = expr
+    let depth: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '(' {
+            depth += 1u64
+        } else if b == ')' {
+            if depth == 0u64 { return .Err("unbalanced ')' in regex") }
+            depth -= 1u64
+        } else if b == '|' && depth == 0u64 {
+            out.push(expr[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if depth != 0u64 { return .Err("unbalanced '(' in regex") }
+    out.push(expr[start..bytes.len()].clone())
+    .Ok(out)
+}
+
+/// Strips a trailing `# ...` shell comment from a case-arm line.
+priv fn ci_test_strip_sh_comment(line: str) -> str {
+    match std.bytes.find_byte_opt(line, '#') {
+        .Some(idx) => std.text.trim(line[0u64..idx].clone()),
+        .None => std.text.trim(line),
+    }
+}
+
+/// Phase state machine for strictly parsing `covered()` in `tools/ci-select-compiler-tests.sh`.
+@derive(Copy)
+priv enum ShellCoveredPhase {
+    BeforeFn,
+    ExpectCase,
+    InCase,
+    ExpectReturn1,
+    ExpectClose,
+    Done,
+}
+
+/// Parses `covered()` in `tools/ci-select-compiler-tests.sh` strictly: requires the exact
+/// `covered() {` -> `case $1 in` -> `...) return 0 ;;` -> `esac` -> `return 1` -> `}` structure,
+/// rejects globs inside prefixes or file patterns, and rejects duplicate `covered()` definitions.
+priv fn ci_test_parse_shell_covered(
+    sel_text: str,
+    mut prefixes: Vec<str>,
+    mut files: Vec<str>,
+) -> Result<(), str> {
+    let phase: ShellCoveredPhase = .BeforeFn
+    for raw_line in std.text.lines(sel_text) {
+        let line: str = ci_test_strip_sh_comment(raw_line)
+        if line.len() == 0u64 { continue }
+        match phase {
+            .BeforeFn => {
+                if line == "covered() {" { phase = .ExpectCase }
+            },
+            .ExpectCase => {
+                if line != "case $1 in" {
+                    return .Err("unexpected statement before case in covered(): '${line}'")
+                }
+                phase = .InCase
+            },
+            .InCase => {
+                if line == "esac" {
+                    phase = .ExpectReturn1
+                    continue
+                }
+                if !line.ends_with(") return 0 ;;") {
+                    return .Err("unrecognized case arm in covered(): '${line}'")
+                }
+                let lhs: str = std.text.trim(line[0u64..line.len() - 13u64].clone())
+                if lhs.len() == 0u64 { return .Err("empty pattern in covered()") }
+                for pat in lhs.split("|") {
+                    let item: str = std.text.trim(pat)
+                    if item.len() == 0u64 {
+                        return .Err("empty alternative in covered(): '${line}'")
+                    }
+                    if item.ends_with("/*") {
+                        let prefix: str = item[0u64..item.len() - 1u64].clone()
+                        if prefix.len() <= 1u64
+                            || prefix.contains("*")
+                            || prefix.contains("?")
+                            || prefix.contains("[")
+                        {
+                            return .Err("unsupported glob in covered() prefix: '${item}'")
+                        }
+                        prefixes.push(prefix)
+                    } else {
+                        if item.contains("*") || item.contains("?") || item.contains("[") {
+                            return .Err("unsupported glob in covered(): '${item}'")
+                        }
+                        files.push(item)
+                    }
+                }
+            },
+            .ExpectReturn1 => {
+                if line != "return 1" {
+                    return .Err("expected 'return 1' after esac in covered(), got '${line}'")
+                }
+                phase = .ExpectClose
+            },
+            .ExpectClose => {
+                if line != "}" {
+                    return .Err("expected '}' closing covered(), got '${line}'")
+                }
+                phase = .Done
+            },
+            .Done => {
+                if line.starts_with("covered()") {
+                    return .Err("duplicate covered() definition: '${line}'")
+                }
+            },
+        }
+    }
+    if !(phase is .Done) {
+        return .Err("missing complete covered() definition in tools/ci-select-compiler-tests.sh")
+    }
+    .Ok(())
+}
+
+/// Extracts the unique `COMPILER_COVERED_OR_PROD_RE='^(...)'` definition from
+/// `.github/workflows/ci.yml`, failing on missing, duplicate, or unsupported assignments.
+priv fn ci_test_extract_workflow_covered_re(wf_text: str) -> Result<str, str> {
+    let marker: str = "COMPILER_COVERED_OR_PROD_RE='^("
+    let found: Option<str> = .None
+    for raw_line in std.text.lines(wf_text) {
+        let trimmed: str = std.text.trim(raw_line)
+        if trimmed.len() == 0u64 || trimmed.starts_with("#") { continue }
+        if !trimmed.contains("COMPILER_COVERED_OR_PROD_RE=") { continue }
+        if found is .Some(_) {
+            return .Err("duplicate COMPILER_COVERED_OR_PROD_RE assignment: '${trimmed}'")
+        }
+        if !trimmed.starts_with(marker) || !trimmed.ends_with(")'") {
+            return .Err("unsupported COMPILER_COVERED_OR_PROD_RE assignment: '${trimmed}'")
+        }
+        found = .Some(trimmed[marker.len()..trimmed.len() - 2u64].clone())
+    }
+    match found {
+        .Some(re) => .Ok(re),
+        .None => .Err("missing COMPILER_COVERED_OR_PROD_RE assignment"),
+    }
+}
+
+test "ci_scope: covered/prod tables stay in parity with ci-select-compiler-tests.sh and ci.yml" {
+    if !(std.os.linux() || std.os.macos()) { return }
+    provide { std.sys.SystemFs } {
+        // 0. Sanity-check strict parser rejections so grammar holes cannot regress silently.
+        let dummy_p: Vec<str> = []
+        let dummy_f: Vec<str> = []
+        assert ci_test_expand_strict_regex_alt("std/core_tests\\.blood", mut dummy_p, mut dummy_f) is .Err(_)
+        assert ci_test_expand_strict_regex_alt("std/core_tests.blood$", mut dummy_p, mut dummy_f) is .Err(_)
+        assert ci_test_expand_strict_regex_alt("compiler/query/$", mut dummy_p, mut dummy_f) is .Err(_)
+        assert ci_test_expand_strict_regex_alt("compiler/(a|)/", mut dummy_p, mut dummy_f) is .Err(_)
+        assert ci_test_parse_shell_covered("covered() {\n  case $1 in\n    foo/*) return 1 ;;\n  esac\n  return 1\n}\n", mut dummy_p, mut dummy_f) is .Err(_)
+        assert ci_test_parse_shell_covered("covered() {\n  case $1 in\n    compiler/*/foo/*) return 0 ;;\n  esac\n  return 1\n}\n", mut dummy_p, mut dummy_f) is .Err(_)
+        assert ci_test_parse_shell_covered("covered() {\n  case $1 in\n    compiler/?/*) return 0 ;;\n  esac\n  return 1\n}\n", mut dummy_p, mut dummy_f) is .Err(_)
+        assert ci_test_parse_shell_covered("covered() {\n  case $1 in\n    compiler/new/*) return 0 ;;\n  esac\n  return 0\n}\n", mut dummy_p, mut dummy_f) is .Err(_)
+        assert ci_test_parse_shell_covered("covered() {\n  case $1 in\n    compiler/new/*) return 0 ;;\n  esac\n  return 1\n}\ncovered() {\n  return 0\n}\n", mut dummy_p, mut dummy_f) is .Err(_)
+        assert ci_test_parse_shell_covered("covered() {\n  case $1 in\n    compiler/new/*) return 0 ;; # comment\n  esac\n  return 1\n}\n", mut dummy_p, mut dummy_f) is .Ok(_)
+        assert ci_test_extract_workflow_covered_re("COMPILER_COVERED_OR_PROD_RE='^(a/)'\nCOMPILER_COVERED_OR_PROD_RE='^(b/)'\n") is .Err(_)
+        assert ci_test_extract_workflow_covered_re("COMPILER_COVERED_OR_PROD_RE=\"foo\"\n") is .Err(_)
+
+        let .Ok(root) = ci_test_repo_root() else { assert false; return }
+
+        // 1. Parse `covered()` in tools/ci-select-compiler-tests.sh strictly and verify exact
+        //    bidirectional parity with CI_SCOPE_COVERED_PREFIXES + CI_SCOPE_COVERED_FILES.
+        let .Ok(sel_text) = release_read_text("${root}/tools/ci-select-compiler-tests.sh") else {
+            assert false
+            return
+        }
+        let sel_prefixes: Vec<str> = []
+        let sel_files: Vec<str> = []
+        assert ci_test_parse_shell_covered(sel_text, mut sel_prefixes, mut sel_files) is .Ok(_)
+        ci_sort_dedup(mut sel_prefixes)
+        ci_sort_dedup(mut sel_files)
+
+        let expected_prefixes: Vec<str> = []
+        for p in CI_SCOPE_COVERED_PREFIXES { expected_prefixes.push(p.clone()) }
+        ci_sort_dedup(mut expected_prefixes)
+        assert sel_prefixes == expected_prefixes
+
+        let expected_files: Vec<str> = []
+        for f in CI_SCOPE_COVERED_FILES { expected_files.push(f.clone()) }
+        ci_sort_dedup(mut expected_files)
+        assert sel_files == expected_files
+
+        // 2. Parse `COMPILER_COVERED_OR_PROD_RE` in .github/workflows/ci.yml strictly and verify
+        //    exact bidirectional parity with CI_SCOPE_COVERED_PREFIXES + CI_SCOPE_COVERED_FILES
+        //    + CI_SCOPE_PROD_TEST_FIXTURES.
+        let .Ok(wf_text) = release_read_text("${root}/.github/workflows/ci.yml") else {
+            assert false
+            return
+        }
+        let .Ok(wf_re) = ci_test_extract_workflow_covered_re(wf_text) else { assert false; return }
+        let .Ok(alts) = ci_test_split_top_alt(wf_re) else { assert false; return }
+
+        let wf_prefixes: Vec<str> = []
+        let wf_files: Vec<str> = []
+        for alt in alts {
+            assert ci_test_expand_strict_regex_alt(alt, mut wf_prefixes, mut wf_files) is .Ok(_)
+        }
+        ci_sort_dedup(mut wf_prefixes)
+        ci_sort_dedup(mut wf_files)
+        assert wf_prefixes == expected_prefixes
+
+        let expected_wf_files: Vec<str> = expected_files.clone()
+        for fx in CI_SCOPE_PROD_TEST_FIXTURES { expected_wf_files.push(fx.clone()) }
+        ci_sort_dedup(mut expected_wf_files)
+        assert wf_files == expected_wf_files
     }
 }

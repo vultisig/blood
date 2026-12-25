@@ -17,6 +17,7 @@
 namespace bdev
 
 priv const LINT_RATCHET_RULE: str = "lint"
+priv const LINT_CONFIG_FILE: str = "blood-lint.json"
 
 priv const CI_RATCHET_DIFF_USAGE: str = """
 usage: blood-dev ci ratchet-diff --base REF [--head REF] [--root DIR]
@@ -181,6 +182,7 @@ priv struct DiffPlan {
     priv renames: Vec<PathRewrite>,
     priv rename_from: Map<str, str>,
     priv rename_to: Map<str, str>,
+    priv config_changed: bool,
 }
 
 priv struct ResolvedDiff {
@@ -471,6 +473,7 @@ priv fn DiffPlan.empty() -> DiffPlan {
         renames: [],
         rename_from: Map.new<str, str>(),
         rename_to: Map.new<str, str>(),
+        config_changed: false,
     }
 }
 
@@ -516,6 +519,7 @@ priv fn DiffScope.push_pathspecs(scope: DiffScope, mut args: Vec<str>) {
         .Lint { scopes } => {
             if scopes.len() > 0u64 {
                 args.push("--")
+                args.push(LINT_CONFIG_FILE.clone())
                 for s in scopes { args.push("${s}/") }
             }
         },
@@ -558,6 +562,9 @@ priv fn DiffPlan.collect(
             let old_p: str = tokens[idx]
             let new_p: str = tokens[idx + 1u64]
             idx += 2u64
+            if scope is .Lint && (old_p == LINT_CONFIG_FILE || new_p == LINT_CONFIG_FILE) {
+                plan.config_changed = true
+            }
             let new_ok = match scope.matches(new_p) {
                 .Ok(v) => v,
                 .Err(e) => return .Err(e),
@@ -578,6 +585,10 @@ priv fn DiffPlan.collect(
         } else if code == 'A' || code == 'M' || code == 'T' || code == 'D' {
             let p: str = tokens[idx]
             idx += 1u64
+            if scope is .Lint && p == LINT_CONFIG_FILE {
+                plan.config_changed = true
+                continue
+            }
             match scope.matches(p) {
                 .Ok(v) => if !v { continue },
                 .Err(e) => return .Err(e),
@@ -616,6 +627,10 @@ priv fn DiffPlan.collect(
             .Err(e) => return .Err("git ls-files parse error: ${e}"),
         }
         for p in others {
+            if scope is .Lint && p == LINT_CONFIG_FILE {
+                plan.config_changed = true
+                continue
+            }
             match scope.matches(p) {
                 .Ok(v) => if !v { continue },
                 .Err(e) => return .Err(e),
@@ -731,6 +746,7 @@ priv fn ResolvedDiff.finish(
     )
     for f in resolved.plan.head_files { all_files.push(f.clone()) }
     for f in resolved.plan.base_files { all_files.push(f.clone()) }
+    if resolved.plan.config_changed { all_files.push(LINT_CONFIG_FILE.clone()) }
     ci_sort_dedup(mut all_files)
 
     let report: RatchetDiffReport = ratchet_diff_findings(
@@ -1161,11 +1177,90 @@ priv fn LintWorktree.merge_cleanup(
     }
 }
 
+/// Returns the existing `--scope` directories under `cwd` (or `["."]` when unscoped).
+/// Non-directory entries (such as a regular file at a scope path) are skipped.
+priv fn LintOptions.config_targets(
+    cwd: str,
+    scopes: [str],
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    if scopes.len() == 0u64 { return .Ok(["."]) }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let existing: Vec<str> = []
+    for s in scopes {
+        let full: str = std.path.join_in(flavor, cwd, s)
+        let is_dir: bool = try {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))?.kind is .Dir
+        } catch {
+            std.sys.IoError { kind, path } => match kind {
+                .NotFound => false,
+                _ => return .Err("cannot check lint scope '${path}': ${kind}"),
+            },
+        }
+        if is_dir { existing.push(s.clone()) }
+    }
+    .Ok(existing)
+}
+
+/// Chooses `blood lint` targets that are guaranteed to resolve the repository-root
+/// `blood-lint.json`: top-level directory scopes (`std`, `compiler`, `.`) fall through to root
+/// config lookup directly, whereas slash-containing scopes (such as a nested workspace like
+/// `tools/bconform`) fall back to `.` so root config validation cannot be bypassed.
+priv fn LintOptions.config_run_targets(existing: [str]) -> Vec<str> {
+    for t in existing {
+        if t.contains("/") || t.ends_with(".blood") {
+            return ["."]
+        }
+    }
+    let out: Vec<str> = []
+    for t in existing { out.push(t.clone()) }
+    out
+}
+
+/// Retains findings whose normalized `file` matches `scopes` (or is empty / spanless).
+priv fn LintOptions.filter_scope(
+    findings: [RatchetFinding],
+    scopes: [str],
+) -> Result<Vec<RatchetFinding>, str> {
+    let kept: Vec<RatchetFinding> = []
+    for item in findings {
+        if item.file.len() == 0u64 {
+            kept.push(item.clone())
+            continue
+        }
+        let norm: str = HeadItem.norm_path(item.file)
+        match DiffScope.is_lint_path(norm, scopes) {
+            .Ok(true) => kept.push(item.clone()),
+            .Ok(false) => (),
+            .Err(e) => return .Err(e.clone()),
+        }
+    }
+    .Ok(kept)
+}
+
+/// Applies the single finding-selection rule shared by live and offline-JSON modes:
+/// when `blood-lint.json` changed, filters by `--scope`; otherwise filters by `selected_files`
+/// (or retains raw live findings when `selected_files` is `.None`).
+priv fn LintOptions.select_findings(
+    move findings: Vec<RatchetFinding>,
+    config_changed: bool,
+    selected_files: Option<[str]>,
+    scopes: [str],
+) -> Result<Vec<RatchetFinding>, str> {
+    if config_changed {
+        return LintOptions.filter_scope(findings.view_of(), scopes)
+    }
+    match selected_files {
+        .Some(files) => .Ok(LintOptions.filter_selected(findings.view_of(), files)),
+        .None => .Ok(move findings),
+    }
+}
+
 priv fn LintOptions.run_live_inner(
     mut worktree: LintWorktree,
     db_root: str,
     blood_abs: str,
     resolved: ResolvedDiff,
+    scopes: [str],
     severity: LintSeverity,
 ) -> Result<(Vec<RatchetFinding>, Vec<RatchetFinding>), str>
     needs { std.sys.Fs, std.sys.Process }
@@ -1184,13 +1279,40 @@ priv fn LintOptions.run_live_inner(
         ),
     }
 
-    let head_findings: Vec<RatchetFinding> = match LintOptions.run_blood(
-        blood_abs, head_cwd, head_db, resolved.plan.head_files.view_of(), severity, "head",
+    let head_targets: Vec<str> = if resolved.plan.config_changed {
+        let existing: Vec<str> = match LintOptions.config_targets(head_cwd, scopes) {
+            .Ok(found) => found,
+            .Err(e) => return .Err(e),
+        }
+        if existing.len() == 0u64 {
+            // No scoped directory exists on HEAD; still run `.` so root `blood-lint.json` is
+            // parsed and validated, then return empty scoped findings symmetrically with BASE.
+            if LintOptions.run_blood(
+                blood_abs, head_cwd, head_db, ["."], severity, "head",
+            ) is .Err(e) {
+                return .Err(e)
+            }
+            return .Ok(([], []))
+        }
+        LintOptions.config_run_targets(existing.view_of())
+    } else {
+        resolved.plan.head_files.clone()
+    }
+    let raw_head: Vec<RatchetFinding> = match LintOptions.run_blood(
+        blood_abs, head_cwd, head_db, head_targets.view_of(), severity, "head",
     ) {
         .Ok(found) => found,
         .Err(e) => return .Err(e),
     }
-    if head_findings.len() == 0u64 || resolved.plan.base_files.len() == 0u64 {
+    let head_findings: Vec<RatchetFinding> = match LintOptions.select_findings(
+        move raw_head, resolved.plan.config_changed, .None, scopes,
+    ) {
+        .Ok(kept) => kept,
+        .Err(e) => return .Err(e),
+    }
+    if head_findings.len() == 0u64
+        || (!resolved.plan.config_changed && resolved.plan.base_files.len() == 0u64)
+    {
         return .Ok(([], head_findings))
     }
 
@@ -1201,28 +1323,50 @@ priv fn LintOptions.run_live_inner(
     }
     if prep_base is .Err(e) { return .Err(e) }
 
-    let base_findings: Vec<RatchetFinding> = match LintOptions.run_blood(
-        blood_abs, worktree.path, base_db, resolved.plan.base_files.view_of(), severity, "base",
+    let base_targets: Vec<str> = if resolved.plan.config_changed {
+        let existing: Vec<str> = match LintOptions.config_targets(worktree.path, scopes) {
+            .Ok(found) => found,
+            .Err(e) => return .Err(e),
+        }
+        if existing.len() == 0u64 { return .Ok(([], head_findings)) }
+        LintOptions.config_run_targets(existing.view_of())
+    } else {
+        resolved.plan.base_files.clone()
+    }
+
+    let raw_base: Vec<RatchetFinding> = match LintOptions.run_blood(
+        blood_abs, worktree.path, base_db, base_targets.view_of(), severity, "base",
     ) {
         .Ok(found) => found,
+        .Err(e) => return .Err(e),
+    }
+    let base_findings: Vec<RatchetFinding> = match LintOptions.select_findings(
+        move raw_base, resolved.plan.config_changed, .None, scopes,
+    ) {
+        .Ok(kept) => kept,
         .Err(e) => return .Err(e),
     }
     .Ok((base_findings, head_findings))
 }
 
 /// Runs `blood lint --json` on HEAD (and on BASE only when HEAD has active findings and BASE has
-/// changed files, leaving `base_total`/`resolved` at 0 when BASE is skipped). Commit mode reuses
-/// one detached worktree path and Blood store across HEAD and BASE for incremental reuse.
+/// changed files or `blood-lint.json` changed, leaving `base_total`/`resolved` at 0 when BASE is
+/// skipped). When `blood-lint.json` changes, lints the configured `--scope` roots (or `.`) so the
+/// config is validated and tightened rules are compared against BASE. Commit mode reuses one
+/// detached worktree path and Blood store across HEAD and BASE for incremental reuse.
 priv fn LintOptions.run_live(
     root: str,
     resolved: ResolvedDiff,
+    scopes: [str],
     blood_bin: str,
     db_dir: Option<str>,
     severity: LintSeverity,
 ) -> Result<(Vec<RatchetFinding>, Vec<RatchetFinding>), str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
-    if resolved.plan.head_files.len() == 0u64 { return .Ok(([], [])) }
+    if resolved.plan.head_files.len() == 0u64 && !resolved.plan.config_changed {
+        return .Ok(([], []))
+    }
     let blood_abs: str = match ci_resolve_tool_bin(blood_bin) {
         .Ok(path) => path,
         .Err(e) => return .Err(e),
@@ -1254,7 +1398,7 @@ priv fn LintOptions.run_live(
         registered: false,
     }
     let res: Result<(Vec<RatchetFinding>, Vec<RatchetFinding>), str> = LintOptions.run_live_inner(
-        mut worktree, db_root, blood_abs, resolved, severity,
+        mut worktree, db_root, blood_abs, resolved, scopes, severity,
     )
     let cleanup_error: Option<str> = if worktree.registered { worktree.remove() } else { .None }
     ci_remove_tree_quiet(tmp)
@@ -1283,6 +1427,7 @@ priv fn LintOptions.filter_selected(
 
 priv fn LintOptions.run_json(
     resolved: ResolvedDiff,
+    scopes: [str],
     head_path: str,
     base_path: Option<str>,
     severity: LintSeverity,
@@ -1293,21 +1438,33 @@ priv fn LintOptions.run_json(
         .Ok(parsed) => parsed,
         .Err(e) => return .Err(e),
     }
-    let head_findings: Vec<RatchetFinding> = LintOptions.filter_selected(
-        head_parsed.findings.view_of(),
-        resolved.plan.head_files.view_of(),
-    )
+    let head_findings: Vec<RatchetFinding> = match LintOptions.select_findings(
+        move head_parsed.findings,
+        resolved.plan.config_changed,
+        .Some(resolved.plan.head_files.view_of()),
+        scopes,
+    ) {
+        .Ok(kept) => kept,
+        .Err(e) => return .Err(e),
+    }
     let base_findings: Vec<RatchetFinding> = match base_path {
         .Some(base_file) => match LintOptions.read_json_file(base_file, severity, "--base-json") {
-            .Ok(parsed) => LintOptions.filter_selected(
-                parsed.findings.view_of(),
-                resolved.plan.base_files.view_of(),
-            ),
+            .Ok(parsed) => match LintOptions.select_findings(
+                move parsed.findings,
+                resolved.plan.config_changed,
+                .Some(resolved.plan.base_files.view_of()),
+                scopes,
+            ) {
+                .Ok(kept) => kept,
+                .Err(e) => return .Err(e),
+            },
             .Err(e) => return .Err(e),
         },
         .None => {
-            if head_findings.len() > 0u64 && resolved.plan.base_files.len() > 0u64 {
-                return .Err("--base-json is required when --head-json has active findings and base has changed files")
+            if head_findings.len() > 0u64
+                && (resolved.plan.base_files.len() > 0u64 || resolved.plan.config_changed)
+            {
+                return .Err("--base-json is required when --head-json has active findings and base has changed files or lint config changes")
             }
             []
         },
@@ -1331,13 +1488,13 @@ priv fn LintOptions.run(
     let (base_findings, head_findings): (Vec<RatchetFinding>, Vec<RatchetFinding>) =
         match options.source {
             .Live { blood_bin, db_dir } => match LintOptions.run_live(
-                req.root, resolved, blood_bin, db_dir, options.severity,
+                req.root, resolved, options.scopes.view_of(), blood_bin, db_dir, options.severity,
             ) {
                 .Ok(pair) => pair,
                 .Err(e) => return .Err(e),
             },
             .Json { head_path, base_path } => match LintOptions.run_json(
-                resolved, head_path, base_path, options.severity,
+                resolved, options.scopes.view_of(), head_path, base_path, options.severity,
             ) {
                 .Ok(pair) => pair,
                 .Err(e) => return .Err(e),

@@ -1262,3 +1262,199 @@ test "ratchet-diff --ratchet lint: surfaces ok:false refusal diagnostics instead
         assert err_missing.contains("missing 'findings' array")
     }
 }
+
+
+test "ratchet_diff: blood-lint.json-only edit validates config and compares scoped findings" {
+    if std.os.windows() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Stdio.Capture } {
+        let d: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bdevrdlintcfg")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root: str = std.r#test.TempDir.path(d)
+        let repo_dir: str = "${root}/repo"
+        std.sys.Fs.make_dir_all("${repo_dir}/std")?
+        std.sys.Fs.make_dir_all("${repo_dir}/pkg/extra")?
+        let git_env: Vec<str> = ci_test_git_env()
+
+        assert ci_exec("git", ["init", "-q", "--object-format=sha1", "--template="], repo_dir, .Some(git_env.view_of())).code == 0u64
+        assert release_write("${repo_dir}/blood-lint.json", "{\"severity\":\"warning\"}\n") is .Ok(_)
+        assert release_write("${repo_dir}/std/a.blood", "namespace std;\npub fn a() -> u64 { 1 }\n") is .Ok(_)
+        assert release_write("${repo_dir}/pkg/extra/b.blood", "namespace extra;\npub fn b() -> u64 { 1 }\n") is .Ok(_)
+        assert ci_exec("git", ["add", "."], repo_dir, .Some(git_env.view_of())).code == 0u64
+        assert ci_exec("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base"], repo_dir, .Some(git_env.view_of())).code == 0u64
+        assert ci_exec("git", ["branch", "-f", "base"], repo_dir, .Some(git_env.view_of())).code == 0u64
+
+        // Edit ONLY blood-lint.json (no .blood file edits).
+        assert release_write("${repo_dir}/blood-lint.json", "{\"severity\":\"warning\",\"strict\":true}\n") is .Ok(_)
+        assert ci_exec("git", ["add", "blood-lint.json"], repo_dir, .Some(git_env.view_of())).code == 0u64
+        assert ci_exec("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "tighten lint config"], repo_dir, .Some(git_env.view_of())).code == 0u64
+
+        // Mock blood binary inspects blood-lint.json in cwd:
+        // - invalid JSON -> emits {"ok":false,"error":"invalid_config",...} and exits 2
+        // - "strict":true -> emits 1 warning in std/a.blood + 1 out-of-scope warning in pkg/extra/b.blood (exit 1)
+        // - baseline config -> emits 0 findings (exit 0)
+        let mock_blood: str = "${root}/mock-blood.sh"
+        let mock_log: str = "${root}/mock-invocations.txt"
+        let mock_script: str = "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> \"${mock_log}\"\nif grep -q 'BROKEN' blood-lint.json 2>/dev/null; then\n  printf '{\"ok\":false,\"error\":\"invalid_config\",\"message\":\"invalid blood-lint.json\"}\\n'\n  exit 2\nfi\nif grep -q '\"strict\":true' blood-lint.json 2>/dev/null; then\n  printf '{\"count\":2,\"warnings\":2,\"advice\":0,\"findings\":[{\"rule\":\"r_strict\",\"severity\":\"warning\",\"def_name\":\"std.a\",\"span\":{\"file\":\"std/a.blood\",\"line\":2},\"message\":\"tightened\"},{\"rule\":\"r_strict\",\"severity\":\"warning\",\"def_name\":\"extra.b\",\"span\":{\"file\":\"pkg/extra/b.blood\",\"line\":2},\"message\":\"out of scope\"}]}\\n'\n  exit 1\nfi\nprintf '{\"count\":0,\"warnings\":0,\"advice\":0,\"findings\":[]}\\n'\nexit 0\n"
+        assert release_write(mock_blood, mock_script) is .Ok(_)
+        assert ci_exec("chmod", ["+x", mock_blood.clone()], root, .None).code == 0u64
+
+        // 1. Live commit mode with --scope std detects the newly tightened rule in std/a.blood
+        //    while ignoring out-of-scope pkg/extra/b.blood and reporting changed_files=1.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_enforce: u8 = run_ci_ratchet_diff([
+            "--ratchet", "lint", "--base", "base", "--head", "HEAD",
+            "--scope", "std", "--root", repo_dir.clone(), "--blood", mock_blood.clone(), "--json",
+        ])
+        let out_enforce: str = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_enforce == 1u8
+        assert out_enforce.contains("\"status\": \"fail\"")
+        assert out_enforce.contains("\"changed_files\": 1")
+        assert out_enforce.contains("\"added\": 1")
+        assert out_enforce.contains("std/a.blood")
+        assert !out_enforce.contains("pkg/extra/b.blood")
+        let .Ok(invocations) = release_read_text(mock_log) else { assert false; return }
+        assert invocations.contains("lint --json std")
+
+        // 2. Shadow mode exits 0 with shadow-fail on the same config tightening.
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_shadow: u8 = run_ci_ratchet_diff([
+            "--ratchet", "lint", "--base", "base", "--head", "HEAD",
+            "--scope", "std", "--shadow", "--root", repo_dir.clone(), "--blood", mock_blood.clone(), "--json",
+        ])
+        let out_shadow: str = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_shadow == 0u8
+        assert out_shadow.contains("\"status\": \"shadow-fail\"")
+        assert out_shadow.contains("\"added\": 1")
+
+        // 3. Invalid blood-lint.json in the live worktree fails closed with exit 2 (never status=pass).
+        assert release_write("${repo_dir}/blood-lint.json", "{ BROKEN\n") is .Ok(_)
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_bad: u8 = run_ci_ratchet_diff([
+            "--ratchet", "lint", "--base", "base",
+            "--scope", "std", "--shadow", "--root", repo_dir.clone(), "--blood", mock_blood.clone(),
+        ])
+        let err_bad: str = std.sys.Stdio.Capture.stderr_text()?
+        assert rc_bad == 2u8
+        assert err_bad.contains("invalid_config")
+
+        // 4. Offline --head-json on a blood-lint.json-only diff requires --base-json when HEAD has
+        //    scoped findings, and compares base vs head once --base-json is provided.
+        let head_j: str = "${root}/cfg-head.json"
+        let base_j: str = "${root}/cfg-base.json"
+        assert release_write(head_j, "{\"count\":1,\"warnings\":1,\"advice\":0,\"findings\":[{\"rule\":\"r_strict\",\"severity\":\"warning\",\"def_name\":\"std.a\",\"span\":{\"file\":\"std/a.blood\",\"line\":2},\"message\":\"tightened\"}]}\n") is .Ok(_)
+        assert release_write(base_j, "{\"count\":0,\"warnings\":0,\"advice\":0,\"findings\":[]}\n") is .Ok(_)
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_need_base: u8 = run_ci_ratchet_diff([
+            "--ratchet", "lint", "--base", "base", "--head", "HEAD",
+            "--scope", "std", "--root", repo_dir.clone(), "--head-json", head_j.clone(),
+        ])
+        let err_need_base: str = std.sys.Stdio.Capture.stderr_text()?
+        assert rc_need_base == 2u8
+        assert err_need_base.contains("--base-json is required")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_json_diff: u8 = run_ci_ratchet_diff([
+            "--ratchet", "lint", "--base", "base", "--head", "HEAD",
+            "--scope", "std", "--root", repo_dir.clone(),
+            "--head-json", head_j.clone(), "--base-json", base_j.clone(), "--json",
+        ])
+        let out_json_diff: str = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_json_diff == 1u8
+        assert out_json_diff.contains("\"changed_files\": 1")
+        assert out_json_diff.contains("\"added\": 1")
+
+        // 5. Missing --scope directory on HEAD still falls back to `.` so invalid blood-lint.json
+        //    is caught rather than silently skipped.
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_dot_fallback: u8 = run_ci_ratchet_diff([
+            "--ratchet", "lint", "--base", "base",
+            "--scope", "nonexistent_scope", "--root", repo_dir.clone(), "--blood", mock_blood.clone(),
+        ])
+        assert rc_dot_fallback == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid_config")
+
+        // 6. Renamed blood-lint.json (`git mv`) invokes lint both unscoped (R100) and scoped.
+        assert release_write("${repo_dir}/blood-lint.json", "{\"severity\":\"warning\"}\n") is .Ok(_)
+        assert ci_exec("git", ["add", "blood-lint.json"], repo_dir, .Some(git_env.view_of())).code == 0u64
+        assert ci_exec("git", ["mv", "blood-lint.json", "blood-lint.bak"], repo_dir, .Some(git_env.view_of())).code == 0u64
+        assert ci_exec("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "rename config"], repo_dir, .Some(git_env.view_of())).code == 0u64
+        assert release_write(mock_log, "") is .Ok(_)
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_ren_unscoped: u8 = run_ci_ratchet_diff([
+            "--ratchet", "lint", "--base", "base", "--head", "HEAD",
+            "--root", repo_dir.clone(), "--blood", mock_blood.clone(), "--json",
+        ])
+        let out_ren_unscoped: str = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_ren_unscoped == 0u8 && out_ren_unscoped.contains("\"changed_files\": 1")
+        let .Ok(ren_log1) = release_read_text(mock_log) else { assert false; return }
+        assert ren_log1.contains("lint --json .")
+
+        assert release_write(mock_log, "") is .Ok(_)
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_ren_scoped: u8 = run_ci_ratchet_diff([
+            "--ratchet", "lint", "--base", "base", "--head", "HEAD",
+            "--scope", "std", "--root", repo_dir.clone(), "--blood", mock_blood.clone(), "--json",
+        ])
+        let out_ren_scoped: str = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_ren_scoped == 0u8 && out_ren_scoped.contains("\"changed_files\": 1")
+        let .Ok(ren_log2) = release_read_text(mock_log) else { assert false; return }
+        assert ren_log2.contains("lint --json std")
+
+        // 7. Untracked blood-lint.json in live worktree triggers lint (and fails closed if invalid).
+        assert release_write("${repo_dir}/blood-lint.json", "{ BROKEN\n") is .Ok(_)
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_untracked: u8 = run_ci_ratchet_diff([
+            "--ratchet", "lint", "--base", "HEAD",
+            "--scope", "std", "--root", repo_dir.clone(), "--blood", mock_blood.clone(),
+        ])
+        assert rc_untracked == 2u8 && std.sys.Stdio.Capture.stderr_text()?.contains("invalid_config")
+
+        // 8. Deleted blood-lint.json relative to `base` triggers lint cleanly.
+        std.sys.Fs.remove("${repo_dir}/blood-lint.json")?
+        assert ci_exec("git", ["rm", "-q", "blood-lint.bak"], repo_dir, .Some(git_env.view_of())).code == 0u64
+        assert ci_exec("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "delete config"], repo_dir, .Some(git_env.view_of())).code == 0u64
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_del: u8 = run_ci_ratchet_diff([
+            "--ratchet", "lint", "--base", "base", "--head", "HEAD",
+            "--scope", "std", "--root", repo_dir.clone(), "--blood", mock_blood.clone(), "--json",
+        ])
+        let out_del: str = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_del == 0u8 && out_del.contains("\"changed_files\": 1")
+
+        // 9. When --scope exists on HEAD (with a finding) but not on BASE, BASE skips cleanly
+        //    and reports HEAD's scoped finding as added=1.
+        std.sys.Fs.make_dir_all("${repo_dir}/newdir")?
+        assert release_write("${repo_dir}/newdir/n.blood", "namespace newdir;\npub fn n() -> u64 { 1 }\n") is .Ok(_)
+        assert release_write("${repo_dir}/blood-lint.json", "{\"newscope\":true}\n") is .Ok(_)
+        let mock_newscope: str = "${root}/mock-newscope.sh"
+        assert release_write(mock_newscope, "#!/bin/sh\nset -eu\nprintf '{\"count\":1,\"warnings\":1,\"advice\":0,\"findings\":[{\"rule\":\"r_new\",\"severity\":\"warning\",\"def_name\":\"newdir.n\",\"span\":{\"file\":\"newdir/n.blood\",\"line\":2},\"message\":\"new\"}]}\n'\nexit 1\n") is .Ok(_)
+        assert ci_exec("chmod", ["+x", mock_newscope.clone()], root, .None).code == 0u64
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_newscope: u8 = run_ci_ratchet_diff([
+            "--ratchet", "lint", "--base", "base",
+            "--scope", "newdir", "--root", repo_dir.clone(), "--blood", mock_newscope.clone(), "--json",
+        ])
+        let out_newscope: str = std.sys.Stdio.Capture.stdout_text()?
+        assert rc_newscope == 1u8 && out_newscope.contains("\"added\": 1")
+
+        // 10. Slash-containing nested workspace scope (`tools/nested`) still runs `.` so broken
+        //     repo-root `blood-lint.json` cannot be bypassed, and a regular file at a scope path
+        //     is not treated as a directory target.
+        std.sys.Fs.make_dir_all("${repo_dir}/tools/nested")?
+        assert release_write("${repo_dir}/tools/nested/workspace.blood", "Workspace { members: [] }\n") is .Ok(_)
+        assert release_write("${repo_dir}/file_scope", "not a directory\n") is .Ok(_)
+        assert release_write("${repo_dir}/blood-lint.json", "{ BROKEN\n") is .Ok(_)
+        assert release_write(mock_log, "") is .Ok(_)
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_nested: u8 = run_ci_ratchet_diff([
+            "--ratchet", "lint", "--base", "base",
+            "--scope", "tools/nested", "--scope", "file_scope",
+            "--root", repo_dir.clone(), "--blood", mock_blood.clone(),
+        ])
+        assert rc_nested == 2u8 && std.sys.Stdio.Capture.stderr_text()?.contains("invalid_config")
+        let .Ok(nested_log) = release_read_text(mock_log) else { assert false; return }
+        assert nested_log.contains("lint --json .")
+        assert !nested_log.contains("file_scope")
+    }
+}

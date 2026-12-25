@@ -101,22 +101,46 @@ priv fn ci_scope_is_compiler_test_only(p: str) -> bool {
     ci_is_test_blood_file(p)
 }
 
+/// Directory prefixes covered by full stage-2/cohort gates (kept in parity with
+/// `tools/ci-select-compiler-tests.sh`'s `covered()` and `.github/workflows/ci.yml`).
+priv const CI_SCOPE_COVERED_PREFIXES: [str; 5] = [
+    "compiler/query/",
+    "compiler/store_v2/",
+    "compiler/dev_arm64/",
+    "compiler/dev_x64/",
+    "compiler/asm/",
+]
+
+/// Individual test files covered by full stage-2/cohort gates (kept in parity with
+/// `tools/ci-select-compiler-tests.sh`'s `covered()` and `.github/workflows/ci.yml`).
+priv const CI_SCOPE_COVERED_FILES: [str; 7] = [
+    "compiler/drive/query_v2_tests.blood",
+    "compiler/own/strict_tests.blood",
+    "std/core_tests.blood",
+    "compiler/emit/dev_x64_tests.blood",
+    "compiler/emit/dev_routes_tests.blood",
+    "compiler/drive/test_plan_k2_cohort_x64_tests.blood",
+    "compiler/drive/skill_drift_tests.blood",
+]
+
+/// Non-test-suite fixtures matching test filename patterns that act as production compiler files.
+priv const CI_SCOPE_PROD_TEST_FIXTURES: [str; 1] = [
+    "compiler/eval/interp_test.blood",
+]
+
 /// Compiler test files covered by full stage-2/cohort gates or acting as production fixtures,
 /// matching `.github/workflows/ci.yml`'s `COMPILER_COVERED_OR_PROD_RE`.
 priv fn ci_scope_is_compiler_covered_or_prod(p: str) -> bool {
-    p == "compiler/eval/interp_test.blood"
-        || p.starts_with("compiler/query/")
-        || p.starts_with("compiler/store_v2/")
-        || p.starts_with("compiler/dev_arm64/")
-        || p.starts_with("compiler/dev_x64/")
-        || p.starts_with("compiler/asm/")
-        || p == "compiler/drive/query_v2_tests.blood"
-        || p == "compiler/own/strict_tests.blood"
-        || p == "std/core_tests.blood"
-        || p == "compiler/emit/dev_x64_tests.blood"
-        || p == "compiler/emit/dev_routes_tests.blood"
-        || p == "compiler/drive/test_plan_k2_cohort_x64_tests.blood"
-        || p == "compiler/drive/skill_drift_tests.blood"
+    for prefix in CI_SCOPE_COVERED_PREFIXES {
+        if p.starts_with(prefix) { return true }
+    }
+    for file in CI_SCOPE_COVERED_FILES {
+        if p == file { return true }
+    }
+    for fixture in CI_SCOPE_PROD_TEST_FIXTURES {
+        if p == fixture { return true }
+    }
+    false
 }
 
 priv fn ci_scope_matches_workspace_pkg(p: str, is_code: bool) -> bool {

@@ -2,7 +2,7 @@
 /// or was skipped when out of scope.
 namespace bdev;
 
-priv const CI_MERGE_GATE_USAGE: str = "usage: blood-dev ci merge-gate\n\nReads scope booleans (COMPILER, WORKSPACE_PKG, PR_TESTS, SKILL_DRIFT, UI_PREVIEW,\nEVERYDAY_BENCH, INSTALL_TEST, CLEAN_ROOM, SEED_CHECK, API_DIFF, optional OWN_FULL) and job result\nvariables (CHECK_RESULT, SCOPE_RESULT, STAGE1_BUILD_RESULT, APPS_CHECK_RESULT,\nCOMPILER_BUILD_RESULT, COMPILER_TESTS_RESULT, K2_STAGE2_RESULT,\nK2_STAGE2_MACOS_RESULT, SKILL_DRIFT_RESULT, UI_PREVIEW_RESULT,\nEVERYDAY_BENCH_RESULT, INSTALL_TEST_MACOS_RESULT, CLEAN_ROOM_RESULT,\nSEED_LOAD_CHECK_RESULT) from the environment. Exits 0 on pass, 1 on failure.\n"
+priv const CI_MERGE_GATE_USAGE: str = "usage: blood-dev ci merge-gate\n\nReads scope booleans (COMPILER, WORKSPACE_PKG, PR_TESTS, SKILL_DRIFT, UI_PREVIEW,\nEVERYDAY_BENCH, INSTALL_TEST, CLEAN_ROOM, SEED_CHECK, API_DIFF, OWN_FULL) and job result\nvariables (CHECK_RESULT, SCOPE_RESULT, STAGE1_BUILD_RESULT, APPS_CHECK_RESULT,\nCOMPILER_BUILD_RESULT, COMPILER_TESTS_RESULT, K2_STAGE2_RESULT,\nK2_STAGE2_MACOS_RESULT, SKILL_DRIFT_RESULT, UI_PREVIEW_RESULT,\nEVERYDAY_BENCH_RESULT, INSTALL_TEST_MACOS_RESULT, CLEAN_ROOM_RESULT,\nSEED_LOAD_CHECK_RESULT) from the environment. Exits 0 on pass, 1 on failure.\n"
 
 /// Scope booleans consumed by [[ci_eval_merge_gate]].
 @derive(std.Eq, std.Show, Copy)
@@ -48,7 +48,7 @@ priv fn ci_gate_check_job(mut errs: Vec<str>, name: str, in_scope: bool, result:
     }
 }
 
-/// Validates an optional `OWN_FULL` scope string (`"true"` or `"false"`) and enforces the
+/// Validates the required `OWN_FULL` scope string (`"true"` or `"false"`) and enforces the
 /// invariant that `OWN_FULL=true` requires `COMPILER=true` or `PR_TESTS=true`.
 pub fn ci_gate_check_own_full(own_raw: str, compiler_tests_in_scope: bool) -> Option<str> {
     if own_raw == "true" {
@@ -127,10 +127,9 @@ pub fn run_ci_merge_gate(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio }
         seed_check: ci_gate_read_bool("SEED_CHECK", mut env_errs),
         api_diff: ci_gate_read_bool("API_DIFF", mut env_errs),
     }
-    if std.sys.Env.var("OWN_FULL") is .Some(own_raw) {
-        if ci_gate_check_own_full(own_raw, scopes.compiler || scopes.pr_tests) is .Some(msg) {
-            env_errs.push(msg)
-        }
+    let own_raw: str = std.sys.Env.var("OWN_FULL") ?? ""
+    if ci_gate_check_own_full(own_raw, scopes.compiler || scopes.pr_tests) is .Some(msg) {
+        env_errs.push(msg)
     }
     let results: CiGateResults = CiGateResults {
         check: ci_gate_read_res("CHECK_RESULT"),
