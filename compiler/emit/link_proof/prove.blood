@@ -256,9 +256,7 @@ priv fn lp_hash_system_toolchain(
         native_field(mut m, "wld:$res_wld:${wh.hex()}")
     } else if pf.elf {
         if kind is .StaticLib {
-            let .Some(ar_prog) = blood.drive_core.elf_staticlib_ar_program(pf.eff_cc) else { return .None }
-            let .Some(ah) = tool_content(cache_dir, ar_prog, "elf-ar") else { return .None }
-            native_field(mut m, "ar:$ar_prog:${ah.hex()}")
+            native_field(mut m, "ar:binfmt-${binfmt.AR_WRITE_VERSION}")
             match blood.drive_core.elf_staticlib_objcopy_program(pf.parsed_target, pf.eff_cc) {
                 .Some(oc) => {
                     let .Some(oh) = tool_content(cache_dir, oc.path, "elf-objcopy") else { return .None }

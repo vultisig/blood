@@ -49,6 +49,8 @@ test "--rt-prefix renames the five host hooks in the allowlist, the version scri
     assert pre[0] == "-r" && pre[1] == "-arch" && pre[2] == "arm64" && pre[3] == "-exported_symbols_list" && pre[4] == "f.exp"
     assert pre[5] == "-alias" && pre[6] == "_blood_thread_enter" && pre[7] == "_liba_thread_enter"
     assert pre.len() == 24u64 && pre[20] == "-filelist" && pre[21] == "f.list" && pre[22] == "-o" && pre[23] == "f.o"
+    let intel = staticlib_prelink_argv(StaticlibPrelinkSpec { pfx: "liba", filelist: "f.list", exp: "f.exp", out: "f.o", arch: "x86_64" })
+    assert intel.len() == pre.len() && intel[2] == "x86_64"
     let exp = staticlib_prelink_export_list(["c_add"], "liba")
     assert exp.contains("_c_add\n") && exp.contains("_liba_cdylib_last_trap\n") && exp.contains("_OBJC_CLASS_$$_*\n") && !exp.contains("_blood_")
 }

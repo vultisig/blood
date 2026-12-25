@@ -1,5 +1,6 @@
-/// Deterministic Linux ELF static archives (`--staticlib`) via `llvm-ar` (or GNU `ar` on Linux),
-/// mirroring Apple's `libtool` + `ld -r` path in `link_apple.blood`.
+/// Deterministic static archives (`--staticlib`) for ELF (Linux and Android) and COFF (Windows),
+/// written by `binfmt.write_ar`; Apple's go through `libtool` in `link_apple.blood`. Only `--lto`
+/// and `--rt-prefix` need a tool here (`ld.lld -r`, `llvm-objcopy`), and they are ELF only.
 namespace blood.drive_core;
 
 /// Resolved ELF `objcopy` tool for `--rt-prefix` symbol localization and hook renaming.
@@ -18,37 +19,6 @@ pub struct ElfPrelinkLd {
     path: str,
     force_group_alloc: bool,
     is_llvm: bool,
-}
-
-/// Whether `ar_prog` is an LLVM archiver (`llvm-ar`, case-insensitive on the basename, optional
-/// `.exe` suffix, or a versioned `llvm-ar-*` name), which accepts `--rsp-quoting=posix` before a
-/// `@rsp` response file.
-pub fn elf_staticlib_ar_is_llvm(ar_prog: str) -> bool {
-    let base = tool_basename_stem(ar_prog)
-    base == "llvm-ar" || base.starts_with("llvm-ar-")
-}
-
-/// Select the ELF archiver from pre-probed candidates: always prefer `llvm-ar` (multi-target and
-/// deterministic with `rcsD`), and fall back to plain `ar` only on Linux hosts (never BSD `ar` on
-/// macOS, which lacks GNU `-D` and ELF symbol-table support).
-pub fn elf_staticlib_ar_program_with(is_linux_host: bool, llvm_ar: Option<str>, plain_ar: Option<str>) -> Option<str> {
-    if llvm_ar is .Some(p) { return Option.Some(p.clone()) }
-    if is_linux_host {
-        if plain_ar is .Some(p) { return Option.Some(p.clone()) }
-    }
-    Option.None
-}
-
-/// Locate the ELF archiver on the live host, pairing `llvm-ar` with `cc_path`.
-pub fn elf_staticlib_ar_program(cc_path: str) -> Option<str> needs { std.os.Libc } {
-    let llvm_ar = find_host_tool_for_cc("llvm-ar", ToolKind.Llvm, cc_path)
-    let is_linux = std.os.target() is .Linux
-    let plain_ar: Option<str> = if llvm_ar is .None && is_linux {
-        find_host_tool("ar", ToolKind.Plain)
-    } else {
-        Option.None
-    }
-    elf_staticlib_ar_program_with(is_linux, llvm_ar, plain_ar)
 }
 
 /// Select the ELF `objcopy` from pre-probed candidates: always prefer `llvm-objcopy` (multi-target
@@ -214,42 +184,44 @@ pub fn elf_staticlib_redefine_argv(pfx: str, input: str, out: str) -> Vec<str> {
     argv
 }
 
-/// Arguments to `llvm-ar` / GNU `ar` for writing a deterministic archive with a symbol table.
-/// With `posix_rsp` (LLVM `llvm-ar`) and a `@rsp` response file, prepend `--rsp-quoting=posix`.
-/// Literal (non-`@rsp`) member paths must be pre-guarded with `safe_arg_path` by the caller.
-pub fn elf_staticlib_ar_argv(archive: str, member_or_rsp: str, posix_rsp: bool = false) -> Vec<str> {
-    let argv: Vec<str> = []
-    if posix_rsp && member_or_rsp.starts_with("@") { argv.push("--rsp-quoting=posix") }
-    argv.push("rcsD")
-    argv.push(safe_arg_path(archive))
-    argv.push(member_or_rsp.clone())
-    argv
-}
-
 priv fn elf_run_tool(at: str, prog: str, argv: Vec<str>) needs { std.os.Libc } fails { LinkFault } {
     let cmd = std.sys.command(prog)
     for a in argv { std.sys.arg(mut cmd, a) }
     link_run_tool(cmd, at, Option<Target>.None)?
 }
 
-/// Build a deterministic Linux ELF `.a` archive (with symbol table) at `plan.out_path`.
-/// Plain non-LTO archives pack every object via `ar rcsD` and `@rsp` ([[link_rsp_text]]). When
-/// LTO is active (`--lto thin|full`), objects are first lowered to a single native PIC relocatable
-/// object via `ld.lld -r` so GNU `ld` can consume the archive without an LLVM bitcode plugin. With
-/// `--rt-prefix`, the partial-linked object is localized with `--keep-global-symbols` and its five
-/// host hooks renamed with `--redefine-sym` (dissolving COMDAT groups via GNU `ld -r
-/// --force-group-allocation` when falling back to GNU `objcopy`). Prelinked members use a fixed
-/// `prelink.o` basename inside an exclusive staging directory so no pid or nonce leaks into the
-/// archive header.
-priv fn link_elf_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str, scratch: LinkScratch, started_ns: u64) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
-    let Option.Some(ar_prog) = elf_staticlib_ar_program(cc_path) else {
-        let hint = if std.os.target() is .Linux {
-            "install `llvm` (`llvm-ar`) or `binutils` (`ar`), or set BLOOD_LLVM_BIN"
-        } else {
-            host_tool_install_hint("llvm-ar")
+/// The members of an archive: each object's bytes under its file name.
+priv fn archive_members(at: str, paths: Vec<str>) -> Vec<binfmt.ArInput> needs { std.os.Libc } fails { LinkFault } {
+    let members: Vec<binfmt.ArInput> = []
+    for path in paths {
+        let data = std.bytes.Bytes.new()
+        try { std.os.read_file(path, mut data)? } catch {
+            std.os.Errno { code } => fail LinkFault.Cc { at: at.clone(), exit: 1u32, stderr: "cannot read object '$path' (errno $code)" }
         }
-        fail LinkFault.Spawn { at: "archive ${plan.out_path}", path: "llvm-ar ($hint)" }
+        members.push(binfmt.ArInput { name: path_basename(path), data: (move data).into_vec() })
     }
+    members
+}
+
+/// Why `binfmt.write_ar` refused, in the words of the build.
+priv fn archive_refusal(e: binfmt.ArWriteError) -> str {
+    match e {
+        .Name { name } => "object name '$name' cannot be an archive member"
+        .Object { name } => "'$name' is not a relocatable object an archive can index (LLVM bitcode, a /bigobj COFF file, or a damaged object)"
+        .TooLarge => "a static archive cannot pass 4 GiB"
+        .TooManyMembers { count } => "a COFF archive holds at most 65535 objects, not $count"
+    }
+}
+
+/// Build a deterministic ELF or COFF archive (with symbol table) at `plan.out_path`. A plain one
+/// packs every object as it is. When LTO is active (`--lto thin|full`), objects are first lowered
+/// to a single native PIC relocatable object via `ld.lld -r` so GNU `ld` can consume the archive
+/// without an LLVM bitcode plugin. With `--rt-prefix`, the partial-linked object is localized with
+/// `--keep-global-symbols` and its five host hooks renamed with `--redefine-sym` (dissolving COMDAT
+/// groups via GNU `ld -r --force-group-allocation` when falling back to GNU `objcopy`). Prelinked
+/// members use a fixed `prelink.o` basename inside an exclusive staging directory so no pid or
+/// nonce leaks into the archive header.
+priv fn link_object_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str, scratch: LinkScratch, started_ns: u64) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
     let pfx = rt_prefix_effective(plan.rt_prefix)
     let need_lto = elf_staticlib_needs_lto_prelink(plan)
     let lto_ld_opt: Option<str> = Option.None
@@ -306,7 +278,7 @@ priv fn link_elf_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str
     write_rsp_exclusive(scratch.rsp, link_rsp_text(plan, inputs))?
     created_rsp = true
 
-    let ar_input = "@${scratch.rsp}"
+    let member_paths = link_dedup_objects_for(plan, inputs, true)
     if pfx != "" || need_lto {
         std.os.mkdir(stage_dir, 448u32)?
         created_stage_dir = true
@@ -349,16 +321,18 @@ priv fn link_elf_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str
             elf_run_tool("redefine ${plan.out_path}", oc.path, elf_staticlib_redefine_argv(pfx, loc_obj, prelink_obj))?
             std.os.unlink_quiet(loc_obj)
         }
-        ar_input = safe_arg_path(prelink_obj)
+        member_paths = [prelink_obj]
     }
 
-    // Refuse a pre-existing file or symlink untouched (`EEXIST`), then remove the empty
-    // placeholder so `ar rcsD` creates a fresh archive instead of failing on a zero-byte file or
-    // appending to stale members.
-    write_file_bytes(scratch.tmp, b"")?
-    std.os.unlink_quiet(scratch.tmp)
+    let at = "archive ${plan.out_path}"
+    let format = if plan.target.is_elf() { binfmt.ArFormat.Gnu } else { binfmt.ArFormat.Coff }
+    let members = archive_members(at, member_paths)?
+    let archive = try { binfmt.write_ar(members, format)? } catch {
+        e => fail LinkFault.Cc { at, exit: 1u32, stderr: archive_refusal(e) }
+    }
+    // Refuses a pre-existing file or symlink untouched (`EEXIST`), and removes its own partial one.
+    write_file_bytes(scratch.tmp, archive.view_of())?
     created_tmp = true
-    elf_run_tool("archive ${plan.out_path}", ar_prog, elf_staticlib_ar_argv(scratch.tmp, ar_input, elf_staticlib_ar_is_llvm(ar_prog)))?
     link_publish(plan, LinkScratch { rsp: scratch.rsp.clone(), tmp: scratch.tmp.clone(), state: scratch.state.clone(), ver: scratch.ver.clone(), pe_stage: Option<WindowsPeStage>.None })?
     LinkReceipt { bin_path: plan.out_path.clone(), objects: plan.objects.len() + inputs.native_objs.len(), link_ms: (std.rt.monotonic_ns() - started_ns) / 1000000 }
 }
