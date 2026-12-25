@@ -46,7 +46,7 @@ priv const ERRORS_HEADER: [str; 24] = [
 ]
 
 /// The meaning and fix of every code, in the script's table order.
-pub const ERROR_ROWS: [ErrorRow; 92] = [
+pub const ERROR_ROWS: [ErrorRow; 93] = [
     ErrorRow { code: "store_error", when: "the store refused a read or write", fix: "retry, and report it if it repeats" },
     ErrorRow { code: "internal_error", when: "a compiler invariant broke: a Blood bug, not your program", fix: "report it with the definition" },
     ErrorRow { code: "unsupported_def_kind", when: "a definition of the wrong kind here (a `test` used by code, a non-layer in `provide`)", fix: "use a fn, const, type or layer" },
