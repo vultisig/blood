@@ -169,7 +169,12 @@ priv fn push_scrub_vregs(mut out: str, avx: bool, wide: bool, in_vector: bool) {
     out.push("scrub_sse:\n  call void asm sideeffect \""); out.push(SCRUB_SSE); out.push("\", \"\"()\n  br label %scrub_ret\nscrub_ret:\n")
 }
 
-/// Of the under 64 bytes a wrapper's loop leaves, the `size` that `%__scrub_left` has a bit for, above
+/// 64 bytes of zeros from `at` up.
+priv fn push_scrub_store64(mut out: str, at: str) {
+    out.push("  $at.hi = getelementptr inbounds i8, ptr $at, i64 32\n  store volatile <4 x i64> zeroinitializer, ptr $at.hi, align 8\n  store volatile <4 x i64> zeroinitializer, ptr $at, align 8\n")
+}
+
+/// Of a frame under 64 bytes, the `size` that `%__scrub_left` has a bit for, above
 /// those its `above` bits count; then on to `next`, whose label it writes unless that is the end.
 priv fn push_scrub_rest(mut out: str, size: u64, zero: str, above: u64, next: str) {
     out.push("  %__scrub_bit$size = and i64 %__scrub_left, $size\n  %__scrub_has$size = icmp ne i64 %__scrub_bit$size, 0\n  br i1 %__scrub_has$size, label %scrub_put$size, label %$next\n")
@@ -194,14 +199,16 @@ priv fn push_ir_scrub_wrapper(mut out: str, d: IrFnDef) {
     if d.params.len > 0 { out.push(", ") }
     out.push("ptr "); out.push(SCRUB_LOW); out.push(")\n")
     out.push("  %__scrub_from = load ptr, ptr "); out.push(SCRUB_LOW); out.push(", align 8\n")
-    out.push("  %__scrub_to = call ptr @llvm.stacksave.p0()\n  br label %scrub_test\n")
-    // 64 bytes a turn from the top, then the 32, 16 and 8 that are left, from the bottom: never below
-    // the body's stack pointer, which may be the last mapped address.
-    out.push("scrub_test:\n  %__scrub_top = phi ptr [ %__scrub_to, %entry_alloca ], [ %__scrub_at, %scrub_word ]\n")
-    out.push("  %__scrub_hi = ptrtoint ptr %__scrub_top to i64\n  %__scrub_lo = ptrtoint ptr %__scrub_from to i64\n  %__scrub_left = sub i64 %__scrub_hi, %__scrub_lo\n")
-    out.push("  %__scrub_more = icmp uge i64 %__scrub_left, 64\n  br i1 %__scrub_more, label %scrub_word, label %scrub_rest\n")
-    out.push("scrub_word:\n  %__scrub_at = getelementptr inbounds i8, ptr %__scrub_top, i64 -64\n  %__scrub_mid = getelementptr inbounds i8, ptr %__scrub_top, i64 -32\n")
-    out.push("  store volatile <4 x i64> zeroinitializer, ptr %__scrub_mid, align 8\n  store volatile <4 x i64> zeroinitializer, ptr %__scrub_at, align 8\n  br label %scrub_test\n")
+    out.push("  %__scrub_to = call ptr @llvm.stacksave.p0()\n  br label %scrub_size\n")
+    // 64 bytes a turn from the top, the last turn at the bottom over the one before: never below the
+    // body's stack pointer, which may be the last mapped address. A frame under 64 bytes has no room
+    // for that and takes the 32, 16 and 8 it is made of.
+    out.push("scrub_size:\n  %__scrub_hi = ptrtoint ptr %__scrub_to to i64\n  %__scrub_lo = ptrtoint ptr %__scrub_from to i64\n  %__scrub_left = sub i64 %__scrub_hi, %__scrub_lo\n")
+    out.push("  %__scrub_big = icmp uge i64 %__scrub_left, 64\n  br i1 %__scrub_big, label %scrub_test, label %scrub_rest\n")
+    out.push("scrub_test:\n  %__scrub_top = phi ptr [ %__scrub_to, %scrub_size ], [ %__scrub_at, %scrub_word ]\n  %__scrub_at = getelementptr inbounds i8, ptr %__scrub_top, i64 -64\n")
+    out.push("  %__scrub_more = icmp ugt ptr %__scrub_at, %__scrub_from\n  br i1 %__scrub_more, label %scrub_word, label %scrub_last\n")
+    out.push("scrub_word:\n"); push_scrub_store64(mut out, "%__scrub_at"); out.push("  br label %scrub_test\n")
+    out.push("scrub_last:\n"); push_scrub_store64(mut out, "%__scrub_from"); out.push("  br label %scrub_done\n")
     out.push("scrub_rest:\n")
     push_scrub_rest(mut out, 32, "<4 x i64> zeroinitializer", 0, "scrub_rest16")
     push_scrub_rest(mut out, 16, "<2 x i64> zeroinitializer", 32, "scrub_rest8")
