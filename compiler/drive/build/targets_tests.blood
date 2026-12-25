@@ -493,6 +493,67 @@ test "K2 --emit-ir --cdylib closes every ordered @export root and names its C sy
     }
 }
 
+test "K2 --emit-ir --opt lists a library's units as assembly and optimized IR and names the objects its archive holds" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-targets-ir-listed")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        tgt_lib_app(root, ["b_add", "b_mul"], [("lib.blood", "namespace app;\n@export(\"b_add\") fn b_add(a: i64, b: i64) -> i64 { a + b }\n@export(\"b_mul\") fn b_mul(a: i64, b: i64) -> i64 { a * b }\n")])?
+        // A package of `@export` functions has no entry: the plain export says how to ask for its IR.
+        let no_kind = tgt_run(tgt_inv("$dir/db", Command.Build { entry: "app", out: "$dir/no-kind", emit_ir: true }), root)?
+        assert no_kind.code == 1u8 && no_kind.text.contains("expected exactly one build entry: app (for a library's IR, pass --emit staticlib,ir or --emit cdylib,ir)")
+        let out = "$dir/listed"
+        let level = blood.drive_core.OptLevel.O2
+        let cmd = Command.Build { entry: "app", out: out.clone(), kind: .StaticLib, emit_ir: true, opt: .Some(level) }
+        let run = tgt_run(tgt_inv("$dir/db", cmd), root)?
+        assert run.code == 0u8
+        let manifest = tgt_read("$out/MANIFEST.txt")?
+        let shards = tgt_manifest_shards(manifest.clone())
+        assert shards.len() >= 1
+        assert run.text == "emit-ir: ${shards.len()} shards (${shards.len()} listed) -> $out\n"
+        let cflags = ""
+        let objects: Vec<str> = []
+        let add_object = ""
+        for line in std.text.lines(manifest) {
+            if line.starts_with("cflags: ") { cflags = line.clone() }
+            if !line.starts_with("listed: ") { continue }
+            let cols = line.clone().split(" ")
+            assert cols.len() == 4
+            let k = objects.len()
+            assert std.text.replace(cols[1], ".s", ".ll") == shards[k] && std.text.replace(cols[2], ".opt.ll", ".ll") == shards[k]
+            assert cols[3].starts_with("o") && cols[3].ends_with(".o")
+            let asm = tgt_read("$out/${cols[1]}")?
+            let opt_ir = tgt_read("$out/${cols[2]}")?
+            // The same exported function, by its C name, in the IR, the optimized IR and the assembly.
+            if std.text.contains(tgt_read("$out/${shards[k]}")?, "@b_add(") && std.text.contains(asm, "b_add:") {
+                assert std.text.contains(opt_ir, "@b_add(")
+                add_object = cols[3].clone()
+            }
+            objects.push(cols[3].clone())
+        }
+        assert objects.len() == shards.len() && add_object != ""
+        assert std.text.contains(cflags, " -O2 ") || cflags.ends_with(" -O2") || cflags.starts_with("cflags: -O2 ")
+        // Without `--opt` the same directory holds the IR alone again.
+        let plain = tgt_run(tgt_inv("$dir/db", Command.Build { entry: "app", out: out.clone(), kind: .StaticLib, emit_ir: true }), root)?
+        assert plain.code == 0u8 && plain.text == "emit-ir: ${shards.len()} shards -> $out\n"
+        assert !std.text.contains(tgt_read("$out/MANIFEST.txt")?, "listed: ")
+        let left = std.sys.Fs.list(out.clone())?
+        for e in left { assert !e.name.ends_with(".s") && !e.name.ends_with(".opt.ll") }
+        // Where clang compiles a release archive, the archive's member for `b_add` is the object the
+        // manifest named: the listing is of the code that archive holds.
+        let host = blood.drive_core.host_target()
+        if !(blood.drive_core.link_is_apple_arm64(host) || blood.drive_core.link_is_linux_elf(host)) { return }
+        let knobs = blood.drive_core.BuildKnobs { opt: .Some(level) }
+        let built_by = blood.emit.emit_cc_digest_for_build(blood.drive_core.cc_program(), host.triple(), .Release, .StaticLib, compiler.Sanitizer.None, knobs)?
+        if !(built_by.backend is blood.emit.CcBackend.Clang) { return }
+        let archive = "$dir/libapp.a"
+        let built = tgt_run(tgt_inv("$dir/db", Command.Build { entry: "app", out: archive.clone(), kind: .StaticLib, opt: .Some(level) }), root)?
+        assert built.code == 0u8
+        let bytes = std.sys.Fs.read(archive)?
+        assert std.bytes.rfind(bytes.view_of(), std.bytes.of_str(add_object).view_of()) is .Some(_)
+    }
+}
+
 test "a native @c_fn leaves the same-named extern import intact on wasm" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-target-c-fn")?

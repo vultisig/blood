@@ -939,6 +939,94 @@ test "emit_ir: duplicate unit names fail with DuplicateUnit before writing files
     }
 }
 
+test "emit_ir: units are numbered by name, and a new export clears the last one's .ll, .opt.ll and .s files" {
+    provide { std.os.Libc } {
+        let ub = EmittedUnit { name: "shard_1", ir: "; b\n", key: blood.Hash.def(blood.zero_hash()), bytes_hex: "bb", shared: [] }
+        let ua = EmittedUnit { name: "rt", ir: "; a\n", key: blood.Hash.def(blood.zero_hash()), bytes_hex: "aa", shared: [] }
+        let order = emit_ir_unit_order([ub.clone(), ua.clone()])?
+        assert order.len() == 2 && order[0] == 1u64 && order[1] == 0u64
+        assert emit_ir_unit_stem(0u64, "rt") == "0000-rt" && emit_ir_unit_stem(12u64, "shard_1") == "0012-shard_1"
+        assert emit_ir_is_unit_file("0001-shard_1.ll", ".ll") && emit_ir_is_unit_file("0001-shard_1.opt.ll", ".ll") && emit_ir_is_unit_file("0001-shard_1.s", ".s")
+        assert !emit_ir_is_unit_file("notes.s", ".s") && !emit_ir_is_unit_file("0001.s", ".s") && !emit_ir_is_unit_file("000a-x.ll", ".ll") && !emit_ir_is_unit_file("0001-x.ll", ".s")
+
+        let disk = blood.drive_core.mem_files()
+        for stale in ["out/0007-gone.ll", "out/0007-gone.opt.ll", "out/0007-gone.s"] {
+            blood.drive_core.disk_replace(mut disk, stale, std.bytes.of_str("stale\n"))?
+        }
+        blood.drive_core.disk_replace(mut disk, "out/notes.s", std.bytes.of_str("kept\n"))?
+        let cc = CcIdentity { version: "clang", target: "x86_64-unknown-linux-gnu", flags: ["-O2"] }
+        let man = "schema: b2.seed.ir.v1\n"
+        man.push(emit_ir_listed_manifest(cc.clone(), [ub.clone(), ua.clone()])?)
+        let rep = emit_ir_files(mut disk, "out", "x86_64-unknown-linux-gnu", cc.clone(), NativeLinkSpec {}, mut man, [ub.clone(), ua.clone()])?
+        assert rep.shards == 2u64 && rep.listed == 0u64
+        for stale in ["out/0007-gone.ll", "out/0007-gone.opt.ll", "out/0007-gone.s"] {
+            assert (try blood.drive_core.disk_read(mut disk, stale)).ok() is .None
+        }
+        assert blood.drive_core.disk_read(mut disk, "out/notes.s")?.len() == 5u64
+        let written = std.bytes.to_str(blood.drive_core.disk_read(mut disk, "out/MANIFEST.txt")?.view_of())?
+        // Each `listed:` line names the object a build under `cc` makes of that unit's IR.
+        let want = "schema: b2.seed.ir.v1\nlisted: 0000-rt.s 0000-rt.opt.ll ${emit_shard_obj_name(cc.clone(), "aa")}\nlisted: 0001-shard_1.s 0001-shard_1.opt.ll ${emit_shard_obj_name(cc.clone(), "bb")}\n0000-rt.ll 4 aa\n0001-shard_1.ll 4 bb\n"
+        assert written == want
+        assert emit_shard_obj_name(cc.clone(), "aa") != emit_shard_obj_name(CcIdentity { flags: ["-O3"], ..cc.clone() }, "aa")
+    }
+}
+
+priv fn emit_ir_test_write_script(path: str, body: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let raw = std.bytes.of_str(body)
+    std.os.replace_file(path, raw.view_of(), std.os.Durability.RenameOnly)?
+    let fd = std.os.open(path, std.os.O_RDONLY, 0u32)?
+    defer { std.os.close_quiet(move fd) }
+    std.os.fchmod(fd.raw, 493u32)?
+}
+
+test "emit_ir: listing runs clang twice per unit with the manifest's flags and reports the first unit that fails" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc } {
+        let dir = emit_ir_test_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        // The compiler's environment is scrubbed, so the mock finds its log beside itself.
+        let mock_cc = "$dir/mock-clang"
+        emit_ir_test_write_script(mock_cc, "#!/bin/sh\nline=\"argc=$$#\"\nfor a in \"$$@\"; do line=\"$$line [$$a]\"; done\nprintf '%s\\n' \"$$line\" >> \"$$(dirname \"$$0\")/cc.log\"\n")?
+        let ub = EmittedUnit { name: "shard_1", ir: "; b\n", key: blood.Hash.def(blood.zero_hash()), bytes_hex: "bb", shared: [] }
+        let ua = EmittedUnit { name: "rt", ir: "; a\n", key: blood.Hash.def(blood.zero_hash()), bytes_hex: "aa", shared: [] }
+        let cc = CcIdentity { version: "clang", target: "", flags: ["-O2", "-ffunction-sections"] }
+        assert emit_ir_list_units("$dir/out", mock_cc, cc.clone(), [ub.clone(), ua.clone()])? == 2u64
+        let raw = std.bytes.Bytes.new()
+        std.os.read_file("$dir/cc.log", mut raw)?
+        let seen = std.bytes.to_str(raw.view_of())?
+        for want in [
+            "argc=7 [-S] [-O2] [-ffunction-sections] [-o] [$dir/out/0000-rt.s] [--] [$dir/out/0000-rt.ll]\n",
+            "argc=8 [-S] [-emit-llvm] [-O2] [-ffunction-sections] [-o] [$dir/out/0000-rt.opt.ll] [--] [$dir/out/0000-rt.ll]\n",
+            "argc=7 [-S] [-O2] [-ffunction-sections] [-o] [$dir/out/0001-shard_1.s] [--] [$dir/out/0001-shard_1.ll]\n",
+            "argc=8 [-S] [-emit-llvm] [-O2] [-ffunction-sections] [-o] [$dir/out/0001-shard_1.opt.ll] [--] [$dir/out/0001-shard_1.ll]\n",
+        ] {
+            assert seen.contains(want)
+        }
+        let failing_cc = "$dir/failing-clang"
+        emit_ir_test_write_script(failing_cc, "#!/bin/sh\necho 'no backend' >&2\nexit 3\n")?
+        let (failed, exit): (str, u32) = try { let _ = emit_ir_list_units("$dir/out", failing_cc, cc, [ub, ua])?; ("", 0u32) } catch {
+            EmitFault.CcFailed { at, exit, .. } => (at, exit)
+            other => fail other
+        }
+        assert failed == "rt" && exit == 3u32
+    }
+}
+
+test "emit_ir: a listing compiles under clang with LTO and PGO off at the asked level, and refuses the size levels" {
+    provide { std.os.Libc } {
+        for level in [blood.drive_core.OptLevel.Os, blood.drive_core.OptLevel.Oz] {
+            let why: str = try { let _ = emit_cc_digest_listed(blood.drive_core.cc_program(), "x86_64-unknown-linux-gnu", blood.drive_core.LinkKind.StaticLib, level)?; "" } catch {
+                EmitFault.BodyGap { item: "--opt", reason } => reason
+                other => fail other
+            }
+            assert why == "--emit ir lists units at -O0 to -O3 only"
+        }
+        let info = emit_cc_digest_listed(blood.drive_core.cc_program(), "x86_64-unknown-linux-gnu", blood.drive_core.LinkKind.CDylib, blood.drive_core.OptLevel.O1)?
+        assert info.backend is CcBackend.Clang && info.flags.contains("-O1") && !info.flags.contains("-O3")
+        for f in info.flags { assert !f.starts_with("-flto") && !f.starts_with("-fprofile") }
+    }
+}
+
 test "emit_ir: blank target resolves via host target for bootstrap.ps1 and Windows native cflags" {
     provide { std.os.Libc } {
         let old_pub = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_NATIVE_TARGET") }

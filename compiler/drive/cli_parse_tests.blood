@@ -1701,7 +1701,7 @@ test "cli_parse: build --lto, --pgo, and --opt parse, validate, reject missing/f
         ["build", "--staticlib", "app", "-o", "libapp.a", "--pgo", "use=a.profdata"],
         ["build", "--emit-ir", "app.main", "-o", "ir", "--lto", "off"],
         ["build", "--emit-ir", "app.main", "-o", "ir", "--pgo", "off"],
-        ["build", "--emit-ir", "app.main", "-o", "ir", "--opt", "2"],
+        ["build", "--emit-ir", "app.main", "-o", "ir", "--opt", "s"],
         ["build", "--std-store", "/tmp/ss", "--lto", "thin"],
         ["build", "--std-store", "/tmp/ss", "--pgo", "off"],
         ["build", "--std-store", "/tmp/ss", "--opt", "1"],
@@ -2537,6 +2537,43 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
         _ => assert false
     }
 
+    // A link kind and `ir` in one `--emit` export that kind's IR, in either order.
+    match pa(["build", "app", "--emit=staticlib,ir", "-o", "ir-out"])?.cmd {
+        Command.Build { kind, emit_ir, opt, .. } => assert kind is blood.drive_core.LinkKind.StaticLib && emit_ir && opt is Option.None
+        _ => assert false
+    }
+    match pa(["build", "app", "--emit", "ir,cdylib", "-o", "ir-out"])?.cmd {
+        Command.Build { kind, emit_ir, .. } => assert kind is blood.drive_core.LinkKind.CDylib && emit_ir
+        _ => assert false
+    }
+    match pa(["build", "app.main", "--emit", "exe,ir", "-o", "ir-out"])?.cmd {
+        Command.Build { kind, emit_ir, .. } => assert kind is blood.drive_core.LinkKind.Executable && emit_ir
+        _ => assert false
+    }
+    let bad_emit_lists: Vec<str> = ["staticlib,cdylib", "exe,dylib,ir", "ir,ir", "staticlib,ir,ir"]
+    for list in bad_emit_lists {
+        assert try { let _ = pa(["build", "app", "--emit", list.clone(), "-o", "ir-out"])?; false } catch {
+            CliError.BadOperand { verb: "build", arg, want, .. } => arg == list && want == "one of exe, dylib, cdylib or staticlib, alone or with ir (staticlib,ir)"
+            _ => ?
+        }
+    }
+
+    // `--opt 0..3` asks an IR export to list each unit at that level; the size levels are refused.
+    match pa(["build", "app", "--emit=staticlib,ir", "--opt", "3", "-o", "ir-out"])?.cmd {
+        Command.Build { kind, emit_ir, opt, .. } => assert kind is blood.drive_core.LinkKind.StaticLib && emit_ir && opt is Option.Some(blood.drive_core.OptLevel.O3)
+        _ => assert false
+    }
+    match pa(["build", "app.main", "--emit-ir", "--opt=0", "-o", "ir-out"])?.cmd {
+        Command.Build { emit_ir, opt, .. } => assert emit_ir && opt is Option.Some(blood.drive_core.OptLevel.O0)
+        _ => assert false
+    }
+    for level in ["s", "z"] {
+        assert try { let _ = pa(["build", "app.main", "--emit=ir", "--opt", level.clone(), "-o", "ir-out"])?; false } catch {
+            CliError.BadOperand { verb: "build", arg: "--opt", want, refusal: true } => want == "--emit-ir lists units at --opt 0, 1, 2 or 3 only"
+            _ => ?
+        }
+    }
+
     // Downstream `--emit-header`, `--rt-prefix` and `--pgo` checks apply identically to `--emit`.
     match pa(["build", "app.main", "-o", "out", "--emit=cdylib", "--emit-header", "a.h"])?.cmd {
         Command.Build { kind, emit_header, .. } => assert kind is blood.drive_core.LinkKind.CDylib && emit_header == Option.Some("a.h")
@@ -2557,7 +2594,11 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
 
     // Invalid and repeated `--emit` values.
     assert try { let _ = pa(["build", "app.main", "-o", "out", "--emit=wasm"])?; false } catch {
-        CliError.BadOperand { verb: "build", arg: "wasm", want, .. } => want == "exe, dylib, cdylib, staticlib or ir"
+        CliError.BadOperand { verb: "build", arg: "wasm", want, .. } => want == "exe, dylib, cdylib, staticlib or ir, or a kind with ir (staticlib,ir)"
+        _ => ?
+    }
+    assert try { let _ = pa(["build", "app.main", "-o", "out", "--emit=staticlib,asm"])?; false } catch {
+        CliError.BadOperand { verb: "build", arg: "asm", .. } => true
         _ => ?
     }
     assert try { let _ = pa(["build", "app.main", "-o", "out", "--emit", "exe", "--emit", "dylib"])?; false } catch {
@@ -2589,7 +2630,7 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
     let all = cli_help_all()
     let build_line = help_line_for_verb(all, "  blood build")
     assert has_flag_token(bh, "--emit") && has_flag_token(all, "--emit")
-    assert bh.contains("--emit exe|dylib|cdylib|staticlib|ir") && all.contains("--emit exe|dylib|cdylib|staticlib|ir")
+    assert bh.contains("--emit exe|dylib|cdylib|staticlib|ir|KIND,ir") && all.contains("--emit exe|dylib|cdylib|staticlib|ir|KIND,ir")
     let hidden: Vec<str> = ["--strip-blame", "--no-fallback", "--export-rt", "--dylib", "--cdylib", "--staticlib", "--emit-ir", "--std-store"]
     for flag in hidden {
         assert !has_flag_token(bh, flag)

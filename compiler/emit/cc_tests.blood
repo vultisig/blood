@@ -652,6 +652,16 @@ test "a profile build keys its objects apart from a clean build and emit_cc_argv
     for i: u64 in 0..prof.flags.len() { assert rec[2 + i] == prof.flags[i] }
     assert rec[2 + prof.flags.len()] == "-foptimization-record-file=/stage/a.opt.yaml"
     assert rec[rec.len() - 1] == "/stage/a.ll" && rec[rec.len() - 2] == "--" && rec[rec.len() - 4] == "-o"
+
+    // A listing runs the object's own flags: only the leading mode words and the output differ.
+    let asm = emit_cc_argv_as("/usr/bin/clang", clean.clone(), "/out/0000-a.ll", "/out/0000-a.s", .Assembly, Option<str>.None)
+    assert asm.len() == plain.len() && asm[1] == "-S"
+    for i: u64 in 0..clean.flags.len() { assert asm[2 + i] == clean.flags[i] }
+    assert asm[asm.len() - 3] == "/out/0000-a.s" && asm[asm.len() - 1] == "/out/0000-a.ll"
+    let opt_ir = emit_cc_argv_as("/usr/bin/clang", clean.clone(), "/out/0000-a.ll", "/out/0000-a.opt.ll", .OptimizedIr, Option<str>.None)
+    assert opt_ir.len() == plain.len() + 1 && opt_ir[1] == "-S" && opt_ir[2] == "-emit-llvm"
+    for i: u64 in 0..clean.flags.len() { assert opt_ir[3 + i] == clean.flags[i] }
+    assert opt_ir[opt_ir.len() - 3] == "/out/0000-a.opt.ll" && opt_ir[opt_ir.len() - 2] == "--"
 }
 
 test "CcIdentity normalizes Xcode and Command Line Tools clang into one object key" {

@@ -105,7 +105,10 @@ pub fn resolve_cli_target(raw: str) -> str {
 
 pub fn render_emit_ir(rep: blood.emit.EmitIrReport, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
     match fmt {
-        blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => blood.diag.Rendered { text: "emit-ir: ${rep.shards} shards -> ${rep.out_dir}\n", code: 0u8 }
+        blood.diag.RenderFormat.Tty | blood.diag.RenderFormat.Compact => {
+            let listed = if rep.listed != 0u64 { " (${rep.listed} listed)" } else { "" }
+            blood.diag.Rendered { text: "emit-ir: ${rep.shards} shards$listed -> ${rep.out_dir}\n", code: 0u8 }
+        }
         blood.diag.RenderFormat.Json => blood.diag.Rendered { text: "${std.json.encode(EmitIrJson { ok: true, out_dir: rep.out_dir.clone(), shards: rep.shards })}\n", code: 0u8 }
     }
 }

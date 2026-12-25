@@ -83,7 +83,7 @@ pub const VERB_SPECS: [VerbSpec; 19] = [
     VerbSpec { kind: CommandVerb.Test, verb: "test", args_help: "[TARGET...] [-k TEXT]... [--exact] [--tag TAG]... [--skip-tag TAG]... [-x | --fail-fast] [--all-reaching] [--list] [--last] [--failed] [--dev | --release] [--guard[=underflow]] [--asan | --tsan | --ubsan] [--seed N | --seeds N|START:COUNT | --fuzz N|Ns | --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm|native] [--trace TEST|TOKEN] [--timeout SEC|TEST=SEC]... [--show-output] [--update] [--slowest N]", flags: "--all-reaching --timeout=+ -k=+ --exact --tag=+ --skip-tag=+ -x --fail-fast --show-output --update --list --last --failed --dev --release --guard? --asan --tsan --ubsan --trace --seed= --seeds= --fuzz= --engine= --replay= --slowest= --trials= --shrink-probes=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true, accepts_store_branch: false },
     VerbSpec { kind: CommandVerb.Bench, verb: "bench", args_help: "[-k SUBSTR] [--samples N] [--warmup-ms MS] [--min-ms MS] [--hw] [--compare REF] [--save PATH|NAME] [--sums TSV] [--twin NAME] [FILE|DIR|NAME...]", flags: "-k= --samples= --warmup-ms= --min-ms= --hw --save= --compare= --sums= --twin=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true },
     VerbSpec { kind: CommandVerb.Show, verb: "show", args_help: "[--sig [--docs] | --docs | --callers [--kind calls|types|traits|impls|all] | --expanded] [--all] SYM...", flags: "--sig --docs --callers --expanded --all --kind=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
-    VerbSpec { kind: CommandVerb.Build, verb: "build", args_help: "[ENTRY] [-o OUT] [--dev | --release] [--emit exe|dylib|cdylib|staticlib|ir] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--pgo off|generate[=DIR]|use=PATH] [--asan | --tsan | --ubsan] [--symbols] [--emit-header PATH] [--rt-prefix NAME] [--state-type TYPE] [--target TRIPLE]", flags: "--dev --release --emit= --opt= --lto= --pgo= --asan --tsan --ubsan --symbols --emit-header= --rt-prefix= --state-type= -o= --target=", hidden_flags: "--strip-blame --no-fallback --export-rt --dylib --cdylib --staticlib --emit-ir --std-store=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
+    VerbSpec { kind: CommandVerb.Build, verb: "build", args_help: "[ENTRY] [-o OUT] [--dev | --release] [--emit exe|dylib|cdylib|staticlib|ir|KIND,ir] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--pgo off|generate[=DIR]|use=PATH] [--asan | --tsan | --ubsan] [--symbols] [--emit-header PATH] [--rt-prefix NAME] [--state-type TYPE] [--target TRIPLE]", flags: "--dev --release --emit= --opt= --lto= --pgo= --asan --tsan --ubsan --symbols --emit-header= --rt-prefix= --state-type= -o= --target=", hidden_flags: "--strip-blame --no-fallback --export-rt --dylib --cdylib --staticlib --emit-ir --std-store=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
     VerbSpec { kind: CommandVerb.Run, verb: "run", args_help: "[--dev | --release] [--symbols] [--target TRIPLE] [ENTRY | FILE.blood] [-- ARGS...]", flags: "--dev --release --symbols --target=", store_policy: StorePolicy.NoStore, stage: blood.drive_core.ProfileStage.Emit, identity: true, supports_json: false },
     VerbSpec { kind: CommandVerb.Profile, verb: "profile", args_help: "[ENTRY|TARGET...] [--bin PATH] [--profdata PATH] [--cdylib] [--static] [--release] [--sample] [--lines] [--callers SUBSTR] [--sampler MODE] [--folded PATH] [--samply] [--prove] [--alloc] [--heap-live] [--against CMD] [--threads LIST] [--fn SUBSTR] [--asm] [--diff-asm PATH[:SYM]] [--mca] [--limit N] [--runs N] [--warmup N] [--allow-exit CODES] [--no-checksum] [--bytes N] [--sums TSV] [--save TAG|PATH] [--compare TAG|PATH] [--target TRIPLE] [-- ARGS...]", flags: "--bin= --cdylib --static --release --sample --lines --callers= --sampler= --folded= --samply --prove --against= --asm --diff-asm= --mca --alloc --heap-live --threads= --fn= --limit= --runs= --warmup= --allow-exit= --no-checksum --bytes= --sums= --save= --compare= --target= --profdata=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
     VerbSpec { kind: CommandVerb.Map, verb: "map", args_help: "[PATH|GLOB...] [--in DIR]... [--file PATH]... [--sig] [--docs] [--deps] [--hotspots] [--smells] [--outline] [--kind fn|type|trait|impl|test] [--names] [--all] [--limit N]", flags: "--sig --docs --deps --hotspots --smells --outline --kind= --names --all --in=+ --file=+ --limit=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
@@ -587,20 +587,29 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                     if has_staticlib { mode_flags.push("--staticlib") }
                     if mode_flags.len() > 1u64 { fail CliError.UnknownFlag { flag: std.text.join(mode_flags, " with ") } }
                     let emit_val_ir = false
-                    if split.values.lookup("--emit") is Option.Some(emit_kind) {
+                    // `--emit` names one link kind, `ir`, or both (`staticlib,ir`): the IR export of
+                    // that kind's build, a library's `@export` closure included.
+                    if split.values.lookup("--emit") is Option.Some(emit_list) {
                         if mode_flags.len() > 0u64 {
                             fail CliError.BadOperand { verb: verb.clone(), arg: "--emit", want: "--emit cannot combine with ${std.text.join(mode_flags, ", ")}", refusal: true }
                         }
-                        if emit_kind == "dylib" {
-                            has_dylib = true
-                        } else if emit_kind == "cdylib" {
-                            has_cdylib = true
-                        } else if emit_kind == "staticlib" {
-                            has_staticlib = true
-                        } else if emit_kind == "ir" {
-                            emit_val_ir = true
-                        } else if emit_kind != "exe" {
-                            fail CliError.BadOperand { verb: verb.clone(), arg: emit_kind, want: "exe, dylib, cdylib, staticlib or ir" }
+                        let has_kind = false
+                        for emit_kind in emit_list.split(",") {
+                            let is_kind = emit_kind == "exe" || emit_kind == "dylib" || emit_kind == "cdylib" || emit_kind == "staticlib"
+                            if !is_kind && emit_kind != "ir" {
+                                fail CliError.BadOperand { verb: verb.clone(), arg: emit_kind.clone(), want: "exe, dylib, cdylib, staticlib or ir, or a kind with ir (staticlib,ir)" }
+                            }
+                            if (is_kind && has_kind) || (!is_kind && emit_val_ir) {
+                                fail CliError.BadOperand { verb: verb.clone(), arg: emit_list.clone(), want: "one of exe, dylib, cdylib or staticlib, alone or with ir (staticlib,ir)" }
+                            }
+                            if is_kind { has_kind = true } else { emit_val_ir = true }
+                            if emit_kind == "dylib" {
+                                has_dylib = true
+                            } else if emit_kind == "cdylib" {
+                                has_cdylib = true
+                            } else if emit_kind == "staticlib" {
+                                has_staticlib = true
+                            }
                         }
                         if emit_val_ir && split.switches.contains("--emit-ir") {
                             fail CliError.BadOperand { verb: verb.clone(), arg: "--emit", want: "--emit=ir cannot combine with --emit-ir", refusal: true }
@@ -633,8 +642,10 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                         if pgo is Option.Some {
                             fail CliError.BadOperand { verb: verb.clone(), arg: "--pgo", want: "--emit-ir exports plain bootstrap IR and cannot combine with --pgo", refusal: true }
                         }
-                        if opt is Option.Some {
-                            fail CliError.BadOperand { verb: verb.clone(), arg: "--opt", want: "--emit-ir exports plain bootstrap IR and cannot combine with --opt", refusal: true }
+                        // `--opt` has clang list each unit at that level; `-Os`/`-Oz` rewrite the IR a
+                        // build compiles, which the exported `.ll` would not show.
+                        if opt is Option.Some(blood.drive_core.OptLevel.Os) || opt is Option.Some(blood.drive_core.OptLevel.Oz) {
+                            fail CliError.BadOperand { verb: verb.clone(), arg: "--opt", want: "--emit-ir lists units at --opt 0, 1, 2 or 3 only", refusal: true }
                         }
                         if strip_blame {
                             fail CliError.BadOperand { verb: verb.clone(), arg: "--strip-blame", want: "--emit-ir exports plain bootstrap IR and cannot combine with --strip-blame", refusal: true }
