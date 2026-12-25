@@ -200,8 +200,8 @@ test "a @scrub definition leaves no word of a secret on the dead stack" {
     }
 }
 
-/// libc copies with registers no build names: here `scrub_seen` puts a pattern in `zmm16` to `zmm31`
-/// and in the mask registers, as an AVX-512 `memcpy` does. The plain call must leave it there, the
+/// libc copies with registers no build names: here `scrub_seen` puts a pattern in `zmm16` to `zmm31`,
+/// as an AVX-512 `memcpy` does. The plain call must leave it there, the
 /// `@scrub` one none of it. A machine without AVX-512 has no such state: the program says so (exit 0).
 test "a @scrub definition clears the AVX-512 registers its own build does not name" {
     provide { std.os.Libc } {
@@ -210,15 +210,13 @@ test "a @scrub definition clears the AVX-512 registers its own build does not na
         if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return }
         let c_src: str = "#include <stdint.h>\n#include <string.h>\n"
         c_src.push("extern uint64_t call_plain(const uint8_t *k);\nextern uint64_t call_scrub(const uint8_t *k);\n#define V __attribute__((target(\"avx512f\"), noinline))\n")
-        c_src.push("static uint8_t secret[128];\nstatic uint8_t z[16][64];\nstatic uint16_t m[8];\nstatic int on;\n")
+        c_src.push("static uint8_t secret[128];\nstatic uint8_t z[16][64];\nstatic int on;\n")
         c_src.push("V static void fill(void) {\n  uint32_t x = 0x5aa5;\n  __asm__ volatile(\"")
         for r in 16u64..32u64 { c_src.push("vpbroadcastd %0, %%zmm$r;") }
-        for r in 1u64..8u64 { c_src.push("kmovw %0, %%k$r;") }
         c_src.push("\" :: \"r\"(x));\n}\nvoid scrub_seen(const void *p) { (void)p; if (on) fill(); }\n")
         c_src.push("V static int left(uint64_t (*f)(const uint8_t *)) {\n  f(secret);\n  __asm__ volatile(\"")
         for r in 16u64..32u64 { c_src.push("vmovdqu64 %%zmm$r, ${(r - 16) * 64}(%0);") }
-        for r in 1u64..8u64 { c_src.push("kmovw %%k$r, ${r * 2}(%1);") }
-        c_src.push("\" :: \"r\"(z), \"r\"(m) : \"memory\");\n  int n = 0;\n  for (int r = 0; r < 16; r++) for (int i = 0; i < 64; i++) n += z[r][i] != 0;\n  for (int r = 1; r < 8; r++) n += m[r] != 0;\n  return n;\n}\n")
+        c_src.push("\" :: \"r\"(z) : \"memory\");\n  int n = 0;\n  for (int r = 0; r < 16; r++) for (int i = 0; i < 64; i++) n += z[r][i] != 0;\n  return n;\n}\n")
         c_src.push("int main(void) {\n  on = __builtin_cpu_supports(\"avx512f\");\n  if (!on) return 0;\n  if (left(call_plain) == 0) return 12;\n  return left(call_scrub) ? 14 : 0;\n}\n")
         let dir = std.os.temp_dir("/tmp", "blood-scrub-vregs")?
         defer { std.os.remove_all(dir) ?? () }

@@ -447,17 +447,22 @@ pub fn mix(key: [u8; 32], mut out: [u8; 32]) {
 
 - **Wiped:** the function's whole stack frame (locals, spill slots, saved registers, and the sources
   of moved values) with volatile stores, then every caller-saved register that does not carry the
-  result: general, x87 and vector ones, on x86-64 also `zmm16`-`zmm31` and the mask registers when
-  the CPU it runs on has AVX-512, whatever CPU the build is for (libc's `memcpy` uses them). `volatile_zero` clears only the place it names; copies the optimizer made stay.
+  result: general and vector ones, on x86-64 also `zmm16`-`zmm31` when the CPU it runs on has
+  AVX-512, whatever CPU the build is for (libc's `memcpy` uses them). `volatile_zero` clears only the place it names; copies the optimizer made stay.
 - **Not wiped:** frames of the functions it calls, unless LLVM inlines them or they are `@scrub`
   too, so mark each non-inlined callee that handles the secret; the returned value, which lands in
   the caller's frame and stays there unless the caller is `@scrub` too; arguments passed on the
-  stack; on arm64 `x18` and the SVE predicate registers; AMX tiles; heap buffers. A trap skips it.
+  stack; on arm64 `x18` and the SVE predicate registers; on x86-64 the AVX-512 masks, x87, MMX and AMX
+  state; heap buffers. A trap skips it.
 - It keeps the function out of line, so `@inline`, `@inline(never)`, `@inline(always)` and `@cold`
   beside it are refused, and it takes no arguments. An `@intrinsic` cannot take it.
 - It needs a 64-bit native target; a WebAssembly build of a `@scrub` function fails. The cost is an
   extra call, a loop over the frame and the register zeroing: put it on the function that owns the
   secret, not on a tiny helper in a hot loop.
+- Build it at `--opt` 1, 2 or 3 (the default). At 0, `s` and `z` small helpers stay calls with frames
+  of their own, and secrets stay in them: those levels are not supported for `@scrub` code.
+- Link what uses it with `-z now` on ELF: the dynamic linker otherwise saves the argument and vector
+  registers on the stack at the first call of each libc function.
 
 ## Numbers, operators, lengths
 
