@@ -151,6 +151,8 @@ pub fn state_finish(env: Env, move s: State) -> (blood.cfg.Cfg, Vec<blood.cfg.Op
     if g.header.overflow is std.meta.OverflowMode.Wrap && marked.len() != 0 {
         for id in marked { g.settle_op_trap(id, std.meta.OverflowMode.Trap) }
     }
+    // Before the lowerings below: they rewrite calls into branches the source never wrote.
+    secret_flow_cfg(env, g)?
     lower_int_min_max_cfg(env, mut g)?
     lower_pat_view_binds_cfg(env, mut g)?
     (g, marked)

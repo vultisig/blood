@@ -399,6 +399,7 @@ pub fn diag_fix(d: Diag) -> str {
             _ => fix_unless_site(d, "that field is `priv`: read it through a `pub` method in the type's own namespace (`pub fn T.f(t: T) -> U`), and call that method")
         }
         Code.DbgInExternal => fix_unless_site(d, "external dependencies may not call `dbg` or `std.dbg`: remove the debug call, or declare `needs { std.Log }` and log through `std.Log` instead")
+        Code.SecretFlow => "a `@constant_time` function may not let a secret decide a branch, an index, a division, a trap or a call that is not `@constant_time`: select with `std.crypto.ct_select_u64` and its kin, put `@overflow(wrap)` on arithmetic over secrets, name a parameter in `@constant_time(public: [..])` when it is not secret, and write `std.crypto.declassify(x)` where a value is public by design"
     }
 }
 

@@ -989,6 +989,7 @@ priv const ALL_CODES: [blood.Code; 92] = [
     blood.Code.PrivacyViolation,
     blood.Code.SealedFieldRead,
     blood.Code.DbgInExternal,
+    blood.Code.SecretFlow,
 ]
 
 /// A refusal a reader cannot act on costs a second turn: every code must hand back a real sentence,

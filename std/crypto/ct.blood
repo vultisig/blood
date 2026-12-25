@@ -146,3 +146,25 @@ pub fn ct_copy_if(bit: u8, mut dst: [u8], src: [u8]) requires dst.len == src.len
     let m: u8 = 0u8.wrapping_sub(bit.black_box()).black_box()
     for i in 0..dst.len { dst[i] = (src[i] & m) | (dst[i] & ~m) }
 }
+
+/// `x`, now public by decision: the one way a `@constant_time` function may branch on, index by,
+/// divide, or hand on a value that came from a secret. Runs no code; it marks the place where the
+/// author states that revealing `x` is safe (a signature's accept-or-retry verdict, a rejection
+/// sampler's keep-or-drop, a value the protocol publishes), so each such place can be found by
+/// name and reviewed.
+@inline(always)
+pub fn declassify<T: std.Copy>(move x: T) -> T { x }
+
+/// [[std.crypto.declassify]] for a slice: the same bytes, now public. Pass a slice expression
+/// (`key[0..32]`), not an array to be coerced.
+@inline(always)
+pub fn declassify_slice<T>(x: [T]) -> [T] from { x } { x }
+
+/// [[std.crypto.declassify]] for a value that is not `Copy`: a view of the same value, now public.
+@inline(always)
+pub fn declassify_view<T>(x: view T) -> view T from { x } { x }
+
+/// `x`, now secret: marks a value a `@constant_time` function made itself (fresh randomness, a
+/// key read from storage) so the rules that guard its secret parameters guard this value too.
+@inline(always)
+pub fn classify<T: std.Copy>(move x: T) -> T { x }

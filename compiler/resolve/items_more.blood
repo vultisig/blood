@@ -157,6 +157,8 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
     let signal_safe = false
     let interpolator = false
     let interpolator_span: Option<blood.TextSpan> = Option.None
+    let constant_time: Option<blood.DefConstantTime> = Option.None
+    let constant_time_span: Option<blood.TextSpan> = Option.None
     for a in it.attrs { match a.path {
         "inline" => {
             if inline_span is Option.Some(prev) { fail dup_reject_at(a.span, prev, "duplicate @inline attribute; an item is inlined once") }
@@ -256,6 +258,13 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
             interpolator = true
             interpolator_span = Option.Some(a.span)
         }
+        "constant_time" => {
+            if constant_time_span is Option.Some(prev) { fail dup_reject_at(a.span, prev, "duplicate @constant_time attribute; a function states its public parameters once") }
+            if policy is ExportPolicy.Forbidden || base != 0 { fail word_reject(blood.Code.Syntax, a.span, "@constant_time is only valid on a top-level function: a caller cannot check a secret it passes to an impl or layer op") }
+            if it.intrinsic is Option.Some { fail word_reject(blood.Code.InvalidIntrinsicSignature, a.span, "@constant_time cannot be placed on an @intrinsic function: it has no body to check") }
+            constant_time = Option.Some(item_constant_time(c, a)?)
+            constant_time_span = Option.Some(a.span)
+        }
         _ => fail gap(a.span, blood.Feature.Construct { what: blood.Construct.Malformed })
     } }
     // pain #185: a `@c_fn` C reaches only through a `@target` op's address exists only on that OS;
@@ -271,7 +280,44 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
             fail word_reject(blood.Code.UnsupportedType, at, "@target_feature cannot be placed on an @export or @c_fn function; C callers do not run Blood's runtime feature check")
         }
     }
-    FnHead { func: blood.DefFn { type_params: move sig.generics, budget, todo, params, ret: rt, from_clause, errors, services, pre, post, body: std.meta.Expr { id: c.d.exprs.len() }, overflow, always_inline: inline_always, inline_hint, cold: cold_fn, inline_never, export_name, target_mask, signal_safe, interpolator, target_features }, scope }
+    FnHead { func: blood.DefFn { type_params: move sig.generics, budget, todo, params, ret: rt, from_clause, errors, services, pre, post, body: std.meta.Expr { id: c.d.exprs.len() }, overflow, always_inline: inline_always, inline_hint, cold: cold_fn, inline_never, export_name, target_mask, signal_safe, interpolator, target_features, constant_time }, scope }
+}
+
+/// `@constant_time` or `@constant_time(public: [a, b])`: the positions of the parameters the
+/// attribute names public, ascending. Every argument is keyed `public`; its value is one
+/// parameter name or a list of them, and each parameter is named at most once. `c.cur_params`
+/// is the function's own parameter list (`item_fn_head_owned` sets it before the attributes).
+priv fn item_constant_time(c: Ctx, a: blood.SurfaceAttr) -> blood.DefConstantTime fails { blood.Rejected } {
+    let bad = word_reject(blood.Code.Syntax, a.span, "@constant_time takes no arguments, or `public: [name, ..]` naming the parameters that are not secret")
+    let names: Vec<(str, blood.TextSpan)> = []
+    for arg in a.args {
+        if arg.key != "public" || arg.value.index() >= c.s.exprs.len() { fail bad }
+        let x = c.s.exprs[arg.value.index()]
+        match x.kind {
+            blood.SurfaceExprKind.Path { name } => names.push((name.clone(), x.span))
+            blood.SurfaceExprKind.List { items } => {
+                for item in items {
+                    if item.index() >= c.s.exprs.len() { fail bad }
+                    let y = c.s.exprs[item.index()]
+                    let blood.SurfaceExprKind.Path { name } = y.kind else { fail bad }
+                    names.push((name.clone(), y.span))
+                }
+            }
+            _ => fail bad
+        }
+    }
+    let public: Vec<u32> = []
+    for row in names {
+        let (name, at) = row
+        let found: Option<u32> = for i in 0..c.cur_params.len() {
+            if c.cur_params[i].name == name { break Option.Some(i.to_u32()) }
+        } else { Option.None }
+        let Option.Some(index) = found else { fail word_reject(blood.Code.Syntax, at, "@constant_time names `$name` public, which is not a parameter of this function") }
+        if public.contains(index) { fail word_reject(blood.Code.Syntax, at, "@constant_time names parameter `$name` public twice") }
+        public.push(index)
+    }
+    public.sort()
+    blood.DefConstantTime { public }
 }
 
 /// The expression holding one `@target` argument's OS string: `os = "linux"` (`Assign`) or

@@ -503,7 +503,7 @@ priv fn sn_fn_header_ix(d: blood.Def, deps: blood.Sigs, func: blood.DefFn, move 
     let forwards_fails = blood.fn_params_forward(types, params)
     let from = blood.check.sn_from(func.from_clause)
     sn_ceilings(d, func.params, mut from)?
-    blood.SigNode.Fn { params, ret, needs, fails, has_requires: func.pre.len() != 0, intrinsic, inline: func.always_inline || func.inline_hint, budget: blood.check.sn_budget(func.budget), from, export_name: func.export_name.clone(), inline_uses, forwards_fails, defaults }
+    blood.SigNode.Fn { params, ret, needs, fails, has_requires: func.pre.len() != 0, intrinsic, inline: func.always_inline || func.inline_hint, budget: blood.check.sn_budget(func.budget), from, export_name: func.export_name.clone(), inline_uses, forwards_fails, defaults, constant_time: func.constant_time.clone() }
 }
 
 /// Whether a service is a foreign (`extern`) one: its ops are C symbols. The signature gives a
