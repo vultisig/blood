@@ -493,6 +493,82 @@ test "K2 --emit-ir --cdylib closes every ordered @export root and names its C sy
     }
 }
 
+test "K2 --emit-ir --opt lists a library's units as assembly and optimized IR and names the objects its archive holds" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-targets-ir-listed")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        tgt_lib_app(root, ["b_add", "b_mul"], [("lib.blood", "namespace app;\n@export(\"b_add\") fn b_add(a: i64, b: i64) -> i64 { a + b }\n@export(\"b_mul\") fn b_mul(a: i64, b: i64) -> i64 { a * b }\n")])?
+        // A package of `@export` functions has no entry: the plain export says how to ask for its IR.
+        let no_kind = tgt_run(tgt_inv("$dir/db", Command.Build { entry: "app", out: "$dir/no-kind", emit_ir: true }), root)?
+        assert no_kind.code == 1u8 && no_kind.text.contains("expected exactly one build entry: app (for a library's IR, pass --emit staticlib,ir or --emit cdylib,ir)")
+        let saved = bp_save_env(["BLOOD_RELEASE_CC", "BLOOD_CC", "BLOOD_LTO", "BLOOD_PGO_GENERATE", "BLOOD_PGO_USE"])
+        defer { bp_restore_env(saved) }
+        for (name, _) in saved { bp_unsetenv(name) }
+        let out = "$dir/listed"
+        let level = blood.drive_core.OptLevel.O2
+        let host = blood.drive_core.host_target()
+        let knobs = blood.drive_core.BuildKnobs { opt: .Some(level) }
+        let default_build = blood.emit.emit_cc_digest_for_build(blood.drive_core.cc_program(), host.triple(), .Release, .StaticLib, compiler.Sanitizer.None, knobs)?
+        // Where libLLVM compiles a release build, the listing is not of that build's code and says so.
+        let by_libllvm = default_build.backend is blood.emit.CcBackend.LibLlvm
+        let cmd = Command.Build { entry: "app", out: out.clone(), kind: .StaticLib, emit_ir: true, opt: .Some(level) }
+        let run = tgt_run(tgt_inv("$dir/db", cmd), root)?
+        assert run.code == 0u8
+        let manifest = tgt_read("$out/MANIFEST.txt")?
+        let shards = tgt_manifest_shards(manifest)
+        assert shards.len() >= 1
+        let listed_text = "emit-ir: ${shards.len()} shards (${shards.len()} listed) -> $out\n"
+        let note = "listed with clang, but this build compiles with libLLVM here, so its code can differ; build with BLOOD_RELEASE_CC=clang to get the listed objects\n"
+        assert run.text == if by_libllvm { "${listed_text}note: $note" } else { listed_text.clone() }
+        assert std.text.contains(manifest, "listed-note: $note") == by_libllvm && std.text.contains(manifest, "listed-note: ") == by_libllvm
+        let cflags = ""
+        let objects: Vec<str> = []
+        let add_object = ""
+        for line in std.text.lines(manifest) {
+            if line.starts_with("cflags: ") { cflags = line.clone() }
+            if !line.starts_with("listed: ") { continue }
+            let cols = line.split(" ")
+            assert cols.len() == 4
+            let k = objects.len()
+            assert std.text.replace(cols[1], ".s", ".ll") == shards[k] && std.text.replace(cols[2], ".opt.ll", ".ll") == shards[k]
+            assert cols[3].starts_with("o") && cols[3].ends_with(".o")
+            let asm = tgt_read("$out/${cols[1]}")?
+            let opt_ir = tgt_read("$out/${cols[2]}")?
+            // The same exported function, by its C name, in the IR, the optimized IR and the assembly.
+            if std.text.contains(tgt_read("$out/${shards[k]}")?, "@b_add(") && std.text.contains(asm, "b_add:") {
+                assert std.text.contains(opt_ir, "@b_add(")
+                add_object = cols[3].clone()
+            }
+            objects.push(cols[3].clone())
+        }
+        assert objects.len() == shards.len() && add_object != ""
+        assert std.text.contains(cflags, " -O2 ") || cflags.ends_with(" -O2") || cflags.starts_with("cflags: -O2 ")
+        // Without `--opt` the same directory holds the IR alone again.
+        let plain = tgt_run(tgt_inv("$dir/db", Command.Build { entry: "app", out: out.clone(), kind: .StaticLib, emit_ir: true }), root)?
+        assert plain.code == 0u8 && plain.text == "emit-ir: ${shards.len()} shards -> $out\n"
+        assert !std.text.contains(tgt_read("$out/MANIFEST.txt")?, "listed: ")
+        let left = std.sys.Fs.list(out)?
+        for e in left { assert !e.name.ends_with(".s") && !e.name.ends_with(".opt.ll") }
+        // Where clang compiles the release archive, it holds every object the manifest named: the
+        // listing is of the code in that archive. A libLLVM archive holds others.
+        if !(blood.drive_core.link_is_apple_arm64(host) || blood.drive_core.link_is_linux_elf(host)) { return }
+        let archive = "$dir/libapp.a"
+        let build = Command.Build { entry: "app", out: archive.clone(), kind: .StaticLib, opt: .Some(level) }
+        if by_libllvm {
+            assert tgt_run(tgt_inv("$dir/db", build), root)?.code == 0u8
+            assert std.bytes.rfind(std.sys.Fs.read(archive)?.view_of(), std.bytes.of_str(add_object).view_of()) is .None
+        }
+        blood.drive_core.host_setenv("BLOOD_RELEASE_CC", "clang")
+        assert tgt_run(tgt_inv("$dir/db", build), root)?.code == 0u8
+        let held = std.sys.Fs.read(archive)?
+        for object in objects { assert std.bytes.rfind(held.view_of(), std.bytes.of_str(object).view_of()) is .Some(_) }
+        let relisted = tgt_run(tgt_inv("$dir/db", cmd), root)?
+        assert relisted.code == 0u8 && relisted.text == listed_text
+        assert !std.text.contains(tgt_read("$out/MANIFEST.txt")?, "listed-note: ")
+    }
+}
+
 test "a native @c_fn leaves the same-named extern import intact on wasm" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-target-c-fn")?
