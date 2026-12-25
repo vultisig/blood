@@ -96,6 +96,16 @@ pub fn ir_judge_cc() -> str needs { std.os.Libc } {
     ""
 }
 
+/// [[ir_judge_cc]], else any working `clang` on `PATH`; empty when the box has neither, which a
+/// caller must fail on. For tests whose own subject is IR that means the same to every clang (plain
+/// loads, stores, `cmpxchg`, `memset`) and mostly what the built code does when it runs. Whether
+/// LLVM 23 accepts the rest of the module stays with the tests that use [[ir_judge_cc]].
+pub fn ir_judge_any_cc() -> str needs { std.os.Libc } {
+    let judge = ir_judge_cc()
+    if judge != "" { return judge }
+    if ir_judge_major("clang") > 0 { "clang" } else { "" }
+}
+
 /// Target triple to hand `cc` before `-x ir`: the module's own `target triple = "..."` when
 /// present, else `x86_64-unknown-linux-gnu` for ELF-only fixtures (`comdat` or `.blood_blame`).
 pub fn ir_judge_triple(ir: str) -> str {

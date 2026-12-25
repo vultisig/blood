@@ -282,7 +282,7 @@ test "the emitted trap path wipes linked regions on every exit a trap takes, in 
 test "the host's LLVM accepts the trap wipe in every runtime mode" {
     if std.os.target_os() == 2u8 { return }
     provide { std.os.Libc } {
-        let cc = ir_judge_cc()
+        let cc = ir_judge_any_cc()
         assert cc != ""
         for mode in [RtMode.Program, RtMode.Library, RtMode.HostExport] {
             let host = unit_rt_ir(RtInput { target: ir_judge_host_target(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode })?
@@ -294,7 +294,7 @@ test "the host's LLVM accepts the trap wipe in every runtime mode" {
 test "a real unwind zeroes the regions of the frames it pops, spares outer frames, other threads and survivors of earlier calls, and a normal return leaves nothing linked" {
     if std.os.target_os() == 2u8 { return }
     provide { std.os.Libc } {
-        let cc = ir_judge_cc()
+        let cc = ir_judge_any_cc()
         assert cc != ""
         let ir = unit_rt_ir(RtInput { target: ir_judge_host_target(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
         let dir = trap_wipe_scratch()?
