@@ -1,0 +1,224 @@
+/// Static archives written from relocatable objects: the bytes `llvm-ar rcsD` gives for ELF, and
+/// the layout `llvm-lib` gives for COFF, with no tool started. Every date, owner and group is
+/// zero, so equal members give equal archives.
+namespace binfmt
+
+/// Which linker family reads the archive.
+@derive(Copy, Eq)
+pub enum ArFormat {
+    /// One symbol table (`/`) and `/`-terminated names: GNU ld, gold and lld, on ELF.
+    Gnu
+    /// A second, sorted symbol table and NUL-terminated long names: `link.exe` and `lld-link`.
+    Coff
+}
+
+/// The writer's edition, for a cache of archives: raise it when equal members would give new bytes.
+pub const AR_WRITE_VERSION: u32 = 1
+
+/// One object to store.
+pub struct ArInput {
+    /// The member's file name, without a directory.
+    pub name: str
+    pub data: Vec<u8>
+}
+
+/// Why an archive was refused.
+@derive(Eq, Show)
+pub enum ArWriteError {
+    /// `name` is empty, or holds `/`, a newline or a NUL.
+    Name { name: str }
+    /// `name` is not a relocatable object of the archive's format, or its symbol table is damaged.
+    Object { name: str }
+    /// The archive passes 4 GiB, which its 32-bit member offsets cannot reach.
+    TooLarge
+    /// COFF numbers members with 16 bits.
+    TooManyMembers { count: u64 }
+}
+
+priv const AR_HEADER_LEN: u64 = 60
+priv const AR_OFFSET_LIMIT: u64 = 0xFFFF_FFFF
+priv const ELF_SYM_LEN: u64 = 24
+priv const STT_SECTION: u8 = 3
+priv const STT_FILE: u8 = 4
+priv const COFF_HEADER_LEN: u64 = 20
+priv const COFF_SYM_LEN: u64 = 18
+priv const COFF_MACHINE_X64: u16 = 0x8664
+priv const COFF_MACHINE_ARM64: u16 = 0xAA64
+priv const COFF_CLASS_EXTERNAL: u8 = 2
+priv const COFF_CLASS_WEAK_EXTERNAL: u8 = 105
+priv const COFF_WEAK_SEARCH_ALIAS: u32 = 3
+
+/// The NUL-terminated name at `at` in `table`, or `None` when it is empty, unterminated or not
+/// UTF-8. Unlike `cstr`, nothing is replaced: an archive must repeat the object's own bytes.
+priv fn exact_name(table: [u8], at: u64) -> Option<str> {
+    if at >= table.len() { return .None }
+    let end = std.bytes.find_byte(table, at, table.len(), 0)
+    if end == at || end >= table.len() { return .None }
+    (try std.bytes.to_str(table[at..end])).ok()
+}
+
+/// The global symbols an ELF64 relocatable object defines, in symbol-table order, hidden and weak
+/// ones included; `None` when `bytes` is no such object. An object with no symbol table has none.
+pub fn elf64_archive_symbols(bytes: [u8]) -> Option<Vec<str>> {
+    let file = parse_elf64(bytes)?
+    if file.ehdr.e_type != ET_REL { return .None }
+    let out: Vec<str> = []
+    let index = find_section_by_type(file, SHT_SYMTAB) ?? return .Some(out)
+    let table = section_bytes(bytes, file, index)?
+    let names = section_bytes(bytes, file, file.shdrs[index].sh_link.to_u64())?
+    if table.len() % ELF_SYM_LEN != 0 { return .None }
+    for i in 0..table.len() / ELF_SYM_LEN {
+        let at = i * ELF_SYM_LEN
+        let info = table[at + 4]
+        let kind = info & 15
+        let local = info >> 4 == 0
+        let undefined = std.bytes.load_u16_le(table, at + 6) == 0
+        if local || undefined || kind == STT_SECTION || kind == STT_FILE { continue }
+        out.push(exact_name(names, std.bytes.load_u32_le(table, at).to_u64())?)
+    }
+    .Some(out)
+}
+
+/// The external symbols an x64 or arm64 COFF object defines, in symbol-table order: common ones and
+/// weak aliases included; `None` when `bytes` is no such object (a `/bigobj` one is not read).
+pub fn coff_archive_symbols(bytes: [u8]) -> Option<Vec<str>> {
+    let machine = u16_le(bytes, 0)?
+    if machine != COFF_MACHINE_X64 && machine != COFF_MACHINE_ARM64 { return .None }
+    let table_at = u32_le(bytes, 8)?.to_u64()
+    let count = u32_le(bytes, 12)?.to_u64()
+    let out: Vec<str> = []
+    if bytes.len() < COFF_HEADER_LEN { return .None }
+    if table_at == 0 || count == 0 { return .Some(out) }
+    let table = span(bytes, table_at, count * COFF_SYM_LEN)?
+    let names_at = table_at + count * COFF_SYM_LEN
+    let names = span(bytes, names_at, u32_le(bytes, names_at)?.to_u64())?
+    loop (i: u64 = 0) {
+        if i >= count { break }
+        let at = i * COFF_SYM_LEN
+        let class = table[at + 16]
+        let aux = table[at + 17].to_u64()
+        if aux > count - i - 1 { return .None }
+        let value = std.bytes.load_u32_le(table, at + 8)
+        let section = std.bytes.load_u16_le(table, at + 12)
+        let defined = if class == COFF_CLASS_EXTERNAL {
+            section != 0 || value != 0
+        } else {
+            class == COFF_CLASS_WEAK_EXTERNAL && aux != 0 && std.bytes.load_u32_le(table, at + COFF_SYM_LEN + 4) == COFF_WEAK_SEARCH_ALIAS
+        }
+        if defined {
+            out.push(if std.bytes.load_u32_le(table, at) == 0 {
+                exact_name(names, std.bytes.load_u32_le(table, at + 4).to_u64())?
+            } else {
+                let end = std.bytes.find_byte(table, at, at + 8, 0)
+                (try std.bytes.to_str(table[at..end])).ok()?
+            })
+        }
+        continue(i + 1 + aux)
+    }
+    .Some(out)
+}
+
+/// `text` left-aligned in `width` columns.
+priv fn put_column(mut s: ByteSink, text: str, width: u64) {
+    s.push_bytes(text)
+    for _ in text.len()..width { s.push_u8(' ') }
+}
+
+/// One member header. The two tables carry mode 0 and members 644, as `llvm-ar D` writes them; the
+/// name table leaves every field but its size blank.
+priv fn put_ar_header(mut s: ByteSink, name: str, size: u64) {
+    let blank = name == "//"
+    put_column(mut s, name, 16)
+    put_column(mut s, if blank { "" } else { "0" }, 12)
+    put_column(mut s, if blank { "" } else { "0" }, 6)
+    put_column(mut s, if blank { "" } else { "0" }, 6)
+    put_column(mut s, if blank { "" } else if name == "/" { "0" } else { "644" }, 8)
+    put_column(mut s, "$size", 10)
+    s.push_bytes("`\n")
+}
+
+/// `n` rounded up to even: every member starts at an even offset.
+priv fn even(n: u64) -> u64 { n + (n & 1) }
+
+/// The archive of `members`, in the order given, with the symbol tables `format`'s linkers need. A
+/// symbol two COFF members define is listed for the first only, as `llvm-lib` does.
+pub fn write_ar(members: Vec<ArInput>, format: ArFormat) -> Vec<u8> fails { ArWriteError } {
+    let coff = format is .Coff
+    if coff && members.len() > 0xFFFF { fail .TooManyMembers { count: members.len() } }
+
+    // Names over 15 bytes go to the name table, and the header points there.
+    let long = ByteSink.new()
+    let shown: Vec<str> = []
+    // Each symbol and the member that defines it.
+    let symbols: Vec<str> = []
+    let owners: Vec<u64> = []
+    let first: Map<str, u64> = Map.new()
+    let name_bytes: u64 = 0
+    for m in 0..members.len() {
+        let name = members[m].name.clone()
+        if name.is_empty() || name.contains("/") || name.contains("\n") || name.contains("\0") { fail .Name { name } }
+        if name.len() <= 15 {
+            shown.push("$name/")
+        } else {
+            shown.push("/${long.len()}")
+            long.push_bytes(name)
+            long.push_bytes(if coff { "\0" } else { "/\n" })
+        }
+        let data = members[m].data.view_of()
+        let defined = (if coff { coff_archive_symbols(data) } else { elf64_archive_symbols(data) }) ?? fail .Object { name }
+        for symbol in defined {
+            if coff {
+                if first.contains(symbol) { continue }
+                first.insert(symbol.clone(), m)
+            }
+            name_bytes += symbol.len() + 1
+            symbols.push(symbol.clone())
+            owners.push(m)
+        }
+    }
+    if long.len() % 2 != 0 { long.push_u8('\n') }
+
+    // Sizes first: the symbol tables hold the offsets of members written after them. The byte that
+    // makes a symbol table even is part of a GNU one and comes after a COFF one.
+    let count = symbols.len()
+    let raw_table = 4 + 4 * count + name_bytes
+    let table = if coff { raw_table } else { even(raw_table) }
+    let sorted_table = 4 + 4 * members.len() + 4 + 2 * count + name_bytes
+    let at: u64 = 8 + AR_HEADER_LEN + even(table)
+    if coff { at += AR_HEADER_LEN + even(sorted_table) }
+    if long.len() != 0 { at += AR_HEADER_LEN + long.len() }
+    let offsets: Vec<u64> = []
+    for member in members {
+        offsets.push(at)
+        at += AR_HEADER_LEN + even(member.data.len())
+    }
+    if at > AR_OFFSET_LIMIT { fail .TooLarge }
+
+    let s = ByteSink.with_capacity(at)
+    s.push_bytes("!<arch>\n")
+    put_ar_header(mut s, "/", table)
+    s.push_u32_be(count.to_u32())
+    for m in owners { s.push_u32_be(offsets[m].to_u32()) }
+    for symbol in symbols { s.push_bytes(symbol); s.push_u8(0) }
+    if s.len() % 2 != 0 { s.push_u8(if coff { '\n' } else { 0 }) }
+    if coff {
+        put_ar_header(mut s, "/", sorted_table)
+        s.push_u32_le(members.len().to_u32())
+        for offset in offsets { s.push_u32_le(offset.to_u32()) }
+        s.push_u32_le(count.to_u32())
+        symbols.sort()
+        for symbol in symbols { s.push_u16_le(((first.get(symbol) ?? 0) + 1).to_u16()) }
+        for symbol in symbols { s.push_bytes(symbol); s.push_u8(0) }
+        if s.len() % 2 != 0 { s.push_u8('\n') }
+    }
+    if long.len() != 0 {
+        put_ar_header(mut s, "//", long.len())
+        s.push_bytes(long.view())
+    }
+    for m in 0..members.len() {
+        put_ar_header(mut s, shown[m], members[m].data.len())
+        s.push_bytes(members[m].data.view_of())
+        if s.len() % 2 != 0 { s.push_u8('\n') }
+    }
+    s.into_vec()
+}
