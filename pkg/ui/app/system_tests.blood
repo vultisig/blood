@@ -192,6 +192,68 @@ priv fn declare(mut sh: ui.app.Shell<SWin, SMsg>) {
     sh.drag_file(7u32, "ü note.txt", "public.plain-text")
 }
 
+priv const DRAG_PICTURE: str = "070000000e0000005069637475726520c3bc2e706e67"
+
+priv fn a_png() -> ui.Picture needs { ui.WindowHost } fails { std.NotFound } {
+    ui.Picture.from_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 9u8]).get()?
+}
+
+priv fn is_gone(p: ui.Picture) -> bool needs { ui.WindowHost } { p.with_bytes(|b| b.len) is .None }
+
+test "a picture dragged out goes by its handle, under its name and the ending of its format" {
+    provide { ui.WindowHost } {
+        let sh = ui.app.Shell.new<SWin, SMsg>()
+        let (big, small) = (a_png()?, a_png()?)
+        sh.window(.Main, "Notes", 300.0, 200.0)
+        sh.drag_picture(7u32, "Picture ü", big, .Some(small))
+        let m = hex(sh.system.drag)
+        assert m.starts_with(DRAG_PICTURE) && m.len() == DRAG_PICTURE.len + 16u64
+        assert m[DRAG_PICTURE.len..DRAG_PICTURE.len + 8u64] != m[DRAG_PICTURE.len + 8u64..m.len()]
+        assert sh.system.drag_key == ui.engine.SYS_DRAG_PICTURE
+        sh.drag_picture(7u32, "Picture ü", big)
+        assert hex(sh.system.drag).ends_with("00000000")
+        // This host cannot drag it, and has overwritten it all the same.
+        if ui.engine.host_has_system() { return }
+        assert ui.WindowHost.system_set(0u64, ui.engine.SYS_DRAG_PICTURE, sh.system.drag) == 0u64
+        assert is_gone(big) && !is_gone(small)
+    }
+}
+
+test "pictures nobody took or read are overwritten: at the drop, and at the end" {
+    provide { ui.WindowHost } {
+        let r = c_open()
+        let s = SApp {}
+        let _ = r.next(mut s, c_shell, c_draw, c_update)
+        let lost = a_png()?
+        r.live[0u64].session.scene.eph.pictures_lost.push(lost)
+        c_point(mut r, mut s, ui.engine.EV_MOVE, 10i32)
+        assert is_gone(lost)
+        r.close()
+        let w = ui.app.Runner.open<SWin, SMsg>()
+        let left = a_png()?
+        w.close()
+        assert is_gone(left)
+    }
+}
+
+test "a window is told what it may take when that changes, files and pictures together" {
+    provide { ui.WindowHost } {
+        let r = c_open()
+        defer r.close()
+        let steps: [(bool, bool, u8); 5] = [(true, false, 1u8), (true, true, 3u8), (false, true, 2u8), (false, false, 0u8), (true, false, 1u8)]
+        for (files, pictures, want) in steps {
+            r.sh.clear()
+            r.sh.window(.Main, "Main", 200.0, 100.0)
+            if files { r.sh.accept_files() }
+            if pictures { r.sh.accept_pictures() }
+            reconcile_accepts(mut r)
+            if want == 0u8 { assert r.system.accepts.is_empty(); continue }
+            assert r.system.accepts.len() == 1u64 && r.system.accepts[0u64].1 == want
+            assert hex(r.system.out) == "0${want}"
+        }
+    }
+}
+
 test "menus, the status item, a pop-up and a drag are written byte for byte as the hosts read them" {
     let sh = ui.app.Shell.new<SWin, SMsg>()
     declare(mut sh)

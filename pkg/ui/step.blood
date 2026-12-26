@@ -114,7 +114,7 @@ pub enum Input {
     SelectText { start: u32, end: u32 }
     /// Files dragged from another program over `(x, y)`, dropped there, or gone again; or, when
     /// `item` is not empty, something of the app's own.
-    Files { phase: ui.FilePhase, x: f32, y: f32, paths: Vec<str> = [], item: str = "" }
+    Files { phase: ui.FilePhase, x: f32, y: f32, paths: Vec<str> = [], item: str = "", picture: bool = false, pictures: Vec<ui.Picture> = [] }
     /// Drop pointer capture without committing a click (blur or pointer cancellation).
     Cancel
     /// Focus or activate an enabled control in the last presented frame by stable identity.
@@ -2088,7 +2088,7 @@ priv fn clone_input(ev: ui.Input) -> ui.Input {
         ui.Input.Preedit { text, cursor_start, cursor_end } => ui.Input.Preedit { text: text.clone(), cursor_start, cursor_end }
         ui.Input.Commit { text, composed } => ui.Input.Commit { text: text.clone(), composed }
         ui.Input.SelectText { start, end } => ui.Input.SelectText { start, end }
-        ui.Input.Files { phase, x, y, paths, item } => ui.Input.Files { phase, x, y, paths: paths.clone(), item: item.clone() }
+        ui.Input.Files { phase, x, y, paths, item, picture, pictures } => ui.Input.Files { phase, x, y, paths: paths.clone(), item: item.clone(), picture, pictures: pictures.clone() }
         ui.Input.Cancel => ui.Input.Cancel
         ui.Input.Focus { id } => ui.Input.Focus { id }
         ui.Input.Activate { id } => ui.Input.Activate { id }
@@ -2144,17 +2144,21 @@ priv fn start_probe<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, key: u64, rol
 
 /// Offers files to the innermost handler at the point, then to each one below it that `.Pass`es.
 priv fn offer_files<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, ev: ui.Input, before: u64) -> Pump<Msg> {
-    let .Files { phase, x, y, paths, item } = ev else { return .Done }
+    let .Files { phase, x, y, paths, item, picture, pictures } = ev else { return .Done }
     if !(phase is .Leave) && w.pick_input_below(x, y, before) is .Some((p, rect, below)) {
         w.input_stashed = .Some(clone_input(ev))
         let target = InputTarget { owner: p.target.owner, window: p.target.window, epoch: p.target.epoch }
         let dropped = phase is .Dropped
         let kind: ui.InputKind = if !item.is_empty() {
             if dropped { .ItemDropped { item: item.clone() } } else { .ItemOver { item: item.clone() } }
+        } else if picture {
+            if dropped { .PicturesDropped { pictures: pictures.clone() } } else { .PicturesOver }
         } else if dropped { .FilesDropped { paths: paths.clone() } } else { .FilesOver }
         let (mods, t) = (d.input_meta.mods, d.input_meta.time_ns)
         return start_probe(mut d, mut w, target.owner.key, .Files { target, below }, make_pos_ev(move kind, x, y, rect, mods, t))
     }
+    // Dropped where nobody took them: the window overwrites them after this input.
+    for p in pictures { w.eph.pictures_lost.push(p) }
     move_files(mut w, .None, false)
     w.input_stashed = .None
     if start_files_leave(mut d, mut w) is .Some(p) { return p }

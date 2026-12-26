@@ -79,6 +79,69 @@ static int drop_checks(void) {
     return 0;
 }
 
+static int picture_checks(void) {
+    static uint8_t out[64], big[4096] = "\x89PNG\r\n\x1a\n";
+    static const struct { uint32_t kind; const char *head; } heads[] = {
+        { UI_PICTURE_PNG, "\x89PNG\r\n\x1a\n--------" }, { UI_PICTURE_JPEG, "\xff\xd8\xff\xe0------------" },
+        { UI_PICTURE_GIF, "GIF89a----------" }, { UI_PICTURE_TIFF, "II*\0------------" }, { UI_PICTURE_TIFF, "MM\0*------------" },
+        { UI_PICTURE_WEBP, "RIFF----WEBP----" }, { UI_PICTURE_HEIC, "----ftypheic----" },
+        { 0u, "----ftypisom----" }, { 0u, "RIFF----WAVE----" }, { 0u, "%PDF-1.7--------" }, { 0u, "<svg xmlns=------" },
+    };
+    for (size_t i = 0u; i < sizeof(heads) / sizeof(heads[0]); i++) {
+        CHECK(ui_system_picture_kind((const uint8_t *)heads[i].head, 16u) == heads[i].kind);
+        CHECK(ui_system_picture_kind((const uint8_t *)heads[i].head, 15u) == 0u);
+    }
+    const UiSysStr png = { (const uint8_t *)heads[0].head, 16u }, jpeg = { (const uint8_t *)heads[1].head, 16u }, text = { (const uint8_t *)heads[9].head, 16u };
+
+    // A drop leaves out what is no picture. The list names the rest, for this window alone.
+    const UiSysStr drop[3] = { png, text, jpeg };
+    uint32_t t = ui_system_put_picture_drop(5u, drop, 3u);
+    uint64_t list = UI_SYS_DROP_PATHS | (uint64_t)t << 32;
+    CHECK(t != 0u && ui_system_put_picture_drop(5u, &text, 1u) == 0u && ui_system_put_picture_drop(0u, drop, 3u) == 0u);
+    CHECK(blood_ui_system_get(6u, list, out, 64u) == 0u && blood_ui_system_get(5u, list, out, 64u) == 18u);
+    CHECK(out[4] == UI_PICTURE_PNG && out[5] == 16u && out[13] == UI_PICTURE_JPEG && g_sys_pictures.count == 2u);
+    uint64_t first = UI_SYS_PICTURE_BYTES | (uint64_t)(out[0] | out[1] << 8) << 32;
+    CHECK(blood_ui_system_get(0u, first, NULL, 0u) == 16u && blood_ui_system_get(0u, first, out + 32, 15u) == 16u);
+    CHECK(blood_ui_system_get(0u, first, out + 32, 16u) == 16u && memcmp(out + 32, png.ptr, 16u) == 0);
+    CHECK(blood_ui_system_get(0u, first, out + 32, 16u) == 0u && blood_ui_system_get(0u, UI_SYS_PICTURE_BYTES, out, 64u) == 0u);
+    // The window closes with the second one unread.
+    ui_system_forget_host(0u);
+    CHECK(g_sys_pictures.count == 1u);
+    ui_system_forget_host(5u);
+    CHECK(g_sys_pictures.count == 0u && g_sys_picture_bytes == 0u && g_sys_pictures.tail == NULL);
+
+    // One picture too many pushes out the oldest; so do too many bytes.
+    uint32_t oldest = ui_system_put_picture(0u, png.ptr, 16u);
+    for (uint32_t i = 1u; i < UI_SYS_MAX_PICTURES; i++) t = ui_system_put_picture(0u, png.ptr, 16u);
+    CHECK(g_sys_pictures.count == UI_SYS_MAX_PICTURES && ui_system_put_picture(0u, png.ptr, 16u) != 0u && g_sys_pictures.count == UI_SYS_MAX_PICTURES);
+    CHECK(ui_system_take_picture(oldest) == NULL);
+    UiSysRec *mine = ui_system_take_picture(t);
+    CHECK(mine != NULL && mine->len == 16u && ui_system_take_picture(t) == NULL);
+    sys_rec_free(mine);
+    ui_system_forget_pictures(0u, 0u);
+    uint8_t *huge = calloc(1u, UI_SYS_MAX_PICTURE + 1u);
+    if (!huge) return 1;
+    memcpy(huge, png.ptr, 8u);
+    CHECK(ui_system_put_picture(0u, huge, UI_SYS_MAX_PICTURE + 1u) == 0u);
+    for (int i = 0; i < 5; i++) CHECK(ui_system_put_picture(0u, huge, UI_SYS_MAX_PICTURE) != 0u);
+    CHECK(g_sys_pictures.count == 4u && g_sys_picture_bytes == UI_SYS_MAX_PICTURE_BYTES);
+    ui_system_forget_pictures(0u, 0u);
+    free(huge);
+
+    // Offered to a drag: both pictures are gone after it, whatever the platform did.
+    uint64_t a = blood_ui_system_set(0u, UI_SYS_PICTURE, big, sizeof(big)), b = blood_ui_system_set(0u, UI_SYS_PICTURE, png.ptr, 16u);
+    uint32_t keep = ui_system_put_picture(0u, png.ptr, 16u);
+    CHECK(a >> 32 == UI_PICTURE_PNG && b >> 32 == UI_PICTURE_PNG && blood_ui_system_set(0u, UI_SYS_PICTURE, text.ptr, 16u) == 0u);
+    uint8_t drag[21] = { 7, 0, 0, 0, 5, 0, 0, 0, 'a', '.', 'p', 'n', 'g' };
+    sys_put_u32(sys_put_u32(drag + 13, (uint32_t)a), (uint32_t)b);
+    CHECK(blood_ui_system_set(1u, UI_SYS_DRAG_PICTURE, drag, 20u) == 0u && g_sys_pictures.count == 3u);
+    CHECK(blood_ui_system_set(1u, UI_SYS_DRAG_PICTURE, drag, 21u) == 1u && g_sys_pictures.count == 1u);
+    UiSysRec *kept = ui_system_take_picture(keep);
+    CHECK(kept != NULL);
+    sys_rec_free(kept);
+    return 0;
+}
+
 static int wipe_checks(void) {
     // rec_free cannot be read after free, so what it calls is judged on memory that stays.
     uint8_t secret[32];
@@ -96,9 +159,12 @@ static int refuse_checks(void) {
         { UI_SYS_MENU_BAR, 5, { 0, 0, 0, 0, 9 } },                                               // unknown item
         { UI_SYS_POPUP_MENU, 13, { 0, 0, 0, 0, 0, 0, 0xC0, 0x7F, 0, 0, 0, 0, UI_SYS_OP_SEPARATOR } }, // x is not a number
         { UI_SYS_STATUS_ITEM, 16, { 0 } },                                                       // neither symbol nor title
-        { UI_SYS_POPUP_MENU, 18, { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, UI_SYS_OP_ROLE, 18, 0, 0, 0, 0 } }, // unknown role
+        { UI_SYS_POPUP_MENU, 18, { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, UI_SYS_OP_ROLE, 19, 0, 0, 0, 0 } }, // unknown role
         { UI_SYS_POPUP_MENU, 19, { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, UI_SYS_OP_ROLE, 1, 1, 0, 0, 0, 0xFF } }, // title is not UTF-8
-        { UI_SYS_ACCEPT_FILES, 1, { 2 } },
+        { UI_SYS_ACCEPT_FILES, 1, { 4 } },
+        { UI_SYS_DROP_VERDICT, 1, { 2 } },
+        { UI_SYS_DRAG_PICTURE, 18, { 0, 0, 0, 0, 2, 0, 0, 0, '/', 'a', 1, 0, 0, 0, 0, 0, 0, 0 } },
+        { UI_SYS_DRAG_PICTURE, 18, { 0, 0, 0, 0, 2, 0, 0, 0, 'b', 'a', 0, 0, 0, 0, 1, 0, 0, 0 } }, // no picture
         { UI_SYS_FILE_DONE, 0, { 0 } },
         { UI_SYS_DRAG_FILE, 15, { 0, 0, 0, 0, 2, 0, 0, 0, '/', 'a', 1, 0, 0, 0, 'b' } },          // a path, not a name
         { UI_SYS_DRAG_FILE, 15, { 0, 0, 0, 0, 2, 0, 0, 0, '.', '.', 1, 0, 0, 0, 'b' } },
@@ -134,7 +200,7 @@ static int fuzz(void) {
     uint32_t taken = 0u;
     for (uint32_t round = 0u; round < 400000u; round++) {
         x ^= x << 13; x ^= x >> 7; x ^= x << 17;
-        uint32_t key = 1u + (uint32_t)(x % 10u);
+        uint32_t key = 1u + (uint32_t)(x % 11u);
         uint32_t len = (uint32_t)(x >> 8) % 48u;
         uint8_t *m = malloc(len ? len : 1u);
         if (!m) return 1;
@@ -170,5 +236,5 @@ int main(int argc, char **argv) {
         fclose(f);
         return ui_system_check(strtoull(argv[1], NULL, 10), data, n) ? 0 : 3;
     }
-    return queue_checks() || drop_checks() || wipe_checks() || refuse_checks() || fuzz();
+    return queue_checks() || drop_checks() || picture_checks() || wipe_checks() || refuse_checks() || fuzz();
 }

@@ -147,6 +147,7 @@ typedef struct MacShell {
     // Main thread only (system_mac.inc): the verdict on files dragged over the window, the file
     // being dragged out, and the native views in View.surface slots with where each slot is.
     bool               drop_takes;
+    uint8_t            accepts; // UI_SYS_TAKES_*
     uint32_t           drag_id;
     uint32_t           surface_keys;     // slot whose view has the keyboard, plus one; 0 for none
     bool               surface_watched;  // g_sys_observer watches window.firstResponder
