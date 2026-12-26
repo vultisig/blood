@@ -64,6 +64,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, copy)   NSString    *labelText;
 @property (nonatomic, copy)   NSString    *valueText;
 @property (nonatomic, copy)   NSString    *helpText;
+@property (nonatomic, copy)   NSString    *tagText;
 @property (nonatomic, assign) uint16_t     actionBits;
 @property (nonatomic, assign) uint32_t     level;
 @property (nonatomic, assign) float        rangeNow;
@@ -117,6 +118,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
         _labelText = @"";
         _valueText = @"";
         _helpText = @"";
+        _tagText = @"";
         _childList = [NSMutableArray array];
     }
     return self;
@@ -127,7 +129,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     return (UiA11yNode){
         .id = self.nodeId, .role = self.roleRaw, .flags = self.flagsRaw, .actions = self.actionBits, .level = self.level,
         .label_len = self.labelText.length > 0 ? 1u : 0u, .value_len = self.valueText.length > 0 ? 1u : 0u,
-        .help_len = self.helpText.length > 0 ? 1u : 0u,
+        .help_len = self.helpText.length > 0 ? 1u : 0u, .tag_len = self.tagText.length > 0 ? 1u : 0u,
         .range_now = self.rangeNow, .range_min = self.rangeMin, .range_max = self.rangeMax,
     };
 }
@@ -175,6 +177,10 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 
 - (NSString *)accessibilityHelp {
     return self.helpText.length > 0 ? self.helpText : nil;
+}
+
+- (NSString *)accessibilityIdentifier {
+    return self.tagText.length > 0 ? self.tagText : nil;
 }
 
 - (id)accessibilityValue {
@@ -543,6 +549,7 @@ static uint64_t next_update_seq(UiA11yStore *st) {
     el.labelText = @"";
     el.valueText = @"";
     el.helpText = @"";
+    el.tagText = @"";
     [el.childList removeAllObjects];
     list.standIns[@(el.posInSet)] = el;
 }
@@ -900,6 +907,7 @@ bool ui_mac_a11y_update(
             el.labelText = next_label;
             el.valueText = next_value;
             el.helpText = next_help;
+            el.tagText = utf8_slice(text_bytes, text_len, n->tag_at, n->tag_len);
             el.actionBits = n->actions;
             el.level = n->level;
             el.rangeNow = n->range_now;

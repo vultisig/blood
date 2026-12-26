@@ -92,6 +92,67 @@ static inline bool ui_ime_replaces(uint64_t loc, uint64_t len, bool cursor_activ
     return true;
 }
 
+// The focused field's text, for an input method that asks what is there. Zeroed when it changes.
+#define UI_IME_DOC_CAP 4096u
+typedef struct UiImeDoc { uint8_t bytes[UI_IME_DOC_CAP]; uint32_t len; } UiImeDoc;
+
+static inline void ui_ime_wipe(uint8_t *bytes, size_t len) {
+    volatile uint8_t *p = bytes;
+    for (size_t i = 0u; i < len; i++) p[i] = 0u;
+}
+
+static inline void ui_ime_doc_set(UiImeDoc *d, const uint8_t *text, size_t len) {
+    ui_ime_wipe(d->bytes, d->len);
+    d->len = 0u;
+    if (!text || len > UI_IME_DOC_CAP) return;
+    d->len = (uint32_t)ui_utf8_clamp(text, len, len);
+    memcpy(d->bytes, text, d->len);
+}
+
+// UTF-16 units `loc..loc + len` of what the field shows: its text, with `mark` in place of units
+// `sel_start..sel_end` while something is composed. Whole characters only. Copies up to `cap`
+// bytes, gives their number, and the range they are in `*got_loc`, `*got_len`.
+static inline size_t ui_ime_substring(const UiImeDoc *d, uint32_t sel_start, uint32_t sel_end, const uint8_t *mark, size_t mark_len,
+                                      uint64_t loc, uint64_t len, uint8_t *out, size_t cap, uint64_t *got_loc, uint64_t *got_len) {
+    size_t n = 0u;
+    uint64_t shown = 0u, field = 0u, first = 0u, units = 0u;
+    uint64_t end = len > UINT64_MAX - loc ? UINT64_MAX : loc + len;
+    bool marked = mark_len == 0u;
+    size_t i = 0u, m = 0u;
+    // Without its text (secure, or too long) only what is composed can be told.
+    bool known = d->len > 0u;
+    if (!known) { shown = sel_start; field = sel_start; }
+    for (;;) {
+        const uint8_t *c;
+        size_t left;
+        bool in_mark = !marked && field >= sel_start;
+        if (in_mark && m == mark_len) { marked = true; continue; }
+        if (in_mark) { c = mark + m; left = mark_len - m; }
+        else { if (i >= d->len) break; c = d->bytes + i; left = d->len - i; }
+        size_t step = *c < 0x80u ? 1u : *c < 0xE0u ? 2u : *c < 0xF0u ? 3u : 4u;
+        if (step > left) break;
+        uint64_t wide = step == 4u ? 2u : 1u;
+        if (in_mark) m += step;
+        else {
+            i += step;
+            field += wide;
+            if (mark_len > 0u && field > sel_start && field <= sel_end) continue;  // under the composition
+        }
+        if (shown >= loc && shown + wide <= end) {
+            if (n + step > cap) break;
+            if (n == 0u) first = shown;
+            memcpy(out + n, c, step);
+            n += step;
+            units += wide;
+        }
+        shown += wide;
+        if (shown >= end) break;
+    }
+    if (got_loc) *got_loc = first;
+    if (got_len) *got_len = units;
+    return n;
+}
+
 // Fixed-capacity FIFO queue of NUL-terminated UTF-8 IME commit payloads (zero-init is empty).
 typedef struct UiImeCommitQueue {
     char     slots[UI_IME_COMMIT_MAX][UI_IME_BUF_CAP];

@@ -121,7 +121,7 @@ priv fn declared_role(raw: u32) -> Option<ui.engine.Role> {
 }
 
 /// C ABI semantic node matching `UiA11yNode` in `ui_host_abi.h`:
-/// 88 bytes, align 8, zero implicit padding. `label_at`/`value_at`/`help_at` index the sibling
+/// 96 bytes, align 8, zero implicit padding. `label_at`/`value_at`/`help_at`/`tag_at` index the sibling
 /// UTF-8 slice. `actions` holds `ui.ACT_*` bits, `level` a heading's level or an embedded
 /// surface's slot plus 1, else 0, and
 /// `range_max > range_min` says that `range_now` is a position between them.
@@ -148,6 +148,8 @@ pub struct A11yNode {
     range_now: f32 = 0.0
     range_min: f32 = 0.0
     range_max: f32 = 0.0
+    tag_at: u32 = 0u32
+    tag_len: u32 = 0u32
     pad: u32 = 0u32
 }
 
@@ -203,13 +205,16 @@ pub struct Sem {
     range: ui.engine.A11yRange = ui.engine.A11yRange {}
     actions: u16 = 0u16
     level: u32 = 0u32
+    tag_at: u32 = 0u32
+    tag_len: u32 = 0u32
+    tag: u64 = 0u64
 }
 
 @budget(max_heap_allocs: 0)
 priv fn same_sem(a: ui.engine.Sem, b: ui.engine.Sem) -> bool {
     a.parent == b.parent && a.role == b.role && a.label == b.label && a.value == b.value && a.flags == b.flags
         && a.pos_in_set == b.pos_in_set && a.set_size == b.set_size && a.bounds == b.bounds
-        && a.help == b.help && a.range == b.range && a.actions == b.actions && a.level == b.level
+        && a.help == b.help && a.range == b.range && a.actions == b.actions && a.level == b.level && a.tag == b.tag
 }
 
 /// `now` within `lo..=hi`, or no range at all when the three do not make one.
@@ -1012,6 +1017,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         let said_role = Option<ui.engine.Role>.None
         let said_name = Option<(u32, u32)>.None
         let help = (0u32, 0u32)
+        let tag = (0u32, 0u32)
         let range = A11yRange {}
         let actions: u16 = 0u16
         let level: u32 = 0u32
@@ -1061,6 +1067,8 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                     said_name = .Some((mk.value_at, mk.value_len))
                 } else if mk.extra == MARK_HELP {
                     help = (mk.value_at, mk.value_len)
+                } else if mk.extra == MARK_TAG {
+                    tag = (mk.value_at, mk.value_len)
                 } else if mk.extra == MARK_LEVEL {
                     level = mk.aux0
                 } else if mk.extra == MARK_COMBINE {
@@ -1204,6 +1212,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 else if is_image { .Image } else if is_dialog { .Dialog }
                 else if is_combined && !holds_control(decl, i) && value is .Group { .Label } else { value }
             let (hat, hlen) = put_text(mut a.curr, decl.bytes, help.0, help.1)
+            let (tat, tlen) = put_text(mut a.curr, decl.bytes, tag.0, tag.1)
             let (vstart, vcopied) = if vlen == 0u32 { (0u32, 0u32) } else { put_text(mut a.curr, decl.bytes, vat, vlen) }
             let pos: u64 = if seat is ui.engine.Seat.Row { pos, of: _ } { pos } else { 0 }
             let of: u64 = if seat is ui.engine.Seat.Row { pos: _, of } { of } else { 0 }
@@ -1227,6 +1236,9 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 help_at: hat
                 help_len: hlen
                 help: text_hash(a.curr.bytes, hat, hlen)
+                tag_at: tat
+                tag_len: tlen
+                tag: text_hash(a.curr.bytes, tat, tlen)
                 range
                 actions
                 level: if final_role is .Heading { level } else if final_role is .Embed && k is .Surface { slot } { slot + 1u32 } else { 0u32 }
@@ -1301,8 +1313,11 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             let (lat, llen) = put_text(mut a.curr, a.was.bytes, s.label_at, s.label_len)
             let (vat, vlen) = put_text(mut a.curr, a.was.bytes, s.value_at, s.value_len)
             let (hat, hlen) = put_text(mut a.curr, a.was.bytes, s.help_at, s.help_len)
+            let (tat, tlen) = put_text(mut a.curr, a.was.bytes, s.tag_at, s.tag_len)
             s.help_at = hat
             s.help_len = hlen
+            s.tag_at = tat
+            s.tag_len = tlen
             s.label_at = lat
             s.label_len = llen
             s.value_at = vat
@@ -1435,9 +1450,9 @@ pub fn Access.sync(mut a: ui.engine.Access, decl: ui.engine.Decl, shown: ui.engi
     }
 }
 
-/// Converts `s` to its 88-byte C ABI wire record using rebased text offsets.
+/// Converts `s` to its 96-byte C ABI wire record using rebased text offsets.
 @budget(max_heap_allocs: 0)
-pub fn Sem.to_abi(s: ui.engine.Sem, label_at: u32, value_at: u32, help_at: u32 = 0u32) -> ui.engine.A11yNode {
+pub fn Sem.to_abi(s: ui.engine.Sem, label_at: u32, value_at: u32, help_at: u32 = 0u32, tag_at: u32 = 0u32) -> ui.engine.A11yNode {
     ui.engine.A11yNode {
         id: s.id.bits
         parent: s.parent.bits
@@ -1460,6 +1475,8 @@ pub fn Sem.to_abi(s: ui.engine.Sem, label_at: u32, value_at: u32, help_at: u32 =
         range_now: s.range.now
         range_min: s.range.min
         range_max: s.range.max
+        tag_at
+        tag_len: s.tag_len
         pad: 0u32
     }
 }
@@ -1488,8 +1505,9 @@ priv fn pack_slice(src_nodes: Vec<ui.engine.Sem>, src_bytes: Vec<u8>, mut nodes:
         let (lat, llen) = pack_bytes(mut bytes, src_bytes, s.label_at, s.label_len)
         let (vat, vlen) = pack_bytes(mut bytes, src_bytes, s.value_at, s.value_len)
         let (hat, hlen) = pack_bytes(mut bytes, src_bytes, s.help_at, s.help_len)
-        let node = s.to_abi(lat, vat, hat)
-        nodes.push(ui.engine.A11yNode { label_len: llen, value_len: vlen, help_len: hlen, ..node })
+        let (tat, tlen) = pack_bytes(mut bytes, src_bytes, s.tag_at, s.tag_len)
+        let node = s.to_abi(lat, vat, hat, tat)
+        nodes.push(ui.engine.A11yNode { label_len: llen, value_len: vlen, help_len: hlen, tag_len: tlen, ..node })
     }
 }
 

@@ -111,7 +111,7 @@ static inline int ui_ax_state(const UiA11yNode *n, bool mixed) {
 // parent's.
 static inline bool ui_ax_is_layout(const UiA11yNode *n) {
     return ui_ax_role(n->role)[2] == 'G' && n->role != UI_A11Y_ROLE_GRID && n->role != UI_A11Y_ROLE_DIALOG
-        && n->role != UI_A11Y_ROLE_EMBED && n->label_len == 0u && n->value_len == 0u && n->help_len == 0u
+        && n->role != UI_A11Y_ROLE_EMBED && n->label_len == 0u && n->value_len == 0u && n->help_len == 0u && n->tag_len == 0u
         && n->actions == 0u && !ui_ax_has_range(n);
 }
 
@@ -202,6 +202,8 @@ static inline void ui_ax_print(FILE *f, const UiA11yNode *n, const uint8_t *text
         default: break;
     }
     if (has_help) ui_ax_put(f, "help", help, n->help_len);
+    const uint8_t *tag = NULL;
+    if (ui_ax_slice(text, text_len, n->tag_at, n->tag_len, &tag)) ui_ax_put(f, "id", tag, n->tag_len);
     if (n->set_size > 0u) fprintf(f, " index=%u", n->pos_in_set > 0u ? n->pos_in_set - 1u : 0u);
     if ((n->flags & UI_A11Y_FLAG_SELECTED) != 0u) fprintf(f, " selected");
     if ((n->flags & UI_A11Y_FLAG_EXPANDED) != 0u) fprintf(f, " expanded");

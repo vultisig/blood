@@ -208,6 +208,7 @@ typedef struct MacShell {
     uint32_t           ime_preedit_sel_start;
     uint32_t           ime_preedit_sel_end;
     UiImeCommitQueue   ime_commits;
+    UiImeDoc           ime_doc;
     bool               ime_handled_key;
     bool               ime_in_key;
     bool               ime_had_preedit;
@@ -1871,22 +1872,19 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     if (actualRange) *actualRange = NSMakeRange(NSNotFound, 0);
     BORROW_SHELL(s, self.shellHandle);
     if (!s || range.location == NSNotFound) return nil;
-    ImePreeditSnap snap;
-    snapshot_ime_preedit(s, &snap);
-    if (snap.len == 0u) return nil;
-    NSUInteger anchor = snap.cursor.active ? (NSUInteger)snap.cursor.sel_start : 0u;
-    NSRange inter = NSIntersectionRange(range, NSMakeRange(anchor, utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.len)));
-    if (inter.length == 0u) return nil;
-    uint32_t b0 = utf16_offset_to_utf8(snap.bytes, snap.len, inter.location - anchor);
-    uint32_t b1 = utf16_offset_to_utf8(snap.bytes, snap.len, (inter.location - anchor) + inter.length);
-    if (b1 <= b0) return nil;
-    NSString *sub = [[NSString alloc] initWithBytes:snap.bytes + b0 length:(NSUInteger)(b1 - b0) encoding:NSUTF8StringEncoding];
+    uint8_t out[UI_IME_DOC_CAP + UI_IME_BUF_CAP];
+    uint64_t loc = 0u, len = 0u;
+    pthread_mutex_lock(&s->mu);
+    const UiImeCursor *c = &s->ime_cursor;
+    size_t n = c->active == 0u && s->ime_preedit_len == 0u ? 0u
+        : ui_ime_substring(&s->ime_doc, c->active ? c->sel_start : 0u, c->active ? c->sel_end : 0u,
+                           (const uint8_t *)s->ime_preedit, s->ime_preedit_len,
+                           (uint64_t)range.location, (uint64_t)range.length, out, sizeof(out), &loc, &len);
+    pthread_mutex_unlock(&s->mu);
+    NSString *sub = n > 0u ? [[NSString alloc] initWithBytes:out length:(NSUInteger)n encoding:NSUTF8StringEncoding] : nil;
+    ui_ime_wipe(out, n);
     if (!sub) return nil;
-    if (actualRange) {
-        NSUInteger a0 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, b0);
-        NSUInteger a1 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, b1);
-        *actualRange = NSMakeRange(anchor + a0, a1 >= a0 ? (a1 - a0) : 0u);
-    }
+    if (actualRange) *actualRange = NSMakeRange((NSUInteger)loc, (NSUInteger)len);
     return [[NSAttributedString alloc] initWithString:sub];
 }
 
@@ -5110,6 +5108,7 @@ static void finish_close_shell(MacShell *s) {
     free(s->overlay_hits_heap);
     s->overlay_hits_heap = NULL;
     s->overlay_hits_len = 0u;
+    ui_ime_doc_set(&s->ime_doc, NULL, 0u);
     pthread_cond_destroy(&s->cv);
     pthread_mutex_destroy(&s->mu);
     pthread_mutex_destroy(&s->a11y_mu);
@@ -5191,6 +5190,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->middle_drag_owner = 0u;
     s->pointer_on_sibling = false;
     s->ime_cursor = (UiImeCursor){ 0 };
+    ui_ime_doc_set(&s->ime_doc, NULL, 0u);
     s->ime_preedit_len = 0u;
     s->ime_preedit_sel_start = 0u;
     s->ime_preedit_sel_end = 0u;

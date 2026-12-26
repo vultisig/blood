@@ -3025,6 +3025,8 @@ pub const MARK_LEVEL: u8 = 68u8
 pub const MARK_COMBINE: u8 = 69u8
 /// `ui.ACT_*` bits in `aux0`, from `View.on_action`.
 pub const MARK_ACTIONS: u8 = 70u8
+/// A name for test programs, never spoken.
+pub const MARK_TAG: u8 = 71u8
 
 /// What `View.describe` said about node `node`: its flags, and a value of `value_len` bytes
 /// of `Decl.bytes` from `value_at`.
@@ -3132,6 +3134,13 @@ pub fn View.describe_name<Msg>(mut v: ui.View<Msg>, name: str) {
 pub fn View.describe_help<Msg>(mut v: ui.View<Msg>, help: str) {
     if help.len() == 0u64 { return }
     push_extra_text(mut v, ui.engine.MARK_HELP, help)
+}
+
+/// Give the target node a fixed identifier for programs that work the window from outside, such as
+/// tests. It is not spoken and not translated, and anyone who may read the window can read it.
+pub fn View.describe_identifier<Msg>(mut v: ui.View<Msg>, tag: str) {
+    if tag.len() == 0u64 { return }
+    push_extra_text(mut v, ui.engine.MARK_TAG, tag)
 }
 
 /// Make the preceding text a heading of `level` (1 to 6; anything else is clamped).

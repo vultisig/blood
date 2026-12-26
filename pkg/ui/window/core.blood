@@ -184,6 +184,9 @@ pub struct ShellCore {
     /// Committed IME cursor snapshot from the latest encoded frame.
     ime_cursor: ui.ImeCursor = ui.ImeCursor.inactive()
     ime_dirty: bool = false
+    /// The focused field's text as the host's input method was last told it.
+    ime_text: Vec<u8> = []
+    ime_text_dirty: bool = false
     a11y_updates: u64
     last_kind: ui.engine.FrameKind
     /// Flags passed to the most recent `WindowHost.present_frame` submission.
@@ -290,6 +293,19 @@ pub fn ShellCore.close_host(mut c: ui.engine.ShellCore) -> bool needs { ui.Windo
 @budget(max_heap_allocs: 0)
 pub fn ShellCore.host_handle(c: ui.engine.ShellCore) -> u64 { c.handle }
 
+/// Longer texts are not told: no input method needs a page to convert a word.
+pub const IME_TEXT_MAX: u64 = 4096
+
+/// Keeps `text` for the host's input method, over what was there, which is zeroed first.
+fn ShellCore.take_ime_text(mut c: ui.engine.ShellCore, text: [u8]) {
+    let next = if text.len > IME_TEXT_MAX { text[0u64..0u64] } else { text }
+    if c.ime_text.view_of() == next { return }
+    for i in 0..c.ime_text.len() { c.ime_text[i] = 0u8 }
+    c.ime_text.clear()
+    c.ime_text.push_bytes(next)
+    c.ime_text_dirty = true
+}
+
 /// Grow for a new high-water mark before entering the zero-allocation encoder.
 pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown: ui.engine.Shown, kind: ui.engine.FrameKind) {
     c.cancel_ime = c.cancel_ime || shown.cancel_ime
@@ -297,6 +313,8 @@ pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown:
         c.ime_cursor = shown.ime_cursor
         c.ime_dirty = true
     }
+    let text_at = shown.ime_text_at.to_u64()
+    c.take_ime_text(decl.bytes.view_of()[text_at..text_at + shown.ime_text_len.to_u64()])
     c.fb.ensure_for(decl, shown)
     ui.engine.encode_gpu(decl, shown, c.theme, mut c.fb)
     ui.engine.grow_vec(mut c.last_runs, c.fb.runs.cap())

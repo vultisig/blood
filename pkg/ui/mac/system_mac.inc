@@ -682,6 +682,14 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
         uint32_t token = ui_sys_u32(&r);
         return sys_file_done(token, ui_sys_u8(&r) == 1u) ? 1u : 0u;
     }
+    if (key == UI_SYS_FIELD_TEXT) {
+        BORROW_SHELL(s, host);
+        if (!s) return 0u;
+        pthread_mutex_lock(&s->mu);
+        ui_ime_doc_set(&s->ime_doc, data, (size_t)len);
+        pthread_mutex_unlock(&s->mu);
+        return 1u;
+    }
     if (![NSThread isMainThread]) return 0u;
     @autoreleasepool {
         switch (key) {

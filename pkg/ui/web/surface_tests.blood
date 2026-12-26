@@ -60,7 +60,7 @@ test "wire struct sizes, SurfaceWire C offsets, and write_header sentinel layout
     assert std.mem.size_of<ui.engine.StrokeInst>() == 64u64
     assert std.mem.size_of<ui.engine.ImageInst>() == 64u64
     assert std.mem.size_of<ui.engine.ClipRect>() == 32u64
-    assert std.mem.size_of<ui.engine.A11yNode>() == 88u64
+    assert std.mem.size_of<ui.engine.A11yNode>() == 96u64
 
     let ty: Option<ui.web.SurfaceWire> = Option.None
     let decl: str = abi.C.c_decl(ty)

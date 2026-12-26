@@ -57,6 +57,7 @@ priv fn roles_draw(s: App, mut v: ui.View<Msg>) {
         v.button("site", "vulti.dev", .Nothing)
         v.describe_role(.Link)
         v.describe_help("Opens the site")
+        v.describe_identifier("link.site")
         v.button("agree", "Remember me", .Nothing)
         v.describe_checkbox(true)
         v.button("some", "Every file", .Nothing)
@@ -116,6 +117,23 @@ priv fn bad_range_draw(_s: App, mut v: ui.View<Msg>) {
         v.button("flat", "Flat", .Nothing)
         v.describe_range(1.0, 1.0, 1.0, true, true)
     }
+}
+
+test "an identifier goes to the host and is not spoken" {
+    let app = app_of(1)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 600.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, roles_draw)
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let tags: Vec<str> = []
+    for n in nodes {
+        if n.tag_len > 0u32 { tags.push(std.text.from_utf8_lossy(bytes.view_of()[n.tag_at.to_u64()..n.tag_at.to_u64() + n.tag_len.to_u64()])) }
+    }
+    assert tags.len() == 1 && tags[0] == "link.site"
+    assert !w.a11y.speak(root().child("site")).contains("link.site")
 }
 
 test "a range is clamped into its ends, and none is told when the numbers make none" {

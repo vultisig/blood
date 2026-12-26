@@ -65,9 +65,11 @@ typedef struct A11yNode {
     float range_now;
     float range_min;
     float range_max;
+    uint32_t tag_at;
+    uint32_t tag_len;
     uint32_t pad;
 } A11yNode;
-_Static_assert(sizeof(A11yNode) == 88, "A11yNode: size");
+_Static_assert(sizeof(A11yNode) == 96, "A11yNode: size");
 _Static_assert(_Alignof(A11yNode) == 8, "A11yNode: align");
 _Static_assert(offsetof(A11yNode, id) == 0, "A11yNode.id: offset");
 _Static_assert(offsetof(A11yNode, parent) == 8, "A11yNode.parent: offset");
@@ -90,7 +92,9 @@ _Static_assert(offsetof(A11yNode, help_len) == 68, "A11yNode.help_len: offset");
 _Static_assert(offsetof(A11yNode, range_now) == 72, "A11yNode.range_now: offset");
 _Static_assert(offsetof(A11yNode, range_min) == 76, "A11yNode.range_min: offset");
 _Static_assert(offsetof(A11yNode, range_max) == 80, "A11yNode.range_max: offset");
-_Static_assert(offsetof(A11yNode, pad) == 84, "A11yNode.pad: offset");
+_Static_assert(offsetof(A11yNode, tag_at) == 84, "A11yNode.tag_at: offset");
+_Static_assert(offsetof(A11yNode, tag_len) == 88, "A11yNode.tag_len: offset");
+_Static_assert(offsetof(A11yNode, pad) == 92, "A11yNode.pad: offset");
 
 typedef struct ImeCursor {
     float x;
