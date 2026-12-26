@@ -3453,9 +3453,12 @@ pub fn View.describe_range<Msg>(mut v: ui.View<Msg>, current: f32, min: f32, max
 /// Say what the target node is, where its shape alone does not: a button that is a `Link`, `Tab`,
 /// `CheckBox` or `MenuItem`, a row of tabs that is a `TabList`. State still comes from `describe`
 /// (`CHECKED`, `SELECTED`, `EXPANDED`); a `Tab`, a `RadioButton` and a `MenuItem` are read by it.
-/// `Role.SecureField` is ignored here: only `describe_secure_field` can promise it.
+/// A `TextField` that the app draws itself: `describe_name` with its label, `describe(0, text)` with
+/// what is in it, and its own pieces `decorative`.
+/// `Role.SecureField` and `Role.Embed` are ignored here: only `describe_secure_field` can promise the
+/// one, and only a `surface` has the other.
 pub fn View.describe_role<Msg>(mut v: ui.View<Msg>, role: ui.engine.Role) {
-    if role is .SecureField { return }
+    if role is .SecureField | .Embed { return }
     push_extra_mark(mut v, ui.engine.MARK_ROLE, 0u8, role.raw().to_u32(), 0u32, 0u32)
 }
 

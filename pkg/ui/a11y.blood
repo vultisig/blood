@@ -97,12 +97,14 @@ pub fn Role.basic(r: ui.engine.Role) -> ui.engine.Role {
 priv fn declared_role(raw: u32) -> Option<ui.engine.Role> {
     match raw {
         0u32 => .Some(.Group)
+        1u32 => .Some(.Grid)
         2u32 => .Some(.ScrollView)
         3u32 => .Some(.List)
         4u32 => .Some(.ListItem)
         5u32 => .Some(.Heading)
         6u32 => .Some(.Label)
         7u32 => .Some(.Button)
+        8u32 => .Some(.TextField)
         9u32 => .Some(.Switch)
         10u32 => .Some(.Dialog)
         12u32 => .Some(.RadioButton)
