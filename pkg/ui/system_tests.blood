@@ -185,6 +185,8 @@ test "EV_DROP says when the drag holds pictures, and a list of them decodes whol
     assert got.len() == 1u64 && got[0u64].kind is .Jpeg && got[0u64].len == 256u64
     assert ui.engine.sys_decode_pictures(bytes([7, 0, 0, 0, 2, 0, 1, 0])).is_empty()
     assert ui.engine.sys_decode_pictures(bytes([7, 0, 0, 0, 9, 0, 1, 0, 0])).is_empty()
+    // A good one does not save the list when the next is cut short.
+    assert ui.engine.sys_decode_pictures(bytes([7, 0, 0, 0, 2, 0, 1, 0, 0, 8, 0, 0, 0, 2, 0, 1])).is_empty()
     assert ui.engine.sys_decode_pictures(bytes([0, 0, 0, 0, 2, 0, 1, 0, 0])).is_empty()
 }
 
