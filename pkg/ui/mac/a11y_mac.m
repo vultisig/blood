@@ -65,7 +65,8 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, copy)   NSString    *valueText;
 // A shown secret that the app lets a screen reader read: bytes of ours, wiped when they change or
 // go. A string is made from them only when it is asked for.
-@property (nonatomic, strong) NSMutableData *secretValue;
+@property (nonatomic, assign) uint8_t     *secretBytes;
+@property (nonatomic, assign) size_t       secretLen;
 @property (nonatomic, copy)   NSString    *helpText;
 @property (nonatomic, copy)   NSString    *tagText;
 @property (nonatomic, assign) uint16_t     actionBits;
@@ -87,6 +88,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 - (UiA11yNode)record;
 - (void)invalidateElement;
 - (void)wipeSecret;
+- (BOOL)takeSecret:(const uint8_t *)bytes length:(size_t)len;
 @end
 
 @interface UiA11yStore : NSObject
@@ -129,12 +131,25 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (void)wipeSecret {
-    if (_secretValue) {
-        void *p = _secretValue.mutableBytes;
-        memset(p, 0, _secretValue.length);
-        __asm__ __volatile__("" : : "r"(p) : "memory"); // Keeps the store.
+    if (_secretBytes) {
+        memset(_secretBytes, 0, _secretLen);
+        __asm__ __volatile__("" : : "r"(_secretBytes) : "memory"); // Keeps the store.
+        free(_secretBytes);
     }
-    _secretValue = nil;
+    _secretBytes = NULL;
+    _secretLen = 0u;
+}
+
+// Returns whether the bytes are other ones than before.
+- (BOOL)takeSecret:(const uint8_t *)bytes length:(size_t)len {
+    if (len == _secretLen && (len == 0u || memcmp(bytes, _secretBytes, len) == 0)) return NO;
+    [self wipeSecret];
+    if (len > 0u) _secretBytes = (uint8_t *)malloc(len);
+    if (_secretBytes) {
+        memcpy(_secretBytes, bytes, len);
+        _secretLen = len;
+    }
+    return YES;
 }
 
 - (void)dealloc { [self wipeSecret]; }
@@ -148,7 +163,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     };
 }
 
-- (BOOL)hasValue { return self.valueText.length > 0 || self.secretValue.length > 0; }
+- (BOOL)hasValue { return self.valueText.length > 0 || self.secretLen > 0u; }
 
 - (BOOL)valueRepeatsLabel {
     return self.valueText.length > 0 && [self.labelText isEqualToString:self.valueText];
@@ -203,8 +218,8 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     UiA11yNode n = [self record];
     switch (self.valueKind) {
         case UI_AX_VALUE_TEXT:
-            if (self.secretValue.length == 0) return self.valueText;
-            return [[NSString alloc] initWithData:self.secretValue encoding:NSUTF8StringEncoding];
+            if (self.secretLen == 0u) return self.valueText;
+            return [[NSString alloc] initWithBytes:self.secretBytes length:self.secretLen encoding:NSUTF8StringEncoding];
         case UI_AX_VALUE_NAME:  return self.labelText;
         case UI_AX_VALUE_STATE: return @(ui_ax_state(&n, [self.valueText isEqualToString:@"mixed"]));
         case UI_AX_VALUE_RANGE: return @(self.rangeNow);
@@ -879,14 +894,9 @@ bool ui_mac_a11y_update(
             bool secret = n->role != UI_A11Y_ROLE_SECURE_FIELD && (n->flags & UI_A11Y_FLAG_SECURE) != 0u;
             bool has_secret = secret && text_bytes && n->value_len > 0u && n->value_at <= text_len &&
                 n->value_len <= text_len - n->value_at;
-            bool secret_diff = el.secretValue.length != (has_secret ? n->value_len : 0u) ||
-                (has_secret && memcmp(el.secretValue.bytes, text_bytes + n->value_at, n->value_len) != 0);
-            if (secret_diff) {
-                [el wipeSecret];
-                if (has_secret) el.secretValue = [NSMutableData dataWithBytes:text_bytes + n->value_at length:n->value_len];
-            }
-            NSString *next_value = secret || n->role == UI_A11Y_ROLE_SECURE_FIELD ? @""
-                : utf8_slice(text_bytes, text_len, n->value_at, n->value_len);
+            bool secret_diff = [el takeSecret:has_secret ? text_bytes + n->value_at : NULL length:has_secret ? n->value_len : 0u];
+            NSString *next_value = n->role == UI_A11Y_ROLE_SECURE_FIELD ? @""
+                : secret ? @"" : utf8_slice(text_bytes, text_len, n->value_at, n->value_len);
             NSString *next_help = utf8_slice(text_bytes, text_len, n->help_at, n->help_len);
             if (!is_new) {
                 if (el.relX != n->x || el.relY != n->y || el.relW != n->w || el.relH != n->h ||
