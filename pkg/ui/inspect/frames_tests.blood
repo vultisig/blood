@@ -49,6 +49,7 @@ priv fn spin(ns: u64) {
 test "frames: time is charged to the phase it was spent in, and waiting to none" {
     let l = ui.FrameLog.new()
     l.start(8u64)
+    let from = std.perf.now_ns()
     l.enter(.Update)
     spin(2u64 * MS)
     l.enter(.Layout)
@@ -59,12 +60,13 @@ test "frames: time is charged to the phase it was spent in, and waiting to none"
     spin(MS)
     l.enter(.Submit)
     l.finish(1u64, 1u8, .Rest)
+    let until = std.perf.now_ns()
     let s = l.at(0u64)
     assert s.spent[0u64].to_u64() >= 3u64 * MS
     assert s.spent[2u64].to_u64() >= MS
     assert s.spent[1u64] == 0u32
-    // The five milliseconds away from the frame are in no phase: a loaded machine may add time
-    // inside one, never take it away.
+    // The five milliseconds away from the frame are in no phase.
+    assert s.work_ns() + 5u64 * MS <= until - from
     assert s.work_ns() == s.spent[0u64].to_u64() + s.spent[2u64].to_u64() + s.spent[3u64].to_u64() + s.spent[4u64].to_u64()
 }
 
