@@ -28,7 +28,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 
 // Taken numbers. Add a new one here first, in the range of its topic; `set` and `get` share them.
 //   Keys    1..31  system: 1..14 set, 16..21 get; 15 and 22..31 are free
-//           32..63 accessibility and input: 32
+//           32..63 accessibility and input: 32, 33
 //           64..95 frame recorder: 64..67
 //   Records (UI_SYS_EV_*) 1..10
 //   Events of the inbox (ui_host_abi.h, ui_inbox.h, window/core.blood) 1..21 and 256; 22 is set
