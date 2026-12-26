@@ -818,6 +818,10 @@ pub fn start_tracks(decl: ui.engine.Decl, laid: ui.engine.Laid, prev: ui.engine.
                     if enter_dy != 0.0 && !t.is_pinned(id, ui.Prop.Y) {
                         t.transition(id, ui.Prop.Y, ui.motion.Pose { x: enter_dy, v: 0.0 }, 0.0, t_ns, style.transition)
                     }
+                    let es = style.enter_scale
+                    if es != 1.0 && std.f32.is_finite(es) && es >= 0.0 && !t.is_pinned(id, ui.Prop.Scale) {
+                        t.transition(id, ui.Prop.Scale, ui.motion.Pose { x: style.scale * es, v: 0.0 }, style.scale, t_ns, style.transition)
+                    }
                 }
             }
         }

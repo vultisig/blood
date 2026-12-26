@@ -973,6 +973,7 @@ priv fn same_style_bits(a: ui.Style, b: ui.Style) -> bool {
         && a.shadow_dy.to_bits() == b.shadow_dy.to_bits()
         && a.shadow_alpha.to_bits() == b.shadow_alpha.to_bits()
         && a.enter_dy.to_bits() == b.enter_dy.to_bits()
+        && a.enter_scale.to_bits() == b.enter_scale.to_bits()
         && a.frost.to_bits() == b.frost.to_bits()
         && a.font.scale.to_bits() == b.font.scale.to_bits()
         && a.font.size_pt.to_bits() == b.font.size_pt.to_bits()
@@ -1002,6 +1003,7 @@ test "Decl.push_style_of matches Decl.style_of bit-for-bit across plain, rich, a
         fade_exit: true
         snap_children: false
         enter_dy: -6.0
+        enter_scale: 0.97
         vibrancy: true
         clip_children: false
         overlay: true
@@ -1422,7 +1424,7 @@ test "Style.with_* chains preserve base immutability, Insets.unset, literal equa
     let san_nan = v.lookup_style(v.style(ui.Style { hover_opacity: .Some(nan_bits), pressed_opacity: .Some(nan_bits) }))
     assert san_nan.hover_opacity == .Some(0.0) && san_nan.pressed_opacity == .Some(0.0)
     assert v.style(ui.Style {}).is_none()
-    assert std.mem.size_of<ui.Style>() == 456u64 && std.mem.size_of<ui.StyleId>() == 4u64
+    assert std.mem.size_of<ui.Style>() == 464u64 && std.mem.size_of<ui.StyleId>() == 4u64
 }
 
 test "OpacityWindow maps presence opacity, guards degenerate bounds, and interns distinct StyleIds" {

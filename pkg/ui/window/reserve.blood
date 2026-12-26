@@ -459,7 +459,7 @@ pub fn ensure_track_capacity(
             let any_style_motion = false
             for si in 0u64..d.styles.len() {
                 let st = d.styles[si]
-                if !(st.transition is .Snap) && (st.animate || st.transition is .Curve(_) || st.fade_enter || st.enter_dy != 0.0) {
+                if !(st.transition is .Snap) && (st.animate || st.transition is .Curve(_) || st.fade_enter || st.enter_dy != 0.0 || st.enter_scale != 1.0) {
                     any_style_motion = true
                     break
                 }
@@ -473,6 +473,7 @@ pub fn ensure_track_capacity(
                         } else {
                             if st.fade_enter { add = ui.sat_add_u64(add, 1u64) }
                             if st.enter_dy != 0.0 { add = ui.sat_add_u64(add, 1u64) }
+                            if st.enter_scale != 1.0 { add = ui.sat_add_u64(add, 1u64) }
                         }
                     }
                 }
