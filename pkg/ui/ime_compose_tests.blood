@@ -246,7 +246,7 @@ test "a secret field, shown or not, gives the host no text and says so in the cu
     for reveal in [false, true] {
         let store = ui.Secrets.new()
         let app = Vault { store, pw: store.text(), reveal }
-        assert app.pw.set("hunter-7431")
+        app.pw.set("hunter-7431")?
         let w = ui.Scene.open<Msg>(64, 400.0, 120.0)
         let sh = ui.Window.headless(.Dark)
         let _ = w.step_with(app, mut sh, ui.OutlineText {}, vault_draw)

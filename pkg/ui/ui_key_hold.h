@@ -1,9 +1,9 @@
 // A key may only be interpreted once the focus is where the keys before it put it: with a secret
 // field ahead, the wrong moment takes a letter through the input method and leaves it in an event.
-// Any key can move the focus: a field that is full, a letter that is a command. So after each key or
-// click a host leaves the later ones where they are, in the system's queue, until the app has had
+// Any key can move the focus: a field that is full, a letter that is a command. So after each key,
+// click or command a host leaves the later ones where they are, in the system's queue, until the app has had
 // it and asks for more. It also keeps a text typed by a program from overrunning the queue of
-// committed texts, which has UI_IME_COMMIT_MAX places. Main thread only.
+// committed texts, which has UI_IME_COMMIT_MAX places. Under the window's lock.
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
@@ -23,7 +23,7 @@ typedef struct {
 
 #define UI_KEY_HOLD_POLLS 240u
 
-// A key or a click went into the window's inbox.
+// Such an event is on its way into the window's inbox.
 static inline void ui_key_hold_begin(UiKeyHold *h) {
     if (h->state == UI_KEY_FREE && !h->moving) h->polls = 0u;
     h->state = UI_KEY_QUEUED;
