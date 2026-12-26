@@ -47,6 +47,11 @@ static inline void ui_key_hold_turn(UiKeyHold *h) {
     if ((h->state != UI_KEY_FREE || h->moving) && h->polls < UI_KEY_HOLD_POLLS) h->polls++;
 }
 
+// The app has yet to handle a key it was given, or is to be given.
+static inline bool ui_key_hold_due(const UiKeyHold *h) {
+    return h->state != UI_KEY_FREE && h->polls < UI_KEY_HOLD_POLLS;
+}
+
 static inline bool ui_key_hold_on(const UiKeyHold *h) {
     return h->had_one || ((h->state != UI_KEY_FREE || h->moving) && h->polls < UI_KEY_HOLD_POLLS);
 }

@@ -349,6 +349,11 @@ static bool match_key_hold(void *ptr, void *ctx) {
     return !cand->headless && ui_key_hold_on(&cand->key_hold);
 }
 
+static bool match_key_due(void *ptr, void *ctx) {
+    (void)ctx;
+    return ui_key_hold_due(&((MacShell *)ptr)->key_hold);
+}
+
 // Keys and buttons wait while a key or click before them may still move some window's focus.
 static NSEventMask pump_mask(void) {
     if (!ui_host_table_for_each(&g_shells, match_key_hold, NULL)) return NSEventMaskAny;
@@ -3245,8 +3250,11 @@ static uint64_t blood_ui_poll_impl(
     @autoreleasepool {
         (void)ui_host_table_for_each(&g_shells, count_key_hold, NULL);
         NSEventMask mask = pump_mask();
-        // A key that waits does not end the sleep, so there is none.
-        NSDate *until = (has_pending || wait_ms == 0uLL || mask != NSEventMaskAny)
+        // A key that waits does not end a sleep. With one to be handled there is none; until the focus
+        // has moved it is short, so that the frames in between come on time.
+        if (ui_host_table_for_each(&g_shells, match_key_due, NULL)) has_pending = true;
+        else if (mask != NSEventMaskAny && wait_ms > 4uLL) wait_ms = 4uLL;
+        NSDate *until = (has_pending || wait_ms == 0uLL)
             ? [NSDate distantPast]
             : [NSDate dateWithTimeIntervalSinceNow:(double)wait_ms / 1000.0];
 
