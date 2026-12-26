@@ -1,0 +1,203 @@
+/// Menus, the status item and system events through `ui.app.Runner`, with no window and no
+/// desktop: records are given to the runner as a host would have queued them.
+namespace ui.app
+
+@derive(Copy, Eq, Show)
+priv enum SWin { Main }
+
+@derive(Eq, Show)
+priv enum SMsg { Copy { row: u32 }, Lock, Closed, Sys { ev: ui.SystemEvent }, Tick }
+
+priv struct SApp {
+    row: u32 = 7u32
+    popup: bool = false
+    lock_title: str = "Lock"
+    got: Vec<SMsg> = []
+}
+
+priv fn s_shell(s: SApp, mut sh: ui.app.Shell<SWin, SMsg>) {
+    sh.on_quit(.Tick)
+    sh.menu_bar()
+    sh.submenu("Notes")
+    sh.item_with(s.lock_title, ui.MenuItem { key: "l" }, .Lock)
+    sh.separator()
+    sh.role(.Quit, "Quit")
+    sh.end_menu()
+    sh.status_item("lock", "Notes")
+    sh.item("Copy", .Copy { row: s.row })
+    sh.on_system { ev => .Sys { ev: ev.clone() } }
+}
+
+priv fn s_draw(_w: SWin, _s: SApp, mut _v: ui.View<SMsg>) {}
+
+priv fn s_update(mut s: SApp, move msg: SMsg, mut _c: ui.Cmds<SMsg>) { s.got.push(move msg) }
+
+priv fn menu_record(menu: u64, rev: u32, id: u32) -> ui.engine.SysRecord { .Menu { menu, rev, id } }
+
+test "a menu declared twice alike is sent once, and a changed title is sent again under a new revision" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open<SWin, SMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0u64)
+        let s = SApp {}
+        assert r.next(mut s, s_shell, s_draw, s_update)
+        let (bar, status) = (r.system.bar_rev, r.system.status_rev)
+        assert bar != 0u32 && status != 0u32 && bar != status
+        assert r.next(mut s, s_shell, s_draw, s_update)
+        assert r.system.bar_rev == bar && r.system.status_rev == status
+        s.lock_title = "Sperren"
+        assert r.next(mut s, s_shell, s_draw, s_update)
+        assert r.system.bar_rev > bar && r.system.status_rev == status
+    }
+}
+
+test "a menu choice sends its message, one from an older menu or with an unknown id sends none" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open<SWin, SMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0u64)
+        let s = SApp {}
+        assert r.next(mut s, s_shell, s_draw, s_update)
+        let old = r.system.bar_rev
+        take_system(mut r, menu_record(ui.engine.SYS_MENU_BAR, old, 0u32))
+        take_system(mut r, menu_record(ui.engine.SYS_STATUS_ITEM, r.system.status_rev, 0u32))
+        take_system(mut r, menu_record(ui.engine.SYS_MENU_BAR, old, 1u32))
+        take_system(mut r, menu_record(ui.engine.SYS_POPUP_MENU, 0u32, 0u32))
+        take_system(mut r, menu_record(99u64, old, 0u32))
+        assert r.pending_shell.len() == 2u64
+        assert r.next(mut s, s_shell, s_draw, s_update)
+        assert s.got.len() == 2u64 && s.got[0u64] == .Lock && s.got[1u64] == .Copy { row: 7u32 }
+        s.lock_title = "Sperren"
+        assert r.next(mut s, s_shell, s_draw, s_update)
+        take_system(mut r, menu_record(ui.engine.SYS_MENU_BAR, old, 0u32))
+        assert r.pending_shell.is_empty()
+    }
+}
+
+test "a pop-up menu keeps the messages it opened with, then says it closed, once" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open<SWin, SMsg>()
+        defer r.close()
+        r.sh.last_win = .Some(0u64)
+        r.sh.popup_menu(4.0, 5.0, .Closed)
+        r.sh.item("Copy", .Copy { row: 7u32 })
+        r.system.popup_rev = 5u32
+        r.system.popup_shown = true
+        r.system.popup_msgs.push(.Copy { row: 7u32 })
+        r.system.popup_msgs.push(.Closed)
+        // The state moved on to another row while the menu was open.
+        r.sh.clear()
+        r.sh.last_win = .Some(0u64)
+        r.sh.popup_menu(4.0, 5.0, .Closed)
+        r.sh.item("Copy", .Copy { row: 8u32 })
+        take_system(mut r, menu_record(ui.engine.SYS_POPUP_MENU, 5u32, 0u32))
+        // Id 1 would be `closed`, which no item has.
+        take_system(mut r, menu_record(ui.engine.SYS_POPUP_MENU, 5u32, 1u32))
+        take_system(mut r, .PopupClosed { rev: 4u32 })
+        take_system(mut r, .PopupClosed { rev: 5u32 })
+        take_system(mut r, .PopupClosed { rev: 5u32 })
+        assert r.pending_shell.len() == 2u64
+        assert r.pending_shell[0u64] is .Msg { msg: .Copy { row: 7u32 }, .. }
+        assert r.pending_shell[1u64] is .Msg { msg: .Closed, .. }
+    }
+}
+
+test "a pop-up menu the desktop cannot open says at once that it closed" {
+    provide { ui.WindowHost } {
+        if ui.engine.host_has_system() { return }
+        let r = ui.app.Runner.open<SWin, SMsg>()
+        defer r.close()
+        r.sh.window(.Main, "Main", 100.0, 100.0)
+        r.sh.popup_menu(4.0, 5.0, .Closed)
+        r.sh.item("Copy", .Copy { row: 7u32 })
+        reconcile_system(mut r)
+        assert r.pending_shell.len() == 1u64 && r.pending_shell[0u64] is .Msg { msg: .Closed, .. }
+        reconcile_system(mut r)
+        assert r.pending_shell.len() == 1u64
+    }
+}
+
+test "system events reach the app in order through Shell.on_system, and an abandoned turn keeps its event" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open<SWin, SMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0u64)
+        let s = SApp {}
+        assert r.next(mut s, s_shell, s_draw, s_update)
+        take_system(mut r, .App { ev: .OpenLink { link: "notes://a" } })
+        take_system(mut r, .App { ev: .OpenFile { path: "/tmp/b" } })
+        take_system(mut r, .App { ev: .Appearance { look: ui.Appearance.from_bits(3u32) } })
+        assert r.system.begin_probe(mut r.sh)
+        assert r.system.queue.len() == 2u64
+        r.abort_turn()
+        assert r.system.queue.len() == 3u64
+        assert r.next(mut s, s_shell, s_draw, s_update)
+        assert r.system.queue.is_empty()
+        assert s.got.len() == 3u64
+        assert s.got[0u64] == .Sys { ev: .OpenLink { link: "notes://a" } }
+        assert s.got[1u64] == .Sys { ev: .OpenFile { path: "/tmp/b" } }
+        assert s.got[2u64] == .Sys { ev: .Appearance { look: ui.Appearance { dark: true, reduce_motion: true } } }
+    }
+}
+
+test "events nobody asked for are dropped rather than kept" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open<SWin, SMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0u64)
+        let s = SApp {}
+        take_system(mut r, .App { ev: .OpenFile { path: "/tmp/b" } })
+        assert r.next(mut s, { _s, mut sh => sh.on_quit(.Tick) }, s_draw, s_update)
+        assert r.system.queue.is_empty() && s.got.is_empty()
+    }
+}
+
+// The same four messages, as `system_host_tests.blood` gives them to the hosts' C.
+priv const BAR: str = "03050000004e6f74657305010b000000c39c626572204e6f7465730203040000004d656872010000000003036c000000040000006c6f636b070000005370657272656e010100000000010000000000000000030000004175730405100e000000416c6c65206e61636820766f726e04"
+priv const STATUS: str = "00000000050000004e6f7465730b0000005a7765690a5a65696c656e01000000000101000000000000000003000000e98db5"
+priv const POPUP: str = "000048410000a04201000000000101000000000000000004000000436f7079"
+priv const DRAG: str = "070000000b000000c3bc206e6f74652e747874110000007075626c69632e706c61696e2d74657874"
+
+priv fn hex(m: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for b in m {
+        let (hi, lo) = ((b >> 4u8).to_u64(), (b & 15u8).to_u64())
+        out.push(digits[hi..hi + 1u64])
+        out.push(digits[lo..lo + 1u64])
+    }
+    out
+}
+
+priv fn declare(mut sh: ui.app.Shell<SWin, SMsg>) {
+    sh.window(.Main, "Notes", 300.0, 200.0)
+    sh.menu_bar()
+    sh.submenu("Notes")
+    sh.role(.About, "Über Notes")
+    sh.separator()
+    sh.submenu("Mehr")
+    sh.item_with("Sperren", ui.MenuItem { key: "l", mods: ui.Mods { cmd: true, shift: true }, checked: true, symbol: "lock" }, .Lock)
+    sh.item_with("Aus", ui.MenuItem { enabled: false, key: "" }, .Lock)
+    sh.end_menu()
+    sh.role(.BringAllToFront, "Alle nach vorn")
+    sh.end_menu()
+    sh.status_item("", "Notes", "Zwei\nZeilen")
+    sh.item("鍵", .Lock)
+    sh.popup_menu(12.5, 80.0, .Lock)
+    sh.item("Copy", .Lock)
+    sh.drag_file(7u32, "ü note.txt", "public.plain-text")
+}
+
+test "menus, the status item, a pop-up and a drag are written byte for byte as the hosts read them" {
+    let sh = ui.app.Shell.new<SWin, SMsg>()
+    declare(mut sh)
+    assert hex(sh.system.bar.bytes) == BAR
+    assert hex(sh.system.status.bytes) == STATUS
+    assert hex(sh.system.popup.bytes) == POPUP
+    assert hex(sh.system.drag) == DRAG
+    assert sh.system.bar.msgs.len() == 2u64 && sh.system.status.msgs.len() == 1u64 && sh.system.popup.msgs.len() == 1u64
+}
