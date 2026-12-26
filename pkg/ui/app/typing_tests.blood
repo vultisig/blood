@@ -9,9 +9,9 @@ priv const TURN_NS: u64 = 300_000u64
 @derive(Copy, Eq, Show)
 priv enum One { Main }
 
-priv enum KMsg { Plain { change: ui.FieldChange }, Secret { change: ui.FieldChange } }
+priv enum KMsg { Plain { change: ui.FieldChange }, Secret { change: ui.FieldChange }, Slide { x: f32 } }
 
-priv struct Form { store: ui.Secrets, name: ui.TextField, pw: ui.SecretText, secret: bool, hop: bool }
+priv struct Form { store: ui.Secrets, name: ui.TextField, pw: ui.SecretText, secret: bool, hop: bool, slides: bool = false, x: f32 = 0.0 }
 
 priv fn form(secret: bool, hop: bool) -> Form {
     let store = ui.Secrets.new()
@@ -20,6 +20,11 @@ priv fn form(secret: bool, hop: bool) -> Form {
 
 priv fn draw_form(_w: One, s: Form, mut v: ui.View<KMsg>) {
     v.col("form", ui.Box.fill()) { mut v =>
+        if s.slides {
+            v.rect("handle", ui.Box { w: .Fixed(400.0), h: .Fixed(30.0) })
+            v.on_drag(|ev| .Some(KMsg.Slide { x: ev.x }))
+            v.rect("thumb", ui.Box { w: .Fixed(20.0 + s.x), h: .Fixed(4.0) })
+        }
         if !s.secret { v.text_field("name", "Name", s.name, ui.FieldSpec {}, |move c| KMsg.Plain { change: move c }) }
         if s.secret || s.hop { v.secret_field("pw", "Password", s.pw, false, ui.FieldSpec {}, |move c| KMsg.Secret { change: move c }) }
     }
@@ -32,6 +37,7 @@ priv fn on_key(mut s: Form, move msg: KMsg, mut c: ui.Cmds<KMsg>) {
             // A field that is full after one letter passes the focus on.
             if s.hop { c.focus(ui.key("form").child("pw")) }
         }
+        .Slide { x } => { s.x = x }
         .Secret { change } => { let _ = s.pw.apply_change(change) }
     }
 }
@@ -75,7 +81,9 @@ priv fn Desk.push(mut d: Desk, kind: u32, a: i32, b: i32, mods: u32, t_ns: u64) 
 }
 
 /// One turn, in which the pump hands over the display's tick if it is time, and `keys` letters.
-priv fn Desk.turn(mut d: Desk, keys: u64, named: i32 = 0i32) needs { ui.WindowHost } {
+priv fn Desk.turn(mut d: Desk, keys: u64, named: i32 = 0i32) needs { ui.WindowHost } { d.turn_with(keys, named, []) }
+
+priv fn Desk.turn_with(mut d: Desk, keys: u64, named: i32, pointer: Vec<(u32, i32, u64)>) needs { ui.WindowHost } {
     d.now += TURN_NS
     d.r.host_clock_ns = d.now
     d.r.ev_i = 0u64
@@ -89,6 +97,7 @@ priv fn Desk.turn(mut d: Desk, keys: u64, named: i32 = 0i32) needs { ui.WindowHo
     // A turn steps what the last one left, then polls and routes.
     for _ in 0u64..keys { d.push(ui.engine.EV_TEXT, 0i32, 97i32, 0u32, d.now) }
     if named != 0i32 { d.push(ui.engine.EV_KEY, named, 0i32, 0u32, d.now) }
+    for (kind, x, at) in pointer { d.push(kind, x, 160i32, 0u32, at) }
     let polled = d.r.ev_n
     let was = d.r.live[0u64].pace
     d.pump(d.r.begin_step())
@@ -227,20 +236,78 @@ test "typing: the focus that a letter moves is known before the next key, though
         let d = desk(true, false, true)
         defer { d.s.store.close(); d.r.close() }
         d.begin()
-        // The link runs and this refresh has its frame.
-        for _ in 0u64..3u64 { d.r.live[0u64].session.invalidate(); let _ = d.settle() }
-        let t = d.now
-        assert d.r.live[0u64].sh.link_on() && d.r.live[0u64].pace.holds(true, t + 2u64 * TURN_NS)
+        // The link runs, this refresh has its frame, and the next tick is some turns away.
+        let tries: u64 = 0u64
+        while !d.r.live[0u64].sh.link_on() || d.now > d.ticked + 3u64 * TURN_NS {
+            d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
+            assert d.settle() < 1_000u64 && tries < 20u64
+            tries += 1u64
+        }
         assert d.r.live[0u64].sh.core.ime_cursor.active == 1u32
-        let frames = d.got.frames
+        let frame = d.r.live[0u64].pace.frame_at()
         d.turn(1u64)
+        assert d.r.live[0u64].pace.holds(d.r.live[0u64].sh.link_on(), d.now)
         assert compute_wait_ms(d.r) == 0u64
         // The step that begins the next turn, as the poll finds it.
         d.pump(d.r.begin_step())
         assert d.r.live[0u64].sh.core.ime_cursor.active == ui.IME_SECURE
-        assert d.r.live[0u64].sh.has_pending_submit() && d.got.frames == frames
+        assert d.r.live[0u64].sh.has_pending_submit() && d.r.live[0u64].pace.frame_at() == frame
         assert !d.r.live[0u64].session.scene.needs_routes_step()
         d.turn(1u64)
         assert d.s.name.value == "a" && d.s.pw.len() == 1u64
+    }
+}
+
+@derive(Copy)
+priv struct Drag { frames: u64 = 0u64, blocked_ns: u64 = 0u64, stale_ns: u64 = 0u64, first_ns: u64 = 0u64 }
+
+/// Half a second of a drag that widens a bar, by a mouse that reports every 2 ms. With `kept`, the
+/// moves behind the press stay in the system's queue until the next poll. `stale_ns` is the most
+/// that the pointer moved on before a frame that shows an earlier place was handed over.
+priv fn drag(kept: bool) -> Drag needs { ui.WindowHost } {
+    let d = desk(true, false, false)
+    defer { d.s.store.close(); d.r.close() }
+    d.s.slides = true
+    d.begin()
+    for _ in 0u64..1_000u64 { d.turn(0u64) }
+    d.got = Typed {}
+    let out = Drag {}
+    let began = d.now
+    let sent: u64 = 0u64
+    let shows = d.now
+    while d.now < began + 500_000_000u64 {
+        let due = (d.now - began) / 2_000_000u64 + 1u64
+        let moves: Vec<(u32, i32, u64)> = []
+        while sent < due {
+            let at = began + sent * 2_000_000u64
+            let x = 160i32 + (sent % 200u64).to_i32() * 16i32
+            moves.push((if sent == 0u64 { ui.engine.EV_DOWN } else { ui.engine.EV_MOVE }, x, at))
+            sent += 1u64
+            if kept && sent == 1u64 { break }
+        }
+        let frames = d.got.frames
+        let before = shows
+        if moves.len() > 0u64 { shows = moves[moves.len() - 1u64].2 }
+        d.turn_with(0u64, 0i32, moves)
+        if d.got.frames > frames {
+            // The step came before this turn's events.
+            if d.now - before > out.stale_ns { out.stale_ns = d.now - before }
+            if out.first_ns == 0u64 { out.first_ns = d.now - began }
+        }
+    }
+    out.frames = d.got.frames
+    out.blocked_ns = d.got.blocked_ns
+    out
+}
+
+test "typing: moves kept behind a press cost a drag nothing that the display could show" {
+    provide { ui.WindowHost } {
+        let (free, kept) = (drag(false), drag(true))
+        for g in [free, kept] {
+            // One frame a refresh, none waited for, each with a place at most a report and a turn old.
+            assert g.frames >= 59u64 && g.frames <= 62u64 && g.blocked_ns == 0u64
+            assert g.stale_ns <= 3_000_000u64 && g.first_ns <= 3u64 * TURN_NS
+        }
+        assert free.frames == kept.frames && free.stale_ns == kept.stale_ns
     }
 }

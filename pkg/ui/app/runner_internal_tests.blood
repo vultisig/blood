@@ -2971,6 +2971,8 @@ test "pacing: work that comes between two ticks waits for the next, and the wait
 
         r.set_paced(true)
         let _ = r.live[0u64].sh.flush([], .Paint, true)
+        // The display takes the two frames above, one a tick, before a third is due.
+        r.live[0u64].pace.tick(t, t)
         r.live[0u64].pace.tick(t + 8u64 * ms, t)
         r.live[0u64].session.invalidate()
         assert compute_wait_ms(r) == 0u64 && step_all(mut r) == 1u64

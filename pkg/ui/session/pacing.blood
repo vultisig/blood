@@ -7,6 +7,10 @@
 /// text or a button caused is worked out at once, and only its frame is kept: it could not be seen
 /// any sooner, but the next key needs the focus it leaves behind. A window at rest has no link
 /// running and presents its first frame at once.
+///
+/// Some frames can go out within one refresh, as the first ones after a rest do. The display shows
+/// them one after the other, so a tick passes unused while one of them has yet to be shown: else
+/// they would stay queued for as long as the stream lasts, and every frame come late.
 namespace ui
 
 /// Longest that work waits for a tick: the link stops for a window that cannot be seen, and work
@@ -15,6 +19,8 @@ pub const PACE_HOLD_NS: u64 = 35_000_000u64
 /// How long after a frame the link keeps running while frames follow one another, as they do for a
 /// scroll or a drag: the gaps between such events are shorter.
 pub const PACE_LINGER_NS: u64 = 100_000_000u64
+/// Drawables of a window: more frames cannot be under way.
+priv const FRAMES_MAX: u64 = 3u64
 priv const REFRESH_MIN_NS: u64 = 3_000_000u64
 priv const REFRESH_MAX_NS: u64 = 45_000_000u64
 
@@ -31,6 +37,8 @@ pub struct FramePacer {
     /// A key, text or a button came since the last step.
     priv hurried: bool = false
     priv frame_ns: u64 = 0u64
+    /// Frames handed over that the display has yet to take.
+    priv ahead: u64 = 0u64
     /// The last two frames came closely one after the other.
     priv stream: bool = false
 }
@@ -42,6 +50,7 @@ pub fn FramePacer.new() -> ui.FramePacer { ui.FramePacer {} }
 /// The display asks for the frame that it shows at `target_ns`.
 @budget(max_heap_allocs: 0)
 pub fn FramePacer.tick(mut p: ui.FramePacer, target_ns: u64, now_ns: u64) {
+    let taken: u64 = 1u64
     if target_ns > p.tick_ns && p.tick_ns != 0u64 {
         let step = target_ns - p.tick_ns
         // A longer step is a tick that was missed, unless the display changed its rate for good.
@@ -49,10 +58,14 @@ pub fn FramePacer.tick(mut p: ui.FramePacer, target_ns: u64, now_ns: u64) {
             let kept = p.refresh_ns
             p.refresh_ns = if kept == 0u64 || step < kept + kept / 2u64 { step } else { kept + (step - kept) / 8u64 }
         }
+        // A tick that was missed took a frame too.
+        if p.refresh_ns != 0u64 { taken = (step + p.refresh_ns / 2u64) / p.refresh_ns }
     }
     if target_ns > p.tick_ns { p.tick_ns = target_ns }
     p.heard_ns = now_ns
-    p.due = true
+    if taken == 0u64 { taken = 1u64 }
+    p.ahead = if p.ahead > taken { p.ahead - taken } else { 0u64 }
+    if p.ahead == 0u64 { p.due = true }
 }
 
 /// The window changed its size: the next frame must not wait.
@@ -107,6 +120,9 @@ pub fn FramePacer.admit(p: ui.FramePacer, target_ns: u64, clock_ns: u64) -> u64 
 @budget(max_heap_allocs: 0)
 pub fn FramePacer.presented(mut p: ui.FramePacer, link_was_on: bool, moving: bool, now_ns: u64) {
     p.stream = !moving && p.frame_ns != 0u64 && now_ns < p.frame_ns + ui.PACE_LINGER_NS
+    // After a pause the display has taken them all, though no link told of it.
+    if now_ns >= p.frame_ns + ui.PACE_HOLD_NS { p.ahead = 0u64 }
+    if p.ahead < FRAMES_MAX { p.ahead += 1u64 }
     p.frame_ns = now_ns
     p.due = false
     if !link_was_on { p.heard_ns = now_ns }
