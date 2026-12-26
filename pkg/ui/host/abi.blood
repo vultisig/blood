@@ -211,6 +211,10 @@ pub struct ImeCursor {
 /// value or the window is no longer key. Text arrives as uncomposed `EV_COMMIT`s whose `b` is 0.
 pub const IME_SECURE: u32 = 2u32
 
+/// Bit of `WindowHost.field_offsets`'s `face`: the text is a secret, and no copy of it may stay
+/// (`UI_FACE_SECRET`).
+pub const FACE_SECRET: u64 = 0x80000000u64
+
 @budget(max_heap_allocs: 0)
 pub fn ImeCursor.inactive() -> ui.ImeCursor {
     ui.ImeCursor { x: 0.0, y: 0.0, w: 0.0, h: 0.0, sel_start: 0u32, sel_end: 0u32, active: 0u32, pad: 0u32 }

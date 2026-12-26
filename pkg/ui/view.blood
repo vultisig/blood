@@ -2498,25 +2498,53 @@ priv fn secret_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.
     emitted
 }
 
-/// Lays the characters of `t` out along the line of field `ix`, each at its own width.
+/// Lays `t` out along the line of field `ix`. A host with a caret map shapes the whole line, kerning
+/// and all, keeps nothing of it, and gets it as one run. Elsewhere the text caches of the host would
+/// keep such a run, so each character is one of its own, at its own width.
 priv fn reveal_field<Msg>(mut v: View<Msg>, ix: u64, t: ui.SecretText, font: ui.Font) {
-    let widths = measure_secret(mut v, t, font)
     let node = v.fields[ix].node
     let first = v.field_stops.len()
-    let x: f32 = 0.0
-    let from = 0u32
-    v.field_stops.push(ui.authority.GlyphStop { byte: 0u64, x: 0.0 })
-    for (len, w) in widths {
-        let at = v.decl.bytes.len().to_u32()
-        std.buf.push_str(mut v.decl.bytes.items, secret_filler(len))
-        v.decl.secrets.push(ui.engine.SecretRun { at, len, from, text: t, field: node, x, w })
-        from += len
-        x += w
-        let k = v.field_stops.len() - first
-        v.field_stops.push(ui.authority.GlyphStop { byte: k * ui.SECRET_DOT_LEN, x })
+    v.reads_measure = true
+    let line = v.measure.secret_line(t, font.effective_pt(), font.measure_key())
+    match move line {
+        .At { x } => {
+            let widest: f32 = 0.0
+            for k in 0u64..x.len() {
+                v.field_stops.push(ui.authority.GlyphStop { byte: k * ui.SECRET_DOT_LEN, x: x[k] })
+                widest = std.f32.max(widest, x[k])
+            }
+            reveal_run(mut v, t, node, 0u32, t.len().to_u32(), 0.0, widest)
+        }
+        // Drawn once more before it is shown, with the host's answer.
+        .Pending => {
+            v.measure_miss = true
+            let w = font.effective_pt() * 0.6
+            let n = t.count()
+            for k in 0u64..n + 1u64 { v.field_stops.push(ui.authority.GlyphStop { byte: k * ui.SECRET_DOT_LEN, x: k.to_f32() * w }) }
+            reveal_run(mut v, t, node, 0u32, t.len().to_u32(), 0.0, n.to_f32() * w)
+        }
+        .Refused => {
+            let x: f32 = 0.0
+            let from = 0u32
+            v.field_stops.push(ui.authority.GlyphStop { byte: 0u64, x: 0.0 })
+            for (len, w) in measure_secret(mut v, t, font) {
+                reveal_run(mut v, t, node, from, len, x, w)
+                from += len
+                x += w
+                let k = v.field_stops.len() - first
+                v.field_stops.push(ui.authority.GlyphStop { byte: k * ui.SECRET_DOT_LEN, x })
+            }
+        }
     }
     v.fields[ix].first_stop = first.to_u32()
     v.fields[ix].stop_count = (v.field_stops.len() - first).to_u32()
+}
+
+/// `len` bytes of `t` from `from`, `x` points along the line of the field `node`.
+priv fn reveal_run<Msg>(mut v: View<Msg>, t: ui.SecretText, node: u32, from: u32, len: u32, x: f32, w: f32) {
+    let at = v.decl.bytes.len().to_u32()
+    std.buf.push_str(mut v.decl.bytes.items, secret_filler(len))
+    v.decl.secrets.push(ui.engine.SecretRun { at, len, from, text: t, field: node, x, w })
 }
 
 /// Length and width of each character of `t`. The measuring cache keeps what it is asked for, one
