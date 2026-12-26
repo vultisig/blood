@@ -1080,7 +1080,28 @@ pub fn Runner.begin_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app
     r.shell_then_step = false
     r.cur_slot = 0u64
     r.phase = .Stepping
+    if has_open_host(r) { catch_up_clocks(mut r, ui.WindowHost.now_ns(), false) }
     advance_step(mut r)
+}
+
+/// Less than a refresh at 240 Hz: shorter callbacks leave the clock of the frame as it is.
+priv const LATE_UPDATE_NS: u64 = 4_000_000u64
+
+/// Brings the windows' clocks up to `now` when `update` took so long that a refresh or more has
+/// passed since they were set: else motion stands still for one more frame, and then jumps.
+@budget(max_heap_allocs: 0)
+priv fn catch_up_clocks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, now: u64, include_hostless: bool) {
+    if now < r.host_clock_ns + LATE_UPDATE_NS { return }
+    note_host_now(mut r, now)
+    let i: u64 = 0u64
+    while i < r.live.len() {
+        if include_hostless || r.live[i].sh.is_open() {
+            let on_link = r.paced && r.live[i].sh.link_on()
+            // A draft drawn for the old time is drawn again.
+            r.live[i].session.sync_clock(if on_link { r.live[i].pace.on_grid(now) } else { now })
+        }
+        i += 1u64
+    }
 }
 
 /// Internal turn-machine step 3b: finishes the current window's `draw` and advances to the next.

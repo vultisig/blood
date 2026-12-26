@@ -1719,3 +1719,24 @@ test "Ctx.dropped counts strokes and triangles past their caps and resets on beg
     context.begin()
     assert context.dropped() == 0u64
 }
+
+test "a slow Drift.Fill moves in steps too small to see, so that most of its frames are the one before" {
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 40.0, 40.0), 0u64)
+    c.ring(ui.canvas.Pt.new(20.0, 20.0), 16.0, 0.0, 4.7124, 1.0, ui.canvas.StrokeStyle { width: 4.0, ink: ui.Color.srgb(232u8, 184u8, 64u8, 1.0) })
+    let len = 16.0 * 4.7124f32
+    for (period_ns, least, most) in [(30_000_000_000u64, 38u64, 42u64), (1_000_000_000u64, 119u64, 120u64)] {
+        let changed: u64 = 0u64
+        let before = ui.canvas.drifted(c.strokes[0u64], ui.canvas.Drift.Fill { period_ns }, 0u64)
+        for i in 1u64..121u64 {
+            let t = i * 8_333_333u64
+            let now = ui.canvas.drifted(c.strokes[0u64], ui.canvas.Drift.Fill { period_ns }, t)
+            if std.simd.f16x4.to_array(now.arc)[1u64] != std.simd.f16x4.to_array(before.arc)[1u64] { changed += 1u64 }
+            before = now
+            // Never more than an eighth of a pixel behind, and what 16 bits lose.
+            let want = (t % period_ns).to_f32() / period_ns.to_f32()
+            let off = (std.simd.f16x4.to_array(now.arc)[1u64].to_f32() - want).abs() * len
+            assert off <= 0.0625 + 0.04
+        }
+        assert changed >= least && changed <= most
+    }
+}

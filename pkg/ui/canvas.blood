@@ -760,6 +760,9 @@ priv fn cycle(t_ns: u64, period_ns: u64) -> f32 {
     if period_ns == 0u64 { 0.0 } else { (t_ns % period_ns).to_f32() / period_ns.to_f32() }
 }
 
+/// An eighth of a pixel on a display with two pixels a point.
+priv const FILL_STEPS_PER_PT: f32 = 16.0
+
 /// `st` as `d` moves it at present time `t_ns`.
 pub fn drifted(st: ui.engine.StrokeInst, d: ui.canvas.Drift, t_ns: u64) -> ui.engine.StrokeInst {
     let a = std.simd.f16x4.to_array(st.arc)
@@ -772,7 +775,14 @@ pub fn drifted(st: ui.engine.StrokeInst, d: ui.canvas.Drift, t_ns: u64) -> ui.en
             let at: f32 = cycle(t_ns, period_ns) * (1.0 + w) - w
             with_window(st, ui.clamp01(at), ui.clamp01(at + w))
         }
-        ui.canvas.Drift.Fill { period_ns } => with_window(st, s0, s0 + (s1 - s0) * cycle(t_ns, period_ns))
+        ui.canvas.Drift.Fill { period_ns } => {
+            // A ring that takes half a minute moves by a twentieth of a pixel each refresh. In steps too
+            // small to see, most of its frames are the one before, which the host need not show again.
+            let steps: f32 = std.f32.ceil(ui.nonneg_f32(std.simd.f32x4.to_array(st.end_w)[3u64] * (s1 - s0)) * FILL_STEPS_PER_PT)
+            let at = cycle(t_ns, period_ns)
+            if steps >= 1.0 && steps < 1.0e6 { at = std.f32.floor(at * steps) / steps }
+            with_window(st, s0, s0 + (s1 - s0) * at)
+        }
         ui.canvas.Drift.Spin { rad_per_s } => {
             let kind: u32 = std.simd.u32x4.to_array(st.meta)[META_KIND]
             let speed: f32 = rad_per_s.abs()

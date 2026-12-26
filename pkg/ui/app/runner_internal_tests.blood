@@ -3092,6 +3092,31 @@ test "pacing: a paced window's clock stays on the display's refreshes" {
     }
 }
 
+test "pacing: a slow update does not leave the next frame at the old time" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let _ = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        r.set_paced(true)
+        let ms: u64 = 1_000_000u64
+        let t: u64 = 1_000u64 * ms
+        set_link(mut r, 0u64, true)
+        r.host_clock_ns = t
+        r.live[0u64].pace.tick(t, t)
+        r.live[0u64].pace.tick(t + 8u64 * ms, t)
+        r.live[0u64].session.sync_clock(t + 8u64 * ms)
+        // An ordinary turn leaves the refresh that the frame is for.
+        catch_up_clocks(mut r, t + 3u64 * ms, true)
+        assert r.live[0u64].session.now_ns() == t + 8u64 * ms && r.host_clock_ns == t
+        // 50 ms in `update`: the frame is for the first refresh that has not passed.
+        catch_up_clocks(mut r, t + 50u64 * ms, true)
+        assert r.live[0u64].session.now_ns() == t + 56u64 * ms && r.host_clock_ns == t + 50u64 * ms
+        // A host without a clock changes nothing.
+        catch_up_clocks(mut r, 0u64, true)
+        assert r.live[0u64].session.now_ns() == t + 56u64 * ms
+    }
+}
+
 test "Shell.each_frame sends its message once for a tick, and by the clock where none comes" {
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<TWin, TMsg>()
