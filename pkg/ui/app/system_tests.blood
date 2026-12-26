@@ -434,12 +434,16 @@ test "a native view that takes the keyboard clears Blood's focus, but not a cont
     }
 }
 
-priv struct KApp { store: ui.Secrets, pw: ui.SecretText }
+priv struct KApp { store: ui.Secrets, pw: ui.SecretText, lines: bool = false }
 
 priv fn k_shell(_s: KApp, mut sh: ui.app.Shell<SWin, SMsg>) { sh.window(.Main, "Main", 200.0, 100.0) }
 
 priv fn k_draw(_w: SWin, s: KApp, mut v: ui.View<SMsg>) {
-    v.secret_field("pw", "Password", s.pw, true, ui.FieldSpec {}, |move _c| SMsg.Tick)
+    if s.lines {
+        v.secret_editor("pw", "Key", s.pw, ui.SecretEditorSpec { width: 190.0, font: ui.Font.body() }, |move _c| SMsg.Tick)
+    } else {
+        v.secret_field("pw", "Password", s.pw, true, ui.FieldSpec {}, |move _c| SMsg.Tick)
+    }
 }
 
 priv fn k_update(mut _s: KApp, move _m: SMsg, mut _c: ui.Cmds<SMsg>) {}
@@ -466,5 +470,45 @@ test "a click into a native view ends a secret field's hold on the keyboard, and
         assert r.live[0u64].session.scene.eph.focus.is_none()
         let tree = r.live[0u64].session.scene.slab.v.decl.bytes
         assert !std.text.from_utf8_lossy(tree.view_of()).contains("horse")
+    }
+}
+
+/// Like `c_point`, for the app with the secret field.
+priv fn k_point(mut r: ui.app.Runner<SWin, SMsg>, mut s: KApp, kind: u32, x: i32) needs { ui.WindowHost } {
+    ensure_ev_buf(mut r, 1u64)
+    r.ev_win.clear()
+    r.ev_i = 0u64
+    r.ev_n = 1u64
+    r.ev_buf.set(0u64, ui.engine.HostEvent { kind, mods: 0u32, a: x * 16i32, b: 128i32, t_ns: r.last_now_ns + 1_000_000_000u64 })
+    r.ev_win.push(1u64)
+    let _ = r.next(mut s, k_shell, k_draw, k_update)
+}
+
+test "a native view that takes the keyboard while a field is being drag-selected ends the drag, and moves and the release bring nothing back" {
+    provide { ui.WindowHost } {
+        for lines in [false, true] {
+            let r = c_open()
+            defer r.close()
+            let store = ui.Secrets.new()
+            let s = KApp { store, pw: store.text(), lines }
+            s.pw.set(std.bytes.of_str("correct horse").view_of())?
+            let _ = r.next(mut s, k_shell, k_draw, k_update)
+            k_point(mut r, mut s, ui.engine.EV_DOWN, 8i32)
+            k_point(mut r, mut s, ui.engine.EV_MOVE, 60i32)
+            // The drag selects, so that the rest shows something.
+            assert r.live[0u64].session.scene.eph.selection is .Some(sel) && sel.anchor != sel.head
+            take_system(mut r, .Surface { host: 0u64, slot: 7u32, focused: true })
+            r.system.queue.clear()
+            for (kind, x) in [(ui.engine.EV_MOVE, 90i32), (ui.engine.EV_MOVE, 30i32), (ui.engine.EV_UP, 30i32), (ui.engine.EV_MOVE, 50i32)] {
+                k_point(mut r, mut s, kind, x)
+                assert r.live[0u64].session.scene.eph.focus.is_none()
+                assert r.live[0u64].session.scene.eph.selection is .None && r.live[0u64].session.scene.eph.caret is .None
+                assert r.live[0u64].sh.core.ime_cursor.active == 0u32
+            }
+            // The field can be had again by a press.
+            k_point(mut r, mut s, ui.engine.EV_DOWN, 8i32)
+            k_point(mut r, mut s, ui.engine.EV_UP, 8i32)
+            assert r.live[0u64].session.scene.eph.focus == ui.key("pw")
+        }
     }
 }
