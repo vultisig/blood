@@ -146,6 +146,8 @@ typedef struct MacShell {
     // being dragged out, and the native views in View.surface slots with where each slot is.
     bool               drop_takes;
     uint32_t           drag_id;
+    uint32_t           surface_keys;     // slot whose view has the keyboard, plus one; 0 for none
+    bool               surface_watched;  // g_sys_observer watches window.firstResponder
     NSMutableDictionary<NSNumber *, NSView *> *surface_boxes;
     NSMutableDictionary<NSNumber *, NSData *> *surface_places;
     // Native glass and frost behind the whole window, made the first time blood_ui_set_glass asks
@@ -239,6 +241,8 @@ static bool            g_close_menu_syncing = false;
 static bool            g_close_menu_app_title = false;
 static NSString       *g_app_title = nil;
 static void sys_start(void);
+static void sys_note_input(NSEvent *e);
+static void sys_unwatch_surfaces(MacShell *s);
 static bool sys_perform_app_item(NSMenu *menu, NSEvent *e);
 static void sync_close_menu_item(bool tabbed);
 static void sync_close_menu_for_key_window(NSWindow *ignoring);
@@ -2028,11 +2032,14 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
     // NSTerminateLater would block inside AppKit's nested NSModalPanelRunLoopMode loop; returning
     // NSTerminateCancel returns immediately so Blood receives EV_QUIT(UI_QUIT_APP).
     uint32_t live = fan_out_quit_app();
+    // With no window left there is no inbox for EV_QUIT; a program that reads system events still
+    // gets to clean up first.
+    if (live == 0u && ui_system_has_reader() && ui_system_emit_quit()) return NSTerminateCancel;
     return live > 0u ? NSTerminateCancel : NSTerminateNow;
 }
 - (void)cmdQuit:(id)sender {
     (void)sender;
-    (void)fan_out_quit_app();
+    if (fan_out_quit_app() == 0u && ui_system_has_reader()) (void)ui_system_emit_quit();
 }
 - (void)handleQuitAppleEvent:(NSAppleEventDescriptor *)event
               withReplyEvent:(NSAppleEventDescriptor *)replyEvent {
@@ -2073,6 +2080,7 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
         }
         if (woke) post_wakeup_event();
     }
+    (void)ui_system_emit_reopen(flag);
     return YES;
 }
 @end
@@ -2339,6 +2347,7 @@ static void detach_appkit(MacShell *s) {
     s->right_drag_sibling = nil;
     s->middle_drag_sibling = nil;
     s->pointer_on_sibling = false;
+    sys_unwatch_surfaces(s);
     s->surface_boxes = nil;
     s->surface_places = nil;
     ui_system_forget_host(s->handle);
@@ -3186,6 +3195,7 @@ static uint64_t blood_ui_poll_impl(
             : [NSDate dateWithTimeIntervalSinceNow:(double)wait_ms / 1000.0];
 
         NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
+        sys_note_input(e);
         while (e) {
             NSEventType t = e.type;
             if (t != NSEventTypeApplicationDefined) {
@@ -3550,6 +3560,7 @@ static uint64_t blood_ui_poll_impl(
                 }
             }
             e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
+            sys_note_input(e);
         }
         [NSApp updateWindows];
     }

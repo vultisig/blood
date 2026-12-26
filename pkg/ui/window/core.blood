@@ -31,6 +31,9 @@ pub const EV_SYSTEM: u32 = 20u32
 /// Files dragged over the window: `mods` = `DROP_*` in bits 0..1 and the payload token from bit 8,
 /// `a` and `b` as `EV_MOVE`.
 pub const EV_DROP: u32 = 21u32
+/// An item the app itself carries over the window (`ui.app.Shell.carry`): `mods`, `a` and `b` as
+/// `EV_DROP`; the item is `ShellCore.carry`. Made by `ui.app.Runner`, never by a host.
+pub const EV_CARRY: u32 = 0x4002u32
 pub const DROP_OVER: u32 = 0u32
 pub const DROP_LEAVE: u32 = 1u32
 pub const DROP_FILES: u32 = 2u32
@@ -191,6 +194,8 @@ pub struct ShellCore {
     surfaces_unsent: bool = false
     /// True when the host itself keeps a native view in every visible slot in step with the frame.
     host_places: bool = false
+    /// The item the app carries over this window; empty for none.
+    carry: str = ""
     /// Reused bytes of the `SYS_SURFACES` message.
     sys_buf: Vec<u8> = []
     /// Previous onscreen `TextRun` positions used to auto-loosen moving runs during active frames.
@@ -580,6 +585,9 @@ pub fn Window.event_input(sh: ui.Window, ev: ui.engine.HostEvent, pointer_x: f32
     if ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT {
         let text = ui.field_ime_text(sh.core.host_handle(), ev)
         ev.ime_input(move text)
+    } else if ev.kind == ui.engine.EV_CARRY {
+        let phase: ui.FilePhase = match ev.mods { ui.engine.DROP_OVER => .Over, ui.engine.DROP_FILES => .Dropped, _ => .Leave }
+        .Some(ui.Input.Files { phase, x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0, item: sh.core.carry.clone() })
     } else if ev.kind == ui.engine.EV_DROP && (ev.mods & 3u32) == ui.engine.DROP_FILES {
         let paths = ui.engine.sys_drop_paths(sh.core.host_handle(), ev.mods >> 8u32)
         let phase: ui.FilePhase = if paths.is_empty() { .Leave } else { .Dropped }

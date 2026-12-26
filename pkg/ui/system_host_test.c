@@ -12,6 +12,7 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
 }
 static bool ui_system_platform_look(uint32_t *bits_out) { *bits_out = UI_LOOK_DARK; return true; }
 static void ui_system_platform_wake(void) { g_wakes++; }
+static bool ui_system_platform_idle(uint32_t *ms_out) { *ms_out = 258u; return true; }
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "system_host_test: line %d\n", __LINE__); return 1; } } while (0)
 
@@ -19,7 +20,9 @@ static uint64_t next(uint8_t *out, uint64_t cap) { return blood_ui_system_get(0u
 
 static int queue_checks(void) {
     uint8_t out[256];
+    CHECK(!ui_system_has_reader());
     CHECK(next(out, sizeof(out)) == 0u && !ui_system_pending());
+    CHECK(ui_system_has_reader());
     CHECK(ui_system_emit_menu(UI_SYS_MENU_BAR, 0x01020304u, 7u) && g_wakes == 1u && ui_system_pending());
     // Too small a buffer learns the length and leaves the record.
     CHECK(next(NULL, 0u) == 10u && next(out, 9u) == 10u && next(out, 10u) == 10u);
@@ -43,6 +46,12 @@ static int queue_checks(void) {
 
     CHECK(blood_ui_system_get(0u, UI_SYS_APPEARANCE, out, 4u) == 4u && out[0] == UI_LOOK_DARK);
     CHECK(blood_ui_system_get(0u, 99u, out, 4u) == 0u);
+    CHECK(blood_ui_system_get(0u, UI_SYS_IDLE_MS, out, 4u) == 4u && out[0] == 2u && out[1] == 1u);
+    CHECK(ui_system_emit_surface(0x0000000100000005uLL, 3u, true) && next(out, sizeof(out)) == 14u);
+    const uint8_t surface[14] = { 7, 3, 0, 0, 0, 1, 5, 0, 0, 0, 1, 0, 0, 0 };
+    CHECK(memcmp(out, surface, 14u) == 0);
+    CHECK(ui_system_emit_reopen(true) && next(out, sizeof(out)) == 2u && out[0] == 8u && out[1] == 1u);
+    CHECK(ui_system_emit_quit() && next(out, sizeof(out)) == 1u && out[0] == 9u);
     return 0;
 }
 
@@ -87,13 +96,15 @@ static int refuse_checks(void) {
         { UI_SYS_MENU_BAR, 5, { 0, 0, 0, 0, 9 } },                                               // unknown item
         { UI_SYS_POPUP_MENU, 13, { 0, 0, 0, 0, 0, 0, 0xC0, 0x7F, 0, 0, 0, 0, UI_SYS_OP_SEPARATOR } }, // x is not a number
         { UI_SYS_STATUS_ITEM, 16, { 0 } },                                                       // neither symbol nor title
-        { UI_SYS_POPUP_MENU, 18, { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, UI_SYS_OP_ROLE, 17, 0, 0, 0, 0 } }, // unknown role
+        { UI_SYS_POPUP_MENU, 18, { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, UI_SYS_OP_ROLE, 18, 0, 0, 0, 0 } }, // unknown role
         { UI_SYS_POPUP_MENU, 19, { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, UI_SYS_OP_ROLE, 1, 1, 0, 0, 0, 0xFF } }, // title is not UTF-8
         { UI_SYS_ACCEPT_FILES, 1, { 2 } },
         { UI_SYS_FILE_DONE, 0, { 0 } },
         { UI_SYS_DRAG_FILE, 15, { 0, 0, 0, 0, 2, 0, 0, 0, '/', 'a', 1, 0, 0, 0, 'b' } },          // a path, not a name
         { UI_SYS_DRAG_FILE, 15, { 0, 0, 0, 0, 2, 0, 0, 0, '.', '.', 1, 0, 0, 0, 'b' } },
         { UI_SYS_DRAG_FILE, 0, { 0 } },
+        { UI_SYS_FRAME_NAME, 0, { 0 } },
+        { UI_SYS_FRAME_NAME, 7, { 3, 0, 0, 0, 'a', ' ', 'b' } },
         { UI_SYS_NEXT_EVENT, 0, { 0 } },
     };
     g_sets = 0u;
@@ -105,6 +116,7 @@ static int refuse_checks(void) {
     }
     CHECK(g_sets == 0u && blood_ui_system_set(1u, UI_SYS_MENU_BAR, NULL, 0u) == 1u && g_sets == 1u);
     CHECK(blood_ui_system_set(1u, UI_SYS_MENU_BAR, NULL, 4u) == 0u && blood_ui_system_set(1u, 0u, NULL, 0u) == 0u);
+    CHECK(blood_ui_system_set(1u, UI_SYS_FRAME_NAME, (const uint8_t *)"\4\0\0\0ma-1", 8u) == 1u);
     uint8_t deep[4 + 5 * 9 + 9] = { 0 };
     for (int i = 0; i < 9; i++) { deep[4 + 5 * i] = UI_SYS_OP_SUBMENU; deep[4 + 45 + i] = UI_SYS_OP_END; }
     CHECK(!ui_system_check(UI_SYS_MENU_BAR, deep, sizeof(deep)));
@@ -122,7 +134,7 @@ static int fuzz(void) {
     uint32_t taken = 0u;
     for (uint32_t round = 0u; round < 400000u; round++) {
         x ^= x << 13; x ^= x >> 7; x ^= x << 17;
-        uint32_t key = 1u + (uint32_t)(x % 9u);
+        uint32_t key = 1u + (uint32_t)(x % 10u);
         uint32_t len = (uint32_t)(x >> 8) % 48u;
         uint8_t *m = malloc(len ? len : 1u);
         if (!m) return 1;

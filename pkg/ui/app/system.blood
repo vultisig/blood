@@ -25,6 +25,9 @@ struct SystemDecls {
     focus: Option<(u64, u32)> = .None
     drag: Vec<u8> = []
     drag_win: u64 = 0u64
+    carry_win: u64 = 0u64
+    carry: str = ""
+    frames: Vec<(u64, str)> = []
 }
 
 /// What the desktop was last told.
@@ -43,6 +46,10 @@ struct SystemState<Msg> {
     bar_rev: u32 = 0u32
     status_rev: u32 = 0u32
     accepts: Vec<(u64, bool)> = []
+    /// Set once the carried item was let go or given up, until the app stops declaring it.
+    carry_over: bool = false
+    /// An event of the runner's own to route next, with its window's sequence id.
+    next_ev: Option<(u64, ui.engine.HostEvent)> = .None
     focus: Option<(u64, u32)> = .None
     buf: Vec<u8> = []
     out: Vec<u8> = []
@@ -58,6 +65,8 @@ fn SystemDecls.clear(mut d: SystemDecls) {
     d.accepts.clear()
     d.focus = .None
     d.drag.clear()
+    if !d.carry.is_empty() { d.carry = "" }
+    d.frames.clear()
 }
 
 priv fn clear_menu(mut m: MenuDecl) {
@@ -151,6 +160,12 @@ pub fn Shell.submenu<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, title: str) {
     menu_bytes(mut sh, ui.engine.SYS_OP_SUBMENU, 0u8, .Some(title.clone()))
 }
 
+/// Begins the Help menu of the menu bar, to which the system adds its search field.
+pub fn Shell.help_menu<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, title: str) {
+    if probing(sh) { return }
+    menu_bytes(mut sh, ui.engine.SYS_OP_HELP, 0u8, .Some(title.clone()))
+}
+
 pub fn Shell.end_menu<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
     if probing(sh) { return }
     menu_bytes(mut sh, ui.engine.SYS_OP_END, 0u8, .None)
@@ -196,6 +211,25 @@ pub fn Shell.accept_files<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
 pub fn Shell.focus_surface<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, slot_id: u32) {
     if probing(sh) { return }
     if sh.last_win is .Some(ix) { sh.system.focus = .Some((ix, slot_id)) }
+}
+
+/// Keeps the most recently declared window where the user put it, from one run to the next, under
+/// `name` (letters, digits, `.`, `-` and `_`). It applies when the window opens, over
+/// `initial_size` and `initial_origin`.
+pub fn Shell.remember_frame<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, name: str) {
+    if probing(sh) { return }
+    if sh.last_win is .Some(ix) { sh.system.frames.push((ix, name.clone())) }
+}
+
+/// Carries `item`, a name of the app's own, with the pointer over the most recently declared
+/// window: views get `InputKind.ItemOver`, `ItemLeave` and `ItemDropped`. Declare it from a
+/// `View.on_drag` until that drag's `End` or `Cancel`; the drop comes before the `End`. The app
+/// draws what is carried itself.
+pub fn Shell.carry<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, item: str) {
+    if probing(sh) { return }
+    let .Some(ix) = sh.last_win else { return }
+    sh.system.carry_win = ix
+    sh.system.carry = item.clone()
 }
 
 /// Starts dragging a file out of the most recently declared window. Declare it once the pointer
@@ -262,6 +296,7 @@ priv fn send_menu(host: u64, key: u64, on: bool, body: Vec<u8>, mut last: Vec<u8
 
 /// Brings the desktop in line with what `shell` declared. Runs after the windows are open.
 fn reconcile_system<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    reconcile_carry(mut r)
     if r.headless { return }
     let _ = send_menu(0u64, ui.engine.SYS_MENU_BAR, r.sh.system.bar.on, r.sh.system.bar.bytes, mut r.system.bar, mut r.system.out, mut r.system.rev, mut r.system.bar_rev)
     let _ = send_menu(0u64, ui.engine.SYS_STATUS_ITEM, r.sh.system.status.on, r.sh.system.status.bytes, mut r.system.status, mut r.system.out, mut r.system.rev, mut r.system.status_rev)
@@ -293,6 +328,91 @@ fn retire_system<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.Window
     if r.headless { return }
     let _ = send_menu(0u64, ui.engine.SYS_MENU_BAR, false, [], mut r.system.bar, mut r.system.out, mut r.system.rev, mut r.system.bar_rev)
     let _ = send_menu(0u64, ui.engine.SYS_STATUS_ITEM, false, [], mut r.system.status, mut r.system.out, mut r.system.rev, mut r.system.status_rev)
+}
+
+priv fn reconcile_carry<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    let on = !r.sh.system.carry.is_empty()
+    if !on { r.system.carry_over = false }
+    let wi: u64 = 0u64
+    while wi < r.live.len() {
+        let here = on && !r.system.carry_over && r.sh.items[r.sh.system.carry_win].id == r.live[wi].id
+        if here {
+            if r.live[wi].sh.core.carry != r.sh.system.carry { r.live[wi].sh.core.carry = r.sh.system.carry.clone() }
+        } else if !r.live[wi].sh.core.carry.is_empty() {
+            r.live[wi].sh.core.carry = ""
+            // The app gave up; whoever was under the pointer hears of it.
+            r.system.next_ev = .Some((r.live[wi].seq, carry_event(ui.engine.DROP_LEAVE, 0i32, 0i32, r.last_now_ns)))
+            r.wake_now()
+        }
+        wi += 1u64
+    }
+}
+
+priv fn carry_event(phase: u32, a: i32, b: i32, t_ns: u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_CARRY, mods: phase, a, b, t_ns }
+}
+
+/// The next event to route: one of the runner's own first, else the next polled one. While an item
+/// is carried, each motion is followed by its hover, and the release comes after its drop.
+fn next_routed<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> Option<(u64, ui.engine.HostEvent)> {
+    if r.system.next_ev is .Some(own) {
+        r.system.next_ev = .None
+        return .Some(own)
+    }
+    if r.ev_i >= r.ev_n { return .None }
+    let ev = r.ev_buf.get(r.ev_i)
+    let seq = r.ev_win[r.ev_i]
+    r.ev_i += 1u64
+    let moves = ev.kind == ui.engine.EV_MOVE
+    let drops = ev.kind == ui.engine.EV_UP && ui.engine.button_from_mods(ev.mods) is .Left
+    let quits = ev.kind == ui.engine.EV_BLUR
+    if !(moves || drops || quits) { return .Some((seq, ev)) }
+    let .Some(ix) = find_live_seq(r, seq) else { return .Some((seq, ev)) }
+    if r.live[ix].sh.core.carry.is_empty() || r.system.carry_over { return .Some((seq, ev)) }
+    if moves {
+        r.system.next_ev = .Some((seq, carry_event(ui.engine.DROP_OVER, ev.a, ev.b, ev.t_ns)))
+        return .Some((seq, ev))
+    }
+    r.system.carry_over = true
+    if drops {
+        r.system.next_ev = .Some((seq, ev))
+        return .Some((seq, carry_event(ui.engine.DROP_FILES, ev.a, ev.b, ev.t_ns)))
+    }
+    r.system.next_ev = .Some((seq, carry_event(ui.engine.DROP_LEAVE, 0i32, 0i32, ev.t_ns)))
+    .Some((seq, ev))
+}
+
+/// Restores the frames of windows that opened this turn, before anything is drawn in them.
+fn restore_frames<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    if r.headless { return }
+    for (ix, name) in r.sh.system.frames {
+        let .Some(li) = find_live(r, r.sh.items[ix].id) else { continue }
+        if !r.live[li].opened_this_turn { continue }
+        r.system.out.clear()
+        ui.engine.sys_put_str(mut r.system.out, name)
+        let size = ui.WindowHost.system_set(r.live[li].sh.host_handle(), ui.engine.SYS_FRAME_NAME, r.system.out.view_of())
+        if size != 0u64 {
+            apply_scene_viewport(mut r.live[li].session, (size >> 32u64).to_f32(), (size & 4294967295u64).to_f32())
+        }
+    }
+}
+
+/// A native view took the keyboard: Blood's control that had it gives it up, unless it stands for
+/// that very slot.
+priv fn native_focus<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, host: u64, slot: u32, focused: bool) {
+    if focused && r.system.focus != .Some((host, slot)) {
+        let i: u64 = 0u64
+        while i < r.live.len() {
+            if r.live[i].sh.host_handle() == host {
+                r.live[i].session.scene.eph.caret = .None
+                r.live[i].session.scene.eph.selection = .None
+                let _ = r.live[i].session.scene.eph.focus_to(ui.Id.none())
+                r.live[i].session.invalidate()
+            }
+            i += 1u64
+        }
+    }
+    r.system.queue.push(.NativeFocus { slot, focused })
 }
 
 priv fn reconcile_popup<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
@@ -361,7 +481,7 @@ priv fn reconcile_accepts<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<Wi
 /// Tells the desktop whether the view under the dragged files takes them.
 fn send_drop_verdict<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) needs { ui.WindowHost } {
     if ix >= r.live.len() { return }
-    let takes = r.live[ix].session.scene.eph.files_over is .Some(_)
+    let takes = r.live[ix].session.scene.eph.files_over is .Some(_) && !r.live[ix].session.scene.eph.files_item
     let seq = r.live[ix].seq
     for j in 0u64..r.system.accepts.len() {
         if r.system.accepts[j].0 == seq && r.system.accepts[j].1 != takes {
@@ -406,5 +526,7 @@ fn take_system<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, move got
         }
         .PopupClosed { rev } => { if rev == r.system.popup_rev { queue_popup_closed(mut r) } }
         .App { ev } => r.system.queue.push(move ev)
+        .Surface { host, slot, focused } => native_focus(mut r, host, slot, focused)
+        .Quit => { let _ = handle_quit_request(mut r, .App) }
     }
 }

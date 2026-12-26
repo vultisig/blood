@@ -6,7 +6,7 @@ namespace ui.app
 priv enum SWin { Main }
 
 @derive(Eq, Show)
-priv enum SMsg { Copy { row: u32 }, Lock, Closed, Sys { ev: ui.SystemEvent }, Tick }
+priv enum SMsg { Copy { row: u32 }, Lock, Closed, Sys { ev: ui.SystemEvent }, Tick, Drag { kind: ui.DragKind }, Over { item: str }, Left, Put { item: str }, QuitNow }
 
 priv struct SApp {
     row: u32 = 7u32
@@ -200,4 +200,139 @@ test "menus, the status item, a pop-up and a drag are written byte for byte as t
     assert hex(sh.system.popup.bytes) == POPUP
     assert hex(sh.system.drag) == DRAG
     assert sh.system.bar.msgs.len() == 2u64 && sh.system.status.msgs.len() == 1u64 && sh.system.popup.msgs.len() == 1u64
+}
+
+priv fn c_draw(_w: SWin, s: SApp, mut v: ui.View<SMsg>) {
+    v.row("root", ui.Box { w: .Fixed(200.0), h: .Fixed(100.0) }, |mut v| {
+        v.rect("from", ui.Box { w: .Fixed(80.0), h: .Fixed(40.0) })
+        v.on_drag(|ev| .Some(.Drag { kind: ev.kind }))
+        v.rect("to", ui.Box { w: .Fixed(80.0), h: .Fixed(40.0) })
+        v.on_input(|move e| match e.kind {
+            .ItemOver { item } => .Send(.Over { item: item.clone() })
+            .ItemDropped { item } => .Send(.Put { item: item.clone() })
+            .ItemLeave => .Send(.Left)
+            _ => .Pass
+        })
+    })
+    let _ = s
+}
+
+priv fn c_shell(s: SApp, mut sh: ui.app.Shell<SWin, SMsg>) {
+    sh.window(.Main, "Main", 200.0, 100.0)
+    if s.popup { sh.carry("file-7") }
+}
+
+priv fn c_update(mut s: SApp, move msg: SMsg, mut _c: ui.Cmds<SMsg>) {
+    if msg is .Drag { kind } {
+        if kind is .Start { s.popup = true }
+        if kind is .End | .Cancel { s.popup = false }
+    }
+    s.got.push(move msg)
+}
+
+priv fn c_open() -> ui.app.Runner<SWin, SMsg> needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<SWin, SMsg>()
+    r.set_idle_wait_ms(0u64)
+    let spec = ui.app.WindowSpec.standard(200.0, 100.0)
+    r.next_win_seq = 2u64
+    r.live.push(ui.app.WindowSlot<SWin, SMsg> {
+        id: .Main, seq: 1u64, sh: ui.Window.headless(spec.theme)
+        session: ui.Session.open_in<SMsg>(1u64, 32u64, 200.0, 100.0)
+        spec, host_vis: .Visible, opened_this_turn: true
+    })
+    r.had_any_window = true
+    r
+}
+
+/// Queues a pointer event as if the last poll had returned it, and runs the turn that routes it.
+priv fn c_point(mut r: ui.app.Runner<SWin, SMsg>, mut s: SApp, kind: u32, x: i32) needs { ui.WindowHost } {
+    ensure_ev_buf(mut r, 1u64)
+    r.ev_win.clear()
+    r.ev_i = 0u64
+    r.ev_n = 1u64
+    r.ev_buf.set(0u64, ui.engine.HostEvent { kind, mods: 0u32, a: x * 16i32, b: 160i32, t_ns: r.last_now_ns + 1u64 })
+    r.ev_win.push(1u64)
+    let _ = r.next(mut s, c_shell, c_draw, c_update)
+}
+
+priv fn c_log(s: SApp) -> str {
+    let out: str = ""
+    for m in s.got {
+        match m {
+            .Drag { kind } => out.push(match kind { .Start => "start ", .Move => "move ", .End => "end ", .Cancel => "cancel " })
+            .Over { item } => out.push("over:${item} ")
+            .Put { item } => out.push("put:${item} ")
+            .Left => out.push("left ")
+            _ => out.push("? ")
+        }
+    }
+    out
+}
+
+test "an item carried inside the window reaches the view under the pointer, and its drop comes before the drag's end" {
+    provide { ui.WindowHost } {
+        let r = c_open()
+        defer r.close()
+        let s = SApp {}
+        let _ = r.next(mut s, c_shell, c_draw, c_update)
+        c_point(mut r, mut s, ui.engine.EV_DOWN, 10i32)
+        c_point(mut r, mut s, ui.engine.EV_MOVE, 40i32)
+        c_point(mut r, mut s, ui.engine.EV_MOVE, 100i32)
+        c_point(mut r, mut s, ui.engine.EV_UP, 100i32)
+        assert c_log(s) == "start move move over:file-7 put:file-7 end "
+        let _ = r.next(mut s, c_shell, c_draw, c_update)
+        assert r.live[0u64].sh.core.carry.is_empty() && !r.system.carry_over
+    }
+}
+
+test "an item given up over a view is taken back from it" {
+    provide { ui.WindowHost } {
+        let r = c_open()
+        defer r.close()
+        let s = SApp {}
+        let _ = r.next(mut s, c_shell, c_draw, c_update)
+        c_point(mut r, mut s, ui.engine.EV_DOWN, 10i32)
+        c_point(mut r, mut s, ui.engine.EV_MOVE, 100i32)
+        s.popup = false
+        let _ = r.next(mut s, c_shell, c_draw, c_update)
+        assert c_log(s) == "start move over:file-7 left "
+    }
+}
+
+priv fn q_shell(_s: SApp, mut sh: ui.app.Shell<SWin, SMsg>) { sh.on_quit(.QuitNow) }
+
+test "quitting with no window open asks the app once, and ends one that has nothing to say" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open<SWin, SMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0u64)
+        let s = SApp {}
+        assert r.next(mut s, q_shell, s_draw, s_update)
+        take_system(mut r, .Quit)
+        take_system(mut r, .Quit)
+        assert r.next(mut s, q_shell, s_draw, s_update)
+        assert s.got.len() == 1u64 && s.got[0u64] == .QuitNow
+        let q = ui.app.Runner.open<SWin, SMsg>()
+        defer q.close()
+        take_system(mut q, .Quit)
+        assert q.should_exit()
+    }
+}
+
+test "a native view that takes the keyboard clears Blood's focus, but not a control standing for its slot" {
+    provide { ui.WindowHost } {
+        let r = c_open()
+        defer r.close()
+        let id = ui.key("root").child("from")
+        r.live[0u64].session.scene.eph.focus = id
+        r.live[0u64].session.scene.eph.caret = .Some(ui.engine.Caret { field: id, at: 0u32 })
+        r.system.focus = .Some((0u64, 7u32))
+        take_system(mut r, .Surface { host: 0u64, slot: 7u32, focused: true })
+        assert r.live[0u64].session.scene.eph.focus == id
+        r.system.focus = .None
+        take_system(mut r, .Surface { host: 0u64, slot: 7u32, focused: true })
+        assert r.live[0u64].session.scene.eph.focus.is_none() && r.live[0u64].session.scene.eph.caret is .None
+        assert r.system.queue.len() == 2u64 && r.system.queue[0u64] == .NativeFocus { slot: 7u32, focused: true }
+    }
 }

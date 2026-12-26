@@ -35,10 +35,12 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_FOCUS_SURFACE 7u // u32 slot
 #define UI_SYS_DRAG_FILE     8u // u32 id, str file name, str uniform type identifier
 #define UI_SYS_FILE_DONE     9u // u32 token, u8 1 when the file was written
+#define UI_SYS_FRAME_NAME    10u // str; answers content width << 32 | height in points
 
 // Keys of blood_ui_system_get: returns the full length, and copies only when `cap` holds it all.
 #define UI_SYS_NEXT_EVENT 16u // taken off the queue once copied
 #define UI_SYS_APPEARANCE 17u // u32 UI_LOOK_*
+#define UI_SYS_IDLE_MS    19u // u32 since the last key, click, wheel or pointer motion in the app
 #define UI_SYS_DROP_PATHS 18u // key | token << 32: a str for each path; taken once copied
 
 // Menu item stream.
@@ -47,6 +49,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_OP_SUBMENU   3u // str title
 #define UI_SYS_OP_END       4u
 #define UI_SYS_OP_ROLE      5u // u8 role, str title
+#define UI_SYS_OP_HELP      6u // str title: a submenu the system adds its help search to
 #define UI_SYS_ITEM_ENABLED 1u
 #define UI_SYS_ITEM_CHECKED 2u
 #define UI_SYS_MENU_DEPTH   8u
@@ -67,7 +70,8 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_ROLE_CLOSE         14u
 #define UI_SYS_ROLE_FULL_SCREEN   15u
 #define UI_SYS_ROLE_ALL_TO_FRONT  16u
-#define UI_SYS_ROLE_LAST          16u
+#define UI_SYS_ROLE_SERVICES      17u
+#define UI_SYS_ROLE_LAST          17u
 
 // UI_SYS_NEXT_EVENT records: a u8 kind, then what the kind says.
 #define UI_SYS_EV_MENU         1u // u8 key of the menu, u32 rev, u32 id
@@ -76,6 +80,9 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_EV_OPEN         4u // u8 1 for a file, str path or link
 #define UI_SYS_EV_FILE_WANTED  5u // u32 drag id, u32 token, str path to write
 #define UI_SYS_EV_DRAG_ENDED   6u // u32 drag id, u8 1 when something took it
+#define UI_SYS_EV_SURFACE      7u // u32 slot, u8 1 when its view got the keyboard, u32 u32 host low, high
+#define UI_SYS_EV_REOPEN       8u // u8 1 when a window is showing (Dock click, second launch)
+#define UI_SYS_EV_QUIT         9u // the app is asked to quit and no window is open
 
 #define UI_LOOK_DARK            1u
 #define UI_LOOK_REDUCE_MOTION   2u
@@ -132,6 +139,7 @@ typedef struct UiSysSurface {
 static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_t *data, uint64_t len);
 static bool     ui_system_platform_look(uint32_t *bits_out);
 static void     ui_system_platform_wake(void);
+static bool     ui_system_platform_idle(uint32_t *ms_out);
 
 typedef struct UiSysRec {
     struct UiSysRec *next;
@@ -150,6 +158,7 @@ typedef struct UiSysList {
 static UiSysList       g_sys_events;
 static UiSysList       g_sys_drops;
 static uint32_t        g_sys_token;
+static bool            g_sys_reader;
 
 static inline void sys_wipe(void *ptr, size_t len) {
     volatile uint8_t *p = ptr;
@@ -254,6 +263,7 @@ static inline bool ui_sys_item(UiSysReader *r, UiSysItem *out) {
         case UI_SYS_OP_END:
             break;
         case UI_SYS_OP_SUBMENU:
+        case UI_SYS_OP_HELP:
             out->title = ui_sys_str(r);
             break;
         case UI_SYS_OP_ROLE:
@@ -283,8 +293,9 @@ static inline bool sys_check_items(UiSysReader *r, bool bar) {
     uint32_t depth = 0u;
     UiSysItem it;
     while (ui_sys_item(r, &it)) {
-        if (bar && depth == 0u && it.op != UI_SYS_OP_SUBMENU) return false;
-        if (it.op == UI_SYS_OP_SUBMENU && ++depth > UI_SYS_MENU_DEPTH) return false;
+        bool opens = it.op == UI_SYS_OP_SUBMENU || it.op == UI_SYS_OP_HELP;
+        if (bar && depth == 0u && !opens) return false;
+        if (opens && ++depth > UI_SYS_MENU_DEPTH) return false;
         if (it.op == UI_SYS_OP_END && depth-- == 0u) return false;
     }
     return !r->bad && depth == 0u;
@@ -295,6 +306,17 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
     UiSysReader r = ui_sys_reader(data, len);
     if (r.bad) return false;
     if (len == 0u) return key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE;
+    // A name for the user's settings: letters, digits, '.', '-' and '_'.
+    if (key == UI_SYS_FRAME_NAME) {
+        UiSysStr name = ui_sys_str(&r);
+        if (r.bad || r.at != r.end || name.len == 0u || name.len > 64u) return false;
+        for (uint32_t i = 0u; i < name.len; i++) {
+            uint8_t c = name.ptr[i];
+            bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+            if (!ok) return false;
+        }
+        return true;
+    }
     switch (key) {
         case UI_SYS_MENU_BAR:
             (void)ui_sys_u32(&r);
@@ -416,6 +438,32 @@ static inline bool ui_system_emit_file_wanted(uint32_t drag_id, uint32_t token, 
     return sys_emit(head, sizeof(head), path, len, true);
 }
 
+static inline bool ui_system_emit_surface(uint64_t host, uint32_t slot, bool gained) {
+    uint8_t head[14] = { UI_SYS_EV_SURFACE };
+    uint8_t *at = sys_put_u32(head + 1, slot);
+    *at++ = gained ? 1u : 0u;
+    sys_put_u32(sys_put_u32(at, (uint32_t)host), (uint32_t)(host >> 32));
+    return sys_emit(head, sizeof(head), NULL, 0u, false);
+}
+
+static inline bool ui_system_emit_reopen(bool visible) {
+    const uint8_t head[2] = { UI_SYS_EV_REOPEN, visible ? 1u : 0u };
+    return sys_emit(head, sizeof(head), NULL, 0u, false);
+}
+
+static inline bool ui_system_emit_quit(void) {
+    const uint8_t head[1] = { UI_SYS_EV_QUIT };
+    return sys_emit(head, sizeof(head), NULL, 0u, false);
+}
+
+// Whether the program reads events at all; one that does not must be ended by the system.
+static inline bool ui_system_has_reader(void) {
+    sys_lock();
+    bool any = g_sys_reader;
+    sys_unlock();
+    return any;
+}
+
 static inline bool ui_system_emit_drag_ended(uint32_t drag_id, bool taken) {
     uint8_t head[6] = { UI_SYS_EV_DRAG_ENDED };
     *sys_put_u32(head + 1, drag_id) = taken ? 1u : 0u;
@@ -485,12 +533,19 @@ uint64_t blood_ui_system_get(uint64_t host, uint64_t key, uint8_t *out, uint64_t
         if (out && cap >= 4u) sys_put_u32(out, bits);
         return 4u;
     }
+    if (key == UI_SYS_IDLE_MS) {
+        uint32_t ms = 0u;
+        if (!ui_system_platform_idle(&ms)) return 0u;
+        if (out && cap >= 4u) sys_put_u32(out, ms);
+        return 4u;
+    }
     bool drop = (key & 0xFFFFFFFFu) == UI_SYS_DROP_PATHS;
     if (!drop && key != UI_SYS_NEXT_EVENT) return 0u;
     UiSysList *list = drop ? &g_sys_drops : &g_sys_events;
     UiSysRec *taken = NULL;
     uint64_t len = 0u;
     sys_lock();
+    if (!drop) g_sys_reader = true;
     UiSysRec *prev = NULL, *at = list->head;
     while (drop && at && (at->host != host || at->token != key >> 32)) { prev = at; at = at->next; }
     if (at) {
@@ -514,4 +569,5 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
 }
 static bool ui_system_platform_look(uint32_t *bits_out) { (void)bits_out; return false; }
 static void ui_system_platform_wake(void) {}
+static bool ui_system_platform_idle(uint32_t *ms_out) { (void)ms_out; return false; }
 #endif

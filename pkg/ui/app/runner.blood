@@ -966,6 +966,7 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
         di += 1u64
     }
     if r.live.len() > 0u64 || (r.sh.quit_msg is .None) { r.quit_fired = false }
+    restore_frames(mut r)
 }
 
 priv fn advance_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
@@ -2029,10 +2030,8 @@ priv fn pump_to_turn<Msg>(slot: u64, move p: ui.engine.Pump<Msg>) -> ui.app.Turn
 }
 
 priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
-    while r.ev_i < r.ev_n {
-        let ev = r.ev_buf.get(r.ev_i)
-        let seq = r.ev_win[r.ev_i]
-        r.ev_i += 1u64
+    loop {
+        let .Some((seq, ev)) = next_routed(mut r) else { break }
         if ev.t_ns > r.last_now_ns { r.last_now_ns = ev.t_ns }
         if ev.kind == ui.app.FD_WAKE_EVENT_KIND {
             carry_fd_wake(mut r, seq, ev.a)
