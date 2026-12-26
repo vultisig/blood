@@ -626,6 +626,7 @@ pub fn attr_ref(mut c: Ctx, a: blood.SurfaceAttr, arg: blood.SurfaceAttrArg) -> 
 pub fn intrinsic_function(mut c: Ctx, move h: FnHead, op: str, at: blood.TextSpan) -> blood.DefFn fails { blood.Rejected } {
     if h.func.cold { fail word_reject(blood.Code.InvalidIntrinsicSignature, at, "@cold on @intrinsic(\"$op\"): an intrinsic has no body to keep out of line") }
     if h.func.inline_never { fail word_reject(blood.Code.InvalidIntrinsicSignature, at, "@inline(never) on @intrinsic(\"$op\"): an intrinsic has no body to keep out of line") }
+    if h.func.scrub { fail word_reject(blood.Code.InvalidIntrinsicSignature, at, "@scrub on @intrinsic(\"$op\"): an intrinsic has no frame of its own to wipe") }
     if h.func.target_features != 0u16 { fail word_reject(blood.Code.InvalidIntrinsicSignature, at, "@target_feature on @intrinsic(\"$op\"): an intrinsic has no body of its own") }
     for p in h.func.params {
         if p.default is Option.Some { fail word_reject(blood.Code.InvalidIntrinsicSignature, at, "an @intrinsic(\"$op\") function cannot have default parameter values") }

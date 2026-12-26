@@ -109,6 +109,7 @@ priv fn self_stub_fn(f: BirFunction) -> BirFunction {
         call_caps: Vec.new(),
         signal_safe: f.signal_safe,
         target_features: f.target_features,
+        scrub: f.scrub,
     }
 }
 
@@ -170,7 +171,7 @@ priv fn unit_fn_head(f: BirFunction) -> BirFunction {
         budget: Option.None, overflow: f.overflow, params: Vec.new(), return_type: f.return_type,
         slots: Vec.new(), reg_types: Vec.new(), blocks: Vec.new(), uses_arena: f.uses_arena,
         fails: f.fails.clone(), wired: Vec.new(), needs: Vec.new(), call_caps: Vec.new(),
-        export_name: f.export_name.clone(), target_mask: f.target_mask, signal_safe: f.signal_safe, target_features: f.target_features,
+        export_name: f.export_name.clone(), target_mask: f.target_mask, signal_safe: f.signal_safe, target_features: f.target_features, scrub: f.scrub,
     }
 }
 

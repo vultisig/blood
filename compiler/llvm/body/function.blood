@@ -147,6 +147,18 @@ priv fn takes_buf_place_in(f: BirFunction, m: BirModule, memo: AbiMemo, abi: FnA
     false
 }
 
+/// How `f`'s definition is written under `@scrub` ([[FrameScrub]]). The wrapper reads the stack
+/// pointer and writes 8-byte words, so it exists on the 64-bit native targets; a continuation
+/// body keeps its state off the stack and an `available_externally` copy would be inlined, so
+/// neither can be one. Each is a gap, never a silent definition that wipes nothing.
+priv fn frame_scrub(f: BirFunction, target: LlvmTarget, attrs: TargetCpuAttrs, cont: bool, linkage: IrLinkage) -> FrameScrub fails { BodyGap } {
+    if !f.scrub { return FrameScrub.Off }
+    if !(target_ptr_width(target) is PtrWidth.B64) { fail BodyGap { reason: "@scrub is not available on this target: it needs a 64-bit native stack" } }
+    if cont { fail BodyGap { reason: "a @scrub function cannot be split into a continuation" } }
+    if linkage is IrLinkage.AvailableExternally { fail BodyGap { reason: "a @scrub function cannot be copied into another unit for inlining" } }
+    if is_x86_64_target(target) { FrameScrub.WipeX64 { avx: x86_attrs_have_avx(attrs), avx512: x86_attrs_have_avx512(attrs) } } else { FrameScrub.WipeArm64 }
+}
+
 /// The frame takes the unit's glue ids for its walk, and `emit_function` hands them back.
 /// Answers the definition's typed header; `e.out` then holds the body from its first line.
 pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef fails { BodyGap } {
@@ -191,7 +203,8 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let mem: str = if has_cont_req { "" } else { fn_effect_attrs(m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps, run.linkage) }
     let decl_attrs: str = if !has_cont_req && steps is StepCount.Off { run.decl_attrs.clone() } else { "" }
     let allow_noalias_decl = effect_allows_noalias_decl(mem, decl_attrs)
-    let head = IrFnDef { cold: f.cold, decl_attrs, ..ir_fn_head(c.abi, llvm_sret_ty(m, mut e.memo, c.abi.ret), fn_sym, run.linkage, "${attrs}${mem}", dbg) }
+    let scrub = frame_scrub(f, c.target, c.target_attrs, has_cont_req, run.linkage)?
+    let head = IrFnDef { cold: f.cold, decl_attrs, scrub, ..ir_fn_head(c.abi, llvm_sret_ty(m, mut e.memo, c.abi.ret), fn_sym, run.linkage, "${attrs}${mem}", dbg) }
     let dbg0: u64 = if e.md.debug { debug_location(mut e.md, sp, 0) } else { 0 }
     let strip_blame = e.md.mode is LocateMode.Strip
     let traps = trap_table()
@@ -210,6 +223,11 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         clmul_override: run.clmul_override, clmul_twin_callees: run.clmul_twin_callees.clone(),
     }
     if !target_is_wasm(c.target) { fe.divisions = loop_divisions(f, m, ops, blocks) }
+    if !(scrub is FrameScrub.Off) { fe.traps.sites.push(c_decl("llvm.stacksave.p0", DECL_STACKSAVE)) }
+    if scrub is FrameScrub.WipeX64 { .. } {
+        fe.traps.sites.push(global_row("@__blood_scrub_vregs", SCRUB_VREGS_GLOBAL.clone(), true))
+        fe.traps.allocs.push(text_def_row("@__blood_scrub_vregs_probe", scrub_vregs_probe_ir(), true))
+    }
     run.state = fe
     let homes = home_function(m, mut e.memo, c, ops)
     if has_cont_req {

@@ -952,7 +952,11 @@ priv fn x86_width_ok(st: X86SimdState, width_bytes: u64) -> bool {
     else { false }
 }
 
-priv fn is_x86_64_target(target: LlvmTarget) -> bool {
+/// Whether code for `attrs` may name the AVX registers, so that every CPU it runs on has them.
+pub fn x86_attrs_have_avx(attrs: TargetCpuAttrs) -> bool { x86_eval_attrs(attrs).avx }
+pub fn x86_attrs_have_avx512(attrs: TargetCpuAttrs) -> bool { x86_eval_attrs(attrs).avx512f }
+
+pub fn is_x86_64_target(target: LlvmTarget) -> bool {
     target is LlvmTarget.X86_64Linux || target is LlvmTarget.X86_64MacOs || target is LlvmTarget.X86_64Windows
 }
 
