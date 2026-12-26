@@ -925,6 +925,137 @@ uint64_t blood_mac_surface_tab(uint64_t host, uint32_t backwards) {
     return blood_ui_post_event(host, UI_INBOX_EV_KEY, backwards ? UI_MOD_SHIFT : 0u, UI_KEY_TAB, 48);
 }
 
+// ---- The system's date field in a slot ----
+
+// Stands before and after the field in the order of Tab, and hands the keyboard back to Blood.
+@interface UiSysTabEnd : NSView
+@property(nonatomic) uint64_t host;
+@property(nonatomic) bool backwards;
+@end
+
+@implementation UiSysTabEnd
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)canBecomeKeyView { return YES; }
+- (BOOL)isAccessibilityElement { return NO; }
+- (BOOL)becomeFirstResponder {
+    uint64_t host = self.host;
+    bool backwards = self.backwards;
+    {
+        // The keys behind this one are Blood's. Without a hold they would come here and be lost.
+        BORROW_SHELL(s, host);
+        if (s) {
+            pthread_mutex_lock(&s->mu);
+            ui_key_hold_begin(&s->key_hold);
+            pthread_mutex_unlock(&s->mu);
+        }
+    }
+    // Not from inside AppKit's own change of the first responder.
+    dispatch_async(dispatch_get_main_queue(), ^{ (void)blood_mac_surface_tab(host, backwards ? 1u : 0u); });
+    return YES;
+}
+@end
+
+@interface UiSysDateView : NSView
+@property(nonatomic, strong) NSDatePicker *picker;
+@property(nonatomic) uint64_t host;
+@property(nonatomic) uint32_t slot;
+@end
+
+static NSCalendar *sys_gregorian(void) {
+    NSCalendar *c = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
+    c.timeZone = [NSTimeZone localTimeZone];
+    return c;
+}
+
+// What SwiftUI's DatePicker in its `field` style is: a day in a bezelled text field.
+static NSDatePicker *sys_new_picker(void) {
+    NSDatePicker *p = [[NSDatePicker alloc] initWithFrame:NSZeroRect];
+    p.datePickerStyle = NSDatePickerStyleTextField;
+    p.datePickerElements = NSDatePickerElementFlagYearMonthDay;
+    p.calendar = sys_gregorian();
+    p.timeZone = p.calendar.timeZone;
+    p.bezeled = YES;
+    p.drawsBackground = YES;
+    return p;
+}
+
+@implementation UiSysDateView
+- (BOOL)isFlipped { return YES; }
+- (void)setFrameSize:(NSSize)size {
+    [super setFrameSize:size];
+    self.picker.frame = self.bounds;
+}
+- (NSDateComponents *)shown {
+    return [self.picker.calendar components:(NSCalendarUnitEra | NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay) fromDate:self.picker.dateValue];
+}
+- (void)picked:(id)sender {
+    (void)sender;
+    NSDateComponents *c = [self shown];
+    if (c.era == 1) (void)ui_system_emit_date(self.host, self.slot, (uint32_t)c.year, (uint32_t)c.month, (uint32_t)c.day);
+}
+// Left alone when it shows this day already: setting it would end a number being typed.
+- (void)showYear:(uint32_t)year month:(uint32_t)month day:(uint32_t)day {
+    NSDateComponents *c = [self shown];
+    if (c.era == 1 && c.year == (NSInteger)year && c.month == (NSInteger)month && c.day == (NSInteger)day) return;
+    NSDateComponents *to = [[NSDateComponents alloc] init];
+    to.year = (NSInteger)year;
+    to.month = (NSInteger)month;
+    to.day = (NSInteger)day;
+    NSDate *date = [self.picker.calendar dateFromComponents:to];
+    if (date) self.picker.dateValue = date;
+}
+@end
+
+static uint64_t sys_date_field(uint64_t host, const uint8_t *data, uint64_t len) {
+    UiSysReader r = ui_sys_reader(data, len);
+    uint32_t slot = ui_sys_u32(&r);
+    UiSysDateView *view = nil;
+    {
+        BORROW_SHELL(s, host);
+        if (!s || s->headless || !s->surface_boxes) return 0u;
+        NSView *content = ((UiSurfaceBox *)s->surface_boxes[@(slot)]).content;
+        if ([content isKindOfClass:[UiSysDateView class]]) view = (UiSysDateView *)content;
+        // A slot the app filled itself stays the app's.
+        else if (content) return 0u;
+    }
+    if (len == 4u) return view ? blood_mac_surface_attach(host, slot, NULL) : 0u;
+    uint32_t year = ui_sys_u32(&r), month = ui_sys_u32(&r), day = ui_sys_u32(&r);
+    NSString *label = sys_nsstring(ui_sys_str(&r));
+    bool fresh = view == nil;
+    if (fresh) {
+        view = [[UiSysDateView alloc] initWithFrame:NSZeroRect];
+        view.host = host;
+        view.slot = slot;
+        view.picker = sys_new_picker();
+        view.picker.target = view;
+        view.picker.action = @selector(picked:);
+        UiSysTabEnd *before = [[UiSysTabEnd alloc] initWithFrame:NSZeroRect];
+        UiSysTabEnd *after = [[UiSysTabEnd alloc] initWithFrame:NSZeroRect];
+        before.host = after.host = host;
+        before.backwards = true;
+        // The field first: it is what sys_first_taker is to find.
+        [view addSubview:view.picker];
+        [view addSubview:before];
+        [view addSubview:after];
+        before.nextKeyView = view.picker;
+        view.picker.nextKeyView = after;
+    }
+    [view.picker setAccessibilityLabel:label];
+    [view showYear:year month:month day:day];
+    return fresh ? blood_mac_surface_attach(host, slot, (__bridge void *)view) : 1u;
+}
+
+static bool ui_system_platform_date_size(uint32_t size_out[2]) {
+    if (![NSThread isMainThread]) return false;
+    static NSSize size = { 0.0, 0.0 };
+    @autoreleasepool {
+        if (size.width <= 0.0) size = sys_new_picker().fittingSize;
+    }
+    size_out[0] = (uint32_t)ceil(size.width);
+    size_out[1] = (uint32_t)ceil(size.height);
+    return size.width > 0.0 && size.height > 0.0;
+}
+
 // ---- Window frames kept between runs ----
 
 // Puts the window where the user left it, and keeps the place from now on, under `name` in the
@@ -1005,6 +1136,7 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
             case UI_SYS_FRAME_NAME:    return sys_frame_name(host, data, len);
             case UI_SYS_FOCUS_SURFACE: return sys_focus_surface(host, data, len);
             case UI_SYS_DRAG_FILE:     return len > 0u ? sys_drag_file(host, data, len) : 0u;
+            case UI_SYS_DATE_FIELD:    return sys_date_field(host, data, len);
             case UI_SYS_DRAG_PICTURE:  return sys_drag_picture(host, data, len);
             default:                   return 0u;
         }

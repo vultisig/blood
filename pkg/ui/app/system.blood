@@ -29,7 +29,12 @@ struct SystemDecls {
     carry_win: u64 = 0u64
     carry: str = ""
     frames: Vec<(u64, str)> = []
+    /// Window, slot, day and label.
+    dates: Vec<(u64, u32, ui.Day, str)> = []
 }
+
+/// A date field as the desktop has it.
+struct DateShown { host: u64, slot: u32, day: ui.Day, label: str }
 
 /// What the desktop was last told.
 struct SystemState<Msg> {
@@ -53,6 +58,7 @@ struct SystemState<Msg> {
     /// An event of the runner's own to route next, with its window's sequence id.
     next_ev: Option<(u64, ui.engine.HostEvent)> = .None
     focus: Option<(u64, u32)> = .None
+    dates: Vec<DateShown> = []
     buf: Vec<u8> = []
     out: Vec<u8> = []
     queue: Vec<ui.SystemEvent> = []
@@ -69,6 +75,7 @@ fn SystemDecls.clear(mut d: SystemDecls) {
     d.drag.clear()
     if !d.carry.is_empty() { d.carry = "" }
     d.frames.clear()
+    d.dates.clear()
 }
 
 priv fn clear_menu(mut m: MenuDecl) {
@@ -225,6 +232,16 @@ pub fn Shell.focus_surface<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, slot_id
     if sh.last_win is .Some(ix) { sh.system.focus = .Some((ix, slot_id)) }
 }
 
+/// Puts the desktop's own date field, showing `day`, into the `View.surface` slot `slot_id` of
+/// the most recently declared window for as long as it is declared. Its order of day, month and
+/// year, its keys and its words are the user's. `label` is what a screen reader calls it. Give the
+/// slot the size `ui.date_field_size()` answers; a change comes as `SystemEvent.DatePicked`. A day
+/// that is not real shows nothing.
+pub fn Shell.date_field<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, slot_id: u32, label: str, day: ui.Day) {
+    if probing(sh) || !day.is_real() { return }
+    if sh.last_win is .Some(ix) { sh.system.dates.push((ix, slot_id, day, label.clone())) }
+}
+
 /// Keeps the most recently declared window where the user put it, from one run to the next, under
 /// `name` (letters, digits, `.`, `-` and `_`). It applies when the window opens, over
 /// `initial_size` and `initial_origin`.
@@ -334,6 +351,8 @@ fn reconcile_system<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runn
     reconcile_popup(mut r)
     reconcile_drag(mut r)
     reconcile_accepts(mut r)
+    // Before the focus, which may be meant for a field that is new.
+    reconcile_dates(mut r)
     let focus: Option<(u64, u32)> = match r.sh.system.focus {
         .Some((ix, slot)) => match find_live(r, r.sh.items[ix].id) {
             .Some(li) => .Some((r.live[li].sh.host_handle(), slot))
@@ -487,6 +506,43 @@ priv fn reconcile_drag<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<WinId
     }
 }
 
+/// Brings the desktop's date fields in line: new ones and changed ones first, then those no longer declared go.
+priv fn reconcile_dates<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    let k: u64 = 0u64
+    while k < r.system.dates.len() {
+        let (host, slot) = (r.system.dates[k].host, r.system.dates[k].slot)
+        let kept = for (ix, s, _, _) in r.sh.system.dates {
+            if s == slot && host_of(r, ix) == host { break true }
+        } else { false }
+        if kept { k += 1u64; continue }
+        r.system.out.clear()
+        ui.engine.sys_put_u32(mut r.system.out, slot)
+        let _ = ui.WindowHost.system_set(host, ui.engine.SYS_DATE_FIELD, r.system.out.view_of())
+        let _ = vec_swap_remove_opt(mut r.system.dates, k)
+    }
+    for (ix, slot, day, label) in r.sh.system.dates {
+        let host = host_of(r, ix)
+        let at: Option<u64> = for j in 0u64..r.system.dates.len() {
+            if r.system.dates[j].host == host && r.system.dates[j].slot == slot { break .Some(j) }
+        } else { .None }
+        if at is .Some(j) && r.system.dates[j].day == day && r.system.dates[j].label == label { continue }
+        r.system.out.clear()
+        ui.engine.sys_put_u32(mut r.system.out, slot)
+        ui.engine.sys_put_u32(mut r.system.out, day.year)
+        ui.engine.sys_put_u32(mut r.system.out, day.month)
+        ui.engine.sys_put_u32(mut r.system.out, day.day)
+        ui.engine.sys_put_str(mut r.system.out, label)
+        let _ = ui.WindowHost.system_set(host, ui.engine.SYS_DATE_FIELD, r.system.out.view_of())
+        if at is .Some(j) { let _ = vec_swap_remove_opt(mut r.system.dates, j) }
+        r.system.dates.push(DateShown { host, slot, day, label: label.clone() })
+    }
+}
+
+/// The host of the window declared at `ix`, 0 when it is not open.
+priv fn host_of<WinId: std.Copy + std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, ix: u64) -> u64 {
+    match find_live(r, r.sh.items[ix].id) { .Some(li) => r.live[li].sh.host_handle(), .None => 0u64 }
+}
+
 priv fn reconcile_accepts<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     let k: u64 = 0u64
     while k < r.system.accepts.len() {
@@ -566,6 +622,17 @@ fn take_system<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, move got
         .PopupClosed { rev } => { if rev == r.system.popup_rev { queue_popup_closed(mut r) } }
         .App { ev } => r.system.queue.push(move ev)
         .Surface { host, slot, focused } => native_focus(mut r, host, slot, focused)
+        .Date { host, slot, day } => {
+            // One that was taken away meanwhile no longer speaks for the app.
+            let at: Option<u64> = for j in 0u64..r.system.dates.len() {
+                if r.system.dates[j].host == host && r.system.dates[j].slot == slot { break .Some(j) }
+            } else { .None }
+            if at is .Some(j) {
+                // The field shows it already; the app's next declaration is held against this.
+                r.system.dates[j].day = day
+                r.system.queue.push(.DatePicked { slot, day })
+            }
+        }
         .Quit => { let _ = handle_quit_request(mut r, .App) }
     }
 }

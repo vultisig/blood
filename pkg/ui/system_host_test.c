@@ -21,6 +21,7 @@ static uint64_t ui_system_platform_frame_times(uint64_t host, uint8_t *out, uint
     return UI_SYS_FRAME_TIME_BYTES;
 }
 static bool ui_system_platform_idle(uint32_t *ms_out) { *ms_out = 258u; return true; }
+static bool ui_system_platform_date_size(uint32_t size_out[2]) { size_out[0] = 97u; size_out[1] = 22u; return true; }
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "system_host_test: line %d\n", __LINE__); return 1; } } while (0)
 
@@ -58,6 +59,12 @@ static int queue_checks(void) {
     CHECK(ui_system_emit_surface(0x0000000100000005uLL, 3u, true) && next(out, sizeof(out)) == 14u);
     const uint8_t surface[14] = { 7, 3, 0, 0, 0, 1, 5, 0, 0, 0, 1, 0, 0, 0 };
     CHECK(memcmp(out, surface, 14u) == 0);
+    CHECK(ui_system_emit_date(0x0000000100000005uLL, 3u, 2031u, 7u, 8u) && next(out, sizeof(out)) == 25u);
+    const uint8_t date[25] = { 10, 3, 0, 0, 0, 0xEF, 7, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0 };
+    CHECK(memcmp(out, date, 25u) == 0);
+    CHECK(!ui_system_emit_date(1u, 3u, 2031u, 2u, 29u) && !ui_system_emit_date(1u, 3u, 0u, 1u, 1u) && !ui_system_pending());
+    CHECK(ui_system_day_ok(2000u, 2u, 29u) && !ui_system_day_ok(1900u, 2u, 29u) && ui_system_day_ok(2028u, 2u, 29u) && !ui_system_day_ok(2031u, 4u, 31u));
+    CHECK(blood_ui_system_get(0u, UI_SYS_DATE_SIZE, NULL, 0u) == 8u && blood_ui_system_get(0u, UI_SYS_DATE_SIZE, out, 8u) == 8u && out[0] == 97u && out[4] == 22u);
     CHECK(ui_system_emit_reopen(true) && next(out, sizeof(out)) == 2u && out[0] == 8u && out[1] == 1u);
     CHECK(ui_system_emit_quit() && next(out, sizeof(out)) == 1u && out[0] == 9u);
     return 0;
@@ -171,6 +178,9 @@ static int refuse_checks(void) {
         { UI_SYS_POPUP_MENU, 19, { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, UI_SYS_OP_ROLE, 1, 1, 0, 0, 0, 0xFF } }, // title is not UTF-8
         { UI_SYS_ACCEPT_FILES, 1, { 4 } },
         { UI_SYS_DROP_VERDICT, 1, { 2 } },
+        { UI_SYS_DATE_FIELD, 0, { 0 } },
+        { UI_SYS_DATE_FIELD, 20, { 3, 0, 0, 0, 0xEF, 7, 0, 0, 2, 0, 0, 0, 30, 0, 0, 0, 0, 0, 0, 0 } }, // 30 February
+        { UI_SYS_DATE_FIELD, 16, { 3, 0, 0, 0, 0xEF, 7, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0 } },             // no label
         { UI_SYS_DRAG_PICTURE, 18, { 0, 0, 0, 0, 2, 0, 0, 0, '/', 'a', 1, 0, 0, 0, 0, 0, 0, 0 } },
         { UI_SYS_DRAG_PICTURE, 18, { 0, 0, 0, 0, 2, 0, 0, 0, 'b', 'a', 0, 0, 0, 0, 1, 0, 0, 0 } }, // no picture
         { UI_SYS_FILE_DONE, 0, { 0 } },
@@ -208,7 +218,7 @@ static int fuzz(void) {
     uint32_t taken = 0u;
     for (uint32_t round = 0u; round < 400000u; round++) {
         x ^= x << 13; x ^= x >> 7; x ^= x << 17;
-        uint32_t key = 1u + (uint32_t)(x % 11u);
+        uint32_t key = 1u + (uint32_t)(x % 14u);
         uint32_t len = (uint32_t)(x >> 8) % 48u;
         uint8_t *m = malloc(len ? len : 1u);
         if (!m) return 1;
@@ -254,6 +264,8 @@ static bool is_key(uint64_t key) {
         case UI_SYS_DRAG_PICTURE:
         case UI_SYS_PICTURE:
         case UI_SYS_PICTURE_FORGET:
+        case UI_SYS_DATE_FIELD:
+        case UI_SYS_DATE_SIZE:
         case UI_SYS_FIELD_TEXT:
         case UI_SYS_CARET_MOVED:
         case UI_SYS_NEXT_EVENT:
@@ -307,6 +319,12 @@ static int frame_checks(void) {
     return 0;
 }
 
+static int key_checks(void) {
+    uint8_t one[1] = { 1 };
+    for (uint64_t key = 0u; key < 256u; key++) if (ui_system_check(key, one, 1u)) CHECK(is_key(key));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         static uint8_t data[1u << 16];
@@ -316,5 +334,5 @@ int main(int argc, char **argv) {
         fclose(f);
         return ui_system_check(strtoull(argv[1], NULL, 10), data, n) ? 0 : 3;
     }
-    return frame_checks() || queue_checks() || drop_checks() || picture_checks() || wipe_checks() || refuse_checks() || fuzz();
+    return frame_checks() || queue_checks() || drop_checks() || picture_checks() || wipe_checks() || key_checks() || refuse_checks() || fuzz();
 }

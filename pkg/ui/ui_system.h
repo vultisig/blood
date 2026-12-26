@@ -26,6 +26,15 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #endif
 #include "ui_host_abi.h"
 
+// Taken numbers. Add a new one here first, in the range of its topic; `set` and `get` share them.
+//   Keys    1..31  system: 1..14 set, 16..21 get; 15 and 22..31 are free
+//           32..63 accessibility and input: 32
+//           64..95 frame recorder: 64..67
+//   Records (UI_SYS_EV_*) 1..10
+//   Events of the inbox (ui_host_abi.h, ui_inbox.h, window/core.blood) 1..21 and 256; 22 is set
+//           aside for accessibility, 23 for secure text; the runner's own 0x4002
+// system_host_test.c does not compile when two keys are the same.
+
 // Keys of blood_ui_system_set. Empty data takes the thing away again.
 #define UI_SYS_MENU_BAR      1u // u32 rev, items; every top-level item is a submenu
 #define UI_SYS_STATUS_ITEM   2u // u32 rev, str symbol, str title, str tooltip, items
@@ -44,6 +53,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 // The two below are answered here, on every platform.
 #define UI_SYS_PICTURE        12u // the bytes of a PNG, JPEG, ...; answers token | UI_PICTURE_* << 32
 #define UI_SYS_PICTURE_FORGET 13u // key | token << 32, no data; token 0 for all
+#define UI_SYS_DATE_FIELD    14u // u32 slot, u32 year, u32 month, u32 day, str label; the slot alone takes it away
 #define UI_SYS_FIELD_TEXT    32u // UTF-8: the focused field's text, for the input method; never a secure field's
 #define UI_SYS_FIELD_TEXT_MAX 4096u
 #define UI_SYS_CARET_MOVED   33u // no data: caret or selection of the focused field moved, for a screen reader; never a secret field's
@@ -59,6 +69,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_FRAME_WANTED 67u // 1 when BLOOD_UI_FRAMES names a file
 #define UI_SYS_FRAME_TIME_BYTES 24u // u64 frame number, u64 ns when shown (all ones: never), u64 ns on the GPU
 #define UI_SYS_PICTURE_BYTES 20u // key | token << 32: taken once copied
+#define UI_SYS_DATE_SIZE     21u // u32 u32 width and height in points of a date field; nothing where there is none
 
 #define UI_SYS_TAKES_FILES    1u
 #define UI_SYS_TAKES_PICTURES 2u // picture data that is not a file
@@ -112,6 +123,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_EV_SURFACE      7u // u32 slot, u8 1 when its view got the keyboard, u32 u32 host low, high
 #define UI_SYS_EV_REOPEN       8u // u8 1 when a window is showing (Dock click, second launch)
 #define UI_SYS_EV_QUIT         9u // the app is asked to quit and no window is open
+#define UI_SYS_EV_DATE         10u // u32 slot, u32 year, u32 month, u32 day, u32 u32 host low, high
 
 #define UI_LOOK_DARK            1u
 #define UI_LOOK_REDUCE_MOTION   2u
@@ -178,6 +190,7 @@ static bool     ui_system_platform_look(uint32_t *bits_out);
 static uint64_t ui_system_platform_frame_times(uint64_t host, uint8_t *out, uint64_t cap);
 static void     ui_system_platform_wake(void);
 static bool     ui_system_platform_idle(uint32_t *ms_out);
+static bool     ui_system_platform_date_size(uint32_t size_out[2]);
 
 typedef struct UiSysRec {
     struct UiSysRec *next;
@@ -348,6 +361,14 @@ static inline bool sys_check_items(UiSysReader *r, bool bar) {
     return !r->bad && depth == 0u;
 }
 
+// A real day of the Gregorian calendar.
+static inline bool ui_system_day_ok(uint32_t year, uint32_t month, uint32_t day) {
+    static const uint8_t days[12] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (year < 1u || year > 9999u || month < 1u || month > 12u || day < 1u || day > days[month - 1u]) return false;
+    bool leap = (year % 4u == 0u && year % 100u != 0u) || year % 400u == 0u;
+    return month != 2u || day < 29u || leap;
+}
+
 // Whether `data` is a whole, well-formed message for `key`.
 static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t len) {
     UiSysReader r = ui_sys_reader(data, len);
@@ -413,6 +434,13 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
             uint32_t token = ui_sys_u32(&r);
             (void)ui_sys_u32(&r);
             return !r.bad && r.at == r.end && sys_file_name_ok(name) && token != 0u;
+        }
+        case UI_SYS_DATE_FIELD: {
+            (void)ui_sys_u32(&r);
+            if (!r.bad && r.at == r.end) return true;
+            uint32_t year = ui_sys_u32(&r), month = ui_sys_u32(&r), day = ui_sys_u32(&r);
+            UiSysStr label = ui_sys_str(&r);
+            return !r.bad && r.at == r.end && label.len <= 255u && ui_system_day_ok(year, month, day);
         }
         case UI_SYS_FILE_DONE:
             (void)ui_sys_u32(&r);
@@ -500,6 +528,15 @@ static inline bool ui_system_emit_surface(uint64_t host, uint32_t slot, bool gai
     uint8_t head[14] = { UI_SYS_EV_SURFACE };
     uint8_t *at = sys_put_u32(head + 1, slot);
     *at++ = gained ? 1u : 0u;
+    sys_put_u32(sys_put_u32(at, (uint32_t)host), (uint32_t)(host >> 32));
+    return sys_emit(head, sizeof(head), NULL, 0u, false);
+}
+
+static inline bool ui_system_emit_date(uint64_t host, uint32_t slot, uint32_t year, uint32_t month, uint32_t day) {
+    if (!ui_system_day_ok(year, month, day)) return false;
+    uint8_t head[25] = { UI_SYS_EV_DATE };
+    uint8_t *at = sys_put_u32(sys_put_u32(head + 1, slot), year);
+    at = sys_put_u32(sys_put_u32(at, month), day);
     sys_put_u32(sys_put_u32(at, (uint32_t)host), (uint32_t)(host >> 32));
     return sys_emit(head, sizeof(head), NULL, 0u, false);
 }
@@ -761,6 +798,12 @@ uint64_t blood_ui_system_get(uint64_t host, uint64_t key, uint8_t *out, uint64_t
         if (out && cap >= 4u) sys_put_u32(out, ms);
         return 4u;
     }
+    if (key == UI_SYS_DATE_SIZE) {
+        uint32_t size[2] = { 0u, 0u };
+        if (!ui_system_platform_date_size(size)) return 0u;
+        if (out && cap >= 8u) sys_put_u32(sys_put_u32(out, size[0]), size[1]);
+        return 8u;
+    }
     if ((key & 0xFFFFFFFFu) == UI_SYS_PICTURE_BYTES) {
         uint32_t token = (uint32_t)(key >> 32);
         uint64_t size = 0u;
@@ -809,4 +852,5 @@ static uint64_t ui_system_platform_frame_times(uint64_t host, uint8_t *out, uint
 }
 static void ui_system_platform_wake(void) {}
 static bool ui_system_platform_idle(uint32_t *ms_out) { (void)ms_out; return false; }
+static bool ui_system_platform_date_size(uint32_t size_out[2]) { (void)size_out; return false; }
 #endif
