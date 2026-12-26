@@ -62,6 +62,8 @@ static UiSysRole sys_role(uint8_t role) {
         case UI_SYS_ROLE_FULL_SCREEN:  return (UiSysRole){ @selector(toggleFullScreen:), "f", cmd | NSEventModifierFlagControl };
         // sys_build_menu gives it the submenu the system fills.
         case UI_SYS_ROLE_SERVICES:     return (UiSysRole){ NULL, "", 0 };
+        // The system finds it by its identifier.
+        case UI_SYS_ROLE_IMPORT:       return (UiSysRole){ NULL, "", 0 };
         case UI_SYS_ROLE_ALL_TO_FRONT: return (UiSysRole){ @selector(arrangeInFront:), "", 0 };
         default:                       return (UiSysRole){ NULL, "", 0 };
     }
@@ -101,6 +103,7 @@ static NSMenu *sys_build_menu(UiSysReader *r, UiSysMenuTarget *target, NSString 
                                                    keyEquivalent:[NSString stringWithUTF8String:role.key]];
             item.keyEquivalentModifierMask = role.mods;
             if (it.role == UI_SYS_ROLE_QUIT) item.target = g_app_delegate;
+            if (it.role == UI_SYS_ROLE_IMPORT) item.identifier = NSMenuItemImportFromDeviceIdentifier;
             if (it.role == UI_SYS_ROLE_SERVICES) {
                 item.submenu = [[NSMenu alloc] initWithTitle:name];
                 if (bar) NSApp.servicesMenu = item.submenu;
@@ -403,14 +406,55 @@ static void sys_push_drop(uint64_t host, NSView *view, NSPoint win_pt, uint32_t 
     post_wakeup_event();
 }
 
+// Picture data a pasteboard can hold, the formats as made before the one AppKit converts to.
+static NSArray<NSString *> *sys_picture_types(void) {
+    static NSArray<NSString *> *types = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        types = @[ @"public.png", @"public.jpeg", @"public.heic", @"public.heif",
+                   @"org.webmproject.webp", @"com.compuserve.gif", @"public.tiff" ];
+    });
+    return types;
+}
+
+// The view answers for no picture from the import menu (an iPhone's camera): NSResponder's own
+// answer sends the question on to the window and to a responder an app put behind it.
+static uint8_t sys_accepts(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s ? s->accepts : 0u;
+}
+
+@interface UiSysPromise : NSObject <NSFilePromiseProviderDelegate>
+@property(nonatomic) uint32_t dragId;
+@property(nonatomic, copy) NSString *name;
+@property(nonatomic) bool isPicture;
+@property(atomic, strong) NSData *picture; // of a drag_picture; its bytes are wiped with it
+@property(atomic) bool written;
+@property(nonatomic) bool ended;
+@property(nonatomic, strong) NSPasteboard *board;
+@property(nonatomic) NSInteger boardChange;
+- (void)letGo;
+@end
+
+static UiSysPromise *g_sys_dragged = nil; // the drag going on; main thread
+
 @interface UiMetalView (UiSystem) <NSDraggingSource>
 @end
 
 @implementation UiMetalView (UiSystem)
+// Whether the drag counts as pictures. A file is a file, unless the window takes none.
+- (BOOL)sysPictures:(id<NSDraggingInfo>)info {
+    uint8_t takes = sys_accepts(self.shellHandle);
+    if ((takes & UI_SYS_TAKES_PICTURES) == 0u) return NO;
+    NSPasteboard *board = info.draggingPasteboard;
+    if ((takes & UI_SYS_TAKES_FILES) != 0u && [board availableTypeFromArray:@[ NSPasteboardTypeFileURL ]]) return NO;
+    return [board availableTypeFromArray:sys_picture_types()] != nil;
+}
 // Blood answers a turn later whether the view at the pointer takes the files; AppKit asks again
 // all the time while a drag is over the window, moving or not.
 - (NSDragOperation)sysOver:(id<NSDraggingInfo>)info {
-    sys_push_drop(self.shellHandle, self, info.draggingLocation, UI_DROP_OVER);
+    uint32_t what = [self sysPictures:info] ? UI_DROP_PICTURES : 0u;
+    sys_push_drop(self.shellHandle, self, info.draggingLocation, UI_DROP_OVER | what);
     BORROW_SHELL(s, self.shellHandle);
     return s && s->drop_takes ? NSDragOperationCopy : NSDragOperationNone;
 }
@@ -420,6 +464,11 @@ static void sys_push_drop(uint64_t host, NSView *view, NSPoint win_pt, uint32_t 
     sys_push_drop(self.shellHandle, self, info ? info.draggingLocation : NSZeroPoint, UI_DROP_LEAVE);
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)info {
+    if ([self sysPictures:info]) {
+        uint32_t got = [self sysDropPictures:info.draggingPasteboard];
+        sys_push_drop(self.shellHandle, self, info.draggingLocation, got != 0u ? (UI_DROP_FILES | UI_DROP_PICTURES | got << 8) : UI_DROP_LEAVE);
+        return got != 0u;
+    }
     NSArray *urls = [info.draggingPasteboard readObjectsForClasses:@[ [NSURL class] ]
                                                            options:@{ NSPasteboardURLReadingFileURLsOnlyKey : @YES }];
     uint32_t count = 0u, token = 0u;
@@ -438,28 +487,50 @@ static void sys_push_drop(uint64_t host, NSView *view, NSPoint win_pt, uint32_t 
     return token != 0u;
 }
 
+- (uint32_t)sysDropPictures:(NSPasteboard *)board {
+    // The bytes in memory. A promised file is left alone: AppKit would have it written first.
+    NSMutableArray<NSData *> *held = [NSMutableArray array];
+    UiSysStr parts[UI_SYS_MAX_PICTURES];
+    uint32_t count = 0u;
+    for (NSPasteboardItem *item in board.pasteboardItems) {
+        if (count == UI_SYS_MAX_PICTURES) break;
+        NSString *type = [item availableTypeFromArray:sys_picture_types()];
+        NSData *data = type ? [item dataForType:type] : nil;
+        if (data.length == 0u || data.length > UI_SYS_MAX_PICTURE) continue;
+        [held addObject:data];
+        parts[count++] = (UiSysStr){ .ptr = data.bytes, .len = (uint32_t)data.length };
+    }
+    return ui_system_put_picture_drop(self.shellHandle, parts, count);
+}
+
 - (NSDragOperation)draggingSession:(NSDraggingSession *)session
     sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
     (void)session; (void)context;
     return NSDragOperationCopy;
 }
 - (void)draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)point operation:(NSDragOperation)op {
-    (void)session; (void)point;
+    (void)point;
     uint32_t drag_id = 0u;
     {
         BORROW_SHELL(s, self.shellHandle);
         if (s) drag_id = s->drag_id;
     }
     sys_release_buttons(self.shellHandle);
+    UiSysPromise *dragged = g_sys_dragged;
+    g_sys_dragged = nil;
+    if (dragged) {
+        dragged.board = session.draggingPasteboard;
+        dragged.boardChange = dragged.board.changeCount;
+        dragged.ended = true;
+        if (op == NSDragOperationNone || dragged.written) [dragged letGo];
+        // Something took it: it has a minute to read what it was offered.
+        else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [dragged letGo]; });
+    }
     (void)ui_system_emit_drag_ended(drag_id, op != NSDragOperationNone);
 }
 @end
 
 // One file the receiver of a drag may ask for. The provider keeps it alive as its userInfo.
-@interface UiSysPromise : NSObject <NSFilePromiseProviderDelegate>
-@property(nonatomic) uint32_t dragId;
-@property(nonatomic, copy) NSString *name;
-@end
 
 typedef void (^UiSysWritten)(NSError *);
 static NSMutableDictionary<NSNumber *, UiSysWritten> *g_sys_writes = nil; // guarded by its class
@@ -481,6 +552,13 @@ static bool sys_file_done(uint32_t token, bool ok) {
 }
 
 @implementation UiSysPromise
+// Main thread. Takes the picture off the drag pasteboard, which otherwise keeps it until the next
+// drag. A write that has begun holds it until it is through.
+- (void)letGo {
+    if (self.board && self.board.changeCount == self.boardChange) [self.board clearContents];
+    self.board = nil;
+    self.picture = nil;
+}
 - (NSString *)filePromiseProvider:(NSFilePromiseProvider *)provider fileNameForType:(NSString *)type {
     (void)provider; (void)type;
     return self.name;
@@ -497,6 +575,18 @@ static bool sys_file_done(uint32_t token, bool ok) {
           writePromiseToURL:(NSURL *)url
           completionHandler:(void (^)(NSError *))written {
     (void)provider;
+    if (self.isPicture) {
+        NSData *data = self.picture;
+        // Straight to the place itself. The atomic kind would write a second file beside it first.
+        NSError *error = nil;
+        BOOL ok = data != nil && [data writeToURL:url options:0 error:&error];
+        written(ok ? nil : (error ? error : sys_write_error()));
+        if (ok) dispatch_async(dispatch_get_main_queue(), ^{
+            self.written = true;
+            if (self.ended) [self letGo];
+        });
+        return;
+    }
     uint32_t token = 0u;
     @synchronized([UiSysPromise class]) {
         if (!g_sys_writes) g_sys_writes = [NSMutableDictionary dictionary];
@@ -537,6 +627,98 @@ static uint64_t sys_drag_file(uint64_t host, const uint8_t *data, uint64_t len) 
     [item setDraggingFrame:NSMakeRect(pt.x - 16.0, pt.y - 16.0, 32.0, 32.0)
                   contents:[[NSWorkspace sharedWorkspace] iconForContentType:ut]];
     return [view beginDraggingSessionWithItems:@[ item ] event:e source:(UiMetalView *)view] ? 1u : 0u;
+}
+
+// Offers a picture's bytes beside the promise of a file, for programs that take no files. They
+// leave this process only when a program asks for them.
+@interface UiSysPictureProvider : NSFilePromiseProvider
+@end
+
+@implementation UiSysPictureProvider
+- (NSArray<NSPasteboardType> *)writableTypesForPasteboard:(NSPasteboard *)board {
+    return [[super writableTypesForPasteboard:board] arrayByAddingObject:self.fileType];
+}
+- (NSPasteboardWritingOptions)writingOptionsForType:(NSPasteboardType)type pasteboard:(NSPasteboard *)board {
+    if ([type isEqualToString:self.fileType]) return NSPasteboardWritingPromised;
+    return [super writingOptionsForType:type pasteboard:board];
+}
+- (id)pasteboardPropertyListForType:(NSPasteboardType)type {
+    if ([type isEqualToString:self.fileType]) return ((UiSysPromise *)self.userInfo).picture;
+    return [super pasteboardPropertyListForType:type];
+}
+@end
+
+// Takes a waiting picture out as data over the very same block, wiped when the last user lets go.
+static NSData *sys_picture_data(uint32_t token) {
+    UiSysRec *rec = ui_system_take_picture(token);
+    if (!rec) return nil;
+    return [[NSData alloc] initWithBytesNoCopy:rec->data length:rec->len deallocator:^(void *bytes, NSUInteger n) {
+        (void)bytes; (void)n;
+        sys_rec_free(rec);
+    }];
+}
+
+static NSString *sys_picture_type(NSData *data) {
+    static NSString *const types[] = { nil, @"public.png", @"public.jpeg", @"public.heic", @"org.webmproject.webp", @"com.compuserve.gif", @"public.tiff" };
+    return types[ui_system_picture_kind(data.bytes, data.length)];
+}
+
+// The small picture at the pointer: at most 120 points wide and high, corners of 6.
+static NSImage *sys_drag_image(NSData *shown) {
+    NSImage *image = shown ? [[NSImage alloc] initWithData:shown] : nil;
+    NSSize full = image.size;
+    if (!image || full.width <= 0.0 || full.height <= 0.0) return nil;
+    double k = 120.0 / fmax(full.width, full.height);
+    NSSize size = NSMakeSize(full.width * k, full.height * k);
+    return [NSImage imageWithSize:size flipped:NO drawingHandler:^BOOL(NSRect to) {
+        [[NSBezierPath bezierPathWithRoundedRect:to xRadius:6.0 yRadius:6.0] addClip];
+        [image drawInRect:to];
+        return YES;
+    }];
+}
+
+// The provider for a picture drag, or nil. Apart from the drag itself, so that a probe can put it
+// on a pasteboard of its own.
+static UiSysPictureProvider *sys_picture_provider(uint32_t drag_id, NSString *name, uint32_t token) {
+    NSData *data = sys_picture_data(token);
+    if (!data) return nil;
+    UiSysPromise *promise = [[UiSysPromise alloc] init];
+    promise.dragId = drag_id;
+    promise.name = name;
+    promise.isPicture = true;
+    promise.picture = data;
+    UiSysPictureProvider *provider = [[UiSysPictureProvider alloc] initWithFileType:sys_picture_type(data) delegate:promise];
+    provider.userInfo = promise;
+    return provider;
+}
+
+static uint64_t sys_drag_picture(uint64_t host, const uint8_t *data, uint64_t len) {
+    UiSysReader r = ui_sys_reader(data, len);
+    uint32_t drag_id = ui_sys_u32(&r);
+    NSString *name = sys_nsstring(ui_sys_str(&r));
+    uint32_t token = ui_sys_u32(&r);
+    NSImage *image = sys_drag_image(sys_picture_data(ui_sys_u32(&r)));
+    NSEvent *e = [NSApp currentEvent];
+    if (!e || ([NSEvent pressedMouseButtons] & 1u) == 0u) return 0u;
+    if (e.type != NSEventTypeLeftMouseDragged && e.type != NSEventTypeLeftMouseDown) return 0u;
+    NSView *view = nil;
+    {
+        BORROW_SHELL(s, host);
+        if (!s || s->headless || !s->metal_view || e.window != s->window) return 0u;
+        view = s->metal_view;
+        s->drag_id = drag_id;
+    }
+    UiSysPictureProvider *provider = sys_picture_provider(drag_id, name, token);
+    if (!provider) return 0u;
+    if (!image) image = [[NSWorkspace sharedWorkspace] iconForContentType:[UTType typeWithIdentifier:provider.fileType]];
+    NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:provider];
+    NSPoint pt = [view convertPoint:e.locationInWindow fromView:nil];
+    NSSize size = image.size;
+    [item setDraggingFrame:NSMakeRect(pt.x - size.width / 2.0, pt.y - size.height / 2.0, size.width, size.height) contents:image];
+    g_sys_dragged = provider.userInfo;
+    if ([view beginDraggingSessionWithItems:@[ item ] event:e source:(UiMetalView *)view]) return 1u;
+    g_sys_dragged = nil;
+    return 0u;
 }
 
 // ---- Native views in `View.surface` slots ----
@@ -766,12 +948,15 @@ static uint64_t sys_frame_name(uint64_t host, const uint8_t *data, uint64_t len)
 
 // ---- Messages from Blood ----
 
-static uint64_t sys_accept_files(uint64_t host, bool accept) {
+static uint64_t sys_accept(uint64_t host, uint8_t takes) {
     BORROW_SHELL(s, host);
     if (!s || s->headless || !s->metal_view) return 0u;
     s->drop_takes = false;
-    if (accept) [s->metal_view registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
-    else [s->metal_view unregisterDraggedTypes];
+    s->accepts = takes;
+    NSArray<NSString *> *types = (takes & UI_SYS_TAKES_FILES) != 0u ? @[ NSPasteboardTypeFileURL ] : @[];
+    if ((takes & UI_SYS_TAKES_PICTURES) != 0u) types = [types arrayByAddingObjectsFromArray:sys_picture_types()];
+    [s->metal_view unregisterDraggedTypes];
+    if (types.count > 0u) [s->metal_view registerForDraggedTypes:types];
     return 1u;
 }
 
@@ -795,7 +980,7 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
             case UI_SYS_MENU_BAR:      return sys_set_menu_bar(data, len);
             case UI_SYS_STATUS_ITEM:   return sys_set_status_item(data, len);
             case UI_SYS_POPUP_MENU:    return sys_popup(host, data, len);
-            case UI_SYS_ACCEPT_FILES:  return sys_accept_files(host, len == 1u && data[0] == 1u);
+            case UI_SYS_ACCEPT_FILES:  return sys_accept(host, len == 1u ? data[0] : 0u);
             case UI_SYS_DROP_VERDICT: {
                 BORROW_SHELL(s, host);
                 if (!s) return 0u;
@@ -806,6 +991,7 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
             case UI_SYS_FRAME_NAME:    return sys_frame_name(host, data, len);
             case UI_SYS_FOCUS_SURFACE: return sys_focus_surface(host, data, len);
             case UI_SYS_DRAG_FILE:     return len > 0u ? sys_drag_file(host, data, len) : 0u;
+            case UI_SYS_DRAG_PICTURE:  return sys_drag_picture(host, data, len);
             default:                   return 0u;
         }
     }

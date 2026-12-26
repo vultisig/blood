@@ -15,11 +15,19 @@ pub const SYS_FOCUS_SURFACE: u64 = 7u64
 pub const SYS_DRAG_FILE: u64 = 8u64
 pub const SYS_FILE_DONE: u64 = 9u64
 pub const SYS_FRAME_NAME: u64 = 10u64
+pub const SYS_DRAG_PICTURE: u64 = 11u64
+pub const SYS_PICTURE: u64 = 12u64
+pub const SYS_PICTURE_FORGET: u64 = 13u64
 pub const SYS_FIELD_TEXT: u64 = 32u64
 pub const SYS_NEXT_EVENT: u64 = 16u64
 pub const SYS_APPEARANCE: u64 = 17u64
 pub const SYS_DROP_PATHS: u64 = 18u64
 pub const SYS_IDLE_MS: u64 = 19u64
+pub const SYS_PICTURE_BYTES: u64 = 20u64
+
+/// What `SYS_ACCEPT_FILES` lets a window take.
+pub const SYS_TAKES_FILES: u8 = 1u8
+pub const SYS_TAKES_PICTURES: u8 = 2u8
 
 pub const SYS_OP_ITEM: u8 = 1u8
 pub const SYS_OP_SEPARATOR: u8 = 2u8
@@ -105,6 +113,84 @@ pub enum SystemEvent {
     Reopen { visible: bool }
 }
 
+/// The format of a picture, told by its first bytes, never by what its source called it.
+@derive(Copy, Eq, Show)
+pub enum PictureKind { Png, Jpeg, Heic, WebP, Gif, Tiff }
+
+fn PictureKind.from_raw(raw: u32) -> Option<ui.PictureKind> {
+    match raw {
+        1u32 => .Some(.Png)
+        2u32 => .Some(.Jpeg)
+        3u32 => .Some(.Heic)
+        4u32 => .Some(.WebP)
+        5u32 => .Some(.Gif)
+        6u32 => .Some(.Tiff)
+        _ => .None
+    }
+}
+
+/// The usual file name ending, without the dot.
+@budget(max_heap_allocs: 0)
+pub fn PictureKind.extension(k: ui.PictureKind) -> str {
+    match k { .Png => "png", .Jpeg => "jpeg", .Heic => "heic", .WebP => "webp", .Gif => "gif", .Tiff => "tiff" }
+}
+
+/// An encoded picture on its way in or out of the app, such as one dropped from a browser. A
+/// handle: the bytes are in one block of the host's, never in a file or a message, and are
+/// overwritten once they are read, dragged out, forgotten, or their window closes. It is used
+/// once; copies of the handle name the same picture. Waiting are at most 32 pictures of 64 MiB
+/// each and 256 MiB together; one more pushes out the oldest.
+///
+/// What the system keeps is beyond this: a program that dragged a picture in, and one that
+/// received one, have copies of their own.
+@derive(Copy, Eq, Show)
+pub struct Picture {
+    pub kind: ui.PictureKind = .Png
+    pub len: u64 = 0u64
+    priv token: u32 = 0u32
+}
+
+/// Copies an encoded picture into a new handle, for `ui.app.Shell.drag_picture`; `.None` when the
+/// bytes are no picture or too many. The caller still wipes its own.
+pub fn Picture.from_bytes(bytes: [u8]) -> Option<ui.Picture> needs { ui.WindowHost } {
+    let got = ui.WindowHost.system_set(0u64, ui.engine.SYS_PICTURE, bytes)
+    Picture.from_host((got >> 32u64).to_u32(), bytes.len, (got & 4294967295u64).to_u32())
+}
+
+/// Lends the picture's bytes to `f` and overwrites them after it, also when the program traps
+/// inside; `.None` when they are gone. Works on any thread, so a slow reader belongs in a task.
+/// The picture comes from outside: treat the bytes as untrusted.
+pub fn Picture.with_bytes<R>(p: ui.Picture, f: |[u8]| -> R from {}) -> Option<R> needs { ui.WindowHost } {
+    if p.token == 0u32 { return .None }
+    let room: Vec<u8> = Vec.filled(p.len, 0u8)
+    let guard = std.crypto.trap_wipe_begin(room.view_of())
+    defer {
+        std.mem.volatile_zero(mut room)
+        std.crypto.trap_wipe_end(guard)
+    }
+    let key = ui.engine.SYS_PICTURE_BYTES | (p.token.to_u64() << 32u64)
+    if ui.WindowHost.system_get(0u64, key, mut room) != p.len { return .None }
+    .Some(f(room.view_of()))
+}
+
+/// Overwrites the picture without reading it. For one the app does not want.
+pub fn Picture.forget(p: ui.Picture) needs { ui.WindowHost } {
+    if p.token == 0u32 { return }
+    let _ = ui.WindowHost.system_set(0u64, ui.engine.SYS_PICTURE_FORGET | (p.token.to_u64() << 32u64), [])
+}
+
+fn Picture.from_host(raw_kind: u32, len: u64, token: u32) -> Option<ui.Picture> {
+    let .Some(kind) = PictureKind.from_raw(raw_kind) else { return .None }
+    if token == 0u32 { .None } else { .Some(ui.Picture { kind, len, token }) }
+}
+
+fn Picture.raw_token(p: ui.Picture) -> u32 { p.token }
+
+/// Overwrites every picture that waits. For an app that locks.
+pub fn forget_pictures() needs { ui.WindowHost } {
+    let _ = ui.WindowHost.system_set(0u64, ui.engine.SYS_PICTURE_FORGET, [])
+}
+
 /// Answers `SystemEvent.FileWanted`: `ok` when the file was written.
 pub fn finish_file(token: u32, ok: bool) -> bool needs { ui.WindowHost } {
     let m: Vec<u8> = Vec.with_capacity(5u64)
@@ -135,6 +221,9 @@ pub enum MenuRole {
     BringAllToFront
     /// The system's Services submenu, for the application menu.
     Services
+    /// Filled by the system with the cameras and scanners of nearby devices, once a responder of
+    /// the app's own behind the window says that it takes pictures; the toolkit has none.
+    ImportFromDevice
 }
 
 @budget(max_heap_allocs: 0)
@@ -157,6 +246,7 @@ pub fn MenuRole.raw(r: ui.MenuRole) -> u8 {
         .FullScreen => 15u8
         .BringAllToFront => 16u8
         .Services => 17u8
+        .ImportFromDevice => 18u8
     }
 }
 
@@ -227,6 +317,13 @@ fn SysReader.text(mut r: SysReader, data: [u8]) -> str {
     b.finish()
 }
 
+fn SysReader.picture(mut r: SysReader, data: [u8]) -> Option<ui.Picture> {
+    let token = r.word(data)
+    let kind = r.byte(data).to_u32()
+    let len = r.word(data).to_u64()
+    if r.bad { .None } else { ui.Picture.from_host(kind, len, token) }
+}
+
 /// One decoded `SYS_NEXT_EVENT` record.
 @derive(Eq, Show)
 pub enum SysRecord {
@@ -278,11 +375,7 @@ pub fn sys_decode(data: [u8]) -> Option<ui.engine.SysRecord> {
 
 /// Overwrites a buffer that may have held a link or a path.
 pub fn sys_wipe(mut m: Vec<u8>) {
-    let i: u64 = 0u64
-    while i < m.len() {
-        m[i] = 0u8
-        i += 1u64
-    }
+    std.mem.volatile_zero(mut m)
     m.clear()
 }
 
@@ -314,6 +407,23 @@ pub fn sys_decode_paths(data: [u8]) -> Vec<str> {
         let path = r.text(data)
         if r.bad { return [] }
         out.push(move path)
+    }
+    out
+}
+
+/// The pictures of the drop `token` on `host`, like [[sys_drop_paths]].
+pub fn sys_drop_pictures(host: u64, token: u32) -> Vec<ui.Picture> needs { ui.WindowHost } {
+    let buf: Vec<u8> = []
+    if !sys_read(host, ui.engine.SYS_DROP_PATHS | (token.to_u64() << 32u64), mut buf) { return [] }
+    sys_decode_pictures(buf.view_of())
+}
+
+pub fn sys_decode_pictures(data: [u8]) -> Vec<ui.Picture> {
+    let out: Vec<ui.Picture> = []
+    let r = SysReader {}
+    while r.at < data.len {
+        let .Some(p) = r.picture(data) else { return [] }
+        out.push(p)
     }
     out
 }
