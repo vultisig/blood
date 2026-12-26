@@ -5318,7 +5318,7 @@ uint64_t ui_metal_shader_reload_status(UiMetal *m, uint8_t *msg_out, uint64_t ms
 }
 
 // One separable blur direction: src into dst with taps step apart (in uv units).
-static bool encode_blur_pass(id<MTLRenderPipelineState> blur_pso, id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, float step_x, float step_y) {
+static bool encode_blur_pass(id<MTLRenderPipelineState> blur_pso, id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, float step_x, float step_y, UiTexelRect only) {
     MTLRenderPassDescriptor *bp = [MTLRenderPassDescriptor renderPassDescriptor];
     bp.colorAttachments[0].texture = dst;
     bp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -5327,6 +5327,7 @@ static bool encode_blur_pass(id<MTLRenderPipelineState> blur_pso, id<MTLCommandB
     if (!be) return false;
     float step[2] = { step_x, step_y };
     [be setRenderPipelineState:blur_pso];
+    [be setScissorRect:(MTLScissorRect){ only.x, only.y, only.w, only.h }];
     [be setFragmentTexture:src atIndex:0];
     [be setFragmentBytes:step length:sizeof(step) atIndex:0];
     [be drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -5728,12 +5729,21 @@ static bool encode_frame_passes(
         enc = nil;
         float sx = 1.0f / (float)m->blur_w;
         float sy = 1.0f / (float)m->blur_h;
-        bool blurred = encode_blur_pass(psos.state[PIPE_BLUR], cb, target_tex, m->blur_tex_a, 1.5f * sx, 0.0f)
-            && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 1.5f * sy)
-            && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_b, m->blur_tex_a, 3.2f * sx, 0.0f)
-            && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 3.2f * sy)
-            && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_b, m->blur_tex_a, 6.0f * sx, 0.0f)
-            && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 6.0f * sy);
+        // Only the texels that end up in a frosted quad: a small capsule costs a small blur.
+        float under[MAX_FROSTED][4];
+        for (uint32_t i = 0; i < f->frost_n; i++) {
+            for (uint32_t k = 0; k < 4u; k++) under[i][k] = f->frost[i].rect[k];
+        }
+        bool blurred = true;
+        for (uint32_t p = 0u; p < UI_BLUR_PASSES && blurred; p++) {
+            UiTexelRect only = ui_blur_region(under, f->frost_n, p, m->blur_w, m->blur_h);
+            bool across = (p & 1u) == 0u;
+            blurred = only.w > 0u && encode_blur_pass(
+                psos.state[PIPE_BLUR], cb,
+                p == 0u ? target_tex : (across ? m->blur_tex_b : m->blur_tex_a), across ? m->blur_tex_a : m->blur_tex_b,
+                across ? UI_BLUR_STEPS[p] * sx : 0.0f, across ? 0.0f : UI_BLUR_STEPS[p] * sy, only
+            );
+        }
         MTLRenderPassDescriptor *op = [MTLRenderPassDescriptor renderPassDescriptor];
         op.colorAttachments[0].texture = target_tex;
         op.colorAttachments[0].loadAction = MTLLoadActionLoad;

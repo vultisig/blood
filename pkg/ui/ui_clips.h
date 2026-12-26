@@ -429,4 +429,44 @@ static inline bool strokes_direct(
     return true;
 }
 
+// The backdrop blur: six passes, across and down in turn at three spacings, each reading four taps
+// to either side. BLUR_STEPS are the spacings in texels of the half-point blur textures.
+#define UI_BLUR_PASSES 6u
+#define UI_BLUR_TAPS   4.0f
+static const float UI_BLUR_STEPS[UI_BLUR_PASSES] = { 1.5f, 1.5f, 3.2f, 3.2f, 6.0f, 6.0f };
+
+typedef struct { uint32_t x, y, w, h; } UiTexelRect;
+
+// The texels that pass `pass` must write for the rects to come out whole: what they cover, and
+// around it what every later pass still reads. The rest of the texture is left undefined.
+// The rects are x, y, w, h in points; all of them empty or outside gives w == 0.
+static inline UiTexelRect ui_blur_region(
+    const float (*rects)[4], uint32_t count, uint32_t pass, uint32_t tex_w, uint32_t tex_h
+) {
+    float x0 = (float)tex_w, y0 = (float)tex_h, x1 = 0.0f, y1 = 0.0f;
+    for (uint32_t i = 0u; i < count; i++) {
+        const float *r = rects[i];
+        if (!(r[2] > 0.0f) || !(r[3] > 0.0f) || !isfinite(r[0] + r[1] + r[2] + r[3])) continue;
+        if (r[0] * 0.5f >= (float)tex_w || r[1] * 0.5f >= (float)tex_h || r[0] + r[2] <= 0.0f || r[1] + r[3] <= 0.0f) continue;
+        x0 = fminf(x0, r[0] * 0.5f);
+        y0 = fminf(y0, r[1] * 0.5f);
+        x1 = fmaxf(x1, (r[0] + r[2]) * 0.5f);
+        y1 = fmaxf(y1, (r[1] + r[3]) * 0.5f);
+    }
+    if (!(x1 > x0) || !(y1 > y0)) return (UiTexelRect){ 0 };
+    // Glass bends the backdrop by 3 points at its rim, and each sample blends two texels.
+    float mx = 3.0f, my = 3.0f;
+    for (uint32_t p = pass + 1u; p < UI_BLUR_PASSES; p++) {
+        float reach = UI_BLUR_STEPS[p] * UI_BLUR_TAPS + 1.0f;
+        if ((p & 1u) == 0u) mx += reach;
+        else my += reach;
+    }
+    x0 = fmaxf(floorf(x0 - mx), 0.0f);
+    y0 = fmaxf(floorf(y0 - my), 0.0f);
+    x1 = fminf(ceilf(x1 + mx), (float)tex_w);
+    y1 = fminf(ceilf(y1 + my), (float)tex_h);
+    if (!(x1 > x0) || !(y1 > y0)) return (UiTexelRect){ 0 };
+    return (UiTexelRect){ (uint32_t)x0, (uint32_t)y0, (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) };
+}
+
 #endif

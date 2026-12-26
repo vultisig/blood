@@ -33,6 +33,8 @@ pub enum Play {
     Resize
     /// The ring turns while `update` is busy for 50 ms once a second.
     Busy
+    /// The list scrolled under a bar and a capsule, solid or of glass: what the material costs.
+    Bars { glass: bool }
 }
 
 pub fn Play.name(p: ui.frames.Play) -> str {
@@ -44,11 +46,12 @@ pub fn Play.name(p: ui.frames.Play) -> str {
         .Type => "type"
         .Resize => "resize"
         .Busy => "busy"
+        .Bars { glass } => if glass { "glass" } else { "solid" }
     }
 }
 
 pub fn plays() -> Vec<ui.frames.Play> {
-    [.List { rows: 1_000u64 }, .List { rows: 10_000u64 }, .Wheel { rows: 1_000u64 }, .Push, .Ring, .Type, .Resize, .Busy]
+    [.List { rows: 1_000u64 }, .List { rows: 10_000u64 }, .Wheel { rows: 1_000u64 }, .Push, .Ring, .Type, .Resize, .Busy, .Bars { glass: false }, .Bars { glass: true }]
 }
 
 @derive(Eq, Show, Copy)
@@ -104,7 +107,7 @@ priv fn Bench.step(mut s: ui.frames.Bench, now_ns: u64) {
     let dt = (now_ns - s.last_ns).to_f32() / 1_000_000_000.0
     s.last_ns = now_ns
     match s.play {
-        .List { .. } => {
+        .List { .. } | .Bars { .. } => {
             let dy = SPEED * dt
             if dt > 0.0 && !s.list.scroll_by(if s.down { dy } else { 0.0 - dy }) { s.down = !s.down }
             // Turn round every two seconds as well, so that both directions are seen.
@@ -206,6 +209,22 @@ pub fn bench_draw(s: ui.frames.Bench, mut v: ui.View<ui.frames.Msg>) {
             }
             if (s.play is .Ring) || (s.play is .Busy) || (s.play is .Wheel { .. }) { draw_ring(s, mut v) }
             if s.has_list() { draw_list(s, mut v) }
+        }
+        if s.play is .Bars { glass } {
+            let b = ui.Backdrops.new(glass, ui.Appearance { dark: true })
+            let tint = ui.Color.from_rgb(0x2c2c2eu32, 1.0)
+            let bar = v.style(b.style(.Solid, tint, ink(1.0), ui.Style { radius: 16.0, pad: ui.Insets.xy(16.0, 0.0) }))
+            let pill = v.style(b.style(.Thin, tint, ink(1.0), ui.Style { radius: 18.0, pad: ui.Insets.xy(16.0, 0.0) }))
+            let label = v.style(ui.Style { color: .Some(ink(1.0)), font: ui.Font.sized(14.0, ui.FACE_MEDIUM) })
+            v.col("bars", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.row("bar", ui.Box { style: bar, w: .Fill, h: .Fixed { pt: 52.0 }, align: .Center }) { mut v =>
+                    v.text_box("all", "All logins", .Fill, .Fixed { pt: 18.0 }, label)
+                }
+                v.spacer("between", .Fill, .Fill)
+                v.row("pill", ui.Box { style: pill, w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 36.0 }, align: .Center }) { mut v =>
+                    v.text_box("copied", "Password copied", .Fill, .Fixed { pt: 18.0 }, label)
+                }
+            }
         }
         if s.play is .Push {
             // The app's own curve for this: half a second, no bounce.
