@@ -99,7 +99,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 - (NSRect)screenFrameForElement:(UiA11yElement *)el;
 - (void)emitAction:(uint32_t)action nodeId:(uint64_t)nodeId;
 - (void)rebuildLinks;
-- (NSArray<UiA11yElement *> *)shownChildrenOf:(NSArray<UiA11yElement *> *)kids;
+- (NSArray<UiA11yElement *> *)shown:(NSArray<UiA11yElement *> *)kids in:(UiA11yElement *)owner;
 - (NSArray<UiA11yElement *> *)rowsOf:(UiA11yElement *)list;
 - (UiA11yElement *)takeStandInFor:(const UiA11yNode *)n;
 - (void)keepStandIn:(UiA11yElement *)el;
@@ -308,7 +308,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     UiA11yStore *st = self.store;
     if (!st) return @[];
     if (self.roleRaw == UI_A11Y_ROLE_LIST) return [st rowsOf:self];
-    return [st shownChildrenOf:self.childList];
+    return [st shown:self.childList in:self];
 }
 
 - (NSRect)accessibilityFrame {
@@ -451,12 +451,14 @@ static uint64_t next_update_seq(UiA11yStore *st) {
     return [view.window convertRectToScreen:wr];
 }
 
-// `kids` with each layout box replaced by what is in it.
-- (NSArray<UiA11yElement *> *)shownChildrenOf:(NSArray<UiA11yElement *> *)kids {
+// `kids` with each layout box replaced by what is in it, and without what the name of `owner`
+// says already.
+- (NSArray<UiA11yElement *> *)shown:(NSArray<UiA11yElement *> *)kids in:(UiA11yElement *)owner {
     NSMutableArray<UiA11yElement *> *out = [NSMutableArray arrayWithCapacity:kids.count];
+    BOOL named = owner.labelText.length > 0;
     for (UiA11yElement *el in kids) {
-        if ([el isAccessibilityElement]) [out addObject:el];
-        else [out addObjectsFromArray:[self shownChildrenOf:el.childList]];
+        if (![el isAccessibilityElement]) [out addObjectsFromArray:[self shown:el.childList in:owner]];
+        else if (!owner || !ui_ax_hides(owner.roleRaw, named, el.roleRaw)) [out addObject:el];
     }
     return out;
 }
@@ -474,11 +476,11 @@ static uint64_t next_update_seq(UiA11yStore *st) {
         if (first == 0u || el.posInSet < first) first = el.posInSet;
         if (el.posInSet > last) { last = el.posInSet; near = el; }
     }
-    if (!near) return [self shownChildrenOf:list.childList];
+    if (!near) return [self shown:list.childList in:list];
     uint32_t from = 0u, to = 0u;
     ui_ax_row_span(near.setSize, first, last, &from, &to);
     NSMutableArray<UiA11yElement *> *out = [NSMutableArray arrayWithCapacity:(NSUInteger)(to - from + 1u) + rest.count];
-    [out addObjectsFromArray:[self shownChildrenOf:rest]];
+    [out addObjectsFromArray:[self shown:rest in:list]];
     for (uint32_t pos = from; pos <= to; pos++) {
         NSNumber *key = @(pos);
         UiA11yElement *el = built[key];
@@ -1061,7 +1063,7 @@ void *ui_mac_a11y_root_children(UiMacA11y *a) {
 void *ui_mac_a11y_shown_roots(UiMacA11y *a) {
     UiA11yStore *st = store_of(a);
     if (!st) return NULL;
-    return (void *)CFAutorelease(CFBridgingRetain([st shownChildrenOf:st.roots]));
+    return (void *)CFAutorelease(CFBridgingRetain([st shown:st.roots in:nil]));
 }
 
 void *ui_mac_a11y_focused_element(UiMacA11y *a) {
@@ -1079,6 +1081,13 @@ void *ui_mac_a11y_hit_test(UiMacA11y *a, float screen_x, float screen_y) {
     for (NSInteger i = (NSInteger)roots.count - 1; i >= 0; i--) {
         UiA11yElement *r = roots[(NSUInteger)i];
         id hit = [r accessibilityHitTest:pt];
+        if ([hit isKindOfClass:[UiA11yElement class]]) {
+            // The text of a control is part of the control.
+            UiA11yElement *el = hit;
+            id up = [el accessibilityParent];
+            UiA11yElement *owner = [up isKindOfClass:[UiA11yElement class]] ? up : nil;
+            if (owner && ui_ax_hides(owner.roleRaw, owner.labelText.length > 0, el.roleRaw)) hit = owner;
+        }
         if (hit) return (__bridge void *)hit;
     }
     return NULL;

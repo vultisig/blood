@@ -115,6 +115,26 @@ static inline bool ui_ax_is_layout(const UiA11yNode *n) {
         && n->actions == 0u && !ui_ax_has_range(n);
 }
 
+// Plain text and pictures inside a named control are in its name already, and are not read again
+// as elements of their own.
+static inline bool ui_ax_hides(uint8_t owner, bool owner_named, uint8_t child) {
+    return owner_named && ui_ax_can_press(owner) && (child == UI_A11Y_ROLE_LABEL || child == UI_A11Y_ROLE_IMAGE);
+}
+
+// Whether node `i` of a whole tree is an element to a reader.
+static inline bool ui_ax_is_shown(const UiA11yNode *nodes, uint64_t count, uint64_t i) {
+    if (ui_ax_is_layout(&nodes[i])) return false;
+    uint64_t up = nodes[i].parent;
+    for (uint64_t step = 0u; up != 0u && step < count; step++) {
+        const UiA11yNode *p = NULL;
+        for (uint64_t k = 0u; k < count && !p; k++) if (nodes[k].id == up) p = &nodes[k];
+        if (!p) return true;
+        if (!ui_ax_is_layout(p)) return !ui_ax_hides(p->role, p->label_len > 0u, nodes[i].role);
+        up = p->parent;
+    }
+    return true;
+}
+
 // ---- rows that are not built ----
 
 // Above this many rows only the built ones and their neighbours are listed.

@@ -918,7 +918,7 @@ priv fn append_derived_span(mut t: ui.engine.SemTree, src: Vec<u8>, at: u32, len
 /// Roles named by the text inside them when nothing names them outright.
 @budget(max_heap_allocs: 0)
 priv fn names_itself(role: ui.engine.Role) -> bool {
-    role is .Button | .Link | .RadioButton | .CheckBox | .Tab | .MenuItem | .PopUpButton
+    role is .Button | .ListItem | .Link | .RadioButton | .CheckBox | .Tab | .MenuItem | .PopUpButton
 }
 
 /// Resolves derived accessible labels for unnamed clickable buttons recorded during `build`:

@@ -41,7 +41,7 @@ priv fn printer(w: ui.Scene<Msg>) -> str {
         s.push(".pos_in_set=${n.pos_in_set}u,.set_size=${n.set_size}u,.role=${n.role.to_u64()}u,.flags=${n.flags.to_u64()}u,.actions=${n.actions.to_u64()}u,.level=${n.level}u,")
         s.push(".help_at=${n.help_at}u,.help_len=${n.help_len}u,.range_now=${n.range_now}f,.range_min=${n.range_min}f,.range_max=${n.range_max}f},\n")
     }
-    s.push("};\nint main(void) {\n  uint64_t n = sizeof(nodes) / sizeof(nodes[0]);\n  for (uint64_t i = 0; i < n; i++)\n    if (!ui_ax_is_layout(&nodes[i])) ui_ax_print(stdout, &nodes[i], text, sizeof(text) - 1u);\n  return 0;\n}\n")
+    s.push("};\nint main(void) {\n  uint64_t n = sizeof(nodes) / sizeof(nodes[0]);\n  for (uint64_t i = 0; i < n; i++)\n    if (ui_ax_is_shown(nodes, n, i)) ui_ax_print(stdout, &nodes[i], text, sizeof(text) - 1u);\n  return 0;\n}\n")
     s
 }
 

@@ -329,6 +329,27 @@ test "walking on from the last row in sight brings the next one, all the way dow
     }
 }
 
+priv fn plain_rows_draw(s: App, mut v: ui.View<Msg>) {
+    let at = s.list.shown()
+    v.list("rows", ui.Box { h: .Fixed(100.0) }, at) { mut v =>
+        for r in at.first..at.end {
+            v.row_ix(r, ui.Box { h: .Fixed(ROW_H) }) { mut v =>
+                v.text("name", "Bank", ui.StyleId.none())
+                v.text("user", "me", ui.StyleId.none())
+            }
+            v.on_click(.Pick { at: r })
+        }
+    }
+}
+
+test "a row that can be pressed is named by the texts in it" {
+    let app = app_of(3)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 100.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, plain_rows_draw)
+    assert w.a11y.speak(ui.key("rows").index(1)) == "Bank me, list item, 2 of 3"
+}
+
 // ---- controls that a scroll hides ----
 
 priv fn form_draw(_s: App, mut v: ui.View<Msg>) {
