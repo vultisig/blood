@@ -60,6 +60,8 @@ static UiSysRole sys_role(uint8_t role) {
         case UI_SYS_ROLE_ZOOM:         return (UiSysRole){ @selector(performZoom:), "", 0 };
         case UI_SYS_ROLE_CLOSE:        return (UiSysRole){ @selector(performClose:), "w", cmd };
         case UI_SYS_ROLE_FULL_SCREEN:  return (UiSysRole){ @selector(toggleFullScreen:), "f", cmd | NSEventModifierFlagControl };
+        // sys_build_menu gives it the submenu the system fills.
+        case UI_SYS_ROLE_SERVICES:     return (UiSysRole){ NULL, "", 0 };
         case UI_SYS_ROLE_ALL_TO_FRONT: return (UiSysRole){ @selector(arrangeInFront:), "", 0 };
         default:                       return (UiSysRole){ NULL, "", 0 };
     }
@@ -83,12 +85,13 @@ static NSMenu *sys_build_menu(UiSysReader *r, UiSysMenuTarget *target, NSString 
             continue;
         }
         NSString *name = sys_nsstring(it.title);
-        if (it.op == UI_SYS_OP_SUBMENU) {
+        if (it.op == UI_SYS_OP_SUBMENU || it.op == UI_SYS_OP_HELP) {
             if (depth == UI_SYS_MENU_DEPTH) break;
             NSMenuItem *holder = [[NSMenuItem alloc] initWithTitle:name action:NULL keyEquivalent:@""];
             NSMenu *sub = [[NSMenu alloc] initWithTitle:name];
             holder.submenu = sub;
             [menu addItem:holder];
+            if (bar && it.op == UI_SYS_OP_HELP) NSApp.helpMenu = sub;
             stack[++depth] = sub;
             continue;
         }
@@ -98,6 +101,10 @@ static NSMenu *sys_build_menu(UiSysReader *r, UiSysMenuTarget *target, NSString 
                                                    keyEquivalent:[NSString stringWithUTF8String:role.key]];
             item.keyEquivalentModifierMask = role.mods;
             if (it.role == UI_SYS_ROLE_QUIT) item.target = g_app_delegate;
+            if (it.role == UI_SYS_ROLE_SERVICES) {
+                item.submenu = [[NSMenu alloc] initWithTitle:name];
+                if (bar) NSApp.servicesMenu = item.submenu;
+            }
             [menu addItem:item];
             if (bar && it.role == UI_SYS_ROLE_COPY) g_edit_menu = menu;
             if (bar && it.role == UI_SYS_ROLE_MINIMIZE) [NSApp setWindowsMenu:menu];
@@ -149,7 +156,11 @@ static bool sys_perform_app_item(NSMenu *menu, NSEvent *e) {
             continue;
         }
         if (![item.representedObject isKindOfClass:[UiSysMenuTarget class]] || item.keyEquivalent.length == 0) continue;
-        if (item.keyEquivalentModifierMask != (e.modifierFlags & mask)) continue;
+        // "?" and its like need Shift to be typed at all, so only a letter tells Cmd from Cmd+Shift.
+        unichar first = [item.keyEquivalent.lowercaseString characterAtIndex:0];
+        bool letter = first >= 'a' && first <= 'z';
+        NSEventModifierFlags ignore = letter ? 0 : NSEventModifierFlagShift;
+        if ((item.keyEquivalentModifierMask & ~ignore) != (e.modifierFlags & mask & ~ignore)) continue;
         if (![item.keyEquivalent.lowercaseString isEqualToString:typed]) continue;
         UiSysMenuTarget *t = (UiSysMenuTarget *)item.representedObject;
         if ([t validateMenuItem:item]) [t choose:item];
@@ -257,6 +268,8 @@ static uint64_t sys_popup(uint64_t host, const uint8_t *data, uint64_t len) {
 @interface UiSysObserver : NSObject
 @end
 
+static void sys_keyboard_moved(NSWindow *win);
+
 static UiSysObserver *g_sys_observer = nil;
 static uint32_t       g_sys_look = 0u;
 
@@ -286,8 +299,9 @@ static uint32_t sys_look_now(void) {
     (void)ui_system_emit_appearance(bits);
 }
 - (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)ctx {
-    (void)path; (void)object; (void)change; (void)ctx;
-    [self lookMayHaveChanged];
+    (void)change; (void)ctx;
+    if ([path isEqualToString:@"firstResponder"]) sys_keyboard_moved((NSWindow *)object);
+    else [self lookMayHaveChanged];
 }
 - (void)displayOptionsChanged:(NSNotification *)n {
     (void)n;
@@ -311,6 +325,30 @@ static bool ui_system_platform_look(uint32_t *bits_out) {
     @autoreleasepool {
         *bits_out = sys_look_now();
     }
+    return true;
+}
+
+// When the user last did something in one of the app's windows, by the clock of NSEvent.timestamp.
+static NSTimeInterval g_sys_last_input = 0.0;
+
+static void sys_note_input(NSEvent *e) {
+    if (!e) return;
+    switch (e.type) {
+        case NSEventTypeKeyDown: case NSEventTypeLeftMouseDown: case NSEventTypeRightMouseDown:
+        case NSEventTypeOtherMouseDown: case NSEventTypeScrollWheel: case NSEventTypeMouseMoved:
+        case NSEventTypeLeftMouseDragged:
+            g_sys_last_input = [NSProcessInfo processInfo].systemUptime;
+            break;
+        default:
+            break;
+    }
+}
+
+static bool ui_system_platform_idle(uint32_t *ms_out) {
+    NSTimeInterval now = [NSProcessInfo processInfo].systemUptime;
+    if (g_sys_last_input == 0.0) g_sys_last_input = now;
+    double ms = (now - g_sys_last_input) * 1000.0;
+    *ms_out = ms <= 0.0 ? 0u : (ms >= 4.0e9 ? 4000000000u : (uint32_t)ms);
     return true;
 }
 
@@ -578,6 +616,40 @@ static uint64_t sys_set_surfaces(uint64_t host, const uint8_t *data, uint64_t le
     return all;
 }
 
+// Tells Blood that the keyboard went into a slot's view or out of it, however that came about: a
+// click, Tab, VoiceOver, or blood_ui_system_set.
+static void sys_keyboard_moved(NSWindow *win) {
+    uint32_t was = 0u, now = 0u;
+    uint64_t host = 0uLL;
+    {
+        MacShell *s __attribute__((cleanup(shell_borrow_cleanup))) = borrow_shell_for_nswindow(win, &host);
+        if (!s) return;
+        NSResponder *fr = win.firstResponder;
+        if ([fr isKindOfClass:[NSView class]]) {
+            for (NSNumber *slot in s->surface_boxes) {
+                if ([(NSView *)fr isDescendantOf:s->surface_boxes[slot]]) now = slot.unsignedIntValue + 1u;
+            }
+        }
+        was = s->surface_keys;
+        s->surface_keys = now;
+    }
+    if (was == now) return;
+    if (was != 0u) (void)ui_system_emit_surface(host, was - 1u, false);
+    if (now != 0u) (void)ui_system_emit_surface(host, now - 1u, true);
+}
+
+static void sys_watch_surfaces(MacShell *s) {
+    if (s->surface_watched || !g_sys_observer) return;
+    [s->window addObserver:g_sys_observer forKeyPath:@"firstResponder" options:0 context:NULL];
+    s->surface_watched = true;
+}
+
+static void sys_unwatch_surfaces(MacShell *s) {
+    if (!s->surface_watched) return;
+    [s->window removeObserver:g_sys_observer forKeyPath:@"firstResponder"];
+    s->surface_watched = false;
+}
+
 // Puts `view` (an NSView, retained until replaced or the window closes) into `View.surface` slot
 // `slot` of `host`; NULL takes it out. The host moves, clips, hides and shows it from then on,
 // under menus Blood draws. Returns 1 on success.
@@ -609,6 +681,7 @@ uint64_t blood_mac_surface_attach(uint64_t host, uint32_t slot, void *view) {
         // The page's own element for the slot has the view as its child; not a second time here.
         [s->window.contentView setAccessibilityChildren:@[ s->metal_view ]];
         s->surface_boxes[@(slot)] = box;
+        sys_watch_surfaces(s);
         UiSysSurface sf;
         NSData *place = s->surface_places[@(slot)];
         if (place.length == sizeof(sf)) {
@@ -629,6 +702,11 @@ static void *sys_a11y_embed(void *ctx, uint32_t slot) {
 
 static NSView *sys_first_taker(NSView *view) {
     if (!view || view.isHidden) return nil;
+    // A scroll view takes the keyboard itself, but the text in it is what was meant.
+    if ([view isKindOfClass:[NSScrollView class]]) {
+        NSView *inner = sys_first_taker(((NSScrollView *)view).documentView);
+        if (inner) return inner;
+    }
     if (view.acceptsFirstResponder) return view;
     for (NSView *sub in view.subviews) {
         NSView *hit = sys_first_taker(sub);
@@ -663,6 +741,27 @@ uint64_t blood_mac_surface_tab(uint64_t host, uint32_t backwards) {
     if (![NSThread isMainThread]) return 0u;
     if (sys_focus_surface(host, NULL, 0u) == 0u) return 0u;
     return blood_ui_post_event(host, UI_INBOX_EV_KEY, backwards ? UI_MOD_SHIFT : 0u, UI_KEY_TAB, 48);
+}
+
+// ---- Window frames kept between runs ----
+
+// Puts the window where the user left it, and keeps the place from now on, under `name` in the
+// program's own settings. Answers the content size in Blood's points.
+static uint64_t sys_frame_name(uint64_t host, const uint8_t *data, uint64_t len) {
+    UiSysReader r = ui_sys_reader(data, len);
+    NSString *name = sys_nsstring(ui_sys_str(&r));
+    NSWindow *win = nil;
+    double k = 1.0;
+    {
+        BORROW_SHELL(s, host);
+        if (!s || s->headless || !s->window || s->is_panel) return 0u;
+        win = s->window;
+        if (s->ui_scale > 0.0f) k = (double)s->ui_scale;
+    }
+    (void)[win setFrameUsingName:name];
+    if (![win setFrameAutosaveName:name]) return 0u;
+    NSSize size = [win contentRectForFrameRect:win.frame].size;
+    return (uint64_t)lround(size.width / k) << 32 | (uint64_t)lround(size.height / k);
 }
 
 // ---- Messages from Blood ----
@@ -704,6 +803,7 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
                 return 1u;
             }
             case UI_SYS_SURFACES:      return sys_set_surfaces(host, data, len);
+            case UI_SYS_FRAME_NAME:    return sys_frame_name(host, data, len);
             case UI_SYS_FOCUS_SURFACE: return sys_focus_surface(host, data, len);
             case UI_SYS_DRAG_FILE:     return len > 0u ? sys_drag_file(host, data, len) : 0u;
             default:                   return 0u;
