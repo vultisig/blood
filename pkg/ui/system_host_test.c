@@ -29,8 +29,11 @@ static uint64_t next(uint8_t *out, uint64_t cap) { return blood_ui_system_get(0u
 
 static int queue_checks(void) {
     uint8_t out[256];
-    CHECK(!ui_system_has_reader());
-    CHECK(next(out, sizeof(out)) == 0u && !ui_system_pending());
+    // Before anything reads, an event is kept but holds up no wait.
+    CHECK(!ui_system_has_reader() && ui_system_emit_reopen(true) && !ui_system_pending());
+    CHECK(next(NULL, 0u) == 2u && ui_system_has_reader() && ui_system_pending());
+    CHECK(next(out, sizeof(out)) == 2u && !ui_system_pending());
+    g_wakes = 0u;
     CHECK(ui_system_has_reader());
     CHECK(ui_system_emit_menu(UI_SYS_MENU_BAR, 0x01020304u, 7u) && g_wakes == 1u && ui_system_pending());
     // Too small a buffer learns the length and leaves the record.
