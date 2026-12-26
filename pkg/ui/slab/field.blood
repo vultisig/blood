@@ -823,11 +823,18 @@ priv fn secret_from_clipboard(t: ui.SecretText, host: u64) -> bool needs { ui.Wi
     provide { SecretReadHost.Live } { secret_read_clipboard(t, host) }
 }
 
-/// Reads the pasteboard straight into `t`'s inlet, by way of one buffer that is wiped.
-fn secret_read_clipboard(t: ui.SecretText, host: u64) -> bool needs { SecretReadHost } {
-    t.withdraw()
+/// A zeroed block for characters on their way into an inlet. On the heap and not in an array: an
+/// array is copied to other places of the stack on its way through calls. The caller wipes it.
+priv fn secret_passage() -> Vec<u8> {
     let buf: Vec<u8> = Vec.with_capacity_u8(ui.SECRET_CAP)
     for _i in 0u64..ui.SECRET_CAP { buf.push(0u8) }
+    buf
+}
+
+/// Reads the pasteboard straight into `t`'s inlet. `false` when there is nothing to paste.
+fn secret_read_clipboard(t: ui.SecretText, host: u64) -> bool needs { SecretReadHost } {
+    t.withdraw()
+    let buf = secret_passage()
     let got = SecretReadHost.clipboard(host, mut buf)
     let n = if got <= ui.SECRET_CAP { t.offer(buf.view_of()[0u64..got]) } else { 0u64 }
     std.mem.volatile_zero(mut buf)
@@ -844,11 +851,11 @@ fn secret_from_commit<Msg>(w: ui.Scene<Msg>, host: u64, ev: ui.engine.HostEvent)
     true
 }
 
+/// Reads the oldest committed text straight into `t`'s inlet.
 fn secret_read_commit(t: ui.SecretText, host: u64) needs { SecretReadHost } {
-    let buf: [u8; 1024] = [0u8; 1024]
+    let buf = secret_passage()
     let got = SecretReadHost.commit(host, mut buf)
-    let all: [u8] = buf
-    let _ = t.offer(all[0u64..std.num.min<u64>(got, 1024u64)])
+    let _ = t.offer(buf.view_of()[0u64..std.num.min<u64>(got, ui.SECRET_CAP)])
     std.mem.volatile_zero(mut buf)
 }
 
