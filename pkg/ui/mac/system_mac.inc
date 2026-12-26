@@ -798,6 +798,17 @@ static uint64_t sys_set_surfaces(uint64_t host, const uint8_t *data, uint64_t le
     return all;
 }
 
+// The page was zoomed. A slot that is where it was, in Blood's points, is not sent again.
+static void sys_rescaled(MacShell *s) {
+    for (NSNumber *slot in s->surface_boxes) {
+        UiSysSurface sf;
+        NSData *place = s->surface_places[slot];
+        if (place.length != sizeof(sf)) continue;
+        [place getBytes:&sf length:sizeof(sf)];
+        sys_place(s, (UiSurfaceBox *)s->surface_boxes[slot], &sf);
+    }
+}
+
 // Tells Blood that the keyboard went into a slot's view or out of it, however that came about: a
 // click, Tab, VoiceOver, or blood_ui_system_set.
 static void sys_keyboard_moved(NSWindow *win) {
