@@ -189,6 +189,23 @@ ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary }, .Dar
 
 It also has accordions, avatars, badges, cards, checkboxes, dialogs, dividers, drawers, menus, popovers, progress bars and meters, radio groups, segmented controls, selects, skeletons, sliders, spinners, tabs, toasts and tooltips.
 
+## Screen readers
+
+Text, buttons, fields, switches, lists and the `ui.kit` controls tell a screen reader what they are. Say the rest right after the node:
+
+| Call | Effect |
+|---|---|
+| `v.describe_role(.Link)` | the node is a link, tab, tab list, menu, menu item, pop-up button and so on |
+| `v.describe_checkbox(on, mixed)`, `v.describe_radio(on)` | its state |
+| `v.describe_range(now, min, max, true, true)` | a slider; leave out the last two for a progress bar |
+| `v.describe_heading_level(2)` | the preceding text is a heading |
+| `v.describe_name("Reveal")`, `v.describe_help("Shows the password")` | a name for an icon, and what pressing does |
+| `v.describe_combined()` | a container reads as one element, named by its texts |
+| `v.describe_secure_field("Password")` | the field's value is never told; keep the secret out of every other call |
+| `v.on_action(ui.ACT_SHOW_MENU, msg)` | an action besides pressing; also `ACT_INCREMENT` and `ACT_DECREMENT` |
+
+A virtual list has to scroll when a reader asks for a row that is not built. Answer `InputKind.RevealRow { row }` in the `v.on_input` at or around the list with a message that calls `list.reveal(row)`.
+
 ## Commands
 
 `on` gets a `ui.Cmds` to ask for things after the update. Some commands take an id, which names a node by its path of keys, such as `ui.key("root").child("buttons")`.
