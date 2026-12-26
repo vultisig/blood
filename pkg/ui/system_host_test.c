@@ -1,6 +1,9 @@
 // Judges ui_system.h alone: with no arguments its own checks and a fuzz run; with KEY FILE, exits 0
 // when the message in FILE is accepted for KEY. Driven by system_host_tests.blood.
+#define _POSIX_C_SOURCE 200809L // mkstemp, setenv
 #include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
 #define UI_SYSTEM_HAS_PLATFORM 1
 #include "ui_system.h"
 
@@ -12,6 +15,11 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
 }
 static bool ui_system_platform_look(uint32_t *bits_out) { *bits_out = UI_LOOK_DARK; return true; }
 static void ui_system_platform_wake(void) { g_wakes++; }
+static uint64_t ui_system_platform_frame_times(uint64_t host, uint8_t *out, uint64_t cap) {
+    if (host != 7u || cap < UI_SYS_FRAME_TIME_BYTES) return 0u;
+    memset(out, 5, UI_SYS_FRAME_TIME_BYTES);
+    return UI_SYS_FRAME_TIME_BYTES;
+}
 static bool ui_system_platform_idle(uint32_t *ms_out) { *ms_out = 258u; return true; }
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "system_host_test: line %d\n", __LINE__); return 1; } } while (0)
@@ -227,6 +235,77 @@ static int fuzz(void) {
     return 0;
 }
 
+// The recorder's file: only the environment names it, the first report replaces it, later ones add.
+// Two messages with one number do not compile.
+static bool is_key(uint64_t key) {
+    switch (key) {
+        case UI_SYS_MENU_BAR:
+        case UI_SYS_STATUS_ITEM:
+        case UI_SYS_POPUP_MENU:
+        case UI_SYS_ACCEPT_FILES:
+        case UI_SYS_DROP_VERDICT:
+        case UI_SYS_SURFACES:
+        case UI_SYS_FOCUS_SURFACE:
+        case UI_SYS_DRAG_FILE:
+        case UI_SYS_FILE_DONE:
+        case UI_SYS_FRAME_LOG:
+        case UI_SYS_FRAME_REPORT:
+        case UI_SYS_FRAME_NAME:
+        case UI_SYS_DRAG_PICTURE:
+        case UI_SYS_PICTURE:
+        case UI_SYS_PICTURE_FORGET:
+        case UI_SYS_FIELD_TEXT:
+        case UI_SYS_NEXT_EVENT:
+        case UI_SYS_APPEARANCE:
+        case UI_SYS_DROP_PATHS:
+        case UI_SYS_FRAME_TIMES:
+        case UI_SYS_FRAME_WANTED:
+        case UI_SYS_IDLE_MS:
+        case UI_SYS_PICTURE_BYTES:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static int frame_checks(void) {
+    CHECK(is_key(UI_SYS_FRAME_LOG) && !is_key(0u));
+    const uint8_t one = 1u, two = 2u;
+    const char *head = "window,kind,after,clock_ns,submit_ns,shown_ns,gpu_ns,update_ns,draw_ns,layout_ns,encode_ns,submit_work_ns,allocs\n";
+    uint8_t out[64], frames[2u * UI_SYS_FRAME_NUMBERS * 8u] = { 0 };
+    char path[] = "/tmp/ui-frames-XXXXXX", read[512], want[512];
+    // The second is a frame: its number 7, then 0x0101 for each, the largest number last.
+    for (uint32_t i = 0u; i < UI_SYS_FRAME_NUMBERS * 8u; i++) {
+        uint32_t k = i / 8u, b = i % 8u;
+        uint8_t v = k == 0u ? (b == 0u ? 7u : 0u) : k == UI_SYS_FRAME_NUMBERS - 1u ? 255u : (b < 2u ? 1u : 0u);
+        frames[UI_SYS_FRAME_NUMBERS * 8u + i] = v;
+    }
+    int fd = mkstemp(path);
+    CHECK(fd >= 0 && write(fd, "stale and longer", 16) == 16 && close(fd) == 0);
+    CHECK(ui_system_check(UI_SYS_FRAME_LOG, &one, 1u) && ui_system_check(UI_SYS_FRAME_LOG, NULL, 0u));
+    CHECK(!ui_system_check(UI_SYS_FRAME_LOG, &two, 1u) && !ui_system_check(UI_SYS_FRAME_REPORT, NULL, 0u));
+    CHECK(!ui_system_check(UI_SYS_FRAME_REPORT, frames, sizeof(frames) - 1u));
+    unsetenv("BLOOD_UI_FRAMES");
+    CHECK(blood_ui_system_get(0u, UI_SYS_FRAME_WANTED, NULL, 0u) == 0u);
+    CHECK(blood_ui_system_set(0u, UI_SYS_FRAME_REPORT, frames, sizeof(frames)) == 0u);
+    setenv("BLOOD_UI_FRAMES", path, 1);
+    CHECK(blood_ui_system_get(0u, UI_SYS_FRAME_WANTED, NULL, 0u) == 1u);
+    CHECK(blood_ui_system_set(0u, UI_SYS_FRAME_REPORT, frames, sizeof(frames)) == 1u);
+    CHECK(blood_ui_system_set(0u, UI_SYS_FRAME_REPORT, frames + sizeof(frames) / 2u, sizeof(frames) / 2u) == 1u);
+    FILE *f = fopen(path, "rb");
+    size_t n = f ? fread(read, 1u, sizeof(read) - 1u, f) : 0u;
+    read[n] = 0;
+    const char *row = "7,257,257,257,257,257,257,257,257,257,257,257,18446744073709551615\n";
+    (void)snprintf(want, sizeof(want), "%s%s%s", head, row, row);
+    CHECK(f && strcmp(read, want) == 0);
+    fclose(f);
+    unlink(path);
+    unsetenv("BLOOD_UI_FRAMES");
+    CHECK(blood_ui_system_get(7u, UI_SYS_FRAME_TIMES, out, sizeof(out)) == UI_SYS_FRAME_TIME_BYTES && out[23] == 5u);
+    CHECK(blood_ui_system_get(7u, UI_SYS_FRAME_TIMES, NULL, 64u) == 0u);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         static uint8_t data[1u << 16];
@@ -236,5 +315,5 @@ int main(int argc, char **argv) {
         fclose(f);
         return ui_system_check(strtoull(argv[1], NULL, 10), data, n) ? 0 : 3;
     }
-    return queue_checks() || drop_checks() || picture_checks() || wipe_checks() || refuse_checks() || fuzz();
+    return frame_checks() || queue_checks() || drop_checks() || picture_checks() || wipe_checks() || refuse_checks() || fuzz();
 }
