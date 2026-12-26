@@ -442,7 +442,11 @@ fn qv2_host_roots(mut disk: blood.drive_core.Disk, root: str, mut owner: blood.s
         }
         selected.push(V2Root { product, name: full, native, path: d.path.clone() })
     }
-    if cmd is .Build { entry, .. } && selected.len() != 1 { fail HostRefusal { text: "expected exactly one build entry: $entry" } }
+    if cmd is .Build { entry, emit_ir, .. } && selected.len() != 1 {
+        // An IR export of a package with no entry is most often meant for its `@export` library.
+        let hint = if emit_ir { " (for a library's IR, pass --emit staticlib,ir or --emit cdylib,ir)" } else { "" }
+        fail HostRefusal { text: "expected exactly one build entry: $entry$hint" }
+    }
     if pending_native_callbacks.len() != 0 {
         qv2_set_native_target(mut request, move target, move pending_ffi_packages, move pending_native_callbacks)
     }
@@ -1115,7 +1119,7 @@ fn qv2_artifacts(
             }
         }
         if prefetched.len() == 0 { prefetched = Map.new() }
-        let .Build { out, dev, emit_ir, emit_header, rt_prefix, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
+        let .Build { out, dev, emit_ir, emit_header, rt_prefix, opt, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
         product.warnings = []
         if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
         // Bankless IR export writes every shard and its bootstrap files without compiling objects.
@@ -1127,11 +1131,22 @@ fn qv2_artifacts(
             }
             let library_prog = qv2_target_program(prog, env.shape.kind)
             if release_dbg_warning(link, library_prog, .EmitIr) is .Some(warning) { product.warnings.push(warning) }
+            // A listing shows the code a build holds, so it takes the trap sites and type labels
+            // that build does; the plain export leaves both out.
+            let list: Option<blood.emit.EmitIrListing> = if opt is .Some(level) {
+                let sources = Map.new<blood.link.UnitId, compiler.UnitSource>()
+                qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, blood.emit.sealed_std_source_request(env.source_request, triple), .All, mut sources)
+                let raw_labels = prof_nominal_raw(prof_nominal_defs_from_session(mut cs, library_prog), library_prog)
+                let nominal_labels = try { prof_nominal_canonical(library_prog, raw_labels)? } catch {
+                    gap => fail HostRefusal { text: "${root.name}: ${blood.drive_core.render_why_human(blood.drive.Why.Unsupported { gap })}" }
+                }
+                .Some(blood.emit.EmitIrListing { kind: env.shape.kind, opt: level, sources, nominal_labels })
+            } else { .None }
             blood.drive_core.advance_span(mut prof, mut phase, .ReleaseForEmit)
             release_session_for_emit(mut cs, mut link, env.emit_retention)
             blood.drive_core.advance_span(mut prof, mut phase, .Emit)
             let report = try {
-                blood.emit.emit_ir_export(mut disk, library_prog, env.identity.emitter, root.name, triple, out, root.native)?
+                blood.emit.emit_ir_export(mut disk, library_prog, env.identity.emitter, root.name, triple, out, root.native, list)?
             } catch {
                 ef => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(ef, root.name), .Compact) }
             }

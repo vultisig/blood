@@ -29,13 +29,29 @@ priv fn emit_run_batch_leased(cmds: Vec<std.sys.Command>, width: u64) -> Vec<std
     provide { std.sys.SystemProcess } { std.sys.run_batch(cmds, js_lease.width(wanted))? }
 }
 
+/// What one clang run over a staged `.ll` writes: the object a build links, or the text an
+/// `--emit ir --opt` export lists beside the unit (its assembly, or its IR after the optimizer).
+@derive(Copy)
+priv enum CcOutput { Object, Assembly, OptimizedIr }
+
 priv fn emit_cc_argv(cc_path: str, cc: CcIdentity, ll_path: str, tmp_obj: str, remarks: Option<str>) -> Vec<str> {
-    let argv: Vec<str> = [cc_path.clone(), "-c"]
+    emit_cc_argv_as(cc_path, cc, ll_path, tmp_obj, .Object, remarks)
+}
+
+/// The clang command that compiles `ll_path` to `out` as `output` under `cc.flags`: every form
+/// takes the same flags, so a listing shows the code the object holds.
+priv fn emit_cc_argv_as(cc_path: str, cc: CcIdentity, ll_path: str, out: str, output: CcOutput, remarks: Option<str>) -> Vec<str> {
+    let argv: Vec<str> = [cc_path.clone()]
+    match output {
+        .Object => argv.push("-c")
+        .Assembly => argv.push("-S")
+        .OptimizedIr => { argv.push("-S"); argv.push("-emit-llvm") }
+    }
     for f in cc.flags { argv.push(f.clone()) }
     if remarks is Option.Some { value } { argv.push("-foptimization-record-file=$value") }
-    // `-o` and its object come before `--`: a staging path that begins with `-` is then the file
+    // `-o` and its output come before `--`: a staging path that begins with `-` is then the file
     // to compile, never a flag clang reads.
-    argv.push("-o"); argv.push(tmp_obj.clone()); argv.push("--"); argv.push(ll_path.clone())
+    argv.push("-o"); argv.push(out.clone()); argv.push("--"); argv.push(ll_path.clone())
     argv
 }
 
