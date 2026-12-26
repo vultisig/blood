@@ -349,7 +349,7 @@ static bool match_key_hold(void *ptr, void *ctx) {
     return !cand->headless && ui_key_hold_on(&cand->key_hold);
 }
 
-// The keys and buttons that wait while some window's focus may still move.
+// Keys and buttons wait while a key or click before them may still move some window's focus.
 static NSEventMask pump_mask(void) {
     if (!ui_host_table_for_each(&g_shells, match_key_hold, NULL)) return NSEventMaskAny;
     return NSEventMaskAny & ~(NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged
@@ -384,9 +384,10 @@ static void sync_secure_input(NSWindow *leaving) {
     mac_secure_input_set(ui_host_table_for_each(&g_shells, match_secure_key_window, (__bridge void *)leaving));
 }
 
+// Also when it is not known where the focus is, though the keys had to be let in.
 static bool shell_takes_secret(MacShell *s) {
     pthread_mutex_lock(&s->mu);
-    bool secure = s->ime_cursor.active == UI_IME_SECURE;
+    bool secure = s->ime_cursor.active == UI_IME_SECURE || ui_key_hold_blind(&s->key_hold);
     pthread_mutex_unlock(&s->mu);
     return secure;
 }
@@ -3508,11 +3509,7 @@ static uint64_t blood_ui_poll_impl(
                         // and nowhere else; Edit chords stay with Blood fields when no hosted sibling owns focus.
                         // Release borrow before menu dispatch and re-borrow afterward in case the window closed.
                         bool by_menu = false;
-                        // Only text that goes into a field leaves the focus where it is.
-                        pthread_mutex_lock(&dst->mu);
-                        bool to_field = named == 0 && (mods & (1u | 8u)) == 0 && dst->ime_cursor.active != 0u;
-                        pthread_mutex_unlock(&dst->mu);
-                        if (!to_field) ui_key_hold_begin(&dst->key_hold);
+                        ui_key_hold_begin(&dst->key_hold);
                         if ((mods & 1u) != 0) {
                             bool pass_close = dst->tabbed;
                             bool is_key = (e.window == [NSApp keyWindow]);
