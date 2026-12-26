@@ -1,0 +1,109 @@
+/// What Blood writes for menus, slots and drags, read by the C the hosts use. The two sides state
+/// the layout separately, so each message goes through `system_host_test.c`.
+namespace ui.system_host_tests
+
+// Written by `ui.app.Shell`; `app/system_tests.blood` holds the same text against its output.
+priv const BAR: str = "03050000004e6f74657305010b000000c39c626572204e6f7465730203040000004d656872010000000003036c000000040000006c6f636b070000005370657272656e010100000000010000000000000000030000004175730405100e000000416c6c65206e61636820766f726e04"
+priv const STATUS: str = "00000000050000004e6f7465730b0000005a7765690a5a65696c656e01000000000101000000000000000003000000e98db5"
+priv const POPUP: str = "000048410000a04201000000000101000000000000000004000000436f7079"
+priv const DRAG: str = "070000000b000000c3bc206e6f74652e747874110000007075626c69632e706c61696e2d74657874"
+
+priv fn unhex(s: str) -> Vec<u8> {
+    let m: Vec<u8> = []
+    let i: u64 = 0u64
+    while i + 1u64 < s.len() {
+        let v: u8 = 0u8
+        for k in 0u64..2u64 {
+            let c = s.byte(i + k)
+            v = v * 16u8 + (if c >= 97u8 { c - 87u8 } else { c - 48u8 })
+        }
+        m.push(v)
+        i += 2u64
+    }
+    m
+}
+
+priv fn h_run(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0u64])
+    for i in 1u64..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn h_code(out: std.sys.Output) -> i32 { match out.status { .Code { code } => code.to_i32(), _ => -1i32 } }
+
+priv fn h_accepts(bin: str, dir: str, key: u64, m: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let file = "${dir}/message"
+    std.sys.Fs.write(file, m)?
+    h_code(h_run([bin.clone(), "${key}", file])?) == 0i32
+}
+
+priv fn with_rev(body: Vec<u8>) -> Vec<u8> {
+    let m: Vec<u8> = []
+    ui.engine.sys_put_u32(mut m, 1u32)
+    for b in body { m.push(b) }
+    m
+}
+
+test "the hosts' C passes its own checks and a fuzz run, and accepts what Blood writes, whole but not cut short" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if std.os.target_os() == 2u8 { return }
+        let td = std.r#test.TempDir.with_prefix("ui_system_host")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bin: str = td.join("system_host_test")?
+        let dir: str = td.join(".")?
+        let cc = h_run(["clang", "-std=c23", "-O1", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-Ipkg/ui", "pkg/ui/system_host_test.c", "-o", bin.clone()])?
+        assert h_code(cc) == 0i32
+        assert h_code(h_run([bin.clone()])?) == 0i32
+
+        let bar = with_rev(unhex(BAR))
+        let status = with_rev(unhex(STATUS))
+        let popup = with_rev(unhex(POPUP))
+        let drag = unhex(DRAG)
+        assert h_accepts(bin, dir, ui.engine.SYS_MENU_BAR, bar)?
+        assert h_accepts(bin, dir, ui.engine.SYS_STATUS_ITEM, status)?
+        assert h_accepts(bin, dir, ui.engine.SYS_POPUP_MENU, popup)?
+        assert h_accepts(bin, dir, ui.engine.SYS_DRAG_FILE, drag)?
+        // The bar is not a status item, and a message cut by one byte is none.
+        assert !h_accepts(bin, dir, ui.engine.SYS_MENU_BAR, popup)?
+        for i in 0u64..4u64 {
+            let (key, m): (u64, Vec<u8>) = match i {
+                0u64 => (ui.engine.SYS_MENU_BAR, bar.clone())
+                1u64 => (ui.engine.SYS_STATUS_ITEM, status.clone())
+                2u64 => (ui.engine.SYS_POPUP_MENU, popup.clone())
+                _ => (ui.engine.SYS_DRAG_FILE, drag.clone())
+            }
+            m.truncate(m.len() - 1u64)
+            assert !h_accepts(bin, dir, key, m)?
+        }
+    }
+}
+
+test "slots cross as the hosts read them: the first of two alike, unclipped or clipped, and at most 64" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if std.os.target_os() == 2u8 { return }
+        let td = std.r#test.TempDir.with_prefix("ui_system_slots")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bin: str = td.join("system_host_test")?
+        let dir: str = td.join(".")?
+        assert h_code(h_run(["clang", "-std=c23", "-O1", "-Ipkg/ui", "pkg/ui/system_host_test.c", "-o", bin.clone()])?) == 0i32
+        let one = ui.engine.SurfacePlacement {
+            slot_id: 3u32
+            rect: ui.Rect { x: 10.0, y: 20.0, w: 100.0, h: 50.0 }
+            radii: ui.CornerRadii.from_array([4.0, 4.0, 4.0, 4.0])
+            clip: ui.Rect { x: 0.0, y: 0.0, w: 60.0, h: 60.0 }
+            visible: true
+            overlay: false
+        }
+        let m: Vec<u8> = []
+        ui.engine.sys_encode_surfaces([one, one, ui.engine.SurfacePlacement { slot_id: 4u32, clip: ui.Rect.zero(), visible: false, ..one }], mut m)
+        assert m.len() == 96u64
+        assert m[0u64] == 3u8 && m[4u64] == 3u8
+        assert m[48u64] == 4u8 && m[52u64] == 0u8
+        assert h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
+        let many: Vec<ui.engine.SurfacePlacement> = []
+        for i in 0u64..70u64 { many.push(ui.engine.SurfacePlacement { slot_id: i.to_u32(), ..one }) }
+        ui.engine.sys_encode_surfaces(many.view_of(), mut m)
+        assert m.len() == 64u64 * 48u64
+        assert h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
+    }
+}

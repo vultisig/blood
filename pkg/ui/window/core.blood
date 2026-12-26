@@ -26,6 +26,14 @@ pub const EV_COMMIT: u32 = 16u32
 pub const EV_A11Y_ACTION: u32 = 17u32
 /// Key released: `mods` = modifier bits, `a` = named `HOST_KEY_*` or lowercase unshifted scalar (0 if none), `b` = raw hardware key code.
 pub const EV_KEY_UP: u32 = 18u32
+/// Only wakes the event wait; the app-wide record is read with `WindowHost.system_get`.
+pub const EV_SYSTEM: u32 = 20u32
+/// Files dragged over the window: `mods` = `DROP_*` in bits 0..1 and the payload token from bit 8,
+/// `a` and `b` as `EV_MOVE`.
+pub const EV_DROP: u32 = 21u32
+pub const DROP_OVER: u32 = 0u32
+pub const DROP_LEAVE: u32 = 1u32
+pub const DROP_FILES: u32 = 2u32
 /// `EV_COMMIT` `mods` bit set when active marked/preedit text preceded the commit.
 pub const COMMIT_COMPOSED: u32 = 1u32
 /// Auto-repeat flag on `EV_KEY`, `EV_TEXT`, and uncomposed `EV_COMMIT` (`UI_MOD_REPEAT` in `ui_host_abi.h`).
@@ -179,6 +187,12 @@ pub struct ShellCore {
     pending_offscreen: PendingSubmit = PendingSubmit {}
     /// Surface placements from the most recently encoded frame, used to OR `surfaces_dirty`.
     last_surfaces: Vec<ui.engine.SurfacePlacement> = []
+    /// True while the host has not been told about `last_surfaces`.
+    surfaces_unsent: bool = false
+    /// True when the host itself keeps a native view in every visible slot in step with the frame.
+    host_places: bool = false
+    /// Reused bytes of the `SYS_SURFACES` message.
+    sys_buf: Vec<u8> = []
     /// Previous onscreen `TextRun` positions used to auto-loosen moving runs during active frames.
     priv last_runs: Vec<RunMotion> = []
     /// True after `encode` rebuilds `fb.runs` and before the next onscreen `sync_moving_run_loose`.
@@ -286,6 +300,7 @@ pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown:
     if surf_changed {
         c.last_surfaces.clear()
         for sp in shown.surfaces { c.last_surfaces.push(sp) }
+        c.surfaces_unsent = true
     }
     c.pending_onscreen = PendingSubmit {
         pending: true
@@ -505,6 +520,13 @@ pub fn HostEvent.input(ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32) 
         Option<ui.Input>.Some { value: ui.Input.Key { key: ui.engine.mac_key(ev.b), mods: ui.engine.mac_mods(ev.mods) } }
     } else if ev.kind == ui.engine.EV_HOTKEY {
         Option<ui.Input>.Some { value: ui.Input.Key { key: ui.KeyIn.Hotkey { id: ev.a.to_u32() } } }
+    } else if ev.kind == ui.engine.EV_DROP {
+        let (x, y) = (ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+        match ev.mods & 3u32 {
+            ui.engine.DROP_OVER => .Some(ui.Input.Files { phase: .Over, x, y })
+            ui.engine.DROP_LEAVE => .Some(ui.Input.Files { phase: .Leave, x, y })
+            _ => .None
+        }
     } else if ev.kind == ui.engine.EV_BLUR {
         Option<ui.Input>.Some { value: ui.Input.Cancel }
     } else if ev.kind == ui.engine.EV_A11Y_ACTION {
@@ -558,6 +580,10 @@ pub fn Window.event_input(sh: ui.Window, ev: ui.engine.HostEvent, pointer_x: f32
     if ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT {
         let text = ui.field_ime_text(sh.core.host_handle(), ev)
         ev.ime_input(move text)
+    } else if ev.kind == ui.engine.EV_DROP && (ev.mods & 3u32) == ui.engine.DROP_FILES {
+        let paths = ui.engine.sys_drop_paths(sh.core.host_handle(), ev.mods >> 8u32)
+        let phase: ui.FilePhase = if paths.is_empty() { .Leave } else { .Dropped }
+        .Some(ui.Input.Files { phase, x: ev.a.to_f32() / 16.0, y: ev.b.to_f32() / 16.0, paths: move paths })
     } else {
         ev.input(pointer_x, pointer_y)
     }

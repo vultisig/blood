@@ -1,0 +1,319 @@
+/// What an app and the desktop tell each other beside frames and input: its own menus, the status
+/// item, the look the system asks for, files dropped, dragged out or opened, and native views in
+/// `View.surface` slots. Messages cross as bytes through `WindowHost.system_set` and
+/// `system_get`; `ui_system.h` holds the same layouts for the hosts. Only the macOS host has a
+/// native half today: elsewhere every request answers `false` or `.None` and no event arrives.
+namespace ui.engine
+
+pub const SYS_MENU_BAR: u64 = 1u64
+pub const SYS_STATUS_ITEM: u64 = 2u64
+pub const SYS_POPUP_MENU: u64 = 3u64
+pub const SYS_ACCEPT_FILES: u64 = 4u64
+pub const SYS_DROP_VERDICT: u64 = 5u64
+pub const SYS_SURFACES: u64 = 6u64
+pub const SYS_FOCUS_SURFACE: u64 = 7u64
+pub const SYS_DRAG_FILE: u64 = 8u64
+pub const SYS_FILE_DONE: u64 = 9u64
+pub const SYS_NEXT_EVENT: u64 = 16u64
+pub const SYS_APPEARANCE: u64 = 17u64
+pub const SYS_DROP_PATHS: u64 = 18u64
+
+pub const SYS_OP_ITEM: u8 = 1u8
+pub const SYS_OP_SEPARATOR: u8 = 2u8
+pub const SYS_OP_SUBMENU: u8 = 3u8
+pub const SYS_OP_END: u8 = 4u8
+pub const SYS_OP_ROLE: u8 = 5u8
+
+/// Largest message or payload either side sends.
+pub const SYS_MAX_BYTES: u64 = 1048576u64
+/// Placed `View.surface` slots one window tells its host about.
+pub const SYS_MAX_SURFACES: u64 = 64u64
+
+namespace ui
+
+/// How the system asks apps to look. An app chooses what to follow: pass `theme()` and `motion()`
+/// on to `ui.app.WindowSpec`.
+@derive(Copy, Eq, Show)
+pub struct Appearance {
+    pub dark: bool = false
+    pub reduce_motion: bool = false
+    pub increase_contrast: bool = false
+    pub reduce_transparency: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Appearance.from_bits(bits: u32) -> ui.Appearance {
+    ui.Appearance {
+        dark: (bits & 1u32) != 0u32
+        reduce_motion: (bits & 2u32) != 0u32
+        increase_contrast: (bits & 4u32) != 0u32
+        reduce_transparency: (bits & 8u32) != 0u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Appearance.theme(a: ui.Appearance) -> ui.tokens.Theme {
+    if a.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Appearance.motion(a: ui.Appearance) -> ui.MotionPref {
+    if a.reduce_motion { ui.MotionPref.Reduced } else { ui.MotionPref.Full }
+}
+
+/// The look the system asks for now, or `.None` where the host cannot say. Read it once before
+/// the first window opens; `SystemEvent.Appearance` reports each later change.
+pub fn system_appearance() -> Option<ui.Appearance> needs { ui.WindowHost } {
+    let out: [u8; 4] = [0u8; 4]
+    if ui.WindowHost.system_get(0u64, ui.engine.SYS_APPEARANCE, mut out) != 4u64 { return .None }
+    .Some(ui.Appearance.from_bits(out[0u64].to_u32()))
+}
+
+/// Something the desktop tells the whole app, delivered through `ui.app.Shell.on_system`.
+/// New variants may be added; end matches with `_ =>`.
+@derive(Eq, Show)
+pub enum SystemEvent {
+    Appearance { look: ui.Appearance }
+    /// A link of a scheme the app registered. Treat it as untrusted: any program can open one.
+    OpenLink { link: str }
+    /// A file the user opened with the app.
+    OpenFile { path: str }
+    /// The place where a file from `Shell.drag_file(id, ..)` was dropped wants it: write it to
+    /// `path`, then call `ui.finish_file(token, ok)`. The receiver waits until then.
+    FileWanted { id: u32, token: u32, path: str }
+    /// The drag that `Shell.drag_file(id, ..)` began is over; `taken` when something accepted it.
+    /// `FileWanted` can still follow.
+    DragEnded { id: u32, taken: bool }
+}
+
+/// Answers `SystemEvent.FileWanted`: `ok` when the file was written.
+pub fn finish_file(token: u32, ok: bool) -> bool needs { ui.WindowHost } {
+    let m: Vec<u8> = Vec.with_capacity(5u64)
+    ui.engine.sys_put_u32(mut m, token)
+    m.push(if ok { 1u8 } else { 0u8 })
+    ui.WindowHost.system_set(0u64, ui.engine.SYS_FILE_DONE, m.view_of()) != 0u64
+}
+
+/// A standard command the desktop carries out itself. The app gives only the title, so that it
+/// can be translated.
+@derive(Copy, Eq, Show)
+pub enum MenuRole {
+    About
+    Hide
+    HideOthers
+    ShowAll
+    Quit
+    Undo
+    Redo
+    Cut
+    Copy
+    Paste
+    SelectAll
+    Minimize
+    Zoom
+    CloseWindow
+    FullScreen
+    BringAllToFront
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MenuRole.raw(r: ui.MenuRole) -> u8 {
+    match r {
+        .About => 1u8
+        .Hide => 2u8
+        .HideOthers => 3u8
+        .ShowAll => 4u8
+        .Quit => 5u8
+        .Undo => 6u8
+        .Redo => 7u8
+        .Cut => 8u8
+        .Copy => 9u8
+        .Paste => 10u8
+        .SelectAll => 11u8
+        .Minimize => 12u8
+        .Zoom => 13u8
+        .CloseWindow => 14u8
+        .FullScreen => 15u8
+        .BringAllToFront => 16u8
+    }
+}
+
+/// Everything about a menu item but its title and message.
+pub struct MenuItem {
+    /// A character with `mods` that chooses the item, such as `"l"`; empty for none.
+    pub key: str = ""
+    pub mods: ui.Mods = ui.Mods { cmd: true }
+    pub enabled: bool = true
+    pub checked: bool = false
+    /// The name of a system symbol drawn before the title, such as `"lock"`; empty for none.
+    pub symbol: str = ""
+}
+
+namespace ui.engine
+
+pub fn sys_put_u32(mut m: Vec<u8>, v: u32) {
+    m.push((v & 255u32).to_u8())
+    m.push(((v >> 8u32) & 255u32).to_u8())
+    m.push(((v >> 16u32) & 255u32).to_u8())
+    m.push((v >> 24u32).to_u8())
+}
+
+pub fn sys_put_f32(mut m: Vec<u8>, v: f32) {
+    sys_put_u32(mut m, (if std.f32.is_finite(v) { v } else { 0.0 }).to_bits())
+}
+
+/// `s` with its length before it. The hosts refuse a NUL, so it stops there.
+pub fn sys_put_str(mut m: Vec<u8>, s: str) {
+    let n: u64 = 0u64
+    while n < s.len() && s.byte(n) != 0u8 { n += 1u64 }
+    sys_put_u32(mut m, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        m.push(s.byte(i))
+        i += 1u64
+    }
+}
+
+/// Reads what the host wrote; `bad` once anything was missing or not UTF-8.
+struct SysReader {
+    at: u64 = 0u64
+    bad: bool = false
+}
+
+fn SysReader.byte(mut r: SysReader, data: [u8]) -> u8 {
+    if r.bad || r.at >= data.len { r.bad = true; return 0u8 }
+    let b = data[r.at]
+    r.at += 1u64
+    b
+}
+
+fn SysReader.word(mut r: SysReader, data: [u8]) -> u32 {
+    let a = r.byte(data).to_u32()
+    let b = r.byte(data).to_u32()
+    let c = r.byte(data).to_u32()
+    let d = r.byte(data).to_u32()
+    a | (b << 8u32) | (c << 16u32) | (d << 24u32)
+}
+
+fn SysReader.text(mut r: SysReader, data: [u8]) -> str {
+    let n = r.word(data).to_u64()
+    if r.bad || n > data.len - r.at { r.bad = true; return "" }
+    let part = data[r.at..r.at + n]
+    r.at += n
+    let b = std.text.Builder.new()
+    try { b.push_utf8(part)? } catch { Malformed { .. } => { r.bad = true; return "" } }
+    b.finish()
+}
+
+/// One decoded `SYS_NEXT_EVENT` record.
+@derive(Eq, Show)
+pub enum SysRecord {
+    Menu { menu: u64, rev: u32, id: u32 }
+    PopupClosed { rev: u32 }
+    App { ev: ui.SystemEvent }
+}
+
+pub fn sys_decode(data: [u8]) -> Option<ui.engine.SysRecord> {
+    let r = SysReader {}
+    let out: ui.engine.SysRecord = match r.byte(data) {
+        1u8 => {
+            let menu = r.byte(data).to_u64()
+            let rev = r.word(data)
+            .Menu { menu, rev, id: r.word(data) }
+        }
+        2u8 => .PopupClosed { rev: r.word(data) }
+        3u8 => .App { ev: .Appearance { look: ui.Appearance.from_bits(r.word(data)) } }
+        4u8 => {
+            let is_file = r.byte(data) != 0u8
+            let target = r.text(data)
+            .App { ev: if is_file { .OpenFile { path: move target } } else { .OpenLink { link: move target } } }
+        }
+        5u8 => {
+            let id = r.word(data)
+            let token = r.word(data)
+            .App { ev: .FileWanted { id, token, path: r.text(data) } }
+        }
+        6u8 => {
+            let id = r.word(data)
+            .App { ev: .DragEnded { id, taken: r.byte(data) != 0u8 } }
+        }
+        _ => return .None
+    }
+    if r.bad || r.at != data.len { return .None }
+    .Some(move out)
+}
+
+/// Overwrites a buffer that may have held a link or a path.
+pub fn sys_wipe(mut m: Vec<u8>) {
+    let i: u64 = 0u64
+    while i < m.len() {
+        m[i] = 0u8
+        i += 1u64
+    }
+    m.clear()
+}
+
+/// Reads one record at `key` into `buf`, growing it; `false` when there is none.
+pub fn sys_read(host: u64, key: u64, mut buf: Vec<u8>) -> bool needs { ui.WindowHost } {
+    sys_wipe(mut buf)
+    let probe: [u8; 0] = []
+    let n = ui.WindowHost.system_get(host, key, mut probe)
+    if n == 0u64 || n > ui.engine.SYS_MAX_BYTES { return false }
+    buf.reserve(n)
+    let i: u64 = 0u64
+    while i < n { buf.push(0u8); i += 1u64 }
+    if ui.WindowHost.system_get(host, key, mut buf) == n { true } else { sys_wipe(mut buf); false }
+}
+
+/// The paths of the drop `token` on `host`; empty when it was read before.
+pub fn sys_drop_paths(host: u64, token: u32) -> Vec<str> needs { ui.WindowHost } {
+    let buf: Vec<u8> = []
+    if !sys_read(host, ui.engine.SYS_DROP_PATHS | (token.to_u64() << 32u64), mut buf) { return [] }
+    let out = sys_decode_paths(buf.view_of())
+    sys_wipe(mut buf)
+    out
+}
+
+pub fn sys_decode_paths(data: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let r = SysReader {}
+    while r.at < data.len {
+        let path = r.text(data)
+        if r.bad { return [] }
+        out.push(move path)
+    }
+    out
+}
+
+/// The `SYS_SURFACES` message for one window: at most `SYS_MAX_SURFACES` slots, the first
+/// placement of a slot winning.
+pub fn sys_encode_surfaces(places: [ui.engine.SurfacePlacement], mut m: Vec<u8>) {
+    m.clear()
+    let count: u64 = 0u64
+    for i in 0u64..places.len {
+        let p = places[i]
+        if count == ui.engine.SYS_MAX_SURFACES { return }
+        let again = for j in 0u64..i { if places[j].slot_id == p.slot_id { break true } } else { false }
+        if again { continue }
+        count += 1u64
+        let clipped = !ui.engine.is_no_clip(p.clip)
+        sys_put_u32(mut m, p.slot_id)
+        sys_put_u32(mut m, (if p.visible { 1u32 } else { 0u32 }) | (if clipped { 2u32 } else { 0u32 }))
+        sys_put_f32(mut m, p.rect.x)
+        sys_put_f32(mut m, p.rect.y)
+        sys_put_f32(mut m, ui.nonneg_f32(p.rect.w))
+        sys_put_f32(mut m, ui.nonneg_f32(p.rect.h))
+        sys_put_f32(mut m, ui.nonneg_f32(p.radii.tl))
+        sys_put_f32(mut m, p.clip.x)
+        sys_put_f32(mut m, p.clip.y)
+        sys_put_f32(mut m, ui.nonneg_f32(p.clip.w))
+        sys_put_f32(mut m, ui.nonneg_f32(p.clip.h))
+        sys_put_u32(mut m, 0u32)
+    }
+}
+
+/// Whether the linked host carries out `SYS_*` messages at all.
+pub fn host_has_system() -> bool needs { ui.WindowHost } {
+    let probe: [u8; 0] = []
+    ui.WindowHost.system_get(0u64, ui.engine.SYS_APPEARANCE, mut probe) != 0u64
+}
