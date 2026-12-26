@@ -95,6 +95,17 @@ test "the Mac host answers for no imported picture and leaves the chain behind i
     }
 }
 
+test "the Mac host places its slots again when the page is zoomed" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        let at = text.find("uint64_t blood_ui_set_ui_scale(") ?? text.len()
+        let body = text[at..text.len()]
+        let set = body.find("s->ui_scale = next_ui;") ?? body.len()
+        let placed = body.find("sys_rescaled(s);") ?? 0u64
+        assert placed > set && placed < (body.find("\n}\n") ?? 0u64)
+    }
+}
+
 test "slots cross as the hosts read them: the first of two alike, unclipped or clipped, and at most 64" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         if std.os.target_os() == 2u8 { return }

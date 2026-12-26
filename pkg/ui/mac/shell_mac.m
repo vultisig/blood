@@ -247,6 +247,7 @@ static NSString       *g_app_title = nil;
 static void sys_start(void);
 static void sys_note_input(NSEvent *e);
 static void sys_unwatch_surfaces(MacShell *s);
+static void sys_rescaled(MacShell *s);
 static bool sys_perform_app_item(NSMenu *menu, NSEvent *e);
 static void sync_close_menu_item(bool tabbed);
 static void sync_close_menu_for_key_window(NSWindow *ignoring);
@@ -4589,6 +4590,7 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     }
     if (!s->window) return 1u;
     @autoreleasepool {
+        sys_rescaled(s);
         if (!s->is_panel && s->metal_view) {
             // Reuse the live resize path for logical bounds, hit testing and
             // Metal scale. The physical frame and minimum stay in screen points.
