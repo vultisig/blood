@@ -136,6 +136,9 @@ pub const MAX_WINDOWS: u64 = 16u64
 /// Flag bit in `WindowHost.present_frame` (`UI_PRESENT_OFFSCREEN`) to render into the offscreen
 /// target without acquiring a swapchain drawable or touching the display link.
 pub const PRESENT_OFFSCREEN: u64 = 8u64
+/// Flag bit in `WindowHost.present_frame` (`UI_PRESENT_LINK_ONLY`): the frame is the one already
+/// shown, and only the display link is to stop. macOS then draws nothing; other hosts present.
+pub const PRESENT_LINK_ONLY: u64 = 32u64
 /// Flag bit in `WindowHost.present_frame` (`UI_PRESENT_SYNC_TX`) requesting synchronous `CATransaction`
 /// drawable presentation on macOS (main thread) in lockstep with hosted native subviews; accepted as an
 /// ordinary present hint on Linux, Windows, and iOS.

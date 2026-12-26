@@ -1636,6 +1636,7 @@ fn dispatch_prepare<Msg>(mut w: ui.Scene<Msg>) -> ui.Cmds<Msg> {
     w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg })
     let sink = move w.cmd_buf
     w.cmd_buf = ui.Cmds.new<Msg>()
+    sink.now = w.now_ns
     sink
 }
 

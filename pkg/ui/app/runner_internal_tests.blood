@@ -352,7 +352,7 @@ test "diff_window_props updates title, theme, sidebar, and deferred reveal track
         assert r.live[0u64].session.dirty
 
         // Presenting clears pending_reveal and marks host_visible.
-        present_slot(mut r.live[0u64], .Idle)
+        present_slot(mut r.live[0u64], 0u64, pace_of(r), .Idle)
         assert !r.live[0u64].pending_reveal && (r.live[0u64].host_vis is .Visible)
 
         // Hiding before reveal cancels pending_reveal without flipping host_visible.
@@ -2927,5 +2927,168 @@ test "Runner clears applied_origin on rejection, height change, or removal so su
         }
         diff_window_props(mut r.live[0u64], tb.view_of(), spec_none, true, false)
         assert r.live[0u64].applied_origin is .None
+    }
+}
+
+/// Marks window `ix` as presented before, with its display link running or not.
+priv fn set_link(mut r: ui.app.Runner<TWin, TMsg>, ix: u64, on: bool) needs { ui.WindowHost } {
+    r.live[ix].opened_this_turn = false
+    let _ = r.live[ix].sh.flush([], .Paint, on)
+}
+
+/// Steps every window as a turn does, drawing one line, and returns how many frames window 0 encoded.
+priv fn step_all(mut r: ui.app.Runner<TWin, TMsg>) -> u64 needs { ui.WindowHost } {
+    let before = r.live[0u64].sh.core.presented
+    let pump = r.begin_step()
+    loop {
+        match move pump {
+            .Draw { slot } => {
+                r.live[slot].session.scene.draft.text("t", "line", ui.StyleId.none())
+                pump = r.after_step_draw()
+            }
+            _ => break
+        }
+    }
+    // Without a host nothing takes the encoded frame.
+    r.live[0u64].sh.core.clear_submit(0u64)
+    r.live[0u64].sh.core.presented - before
+}
+
+test "pacing: work that comes between two ticks waits for the next, and the wait is bounded" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let _ = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        assert !r.paced
+        let ms: u64 = 1_000_000u64
+        let t: u64 = 1_000u64 * ms
+        r.host_clock_ns = t
+        set_link(mut r, 0u64, true)
+        assert step_all(mut r) == 1u64
+        // Not paced: more work is presented at once.
+        r.live[0u64].session.invalidate()
+        assert compute_wait_ms(r) == 0u64 && step_all(mut r) == 1u64
+
+        r.set_paced(true)
+        let _ = r.live[0u64].sh.flush([], .Paint, true)
+        r.live[0u64].pace.tick(t + 8u64 * ms, t)
+        r.live[0u64].session.invalidate()
+        assert compute_wait_ms(r) == 0u64 && step_all(mut r) == 1u64
+        let _ = r.live[0u64].sh.flush([], .Paint, true)
+        // Two pieces of input before the next tick: nothing is presented, and the work is kept.
+        for k in 1u64..3u64 {
+            r.host_clock_ns = t + k * ms
+            r.live[0u64].session.invalidate()
+            assert step_all(mut r) == 0u64 && r.live[0u64].session.has_work()
+            let wait = compute_wait_ms(r)
+            assert wait >= 1u64 && wait <= ui.app.ACTIVE_WAIT_MS
+        }
+        // The tick brings one frame for both.
+        r.host_clock_ns = t + 8u64 * ms
+        r.live[0u64].pace.tick(t + 16u64 * ms, r.host_clock_ns)
+        assert compute_wait_ms(r) == 0u64 && step_all(mut r) == 1u64 && !r.live[0u64].session.has_work()
+        // No tick comes, as for a window out of sight: the work is not kept for ever.
+        let _ = r.live[0u64].sh.flush([], .Paint, true)
+        r.live[0u64].session.invalidate()
+        r.host_clock_ns = t + 20u64 * ms
+        assert step_all(mut r) == 0u64
+        r.host_clock_ns = t + 60u64 * ms
+        assert compute_wait_ms(r) == 0u64 && step_all(mut r) == 1u64
+    }
+}
+
+test "pacing: polled ticks and resizes make a frame due, timers' own ticks do not" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let _ = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        r.set_paced(true)
+        let ms: u64 = 1_000_000u64
+        let t: u64 = 1_000u64 * ms
+        let seq = r.live[0u64].seq
+        r.live[0u64].pace.presented(false, true, t)
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        ensure_ev_buf(mut r, 1u64)
+        push_ev(mut r, seq, ui.engine.EV_MOVE, 0i32, t)
+        push_ev(mut r, seq, ui.engine.EV_TICK, 0i32, t)
+        note_ticks(mut r, 1u64, t)
+        assert r.live[0u64].pace.holds(true, t + ms) && !r.link_ticked
+        note_ticks(mut r, 2u64, t)
+        assert !r.live[0u64].pace.holds(true, t + ms) && r.link_ticked
+        r.live[0u64].pace.presented(true, true, t)
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq, ui.engine.EV_RESIZE, 0i32, t)
+        note_ticks(mut r, 1u64, t)
+        assert !r.live[0u64].pace.holds(true, t + ms) && !r.link_ticked
+    }
+}
+
+test "pacing: a paced window's clock stays on the display's refreshes" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let _ = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        let ms: u64 = 1_000_000u64
+        let t: u64 = 1_000u64 * ms
+        set_link(mut r, 0u64, true)
+        r.live[0u64].pace.tick(t, t)
+        r.live[0u64].pace.tick(t + 8u64 * ms, t)
+        r.live[0u64].session.sync_clock(t + 8u64 * ms)
+        sync_session_clocks(mut r, t + 9u64 * ms, true)
+        assert r.live[0u64].session.now_ns() == t + 9u64 * ms
+        r.set_paced(true)
+        sync_session_clocks(mut r, t + 10u64 * ms, true)
+        assert r.live[0u64].session.now_ns() == t + 16u64 * ms
+    }
+}
+
+test "Shell.each_frame sends its message once for a tick, and by the clock where none comes" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let _ = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        let ms: u64 = 1_000_000u64
+        let t: u64 = 1_000u64 * ms
+        assert pace_of(r).each is .None
+        r.sh.each_frame(.TickZ)
+        assert pace_of(r).each == .Some(0u64)
+        queue_each_frame(mut r, t)
+        assert pending_msg_count(r, .TickZ) == 1u64
+        // No tick, and too early for the clock.
+        queue_each_frame(mut r, t + 8u64 * ms)
+        assert pending_msg_count(r, .TickZ) == 1u64
+        r.link_ticked = true
+        queue_each_frame(mut r, t + 9u64 * ms)
+        assert pending_msg_count(r, .TickZ) == 2u64 && !r.link_ticked
+        queue_each_frame(mut r, t + 25u64 * ms)
+        assert pending_msg_count(r, .TickZ) == 3u64
+        // Declared, it keeps the link wanted though nothing moves; undeclared, it stops.
+        assert slot_moves(r.live[0u64], 0u64, pace_of(r))
+        r.sh.clear()
+        r.link_ticked = true
+        queue_each_frame(mut r, t + 90u64 * ms)
+        assert pending_msg_count(r, .TickZ) == 3u64
+    }
+}
+
+test "pacing: two windows at rest on one event queue sleep as long as one" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        for id in [TWin.Main, TWin.Aux] {
+            let _ = add_headless(mut r, id, "W", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        }
+        for i in 0u64..2u64 {
+            r.live[i].opened_this_turn = false
+            r.live[i].session.dirty = false
+            r.live[i].session.scene.pending = ui.engine.FrameKind.Idle
+            r.live[i].session.scene.staged = false
+        }
+        assert compute_wait_ms(r) == ui.app.ACTIVE_WAIT_MS
+        r.shared_wake = true
+        assert compute_wait_ms(r) == ui.app.DEFAULT_IDLE_WAIT_MS
     }
 }

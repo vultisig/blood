@@ -290,6 +290,7 @@ priv fn host_abi_probe_c() -> str {
     s.push("_Static_assert(UI_WINDOW_LEVEL_SCREEN_SAVER == ${ui.WindowLevel.ScreenSaver.bits()}u, \"UI_WINDOW_LEVEL_SCREEN_SAVER\");\n")
     s.push("_Static_assert(UI_CURSOR_DEFAULT == ${ui.PointerCursor.Default.raw()}u && UI_CURSOR_POINTER == ${ui.PointerCursor.Pointer.raw()}u && UI_CURSOR_TEXT == ${ui.PointerCursor.Text.raw()}u && UI_CURSOR_RESIZE_EW == ${ui.PointerCursor.ResizeEW.raw()}u && UI_CURSOR_RESIZE_NS == ${ui.PointerCursor.ResizeNS.raw()}u, \"UI_CURSOR\");\n")
     s.push("_Static_assert(UI_PRESENT_OFFSCREEN == ${ui.PRESENT_OFFSCREEN}u, \"UI_PRESENT_OFFSCREEN\");\n")
+    s.push("_Static_assert(UI_PRESENT_LINK_ONLY == ${ui.PRESENT_LINK_ONLY}u, \"UI_PRESENT_LINK_ONLY\");\n")
     s.push("_Static_assert(UI_PRESENT_SYNC_TX == ${ui.PRESENT_SYNC_TX}u, \"UI_PRESENT_SYNC_TX\");\n")
     s.push("_Static_assert(UI_OVERLAY_HIT_CAP == ${ui.OVERLAY_HIT_CAP}u, \"UI_OVERLAY_HIT_CAP\");\n")
     s.push("_Static_assert(UI_EV_HOTKEY == ${ui.engine.EV_HOTKEY}u && UI_EV_BLUR == ${ui.engine.EV_BLUR}u && UI_EV_FOCUS == ${ui.engine.EV_FOCUS}u, \"UI_EV_11_13\");\n")
@@ -608,6 +609,75 @@ priv fn pool_resize_ev(w: i32, h: i32, t_ns: u64) -> ui.engine.HostEvent {
     ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: w * 16, b: h * 16, t_ns }
 }
 
+test "A link left running is switched off without a frame, unless text has to settle" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        // The host does not know this handle and refuses every call.
+        sh.core.handle = 9_000_001u64
+        let w = ui.Scene.open<u64>(32u64, 300.0, 200.0)
+        let kind = w.step_with(0u64, mut sh, ui.OutlineText {}, |_s: u64, mut v: ui.View<u64>| {
+            v.text("t", "a line of text", ui.StyleId.none())
+        })
+        let _ = sh.flush([], kind, true)
+        assert sh.link_on() && (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) == 0u64
+        let _ = sh.flush([], .Idle, false)
+        assert !sh.link_on() && (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) != 0u64
+        // While the link stays on, or the frame changed, the host draws.
+        let _ = sh.flush([], .Idle, true)
+        assert (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) == 0u64
+        let _ = sh.flush([], .Paint, false)
+        assert (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) == 0u64
+
+        // Text that moved in the last frame stands between pixels: the same frame is drawn again.
+        assert sh.core.fb.runs.len() > 0u64
+        let run = sh.core.fb.runs[0u64]
+        let rc = std.simd.f32x4.to_array(run.rect)
+        sh.core.sync_moving_run_loose(true)
+        sh.core.fb.runs[0u64] = ui.engine.TextRun { rect: std.simd.f32x4.from_array([rc[0u64], rc[1u64] + 0.3, rc[2u64], rc[3u64]]), ..run }
+        sh.core.runs_fresh = true
+        sh.core.sync_moving_run_loose(true)
+        assert sh.core.text_unsettled()
+        let _ = sh.flush([], .Idle, false)
+        assert (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) == 0u64 && !sh.core.text_unsettled()
+        let _ = sh.flush([], .Idle, false)
+        assert (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) != 0u64
+        sh.core.handle = 0u64
+    }
+}
+
+test "A window that read the viewport is placed at each size of a live resize and drawn anew after it" {
+    provide { ui.WindowHost } {
+        let app = PoolTestApp {}
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        sh.core.handle = 401u64
+        let w = ui.Scene.open<u64>(32u64, 300.0, 200.0)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, pool_test_app_draw)
+        let pool = ui.LiveRelayoutPool.empty()
+        // A tick alone changes no size and asks for no draw.
+        w.slab.v.reads_viewport = true
+        assert pool.park(mut sh, mut w, false, 2u64)
+        let tick = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0, b: 0, t_ns: 900u64 }
+        let _ = ui.live_relayout_dispatch(401u64, tick, pool.box_id())
+        pool.unpark_last(mut sh, mut w)
+        assert w.pending is ui.engine.FrameKind.Idle
+        assert pool.park(mut sh, mut w, false, 2u64)
+        assert ui.live_relayout_dispatch(401u64, pool_resize_ev(360, 240, 1000u64), pool.box_id()) == 1u64
+        assert ui.live_relayout_dispatch(401u64, pool_resize_ev(420, 260, 2000u64), pool.box_id()) == 1u64
+        pool.unpark_last(mut sh, mut w)
+        assert w.slab.v.vw == 420.0 && w.slab.v.vh == 260.0 && w.slab.laid.target[0u64].w == 420.0
+        assert w.pending is .Rebuild { cause: ui.engine.Cause.Viewport }
+        // A declaration that did not read the size needs no draw.
+        w.pending = ui.engine.FrameKind.Idle
+        w.slab.v.reads_viewport = false
+        assert pool.park(mut sh, mut w, false, 2u64)
+        assert ui.live_relayout_dispatch(401u64, pool_resize_ev(300, 200, 3000u64), pool.box_id()) == 1u64
+        pool.unpark_last(mut sh, mut w)
+        assert w.pending is ui.engine.FrameKind.Idle
+        pool.close()
+        sh.core.handle = 0u64
+    }
+}
+
 test "Window.set_theme and multi-window LiveRelayoutPool dispatch to any parked target host" {
     provide { ui.WindowHost } {
         let app = PoolTestApp {}
@@ -661,18 +731,15 @@ test "Window.set_theme and multi-window LiveRelayoutPool dispatch to any parked 
         assert sh_dup.host_handle() == 101u64
         assert w_dup.slab.v.decl.len() > 0u64
 
-        // 3. Ineligible viewport-reading window is rejected while both parked windows stay parked.
+        // 3. A window with a `View.spring` moving is rejected while both parked windows stay parked:
+        // only `draw` can move it on.
         let sh_vp = ui.Window.headless(ui.tokens.Theme.Dark)
         sh_vp.core.handle = 303u64
         let w_vp = ui.Scene.open<u64>(32u64, 260.0, 160.0)
         let _ = w_vp.step_with(app, mut sh_vp, ui.OutlineText {}, pool_test_app_draw)
-        w_vp.slab.v.reads_viewport = true
-        assert !pool.park(mut sh_vp, mut w_vp, false, 4u64)
-        assert sh_vp.host_handle() == 303u64
-        // So is one with a `View.spring` moving: only `draw` can move it on.
-        w_vp.slab.v.reads_viewport = false
         w_vp.slab.v.springs.moving = true
         assert !pool.park(mut sh_vp, mut w_vp, false, 4u64)
+        assert sh_vp.host_handle() == 303u64
         assert pool.box_id() == pool_id
 
         // 4. Dispatch routes to the matching parked host (window 1, not window 0), and

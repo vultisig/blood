@@ -200,6 +200,69 @@ enum {
 @implementation UiMetalAsyncState
 @end
 
+// When frames reached the display. Metal reports on threads of its own and maybe after the renderer
+// is gone, so its blocks hold this object and never the renderer. nil unless the recorder is on.
+#define FRAME_TIMES_CAP 1024u
+#define FRAME_TIMES_LATE 16u
+typedef struct { uint64_t seq, shown_ns, gpu_ns; bool shown, gpu; } UiFrameTime;
+
+@interface UiFrameTimes : NSObject {
+@public
+    os_unfair_lock lock;
+    uint64_t       next; // the number of the latest frame begun
+    uint64_t       taken; // reports up to here were handed out or overwritten
+    UiFrameTime    ring[FRAME_TIMES_CAP];
+}
+- (uint64_t)begin;
+- (void)frame:(uint64_t)seq shown:(uint64_t)ns;
+- (void)frame:(uint64_t)seq gpu:(uint64_t)ns;
+- (uint64_t)take:(uint8_t *)out cap:(uint64_t)cap;
+@end
+
+@implementation UiFrameTimes
+- (instancetype)init {
+    self = [super init];
+    if (self) lock = OS_UNFAIR_LOCK_INIT;
+    return self;
+}
+- (uint64_t)begin {
+    os_unfair_lock_lock(&lock);
+    uint64_t seq = ++next;
+    ring[seq % FRAME_TIMES_CAP] = (UiFrameTime){ .seq = seq };
+    if (next - taken > FRAME_TIMES_CAP) taken = next - FRAME_TIMES_CAP;
+    os_unfair_lock_unlock(&lock);
+    return seq;
+}
+- (void)frame:(uint64_t)seq shown:(uint64_t)ns {
+    os_unfair_lock_lock(&lock);
+    UiFrameTime *t = &ring[seq % FRAME_TIMES_CAP];
+    if (t->seq == seq && !t->shown) { t->shown = true; t->shown_ns = ns; }
+    os_unfair_lock_unlock(&lock);
+}
+- (void)frame:(uint64_t)seq gpu:(uint64_t)ns {
+    os_unfair_lock_lock(&lock);
+    UiFrameTime *t = &ring[seq % FRAME_TIMES_CAP];
+    if (t->seq == seq) { t->gpu = true; t->gpu_ns = ns; }
+    os_unfair_lock_unlock(&lock);
+}
+// Hands out reports in order and stops at the first frame that may still be under way. With at most
+// RING_COUNT frames in flight, one that is FRAME_TIMES_LATE behind was dropped before its commit.
+- (uint64_t)take:(uint8_t *)out cap:(uint64_t)cap {
+    uint64_t at = 0u;
+    os_unfair_lock_lock(&lock);
+    while (taken < next && cap - at >= 24u) {
+        const UiFrameTime *t = &ring[(taken + 1u) % FRAME_TIMES_CAP];
+        if ((!t->shown || !t->gpu) && next - t->seq < FRAME_TIMES_LATE) break;
+        const uint64_t rec[3] = { t->seq, t->shown ? t->shown_ns : UINT64_MAX, t->gpu ? t->gpu_ns : 0u };
+        memcpy(out + at, rec, sizeof(rec));
+        at += sizeof(rec);
+        taken++;
+    }
+    os_unfair_lock_unlock(&lock);
+    return at;
+}
+@end
+
 typedef struct {
     uint16_t size_milli;
     uint8_t  face;
@@ -484,6 +547,8 @@ struct UiMetal {
     // once that exact slot's prior command buffer has completed, even under out-of-order callbacks.
     dispatch_group_t           slot_done[RING_COUNT];
     UiMetalAsyncState         *async_state;
+    UiFrameTimes              *frame_times;
+    uint64_t                   frame_seq; // this frame's number in frame_times; 0 when not noted
     uint64_t                   gpu_ticket[RING_COUNT], gpu_serial;
     // Counts failed submissions, including a stalled GPU or refused staging
     // allocation. Storage failures discard the frame, never an overlay suffix.
@@ -6010,6 +6075,7 @@ uint64_t ui_metal_render_frame(
         bool use_offscreen = m->headless || offscreen_only;
         m->frame_offscreen = use_offscreen;
         m->frame_atlas_reset = false;
+        m->frame_seq = m->frame_times && !use_offscreen ? [m->frame_times begin] : 0u;
         const bool tracing = __builtin_expect(m->trace.enabled, 0);
         UiMetalTraceFrame tf = { 0 };
         uint64_t t_tr0 = 0uLL, t_tr_p = 0uLL, t_tr_up = 0uLL, t_tr_ic = 0uLL, t_tr_dr = 0uLL;
@@ -6669,6 +6735,16 @@ uint64_t ui_metal_render_frame(
         UiMetalAsyncState *astate = m->async_state;
         dispatch_group_enter(slot_done);
         m->encode_pending = false;
+        UiFrameTimes *times = m->frame_seq ? m->frame_times : nil;
+        const uint64_t frame_seq = m->frame_seq;
+        m->frame_seq = 0u;
+        if (times) {
+            // presentedTime is 0 for a drawable that was replaced before the display took it.
+            [drawable addPresentedHandler:^(id<MTLDrawable> _Nonnull d) {
+                CFTimeInterval at = d.presentedTime;
+                [times frame:frame_seq shown:at > 0.0 ? (uint64_t)llround(at * 1e9) : UINT64_MAX];
+            }];
+        }
         [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull done) {
             if (done.status != MTLCommandBufferStatusCompleted) {
                 if (cb_flags != 0u && astate) {
@@ -6677,6 +6753,10 @@ uint64_t ui_metal_render_frame(
                 NSError *cerr = done.error;
                 fprintf(stderr, "ui metal: command buffer failed (status=%lu): %s\n",
                         (unsigned long)done.status, cerr ? cerr.localizedDescription.UTF8String : "unknown");
+            }
+            if (times) {
+                CFTimeInterval took = done.GPUEndTime - done.GPUStartTime;
+                [times frame:frame_seq gpu:took > 0.0 ? (uint64_t)llround(took * 1e9) : 0u];
             }
             dispatch_group_leave(slot_done);
             dispatch_group_leave(gpu_done);
@@ -6758,6 +6838,12 @@ uint64_t ui_metal_render_frame(
 }
 
 uint64_t ui_metal_dropped_frames(UiMetal *m) { return m ? m->dropped_frames : 0; }
+void ui_metal_frame_times_start(UiMetal *m, bool on) {
+    if (m) m->frame_times = on ? [UiFrameTimes new] : nil;
+}
+uint64_t ui_metal_frame_times_take(UiMetal *m, uint8_t *out, uint64_t cap) {
+    return m && m->frame_times && out ? [m->frame_times take:out cap:cap] : 0u;
+}
 uint64_t ui_metal_dropped_quads(UiMetal *m) { return m ? m->dropped_quads : 0; }
 
 // Flat fills and text compress faster and smaller without PNG row prediction.

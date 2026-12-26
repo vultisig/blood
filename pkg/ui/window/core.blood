@@ -460,6 +460,10 @@ pub fn ShellCore.sync_moving_run_loose(mut c: ui.engine.ShellCore, active: bool)
     c.loose_applied = any_auto
 }
 
+/// Whether some text still stands between pixels, where motion left it: one more frame settles it.
+@budget(max_heap_allocs: 0)
+pub fn ShellCore.text_unsettled(c: ui.engine.ShellCore) -> bool { c.has_auto_loose }
+
 /// The frame's a11y tree, counted only when it changed.
 pub fn ShellCore.note_access(mut c: ui.engine.ShellCore, a: ui.engine.Access) {
     if !a.update.is_empty() { c.a11y_updates = c.a11y_updates + 1u64 }

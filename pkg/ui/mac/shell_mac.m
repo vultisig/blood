@@ -420,6 +420,15 @@ static inline uint64_t shell_display_link_ns(double target_s, uint64_t now_ns, u
     return ts < last_ns ? last_ns : ts;
 }
 
+// A callback that runs late names a refresh that has passed: moves on to the first that has not, so
+// that motion is still sampled where the display shows it.
+static inline double shell_next_refresh_s(double target_s, double shown_s, uint64_t now_ns) {
+    double period = target_s - shown_s;
+    double late = (double)now_ns / 1e9 - target_s;
+    if (!(period >= 0.003 && period <= 0.045) || !(late > 0.0 && late < 1.0)) return target_s;
+    return target_s + ceil(late / period) * period;
+}
+
 static bool inbox_push_core_locked(MacShell *s, HostEvent ev) {
     // Keep EV_TICK and EV_RESIZE non-decreasing against a prior CADisplayLink targetTimestamp so
     // async wake frames (on_icon_ready same-size EV_RESIZE / on_shader_ready EV_TICK) neither
@@ -2216,7 +2225,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     double target_s = 0.0;
     if (@available(macOS 14.0, *)) {
         CADisplayLink *dl = (CADisplayLink *)link;
-        if (dl) target_s = dl.targetTimestamp;
+        if (dl) target_s = shell_next_refresh_s(dl.targetTimestamp, dl.timestamp, shell_now_ns(s));
     }
     uint64_t now_ns = shell_now_ns(s);
     bool live_modal = tl_live_poll.active && tl_live_poll.fn && !tl_live_poll.in_callback &&
@@ -3641,6 +3650,9 @@ uint64_t blood_ui_present_frame(
     bool caller_sync_tx = ((flags & UI_PRESENT_SYNC_TX) != 0) && on_main;
 
     if (!offscreen_only) set_display_link_active(s, any_active);
+    // The last frame stays on the display. A shadow still to be cut anew needs the whole way below.
+    if (!offscreen_only && !any_active && kind_bits == 0uLL && (flags & UI_PRESENT_LINK_ONLY) != 0uLL &&
+        !s->headless && !s->shadow_dirty && !s->sync_next_present && ui_shell_core_is_visible(&s->core)) return 0;
 
     uint32_t qn = (uint32_t)(quad_count < UINT32_MAX ? quad_count : UINT32_MAX);
     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);

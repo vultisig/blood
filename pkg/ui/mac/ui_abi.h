@@ -126,6 +126,9 @@ bool     ui_metal_reload_shaders_from_source(UiMetal *m, const char *msl_src, si
 bool     ui_metal_reload_shaders_async(UiMetal *m, const uint8_t *msl_src, uint64_t len);
 uint64_t ui_metal_shader_reload_status(UiMetal *m, uint8_t *msg_out, uint64_t msg_cap);
 uint64_t ui_metal_dropped_frames(UiMetal *m);
+// Notes when each onscreen frame is shown and how long the GPU took; numbers count from 1 at the start.
+void     ui_metal_frame_times_start(UiMetal *m, bool on);
+uint64_t ui_metal_frame_times_take(UiMetal *m, uint8_t *out, uint64_t cap);
 uint64_t ui_metal_dropped_quads(UiMetal *m);
 bool     ui_metal_trace_enabled(const UiMetal *m);
 void     ui_metal_trace_sync_tx(UiMetal *m, uint32_t reason_mask, bool flushed, uint64_t flush_ns);

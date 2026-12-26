@@ -666,6 +666,11 @@ static uint64_t sys_accept_files(uint64_t host, bool accept) {
     return 1u;
 }
 
+static uint64_t ui_system_platform_frame_times(uint64_t host, uint8_t *out, uint64_t cap) {
+    BORROW_SHELL(s, host);
+    return s && s->metal ? ui_metal_frame_times_take(s->metal, out, cap) : 0u;
+}
+
 static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_t *data, uint64_t len) {
     if (key == UI_SYS_FILE_DONE) {
         UiSysReader r = ui_sys_reader(data, len);
@@ -683,6 +688,12 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
                 BORROW_SHELL(s, host);
                 if (!s) return 0u;
                 s->drop_takes = len == 1u && data[0] == 1u;
+                return 1u;
+            }
+            case UI_SYS_FRAME_LOG: {
+                BORROW_SHELL(s, host);
+                if (!s || !s->metal || s->headless) return 0u;
+                ui_metal_frame_times_start(s->metal, len == 1u && data[0] == 1u);
                 return 1u;
             }
             case UI_SYS_SURFACES:      return sys_set_surfaces(host, data, len);

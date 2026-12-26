@@ -1,6 +1,9 @@
 // Judges ui_system.h alone: with no arguments its own checks and a fuzz run; with KEY FILE, exits 0
 // when the message in FILE is accepted for KEY. Driven by system_host_tests.blood.
+#define _POSIX_C_SOURCE 200809L // mkstemp, setenv
 #include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
 #define UI_SYSTEM_HAS_PLATFORM 1
 #include "ui_system.h"
 
@@ -12,6 +15,11 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
 }
 static bool ui_system_platform_look(uint32_t *bits_out) { *bits_out = UI_LOOK_DARK; return true; }
 static void ui_system_platform_wake(void) { g_wakes++; }
+static uint64_t ui_system_platform_frame_times(uint64_t host, uint8_t *out, uint64_t cap) {
+    if (host != 7u || cap < UI_SYS_FRAME_TIME_BYTES) return 0u;
+    memset(out, 5, UI_SYS_FRAME_TIME_BYTES);
+    return UI_SYS_FRAME_TIME_BYTES;
+}
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "system_host_test: line %d\n", __LINE__); return 1; } } while (0)
 
@@ -149,6 +157,32 @@ static int fuzz(void) {
     return 0;
 }
 
+// The recorder's file: only the environment names it, the first report replaces it, later ones add.
+static int frame_checks(void) {
+    const uint8_t one = 1u, two = 2u;
+    uint8_t out[64];
+    char path[] = "/tmp/ui-frames-XXXXXX", read[16];
+    int fd = mkstemp(path);
+    CHECK(fd >= 0 && write(fd, "stale and longer", 16) == 16 && close(fd) == 0);
+    CHECK(ui_system_check(UI_SYS_FRAME_LOG, &one, 1u) && ui_system_check(UI_SYS_FRAME_LOG, NULL, 0u));
+    CHECK(!ui_system_check(UI_SYS_FRAME_LOG, &two, 1u) && !ui_system_check(UI_SYS_FRAME_REPORT, NULL, 0u));
+    unsetenv("BLOOD_UI_FRAMES");
+    CHECK(blood_ui_system_get(0u, UI_SYS_FRAME_WANTED, NULL, 0u) == 0u);
+    CHECK(blood_ui_system_set(0u, UI_SYS_FRAME_REPORT, (const uint8_t *)"no", 2u) == 0u);
+    setenv("BLOOD_UI_FRAMES", path, 1);
+    CHECK(blood_ui_system_get(0u, UI_SYS_FRAME_WANTED, NULL, 0u) == 1u);
+    CHECK(blood_ui_system_set(0u, UI_SYS_FRAME_REPORT, (const uint8_t *)"ab", 2u) == 1u);
+    CHECK(blood_ui_system_set(0u, UI_SYS_FRAME_REPORT, (const uint8_t *)"cd", 2u) == 1u);
+    FILE *f = fopen(path, "rb");
+    CHECK(f && fread(read, 1u, sizeof(read), f) == 4u && memcmp(read, "abcd", 4u) == 0);
+    fclose(f);
+    unlink(path);
+    unsetenv("BLOOD_UI_FRAMES");
+    CHECK(blood_ui_system_get(7u, UI_SYS_FRAME_TIMES, out, sizeof(out)) == UI_SYS_FRAME_TIME_BYTES && out[23] == 5u);
+    CHECK(blood_ui_system_get(7u, UI_SYS_FRAME_TIMES, NULL, 64u) == 0u);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         static uint8_t data[1u << 16];
@@ -158,5 +192,5 @@ int main(int argc, char **argv) {
         fclose(f);
         return ui_system_check(strtoull(argv[1], NULL, 10), data, n) ? 0 : 3;
     }
-    return queue_checks() || drop_checks() || wipe_checks() || refuse_checks() || fuzz();
+    return frame_checks() || queue_checks() || drop_checks() || wipe_checks() || refuse_checks() || fuzz();
 }

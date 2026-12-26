@@ -33,6 +33,7 @@ pub struct WindowSlot<WinId, Msg> {
     priv last_info: Option<ui.WindowInfo> = .None
     priv hidden_by_user: bool = false
     priv applied_origin: Option<ui.app.Point> = .None
+    priv pace: ui.FramePacer = ui.FramePacer.new()
 }
 
 priv struct LiveFd {
@@ -169,26 +170,66 @@ priv fn slot_wants_display_link<Msg>(session: ui.Session<Msg>) -> bool {
     session.scene.wants_frame_now()
 }
 
-@budget(max_heap_allocs: 0)
-priv fn slot_needs_disarm<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>) -> bool {
-    lw.sh.needs_active_disarm(slot_wants_display_link(lw.session))
+/// The parts of the runner's state that decide about display links in this turn.
+@derive(Copy)
+priv struct Pace {
+    /// Frames follow the display link (`Runner.set_paced`).
+    on: bool = false
+    /// `Shell.each_frame` is declared: the front window's link runs whatever moves.
+    each: Option<u64> = .None
+    now_ns: u64 = 0u64
 }
 
-priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, kind: ui.engine.FrameKind) needs { ui.WindowHost } {
-    let active = slot_wants_display_link(lw.session)
-    if !(kind is ui.engine.FrameKind.Idle) || lw.sh.has_pending_submit() || lw.sh.needs_active_disarm(active) {
+@budget(max_heap_allocs: 0)
+priv fn pace_of<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> Pace {
+    Pace { on: r.paced, each: if r.sh.frame_msg is .Some(_) { front_slot(r) } else { .None }, now_ns: r.host_clock_ns }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_moves<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>, ix: u64, pace: Pace) -> bool {
+    slot_wants_display_link(lw.session) || pace.each == .Some(ix)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_link<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>, ix: u64, pace: Pace) -> bool {
+    slot_moves(lw, ix, pace) || (pace.on && lw.pace.lingers(pace.now_ns))
+}
+
+/// Whether the window needs an `.Idle` present: its link should start or stop, or text that motion
+/// left between pixels should settle.
+@budget(max_heap_allocs: 0)
+priv fn slot_needs_idle<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>, ix: u64, pace: Pace) -> bool {
+    lw.sh.needs_active_disarm(slot_link(lw, ix, pace))
+        || (pace.each == .Some(ix) && lw.sh.is_open() && !lw.sh.link_on())
+        || (lw.sh.is_open() && lw.sh.core.text_unsettled() && !slot_moves(lw, ix, pace))
+}
+
+/// Whether the window's work waits for the display's next tick (`ui.FramePacer`).
+@budget(max_heap_allocs: 0)
+priv fn slot_holds<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>, pace: Pace) -> bool {
+    pace.on && !lw.opened_this_turn && !lw.pending_reveal && lw.pace.holds(lw.sh.link_on(), pace.now_ns)
+}
+
+priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, ix: u64, pace: Pace, kind: ui.engine.FrameKind) needs { ui.WindowHost } {
+    let real = !(kind is ui.engine.FrameKind.Idle) || lw.sh.has_pending_submit()
+    if real || slot_needs_idle(lw, ix, pace) {
+        let moving = slot_moves(lw, ix, pace)
+        if real { lw.pace.presented(lw.sh.link_on(), moving, pace.now_ns) }
+        let active = moving || (pace.on && lw.pace.lingers(pace.now_ns))
         let bytes = lw.session.scene.slab.v.decl.bytes.view_of()
         let sync = (!(kind is ui.engine.FrameKind.Idle) && lw.session.scene.surfaces_changed())
             || (lw.sh.core.pending_onscreen.pending && lw.sh.core.pending_onscreen.sync_surfaces)
         let flags = if sync { ui.PRESENT_SYNC_TX } else { 0u64 }
         // `Cmds.after` timers wake via poll timeout + synthetic `EV_TICK`, not the display link.
-        let _ = lw.sh.flush_with_anim(bytes, kind, active, active, flags)
+        lw.sh.frames.clock(lw.session.scene.now_ns)
+        let _ = lw.sh.flush_with_anim(bytes, kind, active, moving, flags)
     }
     if lw.pending_reveal && kind_visible(lw.spec.kind) && !lw.sh.has_pending_submit() {
         lw.sh.set_visible(true)
         lw.pending_reveal = false
         lw.host_vis = .Visible
     }
+    lw.sh.frames.leave()
 }
 
 priv fn apply_panel_origin<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, pt: ui.app.Point) needs { ui.WindowHost } {
@@ -387,6 +428,12 @@ pub struct Runner<WinId, Msg> {
     priv last_now_ns: u64 = 0u64
     priv host_clock_ns: u64 = 0u64
     priv headless: bool = false
+    priv paced: bool = false
+    priv shared_wake: bool = false
+    /// Host time of the last `Shell.each_frame` message.
+    priv each_ns: u64 = 0u64
+    /// A display link ticked in the last poll.
+    priv link_ticked: bool = false
     priv headless_scale: ui.BackingScale = ui.BackingScale.Retina2x
     priv quit_flag: bool = false
     priv quit_req: bool = false
@@ -420,6 +467,8 @@ priv fn new_runner<WinId, Msg>(headless: bool, scale: ui.BackingScale) -> ui.app
         shell_cmd_buf: ui.Cmds.new<Msg>()
         open_errs: []
         headless
+        paced: !headless && std.os.target_os() == OS_MACOS
+        shared_wake: !headless && std.os.target_os() == OS_MACOS
         headless_scale: scale
         ev_buf: std.buf.filled<ui.engine.HostEvent>(PER_WINDOW_EVENT_CAP, z)
         ev_win: []
@@ -427,6 +476,12 @@ priv fn new_runner<WinId, Msg>(headless: bool, scale: ui.BackingScale) -> ui.app
         system: ui.app.SystemState<Msg> { popup_msgs: [] }
     }
 }
+
+/// Whether windows present once for each refresh of the display and at no other time while the
+/// display link runs (see `ui.FramePacer`). On by default on macOS, where every tick names the
+/// refresh it is for; elsewhere off, and a frame is presented as soon as there is work.
+@budget(max_heap_allocs: 0)
+pub fn Runner.set_paced<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, on: bool) { r.paced = on }
 
 /// Creates a desktop `Runner` for native windows.
 pub fn Runner.open<WinId, Msg>() -> ui.app.Runner<WinId, Msg> {
@@ -633,7 +688,8 @@ priv fn sync_session_clocks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, sync_n
         // Skip staged drafts so prepare_build_view can reuse the draft built during routing
         // (it requires w.draft.now_ns == w.now_ns).
         if (include_hostless || r.live[i].sh.is_open()) && !r.live[i].session.scene.staged {
-            r.live[i].session.sync_clock(sync_ns)
+            let on_link = r.paced && r.live[i].sh.link_on()
+            r.live[i].session.sync_clock(if on_link { r.live[i].pace.on_grid(sync_ns) } else { sync_ns })
         }
         i += 1u64
     }
@@ -792,6 +848,7 @@ pub fn Runner.find_slot<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: Wi
 /// pass `mut lw.sh` or `mut lw.session.scene.draft` without indexing; pair with `restore_slot`.
 @budget(max_heap_allocs: 0)
 pub fn Runner.take_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) -> Option<ui.app.WindowSlot<WinId, Msg>> {
+    if ix < r.live.len() { r.live[ix].sh.frames.enter(.Draw) }
     vec_swap_remove_opt(mut r.live, ix)
 }
 
@@ -799,6 +856,7 @@ pub fn Runner.take_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) -
 /// preserving the original slot ordering.
 pub fn Runner.restore_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64, move lw: ui.app.WindowSlot<WinId, Msg>) {
     let tail = r.live.len()
+    lw.sh.frames.leave()
     r.live.push(move lw)
     if ix < tail { r.live.swap(ix, tail) }
 }
@@ -966,15 +1024,21 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
 }
 
 priv fn advance_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    let pace = pace_of(r)
     while r.cur_slot < r.live.len() {
         let ix = r.cur_slot
         if !r.live[ix].session.has_work() && !r.live[ix].opened_this_turn && !r.live[ix].sh.has_pending_submit() {
-            if slot_needs_disarm(r.live[ix]) {
-                present_slot(mut r.live[ix], ui.engine.FrameKind.Idle)
+            if slot_needs_idle(r.live[ix], ix, pace) {
+                present_slot(mut r.live[ix], ix, pace, ui.engine.FrameKind.Idle)
             }
             r.cur_slot += 1u64
             continue
         }
+        if slot_holds(r.live[ix], pace) {
+            r.cur_slot += 1u64
+            continue
+        }
+        r.live[ix].sh.frames.enter(.Layout)
         ui.engine.sync_field_clipboard_out(mut r.live[ix].session.scene, r.live[ix].sh.host_handle())
         let ht = r.live[ix].session.scene.slab.laid.begin_host(r.live[ix].sh)
         ui.prepare_host_measure_window(mut r.live[ix].session.scene, ht)
@@ -991,7 +1055,7 @@ priv fn advance_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.Tur
         r.live[ix].session.scene.slab.laid.end_host()
         r.live[ix].session.dirty = false
         r.live[ix].opened_this_turn = false
-        present_slot(mut r.live[ix], kind)
+        present_slot(mut r.live[ix], ix, pace, kind)
         if r.live[ix].session.quit() { r.quit_flag = true }
         r.cur_slot += 1u64
     }
@@ -1019,13 +1083,15 @@ pub fn Runner.after_step_draw<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> u
         return .Draw { slot: ix }
     }
     r.measure_passes = 0u8
+    r.live[ix].sh.frames.enter(.Layout)
     ui.swap_draw_target(mut r.live[ix].session.scene)
     ui.step_end_draw(mut r.live[ix].session.scene, r.step_ctx.kind)
     let kind = ui.engine.step_finish_host(mut r.live[ix].session.scene, mut r.live[ix].sh, r.step_text, r.step_ctx)
     r.live[ix].session.scene.slab.laid.end_host()
     r.live[ix].session.dirty = false
     r.live[ix].opened_this_turn = false
-    present_slot(mut r.live[ix], kind)
+    let pace = pace_of(r)
+    present_slot(mut r.live[ix], ix, pace, kind)
     if r.live[ix].session.quit() { r.quit_flag = true }
     r.cur_slot += 1u64
     r.phase = .Stepping
@@ -1241,18 +1307,22 @@ priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
         r.idle_wait_ms
     }
     // Cap multi-window wait so secondary windows without a shared wake queue do not stall indefinitely.
-    if r.live.len() > 1u64 && cap > ui.app.ACTIVE_WAIT_MS {
+    // On macOS one event queue serves every window, so a second one costs no wakeups at rest.
+    if r.live.len() > 1u64 && !r.shared_wake && cap > ui.app.ACTIVE_WAIT_MS {
         cap = ui.app.ACTIVE_WAIT_MS
     }
     let best = ui.Wakeup.wait_ms(r.sh.wakeup(), r.now_ns(), cap)
+    let pace = pace_of(r)
     let i: u64 = 0u64
     while i < r.live.len() {
         if r.live[i].session.has_work() || r.live[i].sh.has_pending_submit() {
-            return 0u64
+            if !slot_holds(r.live[i], pace) { return 0u64 }
+            let hold = r.live[i].pace.hold_ms(pace.now_ns)
+            if hold < best { best = hold }
         }
         // Active animations/scrolls/drift wait for the next host display-link EV_TICK; do not
         // busy-spin with wait_ms = 0 when the session itself has no pending work.
-        if (r.live[i].session.scene.wants_frame_now() || slot_needs_disarm(r.live[i])) && ui.app.ACTIVE_WAIT_MS < best {
+        if (r.live[i].session.scene.wants_frame_now() || r.live[i].sh.link_on() || slot_needs_idle(r.live[i], i, pace)) && ui.app.ACTIVE_WAIT_MS < best {
             best = ui.app.ACTIVE_WAIT_MS
         }
         if r.live[i].session.scene.next_deadline_ns() is .Some(deadline_ns) {
@@ -1983,6 +2053,7 @@ priv fn finish_routing<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.R
         let now = r.now_ns()
         queue_due_windowless_later(mut r, now)
         fire_due_shell_timers(mut r, now)
+        queue_each_frame(mut r, now)
     }
     r.shell_then_step = false
     advance_shell(mut r)
@@ -2060,6 +2131,9 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
         if ev.kind != ui.engine.EV_TICK && ev.t_ns == 0u64 && r.live[ix].sh.is_open() && r.host_clock_ns > 0u64 && !has_older_pending_tick(r, seq, r.host_clock_ns) {
             ev = ui.engine.HostEvent { t_ns: r.host_clock_ns, ..ev }
         }
+        if r.paced && ev.kind == ui.engine.EV_TICK {
+            ev = ui.engine.HostEvent { t_ns: r.live[ix].pace.admit(ev.t_ns, r.live[ix].session.now_ns()), ..ev }
+        }
         if !r.live[ix].session.accepts_tick(ev) { continue }
         if ev.kind == ui.engine.EV_FOCUS {
             r.live[ix].focused = true
@@ -2068,7 +2142,9 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
             r.live[ix].focused = false
             queue_window_change_for(mut r, ix)
         }
+        r.live[ix].sh.frames.enter(.Update)
         let (rd, pump) = ui.engine.RouteDriver.begin_step(mut r.live[ix].sh, ev, mut r.live[ix].session.scene)
+        r.live[ix].sh.frames.leave()
         if !(pump is .Done) {
             r.route = move rd
             r.cur_slot = ix
@@ -2142,6 +2218,38 @@ priv fn latest_due_at_or_before<Msg>(later: Vec<ui.engine.Later<Msg>>, eff_now: 
         i += 1u64
     }
     best
+}
+
+/// Tells each window's pacer of the display's ticks and the resizes among the first `polled_n`
+/// events, before any is routed. Ticks made up for timers come after these.
+@budget(max_heap_allocs: 0)
+priv fn note_ticks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, polled_n: u64, now: u64) {
+    r.link_ticked = false
+    let k: u64 = 0u64
+    while k < polled_n {
+        let ev = r.ev_buf.get(k)
+        if ev.kind == ui.engine.EV_TICK || ev.kind == ui.engine.EV_RESIZE {
+            if find_live_seq(r, r.ev_win[k]) is .Some(ix) {
+                if ev.kind == ui.engine.EV_TICK {
+                    r.live[ix].pace.tick(ev.t_ns, now)
+                    r.link_ticked = true
+                } else { r.live[ix].pace.resized() }
+            }
+        }
+        k += 1u64
+    }
+}
+
+/// Sends the message of `Shell.each_frame` once for the display's tick, or where none came for
+/// `ACTIVE_WAIT_MS`, as on a host without a display link, once for that time.
+priv fn queue_each_frame<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, now: u64) {
+    let .Some(m) = r.sh.frame_msg else { r.each_ns = 0u64; return }
+    let ticked = r.link_ticked
+    r.link_ticked = false
+    if !ticked && r.each_ns != 0u64 && now < r.each_ns + ui.app.ACTIVE_WAIT_MS * 1_000_000u64 { return }
+    r.each_ns = now
+    let msg = r.sh.msgs[m].clone()
+    r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .None, msg: move msg })
 }
 
 priv fn queue_due_timer_ticks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, host_now: u64, polled_n: u64, include_hostless: bool) {
@@ -2280,6 +2388,7 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
     if use_host_clock {
         let polled_n = r.ev_n
         let post_now = sample_host_clock(mut r)
+        note_ticks(mut r, polled_n, post_now)
         queue_due_timer_ticks(mut r, post_now, polled_n, false)
     }
     r.phase = .Routing
@@ -2295,7 +2404,9 @@ pub fn Runner.after_route_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: 
     let ix = r.cur_slot
     let rd0 = move r.route
     r.route = ui.engine.RouteDriver.idle()
+    r.live[ix].sh.frames.enter(.Update)
     let (rd, pump) = ui.engine.RouteDriver.after_step_draw(move rd0, mut r.live[ix].sh, mut r.live[ix].session.scene)
+    r.live[ix].sh.frames.leave()
     if !(pump is .Done) {
         r.route = move rd
         return pump_to_turn(ix, move pump)
@@ -2615,12 +2726,14 @@ pub fn Runner.after_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app
 
 /// Takes the reusable `Cmds<Msg>` sink for `slot` right before invoking `on`.
 pub fn Runner.begin_on<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64) -> ui.Cmds<Msg> {
+    r.live[slot].sh.frames.enter(.Update)
     ui.dispatch_prepare(mut r.live[slot].session.scene)
 }
 
 /// Commits `sink` for `slot` right after invoking `on` (preparing `draft` for the follow-up draw).
 pub fn Runner.end_on<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64, move sink: ui.Cmds<Msg>) {
     ui.dispatch_commit(mut r.live[slot].session.scene, move sink)
+    r.live[slot].sh.frames.leave()
 }
 
 /// Internal to `@inline` `Runner.send`: returns `(slot, cmd_floor)` or `None` if closed.

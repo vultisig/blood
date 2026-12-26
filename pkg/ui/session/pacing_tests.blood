@@ -1,0 +1,139 @@
+/// `ui.FramePacer`, and a display with three drawables in which its rule is compared with
+/// presenting at once.
+namespace ui.pacing_tests
+
+priv const HZ120: u64 = 8_333_333u64
+priv const MS: u64 = 1_000_000u64
+
+test "pacing: work waits for the tick, and never longer than the hold" {
+    let p = ui.FramePacer.new()
+    let t: u64 = 1_000u64 * MS
+    assert !p.holds(true, t)
+    p.presented(false, false, t)
+    assert p.holds(true, t + MS) && !p.holds(false, t + MS)
+    p.tick(t + 2u64 * HZ120, t + HZ120)
+    assert !p.holds(true, t + HZ120)
+    p.presented(true, false, t + HZ120 + MS)
+    assert p.holds(true, t + HZ120 + 2u64 * MS)
+    assert !p.holds(true, t + HZ120 + ui.PACE_HOLD_NS)
+    assert p.hold_ms(t + HZ120) == 35u64 && p.hold_ms(t + 900u64 * MS) == 1u64
+    p.resized()
+    assert !p.holds(true, t + HZ120 + 3u64 * MS)
+}
+
+test "pacing: a late sample lands on a refresh, and a tick that wavers is that refresh" {
+    let p = ui.FramePacer.new()
+    let t: u64 = 1_000u64 * MS
+    assert p.on_grid(t) == t
+    p.tick(t, t - 8u64 * MS)
+    p.tick(t + HZ120, t)
+    assert p.on_grid(t + MS) == t + HZ120
+    assert p.on_grid(t + HZ120 + 1u64) == t + 2u64 * HZ120
+    assert p.on_grid(t + 2u64 * HZ120) == t + 2u64 * HZ120
+    assert p.on_grid(t + 2u64 * HZ120 + 1u64) == t + 3u64 * HZ120
+    assert p.on_grid(t + 500u64 * MS) == t + 500u64 * MS
+    let clock = t + 2u64 * HZ120
+    assert p.admit(clock - 20_000u64, clock) == clock
+    assert p.admit(clock - HZ120, clock) == clock - HZ120
+    assert p.admit(clock + 5u64, clock) == clock + 5u64
+}
+
+test "pacing: the refresh follows a display that changes its rate, not one missed tick" {
+    let p = ui.FramePacer.new()
+    let t: u64 = 1_000u64 * MS
+    p.tick(t, t)
+    p.tick(t + HZ120, t)
+    p.tick(t + 3u64 * HZ120, t)
+    assert p.on_grid(t + 3u64 * HZ120 + 1u64) < t + 4u64 * HZ120 + 2u64 * MS
+    let at = t + 3u64 * HZ120
+    for _ in 0u64..60u64 {
+        at += 2u64 * HZ120
+        p.tick(at, at)
+    }
+    let next = p.on_grid(at + 1u64) - at
+    assert next > 2u64 * HZ120 - MS && next < 2u64 * HZ120 + MS
+}
+
+test "pacing: the link runs on through a stream of frames and not after a single one" {
+    let p = ui.FramePacer.new()
+    let t: u64 = 1_000u64 * MS
+    p.presented(false, false, t)
+    assert !p.lingers(t + MS)
+    p.presented(false, false, t + 900u64 * MS)
+    assert !p.lingers(t + 901u64 * MS)
+    p.presented(true, false, t + 908u64 * MS)
+    assert p.lingers(t + 1_000u64 * MS) && !p.lingers(t + 1_008u64 * MS)
+    p.presented(true, true, t + 910u64 * MS)
+    assert !p.lingers(t + 911u64 * MS)
+}
+
+struct Run { blocked: u64, shown: u64, worst_step: u64, queued_most: u64 }
+
+/// The display takes the next frame from the queue.
+priv fn show(mut queue: Vec<u64>, mut out: Run, mut last: Option<u64>) {
+    if queue.len() == 0u64 { return }
+    let c = queue.remove(0u64) ?? 0u64
+    if last is .Some(l) {
+        let step = if c > l { c - l } else { l - c }
+        let off = if step > HZ120 { step - HZ120 } else { HZ120 - step }
+        if off > out.worst_step { out.worst_step = off }
+    }
+    last = .Some(c)
+    out.shown += 1u64
+}
+
+/// Two seconds of a 120 Hz display. Input comes every 7 ms and motion runs meanwhile; a frame
+/// costs the thread 2 ms. A drawable is free again when the display has moved on to the next one,
+/// so a fourth frame waits. This models the rule alone: no GPU, no window server.
+priv fn play(paced: bool) -> Run {
+    let p = ui.FramePacer.new()
+    let out = Run { blocked: 0u64, shown: 0u64, worst_step: 0u64, queued_most: 0u64 }
+    let queue: Vec<u64> = []
+    let now: u64 = 0u64
+    let clock: u64 = 0u64
+    let tick: u64 = 1u64
+    // The first frame of a window at rest is presented at once and belongs to no refresh yet.
+    let input: u64 = 21u64 * MS
+    let vsync: u64 = 1u64
+    let last_clock: Option<u64> = .None
+    while now < 2_000u64 * MS {
+        let next_tick = tick * HZ120
+        let next = if next_tick < input { next_tick } else { input }
+        if next > now { now = next }
+        let was_tick = false
+        if next_tick <= now {
+            clock = p.admit(next_tick + HZ120, clock)
+            p.tick(next_tick + HZ120, now)
+            tick += 1u64
+            was_tick = true
+        }
+        if input <= now { input += 7u64 * MS }
+        while vsync * HZ120 <= now { show(mut queue, mut out, mut last_clock); vsync += 1u64 }
+        if paced {
+            if p.holds(true, now) { continue }
+            clock = p.on_grid(now)
+        } else if !was_tick && now > clock { clock = now }
+        while queue.len() >= 3u64 {
+            let free = vsync * HZ120
+            if free > now { out.blocked += free - now; now = free }
+            show(mut queue, mut out, mut last_clock)
+            vsync += 1u64
+        }
+        queue.push(clock)
+        if queue.len() > out.queued_most { out.queued_most = queue.len() }
+        now += 2u64 * MS
+        p.presented(true, false, now)
+    }
+    out
+}
+
+test "pacing: in the model a paced window never waits for a drawable and moves evenly" {
+    let at_once = play(false)
+    let paced = play(true)
+    // Presenting at once: the queue fills, the thread waits, and motion steps unevenly.
+    assert at_once.queued_most == 3u64 && at_once.blocked > 100u64 * MS
+    assert at_once.worst_step > MS
+    assert paced.queued_most == 1u64 && paced.blocked == 0u64
+    assert paced.worst_step == 0u64
+    assert paced.shown >= 235u64
+}

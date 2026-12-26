@@ -45,7 +45,14 @@ pub fn Effect.map<Msg, Out>(move e: ui.Effect<Msg>, wrap: |move Msg| -> Out) -> 
 /// zero-allocation steady-state frames for single and multi-effect batches.
 pub struct Cmds<Msg> {
     priv items: Vec<ui.Effect<Msg>> = []
+    /// Set by the toolkit before each `update`; read it with `Cmds.now_ns`.
+    now: u64 = 0u64
 }
+
+/// The time of the frame that this message leads to, on the clock `View.now_ns` gives `draw`:
+/// motion that `update` works out itself steps by it. `0` before the first event.
+@budget(max_heap_allocs: 0)
+pub fn Cmds.now_ns<Msg>(c: ui.Cmds<Msg>) -> u64 { c.now }
 
 /// Create an empty command sink without allocating.
 pub fn Cmds.new<Msg>() -> ui.Cmds<Msg> {
