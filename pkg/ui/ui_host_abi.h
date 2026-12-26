@@ -71,6 +71,9 @@
 // UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
 // commit came from OS key auto-repeat; the two flags are never combined.
 #define UI_COMMIT_COMPOSED 1u
+// Select UTF-16 units a..b of the focused single-line field (pkg/ui/ios has always sent it): what
+// the UI_EV_COMMIT or UI_EV_PREEDIT after it replaces. Queues never drop it.
+#define UI_EV_SELECT      256u
 // EV_QUIT (kind == 10) mods bit set for app-level termination (Cmd+Q, Quit menu item, Dock Quit,
 // AppleEvent, or OS logout/shutdown); 0u means single-window close; a == 0. Matches ui.QUIT_APP
 // in pkg/ui/host/abi.blood.
@@ -112,6 +115,15 @@
 #define UI_A11Y_ACT_PRESS 1u
 #define UI_A11Y_ACT_FOCUS 2u
 #define UI_A11Y_ACT_VOICE 3u
+#define UI_A11Y_ACT_INCREMENT  4u
+#define UI_A11Y_ACT_DECREMENT  5u
+#define UI_A11Y_ACT_SHOW_MENU  6u
+// Scroll the node into view, and put the screen reader's cursor on it.
+#define UI_A11Y_ACT_REVEAL     7u
+// Bring a row of a list into being: the id is the list's, and the row, from 0, is in the bits above.
+#define UI_A11Y_ACT_REVEAL_ROW 8u
+#define UI_A11Y_ACT_ROW_SHIFT  8u
+#define UI_A11Y_ACT_ROW_MAX    0xFFFFFFu
 // UiA11yNode.role discriminants matching pkg/ui/a11y.blood's Role.raw().
 #define UI_A11Y_ROLE_GROUP       0u
 #define UI_A11Y_ROLE_GRID        1u
@@ -125,6 +137,43 @@
 #define UI_A11Y_ROLE_SWITCH      9u
 #define UI_A11Y_ROLE_DIALOG      10u
 #define UI_A11Y_ROLE_EMBED       11u
+#define UI_A11Y_ROLE_RADIO_BUTTON 12u
+#define UI_A11Y_ROLE_IMAGE        13u
+#define UI_A11Y_ROLE_LINK         64u
+#define UI_A11Y_ROLE_CHECK_BOX    65u
+#define UI_A11Y_ROLE_TAB          66u
+#define UI_A11Y_ROLE_TAB_LIST     67u
+#define UI_A11Y_ROLE_MENU         68u
+#define UI_A11Y_ROLE_MENU_ITEM    69u
+#define UI_A11Y_ROLE_SLIDER       70u
+#define UI_A11Y_ROLE_PROGRESS     71u
+#define UI_A11Y_ROLE_SECURE_FIELD 72u
+#define UI_A11Y_ROLE_POP_UP_BUTTON 73u
+
+// The nearest of the first twelve roles, for a host that has no word for the later ones yet.
+// Role.basic in pkg/ui/a11y.blood is the same table.
+static inline uint8_t ui_a11y_basic_role(uint8_t role) {
+    switch (role) {
+        case UI_A11Y_ROLE_RADIO_BUTTON:
+        case UI_A11Y_ROLE_LINK:
+        case UI_A11Y_ROLE_TAB:
+        case UI_A11Y_ROLE_MENU_ITEM:
+        case UI_A11Y_ROLE_SLIDER:
+        case UI_A11Y_ROLE_POP_UP_BUTTON: return UI_A11Y_ROLE_BUTTON;
+        case UI_A11Y_ROLE_CHECK_BOX:     return UI_A11Y_ROLE_SWITCH;
+        case UI_A11Y_ROLE_SECURE_FIELD:  return UI_A11Y_ROLE_TEXT_FIELD;
+        case UI_A11Y_ROLE_IMAGE:
+        case UI_A11Y_ROLE_PROGRESS:      return UI_A11Y_ROLE_LABEL;
+        case UI_A11Y_ROLE_TAB_LIST:
+        case UI_A11Y_ROLE_MENU:          return UI_A11Y_ROLE_GROUP;
+        default:                         return role <= UI_A11Y_ROLE_EMBED ? role : UI_A11Y_ROLE_GROUP;
+    }
+}
+
+// UiA11yNode.actions bits matching pkg/ui/a11y.blood's ACT_*.
+#define UI_A11Y_CAN_INCREMENT 1u
+#define UI_A11Y_CAN_DECREMENT 2u
+#define UI_A11Y_CAN_SHOW_MENU 4u
 // UiA11yNode.flags bits matching pkg/ui/a11y.blood's CHECKED/EXPANDED/SELECTED/DISABLED/SELECTABLE/READ_ONLY.
 #define UI_A11Y_FLAG_CHECKED  1u
 #define UI_A11Y_FLAG_EXPANDED 2u

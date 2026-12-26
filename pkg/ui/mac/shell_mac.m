@@ -1115,6 +1115,20 @@ static void snapshot_ime_preedit(MacShell *s, ImePreeditSnap *out) {
     pthread_mutex_unlock(&s->mu);
 }
 
+// Selects what the text now arriving replaces. When the queue cannot take the selection the text
+// still goes in, at the caret, as it always did.
+static bool ime_push_replacement_locked(MacShell *s, NSRange range, uint64_t ts) {
+    int32_t from = 0, to = 0;
+    if (range.location == NSNotFound) return false;
+    if (!ui_ime_replaces((uint64_t)range.location, (uint64_t)range.length, s->ime_cursor.active != 0u, s->ime_preedit_len,
+                         s->ime_cursor.sel_start, s->ime_cursor.sel_end, &from, &to)) return false;
+    // Leave room for the text itself and for the end of a composition before it.
+    while (inbox_free_locked(s) < 3u) {
+        if (!ui_inbox_evict_one(s->inbox, INBOX_CAP, s->inbox_head, &s->inbox_tail)) return false;
+    }
+    return inbox_push_locked(s, (HostEvent){ .kind = UI_EV_SELECT, .mods = 0u, .a = from, .b = to, .t_ns = ts });
+}
+
 static NSString *plain_string_from_ime(id string) {
     if ([string isKindOfClass:[NSAttributedString class]]) {
         return [(NSAttributedString *)string string] ?: @"";
@@ -1611,8 +1625,8 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
 - (NSArray *)accessibilityChildren {
     BORROW_SHELL(s, self.shellHandle);
     if (!s || !s->a11y) return @[];
-    NSArray *kids = (__bridge NSArray *)ui_mac_a11y_root_children(s->a11y);
-    return kids ? [kids copy] : @[];
+    NSArray *kids = (__bridge NSArray *)ui_mac_a11y_shown_roots(s->a11y);
+    return kids ?: @[];
 }
 
 - (id)accessibilityFocusedUIElement {
@@ -1639,7 +1653,6 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
 
 // --- NSTextInputClient (CJK / dead-key IME; queries read committed s->ime_cursor snapshot) ---
 - (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
-    (void)replacementRange;
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
     NSString *str = plain_string_from_ime(string);
@@ -1648,7 +1661,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     uint64_t ts = shell_now_ns(s);
     uint32_t scalar = first_scalar(str);
     pthread_mutex_lock(&s->mu);
-    bool pushed = false;
+    bool pushed = raw_len > 0u && ime_push_replacement_locked(s, replacementRange, ts);
     bool composed = s->ime_preedit_len > 0u || s->ime_had_preedit;
     bool repeat = s->ime_in_key && s->ime_key_repeat && !composed;
     s->ime_had_preedit = false;
@@ -1716,7 +1729,6 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
 }
 
 - (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
-    (void)replacementRange;
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
     NSString *str = plain_string_from_ime(string);
@@ -1734,6 +1746,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     }
     uint64_t ts = shell_now_ns(s);
     pthread_mutex_lock(&s->mu);
+    if (copy_len > 0u) (void)ime_push_replacement_locked(s, replacementRange, ts);
     if (copy_len > 0u) memcpy(s->ime_preedit, utf8, copy_len);
     s->ime_preedit[copy_len] = '\0';
     s->ime_preedit_len = copy_len;

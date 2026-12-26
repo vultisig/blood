@@ -1,0 +1,163 @@
+/// The tree a Mac would show, printed on any host: a scene's nodes go over the wire record to
+/// `pkg/ui/mac/a11y_map.h`, which a11y_mac.m answers from as well. No screen reader, no AppKit:
+/// what this cannot say is whether macOS asks for what we answer.
+namespace ui.mac_a11y_tests
+
+@derive(Eq, Show, Copy)
+enum Msg { Nothing, To { v: f32 } }
+
+priv fn run(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0u64])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    std.sys.Process.run_status(cmd)?
+}
+
+/// Compiles `body` with the map in front, runs it, and gives what it printed; "" when it failed.
+priv fn c_output(td: std.r#test.TempDir, name: str, body: str) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let src: str = "#include \"pkg/ui/mac/a11y_map.h\"\n${body}"
+    let c = td.join("${name}.c")?
+    let bin = td.join(name)?
+    std.sys.write_text(c, src)?
+    let cc = std.sys.Env.var("CC") ?? "clang"
+    let built = run([cc, "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Wconversion", "-Werror", "-I.", c, "-o", bin.clone(), "-lm"])?
+    if !(built.status is std.sys.Exit.Code { code: 0 }) { return "cc: ${built.stderr}" }
+    let ran = run([bin])?
+    if !(ran.status is std.sys.Exit.Code { code: 0 }) { return "" }
+    ran.stdout
+}
+
+/// The scene's whole tree as C initializers, and the program that prints it.
+priv fn printer(w: ui.Scene<Msg>) -> str {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let s = "static const uint8_t text[] = {"
+    for b in bytes { s.push("${b.to_u64()},") }
+    s.push("0};\nstatic const UiA11yNode nodes[] = {\n")
+    for n in nodes {
+        s.push("{.id=${n.id}uLL,.parent=${n.parent}uLL,.label_at=${n.label_at}u,.label_len=${n.label_len}u,.value_at=${n.value_at}u,.value_len=${n.value_len}u,")
+        s.push(".pos_in_set=${n.pos_in_set}u,.set_size=${n.set_size}u,.role=${n.role.to_u64()}u,.flags=${n.flags.to_u64()}u,.actions=${n.actions.to_u64()}u,.level=${n.level}u,")
+        s.push(".help_at=${n.help_at}u,.help_len=${n.help_len}u,.range_now=${n.range_now}f,.range_min=${n.range_min}f,.range_max=${n.range_max}f},\n")
+    }
+    s.push("};\nint main(void) {\n  uint64_t n = sizeof(nodes) / sizeof(nodes[0]);\n  for (uint64_t i = 0; i < n; i++)\n    if (!ui_ax_is_layout(&nodes[i])) ui_ax_print(stdout, &nodes[i], text, sizeof(text) - 1u);\n  return 0;\n}\n")
+    s
+}
+
+struct App { list: ui.VList }
+
+priv fn draw(s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        v.text("title", "Login", ui.StyleId.none())
+        v.describe_heading_level(1)
+        v.text("plain", "Nothing leaves this Mac", ui.StyleId.none())
+        v.text_field("user", "Username", ui.TextField {}, ui.FieldSpec {}, |move _c| .Nothing)
+        v.describe(0u8, "person@example.com")
+        let hidden = ui.TextField {}
+        hidden.set("do-not-tell")
+        v.text_field("pass", "Shown", hidden, ui.FieldSpec {}, |move _c| .Nothing)
+        v.describe_secure_field("Password")
+        v.button("reveal", "\u{25c9}", .Nothing)
+        v.describe_name("Reveal")
+        v.button("site", "vulti.dev", .Nothing)
+        v.describe_role(.Link)
+        v.describe_help("Opens the site")
+        ui.kit.checkbox(mut v, "sync", "Sync", .Checked, .Nothing, .Dark)
+        ui.kit.checkbox(mut v, "some", "Some", .Indeterminate, .Nothing, .Dark)
+        ui.kit.switch(mut v, "wifi", "Bonjour", false, .Nothing, .Dark)
+        ui.kit.radio_group(mut v, "who", ["Me", "Us"], 1u64, .Dark, |_i| .Nothing)
+        ui.kit.tabs(mut v, "nav", ["Passwords", "Files"], 0u64, .Pill, .Dark, |_i| .Nothing)
+        ui.kit.slider(mut v, "len", "Length", 20.0, ui.kit.SliderSpec { min: 8.0, max: 64.0, step: 1.0 }, .Dark, |v| .To { v })
+        ui.kit.select(mut v, "sort", "Sort", ["Name", "Recent"], .Some(1u64), true, .Dark, .Nothing, |_i| .Nothing)
+        ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { disabled: true }, .Dark, .Nothing)
+        let at = s.list.shown()
+        v.list("rows", ui.Box { h: .Fixed(40.0) }, at) { mut v =>
+            for r in at.first..at.end {
+                v.row_ix(r, ui.Box { h: .Fixed(20.0) }) { mut v => v.button("open", "Entry", .Nothing) }
+                v.describe_name("Entry")
+                v.on_action(ui.ACT_SHOW_MENU, .Nothing)
+            }
+        }
+    }
+}
+
+priv const WANT: str = "AXHeading title=\"Login\" value=1
+AXStaticText value=\"Nothing leaves this Mac\"
+AXTextField label=\"Username\" value=\"person@example.com\"
+AXTextField/AXSecureTextField label=\"Password\"
+AXButton title=\"Reveal\" AXPress
+AXLink title=\"vulti.dev\" help=\"Opens the site\" AXPress
+AXCheckBox title=\"Sync\" value=1 AXPress
+AXCheckBox title=\"Some\" value=2 AXPress
+AXCheckBox/AXSwitch title=\"Bonjour\" value=0 AXPress
+AXRadioButton title=\"Me\" value=0 AXPress
+AXRadioButton title=\"Us\" value=1 selected AXPress
+AXTabGroup
+AXRadioButton/AXTabButton title=\"Passwords\" value=1 selected AXPress
+AXRadioButton/AXTabButton title=\"Files\" value=0 AXPress
+AXSlider label=\"Length\" value=20 min=8 max=64 AXIncrement AXDecrement
+AXPopUpButton title=\"Recent\" expanded AXPress
+AXMenu
+AXMenuItem title=\"Name\" AXPress
+AXMenuItem title=\"Recent\" selected AXPress
+AXButton title=\"Save\" disabled
+AXList
+"
+
+test "one screen, as the macOS accessibility interface would report it" {
+    let app = App { list: ui.VList.from(300, 0, [ui.engine.units(20.0) for _i in 0..300u64], [false for _i in 0..300u64], 40.0, 0.0) }
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(256, 400.0, 1200.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_mac_a11y")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let out = c_output(td, "tree", printer(w))?
+        assert !out.contains("do-not-tell")
+        assert out.len > WANT.len
+        let head: str = out[0..WANT.len].clone()
+        assert head == WANT
+        assert out.contains("AXRow/AXTableRow label=\"Entry\" index=1 AXPress AXShowMenu\nAXButton title=\"Entry\" AXPress\n")
+    }
+}
+
+test "names and values: said once, said in one place, and never for a secret" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_mac_map")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let out = c_output(td, "map", "
+#define CHECK(x) do { if (!(x)) { printf(\"line %d\\n\", __LINE__); bad = 1; } } while (0)
+int main(void) {
+    int bad = 0;
+    for (unsigned r = 0; r < 256; r++) {
+        UiA11yNode n = {.role = (uint8_t)r, .flags = 0xFFu, .actions = 7u, .range_now = 1.0f, .range_max = 2.0f, .level = 3u};
+        bool named = ui_ax_name(n.role, true, true) != UI_AX_NAME_NONE;
+        CHECK(named && ui_ax_name(n.role, false, true) == UI_AX_NAME_NONE);
+        CHECK(strncmp(ui_ax_role(n.role), \"AX\", 2) == 0);
+        // A static text's name is its value or a label, never both.
+        CHECK(!(ui_ax_name(n.role, true, false) == UI_AX_NAME_VALUE && r != UI_A11Y_ROLE_LABEL));
+        if (r == UI_A11Y_ROLE_SECURE_FIELD) CHECK(ui_ax_value(&n, true, true, false) == UI_AX_VALUE_NONE && !ui_ax_can_press(n.role));
+        CHECK(!ui_ax_is_layout(&n));
+    }
+    UiA11yNode box = {.role = UI_A11Y_ROLE_GROUP, .flags = UI_A11Y_FLAG_DISABLED};
+    CHECK(ui_ax_is_layout(&box));
+    box.label_len = 1; CHECK(!ui_ax_is_layout(&box));
+    UiA11yNode list = {.role = UI_A11Y_ROLE_LIST}; CHECK(!ui_ax_is_layout(&list));
+    UiA11yNode dialog = {.role = UI_A11Y_ROLE_DIALOG}; CHECK(!ui_ax_is_layout(&dialog));
+    // Rows.
+    uint32_t a, b;
+    ui_ax_row_span(5000u, 10u, 20u, &a, &b); CHECK(a == 1u && b == 5000u);
+    ui_ax_row_span(1000000u, 10u, 20u, &a, &b); CHECK(a == 9u && b == 21u);
+    ui_ax_row_span(1000000u, 1u, 1000000u, &a, &b); CHECK(a == 1u && b == 1000000u);
+    CHECK(ui_ax_row_event(0u) == 0u && ui_ax_row_event(1u) == UI_A11Y_ACT_REVEAL_ROW);
+    CHECK((ui_ax_row_event(4242u) >> UI_A11Y_ACT_ROW_SHIFT) == 4241u && (ui_ax_row_event(4242u) & 0xFFu) == UI_A11Y_ACT_REVEAL_ROW);
+    CHECK(ui_ax_row_event(UI_A11Y_ACT_ROW_MAX + 1u) != 0u && ui_ax_row_event(UI_A11Y_ACT_ROW_MAX + 2u) == 0u);
+    CHECK(ui_ax_row_y(12u, 10u, 5.0f, 20.0f) == 45.0f && ui_ax_row_y(1u, 3u, 0.0f, 20.0f) == -40.0f && ui_ax_row_y(9u, 3u, 7.0f, NAN) == 7.0f);
+    puts(bad ? \"bad\" : \"good\");
+    return 0;
+}
+")?
+        assert out == "good\n"
+    }
+}

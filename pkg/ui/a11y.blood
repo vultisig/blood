@@ -26,6 +26,24 @@ pub enum Role {
     Switch
     Dialog
     Embed
+    @std.Name(text: "radio button")
+    RadioButton
+    Image
+    Link
+    @std.Name(text: "check box")
+    CheckBox
+    Tab
+    @std.Name(text: "tab list")
+    TabList
+    Menu
+    @std.Name(text: "menu item")
+    MenuItem
+    Slider
+    Progress
+    @std.Name(text: "secure text field")
+    SecureField
+    @std.Name(text: "pop-up button")
+    PopUpButton
 }
 
 /// Wire discriminant of `Role` matching `UI_A11Y_ROLE_*` in `ui_host_abi.h`.
@@ -44,11 +62,68 @@ pub fn Role.raw(r: ui.engine.Role) -> u8 {
         ui.engine.Role.Switch => 9u8
         ui.engine.Role.Dialog => 10u8
         ui.engine.Role.Embed => 11u8
+        ui.engine.Role.RadioButton => 12u8
+        ui.engine.Role.Image => 13u8
+        // From 64 on, apart from upstream's own numbers.
+        ui.engine.Role.Link => 64u8
+        ui.engine.Role.CheckBox => 65u8
+        ui.engine.Role.Tab => 66u8
+        ui.engine.Role.TabList => 67u8
+        ui.engine.Role.Menu => 68u8
+        ui.engine.Role.MenuItem => 69u8
+        ui.engine.Role.Slider => 70u8
+        ui.engine.Role.Progress => 71u8
+        ui.engine.Role.SecureField => 72u8
+        ui.engine.Role.PopUpButton => 73u8
+    }
+}
+
+/// The nearest of the first twelve roles, for a host that has no word for the later ones yet
+/// (`ui_a11y_basic_role` in `ui_host_abi.h` is the same table).
+@budget(max_heap_allocs: 0)
+pub fn Role.basic(r: ui.engine.Role) -> ui.engine.Role {
+    match r {
+        .RadioButton | .Link | .Tab | .MenuItem | .Slider | .PopUpButton => .Button
+        .CheckBox => .Switch
+        .SecureField => .TextField
+        .Image | .Progress => .Label
+        .TabList | .Menu => .Group
+        _ => r
+    }
+}
+
+/// The role `View.describe_role` may set with wire number `raw`.
+@budget(max_heap_allocs: 0)
+priv fn declared_role(raw: u32) -> Option<ui.engine.Role> {
+    match raw {
+        0u32 => .Some(.Group)
+        2u32 => .Some(.ScrollView)
+        3u32 => .Some(.List)
+        4u32 => .Some(.ListItem)
+        5u32 => .Some(.Heading)
+        6u32 => .Some(.Label)
+        7u32 => .Some(.Button)
+        9u32 => .Some(.Switch)
+        10u32 => .Some(.Dialog)
+        12u32 => .Some(.RadioButton)
+        13u32 => .Some(.Image)
+        64u32 => .Some(.Link)
+        65u32 => .Some(.CheckBox)
+        66u32 => .Some(.Tab)
+        67u32 => .Some(.TabList)
+        68u32 => .Some(.Menu)
+        69u32 => .Some(.MenuItem)
+        70u32 => .Some(.Slider)
+        71u32 => .Some(.Progress)
+        73u32 => .Some(.PopUpButton)
+        _ => .None
     }
 }
 
 /// C ABI semantic node matching `UiA11yNode` in `ui_host_abi.h`:
-/// 64 bytes, align 8, zero implicit padding. `label_at`/`value_at` index the sibling UTF-8 slice.
+/// 88 bytes, align 8, zero implicit padding. `label_at`/`value_at`/`help_at` index the sibling
+/// UTF-8 slice. `actions` holds `ui.ACT_*` bits, `level` a heading's level or 0, and
+/// `range_max > range_min` says that `range_now` is a position between them.
 @repr(C, nopad) @derive(Eq, Show, abi.C, Copy)
 pub struct A11yNode {
     id: u64
@@ -65,8 +140,14 @@ pub struct A11yNode {
     set_size: u32
     role: u8
     flags: u8
-    reserved: u16
-    pad: u32
+    actions: u16 = 0u16
+    level: u32 = 0u32
+    help_at: u32 = 0u32
+    help_len: u32 = 0u32
+    range_now: f32 = 0.0
+    range_min: f32 = 0.0
+    range_max: f32 = 0.0
+    pad: u32 = 0u32
 }
 
 @budget(max_heap_allocs: 0)
@@ -84,7 +165,16 @@ pub const DISABLED: u8 = 8u8
 pub const SELECTABLE: u8 = 16u8
 pub const READ_ONLY: u8 = 32u8
 
+/// Bits of `Sem.actions`: what a screen reader may ask of a node besides pressing and focusing it.
+pub const ACT_INCREMENT: u16 = 1u16
+pub const ACT_DECREMENT: u16 = 2u16
+pub const ACT_SHOW_MENU: u16 = 4u16
+
 namespace ui.engine
+
+/// Where a slider or a progress bar stands between two ends; no range unless `max > min`.
+@derive(Copy, Eq, Show)
+pub struct A11yRange { now: f32 = 0.0, min: f32 = 0.0, max: f32 = 0.0 }
 
 /// One node as a screen reader sees it. `parent` is its nearest emitted ancestor (`Id.none()` at
 /// the root); its label and value are bytes of its tree's `bytes`, each with its hash for the
@@ -106,12 +196,35 @@ pub struct Sem {
     pos_in_set: u64
     set_size: u64
     bounds: ui.Rect
+    help_at: u32 = 0u32
+    help_len: u32 = 0u32
+    help: u64 = 0u64
+    range: ui.engine.A11yRange = ui.engine.A11yRange {}
+    actions: u16 = 0u16
+    level: u32 = 0u32
 }
 
 @budget(max_heap_allocs: 0)
 priv fn same_sem(a: ui.engine.Sem, b: ui.engine.Sem) -> bool {
     a.parent == b.parent && a.role == b.role && a.label == b.label && a.value == b.value && a.flags == b.flags
         && a.pos_in_set == b.pos_in_set && a.set_size == b.set_size && a.bounds == b.bounds
+        && a.help == b.help && a.range == b.range && a.actions == b.actions && a.level == b.level
+}
+
+/// `now` within `lo..=hi`, or no range at all when the three do not make one.
+@budget(max_heap_allocs: 0)
+priv fn sound_range(now: f32, lo: f32, hi: f32) -> ui.engine.A11yRange {
+    if !std.f32.is_finite(now) || !std.f32.is_finite(lo) || !std.f32.is_finite(hi) || !(hi > lo) { return A11yRange {} }
+    A11yRange { now: if now < lo { lo } else if now > hi { hi } else { now }, min: lo, max: hi }
+}
+
+/// Whether anything inside container `i` takes input of its own.
+@budget(max_heap_allocs: 0)
+priv fn holds_control(decl: ui.engine.Decl, i: u64) -> bool {
+    for j in i + 1..decl.end[i].to_u64() {
+        if decl.kind[j] is .Button || decl.msg[j] is .Some(_) { return true }
+    }
+    false
 }
 
 /// FNV-1a over `len` bytes of `bytes` from `at`: what the diff compares labels and values by.
@@ -802,6 +915,12 @@ priv fn append_derived_span(mut t: ui.engine.SemTree, src: Vec<u8>, at: u32, len
     if n > rem { A11Y_DERIVED_LABEL_MAX_BYTES } else { wrote + need_sep + copied.to_u64() }
 }
 
+/// Roles named by the text inside them when nothing names them outright.
+@budget(max_heap_allocs: 0)
+priv fn names_itself(role: ui.engine.Role) -> bool {
+    role is .Button | .Link | .RadioButton | .CheckBox | .Tab | .MenuItem | .PopUpButton
+}
+
 /// Resolves derived accessible labels for unnamed clickable buttons recorded during `build`:
 /// first from directly owned visible, non-decorative, non-interactive `Text` descendants whose
 /// visible edges fit within the button's visible edges (`+- 1.0` pt); if none match, from earlier
@@ -880,9 +999,21 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
     let origins = A11yOriginStack {}
     let saw_voice = false
     let disabled_until: u64 = 0
+    let combined_until: u64 = 0
+    let names = decl.has_routes || for mk in decl.marks { if mk.extra == MARK_COMBINE { break true } } else { false }
     let m: u64 = 0
     for i in 0..decl.len() {
         let k = decl.kind[i]
+        let is_radio = false
+        let is_image = false
+        let is_secure = false
+        let is_combined = false
+        let said_role = Option<ui.engine.Role>.None
+        let said_name = Option<(u32, u32)>.None
+        let help = (0u32, 0u32)
+        let range = A11yRange {}
+        let actions: u16 = 0u16
+        let level: u32 = 0u32
         let is_switch = false
         let is_heading = false
         let is_dialog = false
@@ -906,9 +1037,35 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 is_input_handler = is_input_handler || mk.input_handler
                 if mk.field_label is .Some(_) { field_label = mk.field_label }
                 flags = flags | mk.flags
-                if mk.value_len > 0u32 {
-                    vat = mk.value_at
-                    vlen = mk.value_len
+                if mk.extra == 0u8 {
+                    if mk.value_len > 0u32 {
+                        vat = mk.value_at
+                        vlen = mk.value_len
+                    }
+                } else if mk.extra == MARK_RADIO {
+                    is_radio = true
+                } else if mk.extra == MARK_IMAGE {
+                    is_image = true
+                    if mk.value_len > 0u32 && said_name is .None { said_name = .Some((mk.value_at, mk.value_len)) }
+                } else if mk.extra == MARK_RANGE || mk.extra == MARK_RANGE_ADJ || mk.extra == MARK_SLIDER {
+                    range = sound_range(std.f32.from_bits(mk.aux0), std.f32.from_bits(mk.aux1), std.f32.from_bits(mk.aux2))
+                    if mk.extra != MARK_RANGE { actions |= ui.ACT_INCREMENT | ui.ACT_DECREMENT }
+                    if said_role is .None { said_role = .Some(if mk.extra == MARK_RANGE { .Progress } else { .Slider }) }
+                } else if mk.extra == MARK_ROLE {
+                    said_role = declared_role(mk.aux0)
+                } else if mk.extra == MARK_SECURE {
+                    is_secure = true
+                    field_label = .Some((mk.value_at, mk.value_len))
+                } else if mk.extra == MARK_NAME {
+                    said_name = .Some((mk.value_at, mk.value_len))
+                } else if mk.extra == MARK_HELP {
+                    help = (mk.value_at, mk.value_len)
+                } else if mk.extra == MARK_LEVEL {
+                    level = mk.aux0
+                } else if mk.extra == MARK_COMBINE {
+                    is_combined = is_container(k)
+                } else if mk.extra == MARK_ACTIONS {
+                    actions |= mk.aux0.to_u16()
                 }
                 continue(q + 1)
             } else { break q }
@@ -958,7 +1115,12 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         // `visibility_signature` ignores `mk.decorative`, so decorative subtrees still fold
         // into `vis` above and skip only `disabled_until` propagation and `Sem` emission.
         if i < deco_until { continue }
-        if decl.has_routes {
+        // Whatever else was said about it, a secure field has no value: this is the one place
+        // a node's value enters the tree.
+        if is_secure { vat = 0u32; vlen = 0u32; flags = flags & (ui.DISABLED | ui.READ_ONLY) }
+        let in_combined = i < combined_until
+        if is_combined && decl.end[i].to_u64() > combined_until { combined_until = decl.end[i].to_u64() }
+        if names {
             while a.active_owners.len() > 0u64 && a.active_owners[a.active_owners.len() - 1u64].end.to_u64() <= i {
                 a.active_owners.truncate(a.active_owners.len() - 1u64)
             }
@@ -975,9 +1137,13 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             || k is ui.engine.Kind.Button
             || field_label is .Some(_)
             || is_switch
+            || is_radio
             || is_dialog
             || (!(k is ui.engine.Kind.Scroll) && decl.has_routes && is_input_handler)
-        if decl.has_routes && (k is ui.engine.Kind.Text) && decl.text_len[i] > 0u32 && !is_interactive && a.vis_text.len() < ui.NO_NODE.to_u64() {
+        let names_owner = is_interactive || is_combined
+        // What this node adds to the name of the control or combined container around it.
+        let (told_at, told_len) = said_name ?? (decl.text_at[i], if k is ui.engine.Kind.Text { decl.text_len[i] } else { 0u32 })
+        if names && (k is ui.engine.Kind.Text || said_name is .Some(_)) && told_len > 0u32 && !names_owner && a.vis_text.len() < ui.NO_NODE.to_u64() {
             let te = a11y_edges_from_rect(area)
             if !te.empty {
                 let has_owner = a.active_owners.len() > 0u64
@@ -985,8 +1151,8 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 let vt_ix = a.vis_text.len().to_u32()
                 a.vis_text.push(A11yVisibleText {
                     owner: cur_owner
-                    text_at: decl.text_at[i]
-                    text_len: decl.text_len[i]
+                    text_at: told_at
+                    text_len: told_len
                     next_owned: ui.NO_NODE
                     edges: te
                 })
@@ -1009,8 +1175,10 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         if origins.sp > 0u64 { origins.pop_to(i) }
         let role: Option<ui.engine.Role> = match role_of(k, seat, clickable) {
             .Some(v) => .Some(v),
-            .None => if !(k is ui.engine.Kind.Scroll) && decl.has_routes && is_input_handler && (k is ui.engine.Kind.Spacer | ui.engine.Kind.Icon) { .Some(ui.engine.Role.Group) } else { .None }
+            .None => if is_image { .Some(ui.engine.Role.Image) } else if said_role is .Some(r) { .Some(r) } else if !(k is ui.engine.Kind.Scroll) && decl.has_routes && is_input_handler && (k is ui.engine.Kind.Spacer | ui.engine.Kind.Icon) { .Some(ui.engine.Role.Group) } else { .None }
         }
+        // Inside a combined container only what can be acted on stays an element.
+        let role: Option<ui.engine.Role> = if in_combined && !is_interactive && !(k is .Scroll | .List { .. }) { .None } else { role }
         let pending_ix: u32 = ui.NO_NODE
         if role is .Some(value) {
             let p = decl.parent[i]
@@ -1028,9 +1196,13 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 a11y_emitted_ancestor_overflow(decl, shown, a.curr.ids, p, origins)
             }
             let raw_llen = if k is ui.engine.Kind.Text || k is ui.engine.Kind.Button { decl.text_len[i] } else { 0u32 }
-            let (label_at, label_len) = field_label ?? (decl.text_at[i], raw_llen)
+            let (label_at, label_len) = said_name ?? (field_label ?? (decl.text_at[i], raw_llen))
             let (lat, llen) = if label_len != 0u32 { put_text(mut a.curr, decl.bytes, label_at, label_len) } else { (0u32, 0u32) }
-            let final_role = if field_label is .Some(_) { ui.engine.Role.TextField } else if is_switch { ui.engine.Role.Switch } else if is_dialog { ui.engine.Role.Dialog } else { value }
+            let final_role: ui.engine.Role = if is_secure { .SecureField } else if field_label is .Some(_) { .TextField }
+                else if said_role is .Some(r) { r } else if is_switch { .Switch } else if is_radio { .RadioButton }
+                else if is_image { .Image } else if is_dialog { .Dialog }
+                else if is_combined && !holds_control(decl, i) && value is .Group { .Label } else { value }
+            let (hat, hlen) = put_text(mut a.curr, decl.bytes, help.0, help.1)
             let (vstart, vcopied) = if vlen == 0u32 { (0u32, 0u32) } else { put_text(mut a.curr, decl.bytes, vat, vlen) }
             let pos: u64 = if seat is ui.engine.Seat.Row { pos, of: _ } { pos } else { 0 }
             let of: u64 = if seat is ui.engine.Seat.Row { pos: _, of } { of } else { 0 }
@@ -1051,15 +1223,21 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 pos_in_set: pos
                 set_size: of
                 bounds: ui.Rect { x: r.x - o.x, y: r.y - o.y, w: r.w, h: r.h }
+                help_at: hat
+                help_len: hlen
+                help: text_hash(a.curr.bytes, hat, hlen)
+                range
+                actions
+                level: if final_role is .Heading { level } else { 0u32 }
             })
             let sem_ix = a.curr.nodes.len() - 1u64
             let has_children = decl.end[i].to_u64() > i + 1u64
             if label_len == 0u32
-                && action_click
-                && vlen == 0u32
+                && (action_click || is_combined)
+                && (vlen == 0u32 || is_combined)
                 && field_label is .None
                 && !is_dialog
-                && final_role is ui.engine.Role.Button
+                && (is_combined || names_itself(final_role))
                 && !(k is ui.engine.Kind.List { at: _ } | ui.engine.Kind.Grid { at: _, cols: _ })
                 && !ui.engine.is_modal_backdrop(decl, i)
                 && sem_ix < ui.NO_NODE.to_u64()
@@ -1106,10 +1284,10 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         }
         let sub_end = decl.end[i].to_u64()
         if sub_end > i + 1u64 && i < ui.NO_NODE.to_u64() {
-            if decl.has_routes && is_interactive {
+            if names && names_owner {
                 a.active_owners.push(A11yOwnerFrame { node: i.to_u32(), end: decl.end[i], pending_ix })
             }
-            if decl.has_routes && k is ui.engine.Kind.Stack {
+            if names && k is ui.engine.Kind.Stack {
                 a.active_stacks.push(A11yStackFrame { node: i.to_u32(), end: decl.end[i], text_start: a.vis_text.len() })
             }
         }
@@ -1121,6 +1299,9 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             if !offscreen_row(decl, shown, a.curr, s) { seal(mut a.curr); return vis }
             let (lat, llen) = put_text(mut a.curr, a.was.bytes, s.label_at, s.label_len)
             let (vat, vlen) = put_text(mut a.curr, a.was.bytes, s.value_at, s.value_len)
+            let (hat, hlen) = put_text(mut a.curr, a.was.bytes, s.help_at, s.help_len)
+            s.help_at = hat
+            s.help_len = hlen
             s.label_at = lat
             s.label_len = llen
             s.value_at = vat
@@ -1205,7 +1386,12 @@ fn mark_signature(decl: Decl) -> u64 {
             | (if mark.input_handler { 64u64 } else { 0u64 })
             | (if mark.is_heading { 128u64 } else { 0u64 })
         h = (h ^ mark.node.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
-        h = (h ^ ((mark.flags.to_u64() << 8u64) | bits)).wrapping_mul(std.hash.FNV_PRIME)
+        h = (h ^ ((mark.extra.to_u64() << 16u64) | (mark.flags.to_u64() << 8u64) | bits)).wrapping_mul(std.hash.FNV_PRIME)
+        if mark.extra != 0u8 {
+            h = (h ^ mark.aux0.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+            h = (h ^ mark.aux1.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+            h = (h ^ mark.aux2.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+        }
         if mark.field_label is .Some((lat, llen)) {
             h = (h ^ llen.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
             if llen != 0u32 {
@@ -1248,9 +1434,9 @@ pub fn Access.sync(mut a: ui.engine.Access, decl: ui.engine.Decl, shown: ui.engi
     }
 }
 
-/// Converts `s` to its 64-byte C ABI wire record using rebased text offsets `label_at`/`value_at`.
+/// Converts `s` to its 88-byte C ABI wire record using rebased text offsets.
 @budget(max_heap_allocs: 0)
-pub fn Sem.to_abi(s: ui.engine.Sem, label_at: u32, value_at: u32) -> ui.engine.A11yNode {
+pub fn Sem.to_abi(s: ui.engine.Sem, label_at: u32, value_at: u32, help_at: u32 = 0u32) -> ui.engine.A11yNode {
     ui.engine.A11yNode {
         id: s.id.bits
         parent: s.parent.bits
@@ -1266,7 +1452,13 @@ pub fn Sem.to_abi(s: ui.engine.Sem, label_at: u32, value_at: u32) -> ui.engine.A
         set_size: clamp_u32(s.set_size)
         role: s.role.raw()
         flags: s.flags
-        reserved: 0u16
+        actions: s.actions
+        level: s.level
+        help_at
+        help_len: s.help_len
+        range_now: s.range.now
+        range_min: s.range.min
+        range_max: s.range.max
         pad: 0u32
     }
 }
@@ -1294,8 +1486,9 @@ priv fn pack_slice(src_nodes: Vec<ui.engine.Sem>, src_bytes: Vec<u8>, mut nodes:
         let s = src_nodes[k]
         let (lat, llen) = pack_bytes(mut bytes, src_bytes, s.label_at, s.label_len)
         let (vat, vlen) = pack_bytes(mut bytes, src_bytes, s.value_at, s.value_len)
-        let node = s.to_abi(lat, vat)
-        nodes.push(ui.engine.A11yNode { label_len: llen, value_len: vlen, ..node })
+        let (hat, hlen) = pack_bytes(mut bytes, src_bytes, s.help_at, s.help_len)
+        let node = s.to_abi(lat, vat, hat)
+        nodes.push(ui.engine.A11yNode { label_len: llen, value_len: vlen, help_len: hlen, ..node })
     }
 }
 
@@ -1403,6 +1596,21 @@ pub fn Access.speak(a: ui.engine.Access, id: ui.Id) -> str {
             out.push_u64(value.pos_in_set)
             out.push(" of ")
             out.push_u64(value.set_size)
+        }
+        if value.level > 0u32 { out.push(", level "); out.push_u64(value.level.to_u64()) }
+        if value.range.max > value.range.min {
+            out.push(", ")
+            out.push_f32_shortest(value.range.now)
+            out.push(" in ")
+            out.push_f32_shortest(value.range.min)
+            out.push(" to ")
+            out.push_f32_shortest(value.range.max)
+        }
+        if (value.actions & ui.ACT_INCREMENT) != 0u16 { out.push(", adjustable") }
+        if (value.actions & ui.ACT_SHOW_MENU) != 0u16 { out.push(", has a menu") }
+        if value.help_len > 0u32 {
+            out.push(", ")
+            say_text(mut out, a.curr.bytes, value.help_at, value.help_len)
         }
     }
     out

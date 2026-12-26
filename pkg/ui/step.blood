@@ -62,7 +62,7 @@ namespace ui.engine
 /// A binding declared by `View.key` (window/scope shortcut, `owner == Id.none()`) or
 /// `View.on_key` (focus-owned control key, `owner` = attached node's id).
 @derive(Eq, Show, Copy)
-pub struct KeyBind { key: ui.KeyIn, mods: ui.Mods, msg: u32, id: ui.Id, scope: ui.Id, owner: ui.Id = ui.Id.none() }
+pub struct KeyBind { key: ui.KeyIn, mods: ui.Mods, msg: u32, id: ui.Id, scope: ui.Id, owner: ui.Id = ui.Id.none(), act: u16 = 0u16 }
 
 namespace ui
 
@@ -105,6 +105,9 @@ pub enum Input {
     Preedit { text: str, cursor_start: u32 = 0u32, cursor_end: u32 = 0u32 }
     /// Committed text for the focused field (`composed` is true when IME preedit preceded it).
     Commit { text: str, composed: bool = false }
+    /// Select UTF-16 units `start..end` of the focused single-line field, which the `Preedit` or
+    /// `Commit` after it replaces.
+    SelectText { start: u32, end: u32 }
     /// Drop pointer capture without committing a click (blur or pointer cancellation).
     Cancel
     /// Focus or activate an enabled control in the last presented frame by stable identity.
@@ -112,6 +115,14 @@ pub enum Input {
     Activate { id: ui.Id }
     /// The VoiceOver cursor moved to `id`.
     Voice { id: ui.Id }
+    /// A screen reader asked `id` for one of the actions `View.on_action` declared (one `ACT_*`
+    /// bit). A node with none for a step up or down answers with its own Up or Down key.
+    Act { id: ui.Id, act: u16 }
+    /// Scroll `id` into view, and note that the screen reader's cursor is on it.
+    Reveal { id: ui.Id }
+    /// Bring row `row` (from 0) of list `id` into view. The rows belong to the app: this reaches
+    /// the nearest `View.on_input` at or around the list as `InputKind.RevealRow`.
+    RevealRow { id: ui.Id, row: u64 }
     Resize { width: f32, height: f32 }
     Tick { now_ns: u64 }
 }
@@ -1758,6 +1769,7 @@ priv enum ProbeRole {
     Key
     Composing { key: u64, empty: bool }
     CommitText { key: u64 }
+    RevealRow
     NotifyOnly
 }
 
@@ -2058,10 +2070,14 @@ priv fn clone_input(ev: ui.Input) -> ui.Input {
         ui.Input.Key { key, mods } => ui.Input.Key { key, mods }
         ui.Input.Preedit { text, cursor_start, cursor_end } => ui.Input.Preedit { text: text.clone(), cursor_start, cursor_end }
         ui.Input.Commit { text, composed } => ui.Input.Commit { text: text.clone(), composed }
+        ui.Input.SelectText { start, end } => ui.Input.SelectText { start, end }
         ui.Input.Cancel => ui.Input.Cancel
         ui.Input.Focus { id } => ui.Input.Focus { id }
         ui.Input.Activate { id } => ui.Input.Activate { id }
         ui.Input.Voice { id } => ui.Input.Voice { id }
+        ui.Input.Act { id, act } => ui.Input.Act { id, act }
+        ui.Input.Reveal { id } => ui.Input.Reveal { id }
+        ui.Input.RevealRow { id, row } => ui.Input.RevealRow { id, row }
         ui.Input.Resize { width, height } => ui.Input.Resize { width, height }
         ui.Input.Tick { now_ns } => ui.Input.Tick { now_ns }
     }
@@ -3020,6 +3036,25 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
             let p = route_input_after_prefix(mut d, mut w, ev)
             return (move d, move p)
         }
+        ui.Input.Reveal { id } => {
+            let plan = ui.input_begin(mut w, ev, serial)
+            if ui.hidden_row_of(w, id) is .Some((list, row)) && ui.row_owner(w, list) is .Some((key, rect)) {
+                if move plan is .Ready { need, .. } { d.need = d.need.join(need) }
+                let p = start_probe(mut d, mut w, key, .RevealRow, make_focus_ev(.RevealRow { row }, rect, meta.mods, meta.time_ns))
+                return (move d, move p)
+            }
+            let p = apply_input_plan(mut d, mut w, move plan)
+            return (move d, move p)
+        }
+        ui.Input.RevealRow { id, row } => {
+            if ui.row_owner(w, id) is .Some((key, rect)) {
+                let p = start_probe(mut d, mut w, key, .RevealRow, make_focus_ev(.RevealRow { row }, rect, meta.mods, meta.time_ns))
+                return (move d, move p)
+            }
+            let plan = ui.input_begin(mut w, ev, serial)
+            let p = apply_input_plan(mut d, mut w, move plan)
+            return (move d, move p)
+        }
         ui.Input.Tick { .. } => {
             if w.input_pending_leave is .Some(_) {
                 d.input_flags = d.input_flags | INP_DRAIN_LEAVE
@@ -3175,7 +3210,7 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             }
             let handled = reply_kind == INPUT_REPLY_SEND || reply_kind == INPUT_REPLY_TAKE
             match role {
-                .None | .CancelOldDown | .CancelCaptured | .NotifyOnly => {
+                .None | .CancelOldDown | .CancelCaptured | .RevealRow | .NotifyOnly => {
                     if reply is .Some(msg) {
                         d.phase = .AfterDraw
                         return .On { msg: move msg }
@@ -3794,7 +3829,7 @@ fn bound_owned_key_slot<Msg>(w: Scene<Msg>, key: KeyIn, mods: Mods) -> Option<(u
         let .Some(target) = k.target else { continue }
         let layer = layers[i]
         let behind = is_behind_modal(top_modal, layer)
-        if k.binding.owner.is_none() { continue }
+        if k.binding.owner.is_none() || k.binding.act != 0u16 { continue }
         if k.binding.owner != focus || focus_occluded || layer.node == ui.NO_NODE || behind { continue }
         let p = ui.authority.Pick { stamp, target }
         if ui.authority.admit(w.authority, p) is .Some(_) { return .Some((b, k.binding.msg)) }
@@ -3956,9 +3991,18 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
         ui.KeyIn.Tab => {
             clear_pending_focus(mut w)
             let target = tab_focus(w, mods.shift)
+            if hidden_tab_stop(w, target, mods.shift) is .Some(stop) {
+                // It takes the focus once the scroll has brought its route into the frame.
+                if reveal_node(mut w, ui.Id { bits: stop.owner.key }) {
+                    let _ = focus_button(mut w.eph, ui.Id.none())
+                    w.pending_focus = .Some(stop)
+                    return (.Paint, .Done)
+                }
+            }
             let moved = focus_button(mut w.eph, target)
             let field_moved = ui.engine.place_field_focus(mut w, target)
-            (paint_if(moved || field_moved), .Done)
+            let scrolled = reveal_node(mut w, target)
+            (paint_if(moved || field_moved || scrolled), .Done)
         }
         ui.KeyIn.Enter | ui.KeyIn.Space => {
             if key is ui.KeyIn.Space && ui.engine.focused_single_field(w) is .Some {
@@ -4365,6 +4409,10 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
                 .None => (paint_if(prep.had), .Done)
             }
         }
+        ui.Input.SelectText { start, end } => match ui.engine.field_select_utf16(w, start, end) {
+            .Some(p) => (.Idle, .Edit { pending: move p })
+            .None => (.Idle, .Done)
+        }
         ui.Input.Focus { id } => {
             if id.is_none() {
                 clear_pending_focus(mut w)
@@ -4378,6 +4426,21 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             } else { (ui.engine.FrameKind.Idle, .Done) }
         }
         ui.Input.Voice { id } => (paint_if(w.eph.voice_to(id)), .Done)
+        ui.Input.Act { id, act } => {
+            let slot = ui.owned_slot(w, id, act, .None)
+            if slot is .None && act == ui.ACT_INCREMENT { slot = ui.owned_slot(w, id, 0u16, .Some(.Up)) }
+            if slot is .None && act == ui.ACT_DECREMENT { slot = ui.owned_slot(w, id, 0u16, .Some(.Down)) }
+            match slot {
+                .Some((b, i)) => (.Idle, .Send { msg: w.bindings[b].msgs[i.to_u64()].clone() })
+                .None => (.Idle, .Done)
+            }
+        }
+        ui.Input.Reveal { id } => {
+            let voiced = w.eph.voice_to(id)
+            let moved = ui.reveal_node(mut w, id)
+            (paint_if(voiced || moved), .Done)
+        }
+        ui.Input.RevealRow { .. } => (.Idle, .Done)
         ui.Input.Resize { width, height } => {
             w.slab.v.vw = ui.nonneg_f32(width)
             w.slab.v.vh = ui.nonneg_f32(height)

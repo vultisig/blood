@@ -58,10 +58,16 @@ typedef struct A11yNode {
     uint32_t set_size;
     uint8_t role;
     uint8_t flags;
-    uint16_t reserved;
+    uint16_t actions;
+    uint32_t level;
+    uint32_t help_at;
+    uint32_t help_len;
+    float range_now;
+    float range_min;
+    float range_max;
     uint32_t pad;
 } A11yNode;
-_Static_assert(sizeof(A11yNode) == 64, "A11yNode: size");
+_Static_assert(sizeof(A11yNode) == 88, "A11yNode: size");
 _Static_assert(_Alignof(A11yNode) == 8, "A11yNode: align");
 _Static_assert(offsetof(A11yNode, id) == 0, "A11yNode.id: offset");
 _Static_assert(offsetof(A11yNode, parent) == 8, "A11yNode.parent: offset");
@@ -77,8 +83,14 @@ _Static_assert(offsetof(A11yNode, pos_in_set) == 48, "A11yNode.pos_in_set: offse
 _Static_assert(offsetof(A11yNode, set_size) == 52, "A11yNode.set_size: offset");
 _Static_assert(offsetof(A11yNode, role) == 56, "A11yNode.role: offset");
 _Static_assert(offsetof(A11yNode, flags) == 57, "A11yNode.flags: offset");
-_Static_assert(offsetof(A11yNode, reserved) == 58, "A11yNode.reserved: offset");
-_Static_assert(offsetof(A11yNode, pad) == 60, "A11yNode.pad: offset");
+_Static_assert(offsetof(A11yNode, actions) == 58, "A11yNode.actions: offset");
+_Static_assert(offsetof(A11yNode, level) == 60, "A11yNode.level: offset");
+_Static_assert(offsetof(A11yNode, help_at) == 64, "A11yNode.help_at: offset");
+_Static_assert(offsetof(A11yNode, help_len) == 68, "A11yNode.help_len: offset");
+_Static_assert(offsetof(A11yNode, range_now) == 72, "A11yNode.range_now: offset");
+_Static_assert(offsetof(A11yNode, range_min) == 76, "A11yNode.range_min: offset");
+_Static_assert(offsetof(A11yNode, range_max) == 80, "A11yNode.range_max: offset");
+_Static_assert(offsetof(A11yNode, pad) == 84, "A11yNode.pad: offset");
 
 typedef struct ImeCursor {
     float x;

@@ -14,7 +14,7 @@ pub const REQ_DRAGGING: u32 = 16u32
 
 /// Host wire event reporting that UIKit moved the active `UITextField`'s UTF-16
 /// selection (`a` = start UTF-16 offset, `b` = end UTF-16 offset).
-pub const EV_SELECT: u32 = 256u32
+pub const EV_SELECT: u32 = ui.engine.EV_SELECT
 
 pub struct Surface<Msg> {
     window: ui.Scene<Msg>
@@ -280,7 +280,7 @@ priv fn push_editor<Msg>(w: ui.Scene<Msg>, handle: u64) needs { ui.WindowHost } 
         id: f.id.bits, parent: 0, x: 0.0, y: 0.0, w: 0.0, h: 0.0
         label_at: 0, label_len: 0, value_at: at, value_len: len
         pos_in_set: u16_lo, set_size: u16_hi
-        role: ui.engine.Role.TextField.raw(), flags: 0, reserved: 0, pad: 0
+        role: ui.engine.Role.TextField.raw(), flags: 0
     }]
     let removed: [u64; 0] = []
     let _ = ui.WindowHost.a11y_update(handle, node, removed, bytes, f.id.bits, 0)

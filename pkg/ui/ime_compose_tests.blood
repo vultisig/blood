@@ -1,0 +1,233 @@
+/// Japanese, Korean and Chinese typed without a person: the host events that the Mac's
+/// NSTextInputClient methods queue, in the order input methods cause them, into a declared field.
+/// What an input method really sends, and what its candidate window looks like, is not here.
+namespace ui.ime_compose_tests
+
+enum Msg { Changed { change: ui.FieldChange }, Other }
+
+struct App { field: ui.TextField = ui.TextField {}, edits: u64 = 0 }
+
+priv fn draw(s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        v.text_field("f", "Name", s.field, ui.FieldSpec {}, |move c| Msg.Changed { change: move c })
+        v.button("b", "Other", .Other)
+    }
+}
+
+priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Changed { change } => {
+            if !(change.operation is .Select) { s.edits += 1 }
+            let _ = s.field.apply_change(change)
+        }
+        .Other => ()
+    }
+    cmds
+}
+
+priv fn id() -> ui.Id { ui.key("root").child("f") }
+
+struct Desk { w: ui.Scene<Msg>, app: App, sh: ui.Window, t: u64 = 1 }
+
+priv fn desk(start: str, caret: u64) -> Desk {
+    let app = App {}
+    app.field.set(start)
+    app.field.select(caret, caret)
+    let d = Desk { w: ui.Scene.open<Msg>(64, 400.0, 120.0), app, sh: ui.Window.headless(.Dark) }
+    d.w.prefer(.Instant)
+    d.frame()
+    d.w.input_with(mut d.app, .Focus { id: id() }, draw, on)
+    d.frame()
+    d
+}
+
+priv fn Desk.frame(mut d: Desk) { let _ = d.w.step_with(d.app, mut d.sh, ui.OutlineText {}, draw) }
+
+priv fn Desk.send(mut d: Desk, kind: u32, mods: u32, a: i32, b: i32, text: str) {
+    d.t += 1
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: d.t }
+    let input = if kind == ui.engine.EV_PREEDIT || kind == ui.engine.EV_COMMIT { ev.ime_input(text.clone()) } else { ev.input(0.0, 0.0) }
+    if input is .Some(i) { d.w.input_with(mut d.app, i, draw, on) }
+    d.frame()
+}
+
+/// setMarkedText: `text` with bytes `a..b` of it selected.
+priv fn Desk.mark(mut d: Desk, text: str, a: i32, b: i32) { d.send(ui.engine.EV_PREEDIT, text.len.to_u32(), a, b, text) }
+
+/// insertText after a composition: the shell clears the marked text first, then commits.
+priv fn Desk.insert(mut d: Desk, text: str) {
+    d.send(ui.engine.EV_PREEDIT, 0u32, 0, 0, "")
+    d.send(ui.engine.EV_COMMIT, ui.engine.COMMIT_COMPOSED, text.len.to_i32(), 0, text)
+}
+
+priv fn Desk.select(mut d: Desk, a: i32, b: i32) { d.send(ui.engine.EV_SELECT, 0u32, a, b, "") }
+
+/// What is on screen: the value, or with a composition in it the text spliced for drawing.
+priv fn Desk.seen(d: Desk) -> str {
+    if d.w.eph.preedit is .None { return d.app.field.value.clone() }
+    std.text.from_utf8_lossy(d.w.slab.shown.field_text.view_of())
+}
+
+test "Japanese: kana, conversion with a clause picked, and a commit in one edit" {
+    let d = desk("東京", 6u64)
+    d.mark("k", 1, 1)
+    d.mark("か", 3, 3)
+    d.mark("かn", 4, 4)
+    d.mark("かん", 6, 6)
+    d.mark("かんじ", 9, 9)
+    assert d.seen() == "東京かんじ" && d.app.field.value == "東京" && d.app.edits == 0
+    let x0 = d.sh.core.ime_cursor.x
+    // Space: the first candidate, its clause selected; space again: the next one.
+    d.mark("漢字", 0, 6)
+    d.mark("感じ", 0, 6)
+    assert d.seen() == "東京感じ" && d.app.edits == 0
+    // Two marks are drawn: the clause and the underline.
+    assert d.w.slab.shown.field_paints.len() == 2
+    // The candidate window goes where the clause starts, left of the caret after three kana.
+    assert d.sh.core.ime_cursor.active == 1u32 && d.sh.core.ime_cursor.x < x0
+    d.insert("感じ")
+    assert d.app.field.value == "東京感じ" && d.app.edits == 1 && d.w.eph.preedit is .None
+    assert d.sh.core.ime_cursor.sel_start == 4u32
+}
+
+test "Japanese: Escape takes the composition back and leaves the text as it was" {
+    let d = desk("ab", 1u64)
+    d.mark("に", 3, 3)
+    assert d.seen() == "aにb"
+    d.mark("", 0, 0)
+    assert d.seen() == "ab" && d.app.edits == 0 && d.w.eph.preedit is .None
+    assert d.sh.core.ime_cursor.sel_start == 1u32
+}
+
+test "Korean: a syllable grows, and the next consonant commits it and starts another" {
+    let d = desk("", 0u64)
+    d.mark("ㅎ", 3, 3)
+    d.mark("하", 3, 3)
+    d.mark("한", 3, 3)
+    assert d.seen() == "한" && d.app.field.value == ""
+    d.insert("한")
+    d.mark("ㄱ", 3, 3)
+    assert d.seen() == "한ㄱ"
+    d.mark("그", 3, 3)
+    d.mark("글", 3, 3)
+    d.insert("글")
+    d.send(ui.engine.EV_COMMIT, 0u32, 1, 32, " ")
+    assert d.app.field.value == "한글 " && d.app.edits == 3
+}
+
+test "Korean: a final consonant moves to the next syllable" {
+    let d = desk("", 0u64)
+    d.mark("각", 3, 3)
+    // A vowel after it: 가 is done and 가 begins, in one keystroke.
+    d.insert("가")
+    d.mark("가", 3, 3)
+    assert d.seen() == "가가"
+    d.insert("가")
+    assert d.app.field.value == "가가"
+}
+
+test "Chinese: pinyin with spaces, partly converted, then committed" {
+    let d = desk("()", 1u64)
+    d.mark("ni hao", 6, 6)
+    assert d.seen() == "(ni hao)"
+    d.mark("你hao", 6, 6)
+    assert d.seen() == "(你hao)"
+    d.insert("你好")
+    assert d.app.field.value == "(你好)" && d.app.edits == 1
+    assert d.sh.core.ime_cursor.sel_start == 3u32
+}
+
+test "a composition over a selection replaces it only when it is committed" {
+    let d = desk("one two", 0u64)
+    d.select(4, 7)
+    d.mark("に", 3, 3)
+    assert d.seen() == "one に" && d.app.field.value == "one two"
+    d.insert("二")
+    assert d.app.field.value == "one 二"
+    // One undo brings the selection's text back.
+    d.w.input_with(mut d.app, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert d.app.field.value == "one two"
+}
+
+test "the accent menu under a held key replaces the letter, past an emoji and at both ends" {
+    for (start, at, from, to, want) in [("cafe", 4u64, 3i32, 4i32, "café"), ("😀e!", 5u64, 2i32, 3i32, "😀é!"), ("e", 1u64, 0i32, 1i32, "é")] {
+        let d = desk(start, at)
+        d.select(from, to)
+        d.send(ui.engine.EV_COMMIT, 0u32, 2, 0xe9, "é")
+        assert d.app.field.value == want
+    }
+}
+
+test "a word taken back for conversion is marked in place and comes back converted" {
+    let d = desk("私はかんじです", 21u64)
+    d.select(2, 5)
+    d.mark("かんじ", 0, 9)
+    assert d.seen() == "私はかんじです"
+    d.mark("漢字", 0, 6)
+    assert d.seen() == "私は漢字です"
+    d.insert("漢字")
+    assert d.app.field.value == "私は漢字です"
+}
+
+test "a range outside the text, backwards or negative does no harm" {
+    let d = desk("abc", 3u64)
+    d.select(-1, 2)
+    d.select(2, 99)
+    d.send(ui.engine.EV_COMMIT, 0u32, 1, 0x78, "x")
+    assert d.app.field.value == "abx"
+    d.select(2, 1)
+    d.send(ui.engine.EV_COMMIT, 0u32, 1, 0x79, "y")
+    assert d.app.field.value == "abyx"
+}
+
+test "nothing goes into a field that lost the focus, and no composition stays behind" {
+    let d = desk("a", 1u64)
+    d.mark("に", 3, 3)
+    d.w.input_with(mut d.app, .Focus { id: ui.key("root").child("b") }, draw, on)
+    d.frame()
+    assert d.w.eph.preedit is .None && d.sh.core.ime_cursor.active == 0u32
+    d.select(0, 1)
+    d.insert("二")
+    assert d.app.field.value == "a"
+}
+
+test "a screen reader hears the committed text, never the composition" {
+    let d = desk("東", 3u64)
+    d.mark("きょう", 9, 9)
+    let .Some(n) = d.w.a11y.node(id()) else { assert false; return }
+    assert n.value_len == 3u32
+    d.insert("京")
+    let .Some(m) = d.w.a11y.node(id()) else { assert false; return }
+    assert m.value_len == 6u32
+}
+
+test "what the Mac shell replaces before text goes in" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_ime_replace")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let c = td.join("r.c")?
+        let bin = td.join("r")?
+        std.sys.write_text(c, "#include \"pkg/ui/ui_ime.h\"
+int main(void) {
+    int32_t a = 0, b = 0;
+    if (!ui_ime_replaces(3, 1, true, 0, 4, 4, &a, &b) || a != 3 || b != 4) return 1;
+    if (ui_ime_replaces(3, 1, true, 2, 4, 4, &a, &b)) return 2;   // composing: replaces itself
+    if (ui_ime_replaces(3, 1, false, 0, 4, 4, &a, &b)) return 3;  // no field
+    if (ui_ime_replaces(3, 1, true, 0, 3, 4, &a, &b)) return 4;   // selected already
+    if (ui_ime_replaces(UINT64_MAX, 1, true, 0, 0, 0, &a, &b)) return 5;
+    if (ui_ime_replaces(5, UINT64_MAX, true, 0, 0, 0, &a, &b)) return 6;
+    if (!ui_ime_replaces(0, INT32_MAX, true, 0, 0, 0, &a, &b) || b != INT32_MAX) return 7;
+    return 0;
+}
+")?
+        let cc = std.sys.command(std.sys.Env.var("CC") ?? "clang")
+        for a in ["-std=c23", "-Wall", "-Wextra", "-Werror", "-I.", c, "-o", bin.clone()] { std.sys.arg(mut cc, a) }
+        assert std.sys.Process.run_status(cc)?.status is std.sys.Exit.Code { code: 0 }
+        assert std.sys.Process.run_status(std.sys.command(bin))?.status is std.sys.Exit.Code { code: 0 }
+        // And the two methods that must ask.
+        let m = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        assert m.contains("bool pushed = raw_len > 0u && ime_push_replacement_locked(s, replacementRange, ts);")
+        assert m.contains("if (copy_len > 0u) (void)ime_push_replacement_locked(s, replacementRange, ts);")
+        assert !m.contains("(void)replacementRange;")
+    }
+}

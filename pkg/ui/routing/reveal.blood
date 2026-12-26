@@ -1,0 +1,165 @@
+/// Bringing what is out of sight into view for the keyboard and for screen readers, and the
+/// messages of the actions `View.on_action` declares.
+namespace ui
+
+/// How far to move the content of a viewport from `view_at` over `view_h` so that a span from
+/// `at` over `h` shows: nothing when it does, the least when it does not, and its top when it
+/// is the taller of the two.
+@budget(max_heap_allocs: 0)
+pub fn reveal_delta(at: f32, h: f32, view_at: f32, view_h: f32) -> f32 {
+    if !std.f32.is_finite(at) || !std.f32.is_finite(h) || !std.f32.is_finite(view_at) || !(view_h > 0.0) { return 0.0 }
+    if at < view_at || h >= view_h { return at - view_at }
+    let past = (at + h) - (view_at + view_h)
+    if past > 0.0 { past } else { 0.0 }
+}
+
+/// Scrolls every `Scroll` around node `id` until the node shows; true when any moved. A list's
+/// rows are the app's to scroll, so the walk leaves lists alone (see `Input.RevealRow`).
+@budget(max_heap_allocs: 0)
+fn reveal_node<Msg>(mut w: Scene<Msg>, id: ui.Id) -> bool {
+    let .Some(node) = w.slab.v.decl.find(id) else { return false }
+    let i = node.to_u64()
+    if i >= w.slab.shown.presented.len() || w.slab.shown.id[i] != id { return false }
+    let at = w.slab.shown.presented[i]
+    let moved = false
+    let p = w.slab.v.decl.parent[i]
+    while p != ui.NO_NODE {
+        let px = p.to_u64()
+        if w.slab.v.decl.kind[px] is .Scroll && px < w.slab.shown.presented.len() {
+            let sid = w.slab.v.decl.id[px]
+            let view = ui.engine.a11y_inner_clip_rect(w.slab.shown, px)
+            let want = reveal_delta(at.y, at.h, view.y, view.h)
+            if want != 0.0 {
+                let extent = ui.engine.content_h_laid(w.slab.v.decl, px, w.slab.laid.target)
+                let most = ui.nonneg_f32(extent - ui.engine.scroll_viewport_h(w.slab.v.decl, px, w.slab.laid.target[px]))
+                let before = w.eph.scroll_at(sid, w.now_ns).x
+                if w.eph.scroll_by(sid, want, most, w.now_ns) {
+                    moved = true
+                    at.y = at.y - (w.eph.scroll_at(sid, w.now_ns).x - before)
+                }
+            }
+        }
+        p = w.slab.v.decl.parent[px]
+    }
+    if moved { w.scroll_moved = true }
+    moved
+}
+
+/// The list around node `id`, and the node's row in it, when the row is not wholly in view.
+@budget(max_heap_allocs: 0)
+fn hidden_row_of<Msg>(w: Scene<Msg>, id: ui.Id) -> Option<(ui.Id, u64)> {
+    let node = w.slab.v.decl.find(id)?
+    let child = node.to_u64()
+    let p = w.slab.v.decl.parent[child]
+    while p != ui.NO_NODE {
+        let px = p.to_u64()
+        if w.slab.v.decl.kind[px] is .List { at } {
+            let la = w.slab.v.decl.lists[at.to_u64()]
+            let k: u64 = 0
+            let j = px + 1u64
+            while j < child {
+                j = w.slab.v.decl.end[j].to_u64()
+                k += 1u64
+            }
+            // The pinned header comes last and is always in view.
+            if la.first + k >= la.end || child >= w.slab.shown.presented.len() { return .None }
+            let r = w.slab.shown.presented[child]
+            let view = ui.engine.a11y_inner_clip_rect(w.slab.shown, px)
+            if reveal_delta(r.y, r.h, view.y, view.h) == 0.0 { return .None }
+            return .Some((w.slab.v.decl.id[px], la.first + k))
+        }
+        child = px
+        p = w.slab.v.decl.parent[px]
+    }
+    .None
+}
+
+/// Who answers for the rows of list `list`: the nearest live `View.on_input` at or around it.
+@budget(max_heap_allocs: 0)
+fn row_owner<Msg>(w: Scene<Msg>, list: ui.Id) -> Option<(u64, ui.Rect)> {
+    let node = w.slab.v.decl.find(list)?
+    if !(w.slab.v.decl.kind[node.to_u64()] is .List { .. }) { return .None }
+    let p = node
+    while p != ui.NO_NODE {
+        let id = w.slab.v.decl.id[p.to_u64()]
+        if w.displayed_input_rect_for(id.bits) is .Some(rect) && w.control(id) is .Some(_) && !w.routing.displayed.is_occluded(id) {
+            return .Some((id.bits, rect))
+        }
+        p = w.slab.v.decl.parent[p.to_u64()]
+    }
+    .None
+}
+
+/// The live message slot of node `owner`: its action `act`, or with `act` 0 its own binding of
+/// `key`. Unlike `bound_owned_key_slot` the node need not hold the focus.
+@budget(max_heap_allocs: 0)
+fn owned_slot<Msg>(w: Scene<Msg>, owner: ui.Id, act: u16, key: Option<ui.KeyIn>) -> Option<(u64, u32)> {
+    let b = w.routing.displayed.block?
+    let layers = w.routing.displayed.keys
+    let entries = w.bindings[b].keys
+    if owner.is_none() || layers.len() != entries.len() || w.routing.displayed.is_occluded(owner) { return .None }
+    let stamp = w.latch.routes().stamp
+    for i in 0..entries.len() {
+        let k = entries[i]
+        if k.binding.owner != owner || k.binding.act != act { continue }
+        if key is .Some(want) && (k.binding.key != want || k.binding.mods != ui.Mods {}) { continue }
+        let .Some(target) = k.target else { continue }
+        if layers[i].node == ui.NO_NODE || is_behind_modal(w.routing.displayed.top_modal, layers[i]) { continue }
+        if ui.authority.admit(w.authority, ui.authority.Pick { stamp, target }) is .Some(_) { return .Some((b, k.binding.msg)) }
+    }
+    .None
+}
+
+/// The next control in declaration order after the focus that a `Scroll` hides, when it comes
+/// before `visible`, the next one in sight. Without this Tab would pass over it.
+@budget(max_heap_allocs: 0)
+fn hidden_tab_stop<Msg>(w: Scene<Msg>, visible: ui.Id, reverse: bool) -> Option<ui.authority.Target> {
+    let n = w.slab.v.decl.len()
+    if n == 0u64 || w.slab.shown.exiting_from.to_u64() != n { return .None }
+    let from: u64 = if w.eph.focus.is_none() { n } else if w.slab.v.decl.find(w.eph.focus) is .Some(at) { at.to_u64() } else { n }
+    // Slot `n` stands for "nothing focused", before the first node and after the last.
+    let cur = from
+    for _step in 0..n {
+        cur = if reverse { if cur == 0u64 { n } else { cur - 1u64 } } else if cur == n { 0u64 } else { cur + 1u64 }
+        if cur == n { continue }
+        let id = w.slab.v.decl.id[cur]
+        if id == visible || id == w.eph.focus { return .None }
+        if w.control(id) is .Some(_) || !scrolled_out(w, cur) { continue }
+        let .Some(r) = w.authority.right(id.bits) else { continue }
+        if !r.enabled || r.target.window != w.routing.window { continue }
+        if r.target.action != ui.engine.Action.Press.to_u32() && r.target.action != ui.engine.Action.Field.to_u32() { continue }
+        if ui.engine.focus_occluded(w.slab.v.decl, w.slab.shown, id) { continue }
+        return .Some(r.target)
+    }
+    .None
+}
+
+/// Whether node `i` is a control that would show if the `Scroll` around it moved.
+@budget(max_heap_allocs: 0)
+priv fn scrolled_out<Msg>(w: Scene<Msg>, i: u64) -> bool {
+    if !(w.slab.v.decl.kind[i] is .Button) && w.slab.v.decl.msg[i] is .None { return false }
+    let r = w.slab.shown.presented[i]
+    if !(w.slab.shown.alpha[i] > 0.0) || !(r.w > 0.0 && r.h > 0.0) { return false }
+    let p = w.slab.v.decl.parent[i]
+    while p != ui.NO_NODE {
+        let px = p.to_u64()
+        if w.slab.v.decl.kind[px] is .Scroll {
+            let view = ui.engine.a11y_inner_clip_rect(w.slab.shown, px)
+            if reveal_delta(r.y, r.h, view.y, view.h) != 0.0 { return true }
+        }
+        p = w.slab.v.decl.parent[px]
+    }
+    false
+}
+
+/// Scrolls virtual list `l` by the least that brings row `row` wholly into view; true when it
+/// moved. The answer an app gives to `InputKind.RevealRow`, and to its own arrow keys.
+pub fn VList.reveal(mut l: ui.VList, row: u64) -> bool {
+    if row >= l.len() { return false }
+    let top = l.rows.top(row)
+    let end = top.saturating_add(l.rows.height(row))
+    let off = l.offset()
+    if top < off || l.rows.height(row) >= l.view { return l.scroll_to(top) }
+    if end > off.saturating_add(l.view) { return l.scroll_to(end.saturating_sub(l.view)) }
+    false
+}

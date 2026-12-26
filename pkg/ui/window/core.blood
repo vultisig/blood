@@ -24,6 +24,8 @@ pub const EV_PREEDIT: u32 = 15u32
 pub const EV_COMMIT: u32 = 16u32
 /// Native accessibility action: `mods` = `A11Y_ACT_*`, `(a, b)` = low/high 32-bit halves of `ui.Id`.
 pub const EV_A11Y_ACTION: u32 = 17u32
+/// Select UTF-16 units `a..b` of the focused single-line field: what the text after it replaces.
+pub const EV_SELECT: u32 = 256u32
 /// Key released: `mods` = modifier bits, `a` = named `HOST_KEY_*` or lowercase unshifted scalar (0 if none), `b` = raw hardware key code.
 pub const EV_KEY_UP: u32 = 18u32
 /// `EV_COMMIT` `mods` bit set when active marked/preedit text preceded the commit.
@@ -87,6 +89,13 @@ priv fn input_meta_from_host(ev: HostEvent, now_ns: u64) -> InputMeta {
 pub const A11Y_ACT_PRESS: u32 = 1u32
 pub const A11Y_ACT_FOCUS: u32 = 2u32
 pub const A11Y_ACT_VOICE: u32 = 3u32
+pub const A11Y_ACT_INCREMENT: u32 = 4u32
+pub const A11Y_ACT_DECREMENT: u32 = 5u32
+pub const A11Y_ACT_SHOW_MENU: u32 = 6u32
+pub const A11Y_ACT_REVEAL: u32 = 7u32
+/// The row, from 0, is in the bits from `A11Y_ACT_ROW_SHIFT` up.
+pub const A11Y_ACT_REVEAL_ROW: u32 = 8u32
+pub const A11Y_ACT_ROW_SHIFT: u32 = 8u32
 
 /// Wire key codes carried in `HostEvent.a` (matching `UI_KEY_*` in `pkg/ui/ui_host_abi.h`).
 /// Arrows (`0xF700..0xF703`) and navigation/editing keys (`0xF727..0xF72D`) keep `HostEvent` unchanged.
@@ -507,12 +516,20 @@ pub fn HostEvent.input(ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32) 
         Option<ui.Input>.Some { value: ui.Input.Key { key: ui.KeyIn.Hotkey { id: ev.a.to_u32() } } }
     } else if ev.kind == ui.engine.EV_BLUR {
         Option<ui.Input>.Some { value: ui.Input.Cancel }
+    } else if ev.kind == ui.engine.EV_SELECT {
+        if ev.a < 0 || ev.b < 0 { return .None }
+        Option<ui.Input>.Some { value: ui.Input.SelectText { start: ev.a.to_u32(), end: ev.b.to_u32() } }
     } else if ev.kind == ui.engine.EV_A11Y_ACTION {
         let id = ui.engine.a11y_event_id(ev)
-        match ev.mods {
+        match ev.mods & 0xffu32 {
             ui.engine.A11Y_ACT_PRESS => .Some(ui.Input.Activate { id })
             ui.engine.A11Y_ACT_FOCUS => .Some(ui.Input.Focus { id })
             ui.engine.A11Y_ACT_VOICE => .Some(ui.Input.Voice { id })
+            ui.engine.A11Y_ACT_INCREMENT => .Some(ui.Input.Act { id, act: ui.ACT_INCREMENT })
+            ui.engine.A11Y_ACT_DECREMENT => .Some(ui.Input.Act { id, act: ui.ACT_DECREMENT })
+            ui.engine.A11Y_ACT_SHOW_MENU => .Some(ui.Input.Act { id, act: ui.ACT_SHOW_MENU })
+            ui.engine.A11Y_ACT_REVEAL => .Some(ui.Input.Reveal { id })
+            ui.engine.A11Y_ACT_REVEAL_ROW => .Some(ui.Input.RevealRow { id, row: (ev.mods >> ui.engine.A11Y_ACT_ROW_SHIFT).to_u64() })
             _ => .None
         }
     } else {
@@ -1141,6 +1158,7 @@ pub fn ev_needs_routes(ev: ui.engine.HostEvent) -> bool {
     // pointer events must target the last presented geometry instead of an unsubmitted layout.
     ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_KEY_UP || ev.kind == ui.engine.EV_MODS || ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_HOTKEY
         || ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_A11Y_ACTION
+        || ev.kind == ui.engine.EV_SELECT
 }
 
 /// Routes one `HostEvent` using `draw` and `on`, stepping routes in auto-confirm mode before

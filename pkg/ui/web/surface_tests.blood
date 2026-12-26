@@ -60,7 +60,7 @@ test "wire struct sizes, SurfaceWire C offsets, and write_header sentinel layout
     assert std.mem.size_of<ui.engine.StrokeInst>() == 64u64
     assert std.mem.size_of<ui.engine.ImageInst>() == 64u64
     assert std.mem.size_of<ui.engine.ClipRect>() == 32u64
-    assert std.mem.size_of<ui.engine.A11yNode>() == 64u64
+    assert std.mem.size_of<ui.engine.A11yNode>() == 88u64
 
     let ty: Option<ui.web.SurfaceWire> = Option.None
     let decl: str = abi.C.c_decl(ty)
@@ -2577,7 +2577,7 @@ priv fn exercise_surface_copy_zero_alloc(
     let control_seed = ui.engine.A11yNode {
         id: 0, parent: 0, x: 0.0, y: 0.0, w: 0.0, h: 0.0,
         label_at: 0, label_len: 0, value_at: 0, value_len: 0,
-        pos_in_set: 0, set_size: 0, role: 0, flags: 0, reserved: 0, pad: 0,
+        pos_in_set: 0, set_size: 0, role: 0, flags: 0,
     }
     let short_controls: [ui.engine.A11yNode; 1] = [control_seed]
     assert surface.copy_controls(mut short_controls) == 2
@@ -2704,7 +2704,7 @@ test "surface plane copy and clamping helpers perform zero heap allocations" {
     let base_control = ui.engine.A11yNode {
         id: 41, parent: 0, x: 1.0, y: 2.0, w: 30.0, h: 20.0,
         label_at: 0, label_len: 3, value_at: 0, value_len: 0,
-        pos_in_set: 0, set_size: 0, role: 1, flags: 0, reserved: 0, pad: 0,
+        pos_in_set: 0, set_size: 0, role: 1, flags: 0,
     }
     surface.controls.clear()
     surface.controls.push(base_control)

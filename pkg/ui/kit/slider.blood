@@ -172,7 +172,9 @@ pub fn slider<Msg: std.Clone>(
         let focus_owner = if spec.disabled {
             let dis_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
             v.col("action", ui.Box { w: .Fill, h: .Fill, style: dis_st }, |mut v| {
+                v.describe_name(label)
                 v.describe_u64(ui.DISABLED, pct)
+                v.describe_range(slider_clamp(value, spec), spec.min, spec.max, true, true)
             })
             ui.NO_KEY
         } else {
@@ -190,6 +192,7 @@ pub fn slider<Msg: std.Clone>(
             })
             v.button_box("action", label, .Fill, .Fill, action_st, inc_msg.clone())
             v.describe_u64(0u8, pct)
+            v.describe_range(slider_clamp(value, spec), spec.min, spec.max, true, true)
             let rtl = v.rtl()
             v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
                 if ev.kind is .Cancel { return .None }

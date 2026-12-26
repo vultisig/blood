@@ -79,6 +79,19 @@ static inline uint32_t ui_utf8_scalar_at(const uint8_t *s, size_t len, size_t i)
     return (cp != 0u || s[i] == 0u) ? cp : 0xFFFDu;
 }
 
+// Whether text from the input method is to replace [loc, loc + len) of the field, in UTF-16 units,
+// before it goes in: the accents under a held key, or a word taken back for conversion. Not while
+// something is composed, which the text replaces by itself, and not when the field's selection
+// (`sel_start..sel_end`) is that range already.
+static inline bool ui_ime_replaces(uint64_t loc, uint64_t len, bool cursor_active, uint32_t preedit_len,
+                                   uint32_t sel_start, uint32_t sel_end, int32_t *from, int32_t *to) {
+    if (!cursor_active || preedit_len > 0u || loc > (uint64_t)INT32_MAX || len > (uint64_t)INT32_MAX - loc) return false;
+    if (loc == sel_start && loc + len == sel_end) return false;
+    *from = (int32_t)loc;
+    *to = (int32_t)(loc + len);
+    return true;
+}
+
 // Fixed-capacity FIFO queue of NUL-terminated UTF-8 IME commit payloads (zero-init is empty).
 typedef struct UiImeCommitQueue {
     char     slots[UI_IME_COMMIT_MAX][UI_IME_BUF_CAP];

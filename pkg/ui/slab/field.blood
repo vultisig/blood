@@ -387,7 +387,7 @@ fn field_text_span(decl: ui.engine.Decl, field: ui.Id) -> Option<(u32, u32)> {
     for mk in decl.marks {
         if mk.node != node { continue }
         if mk.field_label is .Some(_) { has_field = true; mat = mk.value_at; mlen = mk.value_len }
-        else if mk.value_len > 0u32 { has_mark = true; mat = mk.value_at; mlen = mk.value_len }
+        else if mk.extra == 0u8 && mk.value_len > 0u32 { has_mark = true; mat = mk.value_at; mlen = mk.value_len }
     }
     if has_field || has_mark {
         .Some((mat, mlen))
@@ -706,6 +706,19 @@ fn field_select_all<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField>
     let .Some(f) = current_field(w, field) else { return .None }
     let all = ui.FieldSelection { anchor: 0u64, caret: f.value_len.to_u64() }
     .Some(field_change_at(w, field, ui.FieldOperation.Select, "", all, f.text_rev))
+}
+
+fn field_select_utf16<Msg>(w: ui.Scene<Msg>, start: u32, end: u32) -> Option<PendingField> {
+    let f = focused_single_field(w)?
+    let span = current_span(w, f.id)?
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let at = span.0.to_u64()
+    let avail = field_span_avail(bytes, span.0, span.1).to_u64()
+    let sel = ui.FieldSelection {
+        anchor: ui.edit_byte_at(bytes, at, avail, start.to_u64())
+        caret: ui.edit_byte_at(bytes, at, avail, (if end < start { start } else { end }).to_u64())
+    }
+    .Some(field_change_at(w, f.id, ui.FieldOperation.Select, "", clamp_field_selection(w, f.id, sel), f.text_rev))
 }
 
 fn field_undo<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, redo: bool) -> Option<PendingField> {

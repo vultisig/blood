@@ -1,0 +1,416 @@
+/// What a screen reader and the keyboard can reach: the roles beyond upstream's twelve, actions
+/// besides press and focus, rows and controls that are out of sight. Every input goes in as the
+/// host event a native adapter sends.
+namespace ui.a11y_reach_tests
+
+@derive(Eq, Show, Copy)
+enum Msg { Nothing, Step { by: i64 }, Menu, Row { row: u64 }, Pick { at: u64 }, Volume { to: f32 } }
+
+struct App {
+    list: ui.VList
+    level: i64 = 5
+    menus: u64 = 0
+    asked: Option<u64> = .None
+    picked: Option<u64> = .None
+    volume: f32 = 0.5
+    secret: str = ""
+}
+
+priv const ROW_H: f32 = 20.0
+
+priv fn app_of(rows: u64) -> App {
+    let hs: Vec<i64> = [ui.engine.units(ROW_H) for _r in 0..rows]
+    let heads: Vec<bool> = [false for _r in 0..rows]
+    App { list: ui.VList.from(rows, 0, hs, heads, 100.0, ROW_H) }
+}
+
+priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Nothing => ()
+        .Step { by } => { s.level += by }
+        .Menu => { s.menus += 1 }
+        .Row { row } => { s.asked = .Some(row); let _ = s.list.reveal(row) }
+        .Pick { at } => { s.picked = .Some(at) }
+        .Volume { to } => { s.volume = to }
+    }
+    cmds
+}
+
+priv fn host_event(id: ui.Id, mods: u32) -> ui.Input {
+    let ev = ui.engine.HostEvent {
+        kind: ui.engine.EV_A11Y_ACTION, mods
+        a: id.bits.to_u32().to_i32()
+        b: (id.bits >> 32u64).to_u32().to_i32()
+        t_ns: 1u64
+    }
+    ev.input(0.0, 0.0) ?? ui.Input.Cancel
+}
+
+priv fn root() -> ui.Id { ui.key("root") }
+
+// ---- roles ----
+
+priv fn roles_draw(s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        v.text("title", "Settings", ui.StyleId.none())
+        v.describe_heading_level(2)
+        v.button("site", "vulti.dev", .Nothing)
+        v.describe_role(.Link)
+        v.describe_help("Opens the site")
+        v.button("agree", "Remember me", .Nothing)
+        v.describe_checkbox(true)
+        v.button("some", "Every file", .Nothing)
+        v.describe_checkbox(true, true)
+        v.button("one", "Only this Mac", .Nothing)
+        v.describe_radio(true)
+        v.row("nav", ui.Box {}) { mut v =>
+            v.describe_role(.TabList)
+            v.button("a", "Passwords", .Nothing)
+            v.describe_role(.Tab)
+            v.describe(ui.SELECTED, "")
+        }
+        v.col("pop", ui.Box {}) { mut v =>
+            v.describe_role(.Menu)
+            v.button("copy", "Copy", .Nothing)
+            v.describe_role(.MenuItem)
+        }
+        v.button("vol", "Length", .Nothing)
+        v.describe_range(20.0, 8.0, 64.0, true, true)
+        v.col("bar", ui.Box { h: .Fixed(4.0) }) { mut v =>
+            v.describe_name("Strength")
+            v.describe_range(3.0, 0.0, 4.0)
+        }
+        v.button("gear", "\u{2699}", .Nothing)
+        v.describe_name("Settings")
+        v.col("art", ui.Box { h: .Fixed(8.0) }) { mut v => v.describe_image("Vulti code") }
+    }
+}
+
+test "every role the app needs is told, with its state, range, level, name and help" {
+    let app = app_of(1)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 600.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, roles_draw)
+    let r = root()
+    assert w.a11y.speak(r.child("title")) == "Settings, heading, level 2"
+    assert w.a11y.speak(r.child("site")) == "vulti.dev, link, Opens the site"
+    assert w.a11y.speak(r.child("agree")) == "Remember me, check box, checked"
+    assert w.a11y.speak(r.child("some")) == "Every file, check box, mixed"
+    assert w.a11y.speak(r.child("one")) == "Only this Mac, radio button, checked"
+    assert w.a11y.speak(r.child("nav")) == "tab list"
+    assert w.a11y.speak(r.child("nav").child("a")) == "Passwords, tab, selected"
+    assert w.a11y.speak(r.child("pop")) == "menu"
+    assert w.a11y.speak(r.child("pop").child("copy")) == "Copy, menu item"
+    assert w.a11y.speak(r.child("vol")) == "Length, slider, 20.0 in 8.0 to 64.0, adjustable"
+    assert w.a11y.speak(r.child("bar")) == "Strength, progress, 3.0 in 0.0 to 4.0"
+    assert w.a11y.speak(r.child("gear")) == "Settings, button"
+    assert w.a11y.speak(r.child("art")) == "Vulti code, image"
+}
+
+priv fn bad_range_draw(_s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        v.button("over", "Over", .Nothing)
+        v.describe_range(99.0, 0.0, 10.0, true, true)
+        v.button("nan", "Nan", .Nothing)
+        v.describe_range(std.f32.NAN, 0.0, 10.0, true, true)
+        v.button("flat", "Flat", .Nothing)
+        v.describe_range(1.0, 1.0, 1.0, true, true)
+    }
+}
+
+test "a range is clamped into its ends, and none is told when the numbers make none" {
+    let app = app_of(1)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 200.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, bad_range_draw)
+    assert w.a11y.speak(root().child("over")) == "Over, slider, 10.0 in 0.0 to 10.0, adjustable"
+    assert w.a11y.speak(root().child("nan")) == "Nan, slider, adjustable"
+    assert w.a11y.speak(root().child("flat")) == "Flat, slider, adjustable"
+}
+
+// ---- a secret never enters the tree ----
+
+priv fn secret_draw(s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        let f = ui.TextField {}
+        f.set(s.secret)
+        v.text_field("pass", "Shown", f, ui.FieldSpec {}, |move _c| .Nothing)
+        // The worst a caller can do: say the secret in every way there is, around the promise.
+        v.describe(ui.SELECTED, s.secret)
+        v.describe_secure_field("Password")
+        v.describe(0u8, s.secret)
+        v.describe_u64(0u8, s.secret.len())
+        v.describe_role(.TextField)
+        v.describe_role(.Label)
+    }
+}
+
+priv fn holds(hay: [u8], needle: str) -> bool { std.text.from_utf8_lossy(hay).contains(needle) }
+
+test "a secure field tells its label and no value, no length and no selection, whatever else is said" {
+    let app = App { secret: "correct-horse-7431", ..app_of(1) }
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 200.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, secret_draw)
+    let id = root().child("pass")
+    assert w.a11y.speak(id) == "Password, secure text field"
+    let .Some(n) = w.a11y.node(id) else { assert false; return }
+    assert n.value_len == 0u32 && n.flags == 0u8 && n.actions == 0u16
+    assert !holds(w.a11y.curr.name_bytes(), "horse")
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    assert nodes.len() > 0 && bytes.len() > 0 && !holds(bytes.view_of(), "horse") && !holds(bytes.view_of(), "18")
+    // Nor does the last frame's tree keep one from before.
+    app.secret = "another-secret-9"
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, secret_draw)
+    assert !holds(w.a11y.was.name_bytes(), "horse") && !holds(w.a11y.curr.name_bytes(), "secret-9")
+}
+
+// ---- one element for a row of plain texts ----
+
+priv fn combined_draw(_s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        v.col("fact", ui.Box {}) { mut v =>
+            v.describe_combined()
+            v.text("k", "Uses", ui.StyleId.none())
+            v.row("deep", ui.Box {}) { mut v => v.text("v", "12 this month", ui.StyleId.none()) }
+        }
+        v.col("card", ui.Box {}) { mut v =>
+            v.describe_combined()
+            v.text("t", "Bank", ui.StyleId.none())
+            v.button("open", "Open", .Nothing)
+        }
+        v.col("steps", ui.Box {}) { mut v =>
+            v.describe_combined()
+            v.describe_name("Step 1 of 3")
+            v.text("dots", "...", ui.StyleId.none())
+        }
+    }
+}
+
+test "a combined container reads as one, keeps its controls, and takes a name of its own" {
+    let app = app_of(1)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 300.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, combined_draw)
+    let r = root()
+    assert w.a11y.speak(r.child("fact")) == "Uses 12 this month, text"
+    assert w.a11y.node(r.child("fact").child("k")) is .None
+    assert w.a11y.node(r.child("fact").child("deep").child("v")) is .None
+    assert w.a11y.speak(r.child("card")) == "Bank, group"
+    assert w.a11y.speak(r.child("card").child("open")) == "Open, button"
+    assert w.a11y.node(r.child("card").child("t")) is .None
+    assert w.a11y.speak(r.child("steps")) == "Step 1 of 3, text"
+}
+
+// ---- actions ----
+
+priv fn act_draw(s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        v.button("level", "Level", .Nothing)
+        v.describe_range(s.level.to_f32(), 0.0, 10.0, true, true)
+        v.on_action(ui.ACT_INCREMENT, .Step { by: 1 })
+        v.on_action(ui.ACT_DECREMENT, .Step { by: -1 })
+        v.button("row", "Bank", .Nothing)
+        v.on_action(ui.ACT_SHOW_MENU, .Menu)
+        v.button("plain", "Plain", .Nothing)
+        ui.kit.slider(mut v, "kit", "Volume", s.volume, ui.kit.SliderSpec { step: 0.25 }, .Dark, |to| .Volume { to })
+        v.col("off", ui.Box {}) { mut v =>
+            v.describe(ui.DISABLED, "")
+            v.button("gone", "Gone", .Nothing)
+            v.on_action(ui.ACT_SHOW_MENU, .Menu)
+        }
+    }
+}
+
+test "increment, decrement and show menu reach the node that declared them, without moving the focus" {
+    let app = app_of(1)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 300.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, act_draw)
+    let r = root()
+    assert w.a11y.speak(r.child("row")) == "Bank, button, has a menu"
+    w.input_with(mut app, host_event(r.child("level"), ui.engine.A11Y_ACT_INCREMENT), act_draw, on)
+    assert app.level == 6
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, act_draw)
+    assert w.a11y.speak(r.child("level")).contains("6.0 in 0.0 to 10.0")
+    w.input_with(mut app, host_event(r.child("level"), ui.engine.A11Y_ACT_DECREMENT), act_draw, on)
+    w.input_with(mut app, host_event(r.child("level"), ui.engine.A11Y_ACT_DECREMENT), act_draw, on)
+    assert app.level == 4
+    w.input_with(mut app, host_event(r.child("row"), ui.engine.A11Y_ACT_SHOW_MENU), act_draw, on)
+    assert app.menus == 1 && w.eph.focus.is_none()
+    // One that declared nothing, one that is disabled, one that does not exist.
+    w.input_with(mut app, host_event(r.child("plain"), ui.engine.A11Y_ACT_SHOW_MENU), act_draw, on)
+    w.input_with(mut app, host_event(r.child("off").child("gone"), ui.engine.A11Y_ACT_SHOW_MENU), act_draw, on)
+    w.input_with(mut app, host_event(ui.key("nobody"), ui.engine.A11Y_ACT_SHOW_MENU), act_draw, on)
+    assert app.menus == 1
+}
+
+test "the kit's slider steps through its own arrow keys when a screen reader adjusts it" {
+    let app = app_of(1)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 300.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, act_draw)
+    let knob = root().child("kit").child("action")
+    assert w.a11y.speak(knob) == "Volume, slider, 50, 0.5 in 0.0 to 1.0, adjustable"
+    w.input_with(mut app, host_event(knob, ui.engine.A11Y_ACT_INCREMENT), act_draw, on)
+    assert app.volume == 0.75
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, act_draw)
+    w.input_with(mut app, host_event(knob, ui.engine.A11Y_ACT_DECREMENT), act_draw, on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, act_draw)
+    w.input_with(mut app, host_event(knob, ui.engine.A11Y_ACT_DECREMENT), act_draw, on)
+    assert app.volume == 0.25
+}
+
+// ---- rows that are not there yet ----
+
+priv fn list_draw(s: App, mut v: ui.View<Msg>) {
+    let at = s.list.shown()
+    v.col("root", ui.Box { h: .Fixed(100.0) }) { mut v =>
+        v.list("rows", ui.Box { h: .Fixed(100.0) }, at) { mut v =>
+            for r in at.first..at.end {
+                v.row_ix(r, ui.Box { h: .Fixed(ROW_H) }) { mut v => v.button("open", "Entry", .Pick { at: r }) }
+            }
+        }
+    }
+    v.on_input { move e => match e.kind { .RevealRow { row } => .Send(.Row { row }), _ => .Pass } }
+}
+
+priv fn row_id(at: u64) -> ui.Id { root().child("rows").index(at) }
+
+priv fn row_event(row: u64) -> ui.Input {
+    host_event(root().child("rows"), ui.engine.A11Y_ACT_REVEAL_ROW | (row.to_u32() << ui.engine.A11Y_ACT_ROW_SHIFT))
+}
+
+test "every one of 5,000 rows can be brought into the tree by its number" {
+    let app = app_of(5000)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 100.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, list_draw)
+    assert w.a11y.node(row_id(4999)) is .None
+    let missed: u64 = 0
+    for k in 0..50u64 {
+        let row = (k * 1777u64) % 5000u64
+        w.input_with(mut app, row_event(row), list_draw, on)
+        assert app.asked == .Some(row)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, list_draw)
+        let .Some(n) = w.a11y.node(row_id(row)) else { missed += 1; continue }
+        assert n.pos_in_set == row + 1 && n.set_size == 5000
+        assert n.bounds.y >= -0.01 && n.bounds.y + n.bounds.h <= 100.01
+    }
+    assert missed == 0
+    w.input_with(mut app, row_event(4999), list_draw, on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, list_draw)
+    assert w.a11y.speak(row_id(4999)) == "list item, 5000 of 5000"
+    // A row past the end asks and moves nothing.
+    let was = app.list.offset()
+    w.input_with(mut app, row_event(5000), list_draw, on)
+    assert app.list.offset() == was
+}
+
+test "walking on from the last row in sight brings the next one, all the way down and back up" {
+    let app = app_of(60)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 100.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, list_draw)
+    for k in 0..120u64 {
+        let row = if k < 60u64 { k } else { 119u64 - k }
+        // The row is already in the tree: the one before it brought it there.
+        assert w.a11y.node(row_id(row)) is .Some(_)
+        w.input_with(mut app, host_event(row_id(row).child("open"), ui.engine.A11Y_ACT_REVEAL), list_draw, on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, list_draw)
+        let .Some(n) = w.a11y.node(row_id(row)) else { assert false; return }
+        assert n.bounds.y >= -0.01 && n.bounds.y + n.bounds.h <= 100.01
+        w.input_with(mut app, host_event(row_id(row).child("open"), ui.engine.A11Y_ACT_PRESS), list_draw, on)
+        assert app.picked == .Some(row)
+    }
+}
+
+// ---- controls that a scroll hides ----
+
+priv fn form_draw(_s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        v.button_box("top", "Top", .Fill, .Fixed(20.0), ui.StyleId.none(), .Nothing)
+        v.scroll("form", ui.Box { h: .Fixed(60.0) }) { mut v =>
+            for i in 0..8u64 {
+                v.row_ix(i, ui.Box { h: .Fixed(30.0) }) { mut v =>
+                    if i == 5u64 { v.describe(ui.DISABLED, "") }
+                    v.button_box("b", "Field", .Fill, .Fixed(30.0), ui.StyleId.none(), .Pick { at: i })
+                }
+            }
+        }
+        v.button_box("end", "End", .Fill, .Fixed(20.0), ui.StyleId.none(), .Nothing)
+    }
+}
+
+priv fn stop(i: u64) -> ui.Id { root().child("form").index(i).child("b") }
+
+priv fn walk(mut w: ui.Scene<Msg>, mut app: App, mut sh: ui.FakeShell, back: bool, n: u64) -> Vec<ui.Id> {
+    let seen: Vec<ui.Id> = []
+    for _k in 0..n {
+        w.input_with(mut app, ui.Input.Key { key: .Tab, mods: ui.Mods { shift: back } }, form_draw, on)
+        for _f in 0..2u64 { let _ = w.step_with(app, mut sh, ui.OutlineText {}, form_draw) }
+        seen.push(w.eph.focus)
+        let .Some(at) = w.slab.shown.find(w.eph.focus) else { continue }
+        // Whatever has the focus is wholly in sight.
+        let r = w.slab.shown.presented[at]
+        assert ui.engine.clip_to(w.slab.shown.clip[at], r) == r
+    }
+    seen
+}
+
+test "Tab goes through every enabled control in order, scrolling to those out of sight, and back" {
+    let app = app_of(1)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 200.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, form_draw)
+    let r = root()
+    let order: Vec<ui.Id> = [r.child("top"), stop(0), stop(1), stop(2), stop(3), stop(4), stop(6), stop(7), r.child("end")]
+    let seen = walk(mut w, mut app, mut sh, false, 10)
+    for i in 0..9u64 { assert seen[i] == order[i] }
+    assert seen[9] == order[0]
+    let back = walk(mut w, mut app, mut sh, true, 9)
+    for i in 0..9u64 { assert back[i] == order[8u64 - i] }
+}
+
+test "revealing a control scrolls the least that shows it, and one in sight moves nothing" {
+    let app = app_of(1)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 200.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, form_draw)
+    let form = root().child("form")
+    w.input_with(mut app, host_event(stop(1), ui.engine.A11Y_ACT_REVEAL), form_draw, on)
+    assert w.scroll_of(form) == 0.0
+    w.input_with(mut app, host_event(stop(4), ui.engine.A11Y_ACT_REVEAL), form_draw, on)
+    assert w.scroll_of(form) == 90.0
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, form_draw)
+    w.input_with(mut app, host_event(stop(4), ui.engine.A11Y_ACT_PRESS), form_draw, on)
+    assert app.picked == .Some(4u64)
+    w.input_with(mut app, host_event(stop(0), ui.engine.A11Y_ACT_REVEAL), form_draw, on)
+    assert w.scroll_of(form) == 0.0
+}
+
+test "the least move that shows a span" {
+    assert ui.reveal_delta(10.0, 20.0, 0.0, 100.0) == 0.0
+    assert ui.reveal_delta(-5.0, 20.0, 0.0, 100.0) == -5.0
+    assert ui.reveal_delta(90.0, 20.0, 0.0, 100.0) == 10.0
+    assert ui.reveal_delta(30.0, 200.0, 0.0, 100.0) == 30.0
+    assert ui.reveal_delta(std.f32.NAN, 20.0, 0.0, 100.0) == 0.0
+    assert ui.reveal_delta(10.0, 20.0, 0.0, 0.0) == 0.0
+}
+
+test "each later role has a wire number of its own and falls back to one of the first twelve" {
+    let later: Vec<ui.engine.Role> = [.RadioButton, .Image, .Link, .CheckBox, .Tab, .TabList, .Menu, .MenuItem, .Slider, .Progress, .SecureField, .PopUpButton]
+    let c = ""
+    provide { std.sys.FsSys, std.sys.SystemFs } { c = std.sys.Fs.read_text("pkg/ui/ui_host_abi.h")? }
+    for i in 0..later.len() {
+        assert later[i].raw() > 11u8 && later[i].basic().raw() <= 11u8
+        for j in 0..i { assert later[i].raw() != later[j].raw() }
+        assert c.contains(" ${later[i].raw()}u\n")
+    }
+    assert ui.engine.Role.SecureField.basic() is .TextField
+    assert ui.engine.Role.Heading.basic() is .Heading
+}

@@ -113,6 +113,8 @@ pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, spec: ButtonStyle,
             opacity: DISABLED_OPACITY
         })
         v.row(key, ui.Box { style: st, w, h: .Fixed { pt: m.h }, align: .Center }, |mut v| {
+            v.describe_role(.Button)
+            v.describe_combined()
             v.describe(ui.DISABLED, "")
             let label_st = v.style(ui.Style {
                 font

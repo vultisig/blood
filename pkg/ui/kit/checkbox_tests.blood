@@ -62,12 +62,12 @@ test "checkbox dispatches on activation and exposes all three a11y states" {
 
     // Two-state checkbox toggles unchecked -> checked.
     let .Some(off) = w.a11y.node(flag_id) else { assert false; return }
-    assert off.role is .Switch && (off.flags & ui.CHECKED) == 0 && off.value_len == 0
+    assert off.role is .CheckBox && (off.flags & ui.CHECKED) == 0 && off.value_len == 0
     w.input_with(mut app, .Activate { id: flag_id }, check_app_draw, check_app_on)
     let _ = w.step_with(app, mut sh, text, check_app_draw)
     assert app.checked && app.toggles == 1
     let .Some(on) = w.a11y.node(flag_id) else { assert false; return }
-    assert on.role is .Switch && (on.flags & ui.CHECKED) != 0
+    assert on.role is .CheckBox && (on.flags & ui.CHECKED) != 0
 
     // Pointer click over the 16x16 box itself hits the same single action target.
     w.input_with(mut app, .Down { x: box_rect.x + 8.0, y: box_rect.y + 8.0 }, check_app_draw, check_app_on)

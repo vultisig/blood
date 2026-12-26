@@ -66,7 +66,9 @@ bool       ui_mac_a11y_announce(UiMacA11y *a, const uint8_t *text, uint64_t text
 void       ui_mac_a11y_reset_cursor_rects(UiMacA11y *a);
 void       ui_mac_a11y_set_cursor_override(UiMacA11y *a, bool active);
 void       ui_mac_a11y_sync_cursor_rects(UiMacA11y *a);
+// Every root node, and the same with boxes that only lay things out replaced by what is in them.
 void      *ui_mac_a11y_root_children(UiMacA11y *a);
+void      *ui_mac_a11y_shown_roots(UiMacA11y *a);
 void      *ui_mac_a11y_focused_element(UiMacA11y *a);
 void      *ui_mac_a11y_hit_test(UiMacA11y *a, float screen_x, float screen_y);
 uint64_t   ui_mac_a11y_node_count(UiMacA11y *a);

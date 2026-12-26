@@ -42,6 +42,12 @@ pub fn TextField.handle(mut f: TextField, host: u64, ev: ui.engine.HostEvent) ->
         f.ended_preedit = false
         return .Handled
     }
+    if ev.kind == ui.engine.EV_SELECT {
+        if ev.a >= 0 && ev.b >= ev.a {
+            f.select(ui.edit_byte_at(f.value, 0, f.value.len, ev.a.to_u64()), ui.edit_byte_at(f.value, 0, f.value.len, ev.b.to_u64()))
+        }
+        return .Handled
+    }
     if ev.kind == ui.engine.EV_COMMIT {
         let text = ui.field_ime_text(host, ev)
         return if (ev.mods & ui.engine.COMMIT_COMPOSED) != 0u32 { f.commit_ime(text, ev.t_ns) } else { f.commit(text, ev.t_ns) }
@@ -115,7 +121,7 @@ pub fn TextField.describe(f: TextField, mut sh: ui.Window, id: u64, label: str, 
         id, parent: 0, x: r.x, y: r.y, w: r.w, h: r.h,
         label_at: at.to_u32(), label_len: label.len.to_u32(), value_at: (at + label.len).to_u32(),
         value_len: f.value.len.to_u32(), pos_in_set: 0, set_size: 0,
-        role: ui.engine.Role.TextField.raw(), flags: 0, reserved: 0, pad: 0,
+        role: ui.engine.Role.TextField.raw(), flags: 0,
     })
     if focused { sh.a11y_focus = id; sh.a11y_focus_changed = true }
     sh.a11y_dirty = true

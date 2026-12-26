@@ -160,11 +160,11 @@ priv fn warm_pack_and_preedit(
     c1 && !c2 && c3
 }
 
-test "A11yNode derives 64-byte align-8 C ABI, Role.raw covers the wire roles, and pack_update/pack_full rebase text with 0 warm allocs" {
+test "A11yNode derives 88-byte align-8 C ABI, Role.raw covers the wire roles, and pack_update/pack_full rebase text with 0 warm allocs" {
     let ty: Option<ui.engine.A11yNode> = Option.None
     let decl: str = abi.C.c_decl(ty)
     for row in [
-        "_Static_assert(sizeof(A11yNode) == 64, \"A11yNode: size\");",
+        "_Static_assert(sizeof(A11yNode) == 88, \"A11yNode: size\");",
         "_Static_assert(_Alignof(A11yNode) == 8, \"A11yNode: align\");",
         "_Static_assert(offsetof(A11yNode, id) == 0, \"A11yNode.id: offset\");",
         "_Static_assert(offsetof(A11yNode, parent) == 8, \"A11yNode.parent: offset\");",
@@ -173,7 +173,7 @@ test "A11yNode derives 64-byte align-8 C ABI, Role.raw covers the wire roles, an
         "_Static_assert(offsetof(A11yNode, pos_in_set) == 48, \"A11yNode.pos_in_set: offset\");",
         "_Static_assert(offsetof(A11yNode, role) == 56, \"A11yNode.role: offset\");",
         "_Static_assert(offsetof(A11yNode, flags) == 57, \"A11yNode.flags: offset\");",
-        "_Static_assert(offsetof(A11yNode, pad) == 60, \"A11yNode.pad: offset\");",
+        "_Static_assert(offsetof(A11yNode, pad) == 84, \"A11yNode.pad: offset\");",
     ] { assert decl.contains(row) }
 
     assert ui.engine.Role.Group.raw() == 0u8

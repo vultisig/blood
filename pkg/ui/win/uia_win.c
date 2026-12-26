@@ -1502,7 +1502,9 @@ bool ui_win_a11y_update(
         }
     }
     for (uint64_t i = 0uLL; i < node_count; i++) {
-        const UiA11yNode *n = &nodes[i];
+        UiA11yNode basic = nodes[i];
+        basic.role = ui_a11y_basic_role(basic.role);
+        const UiA11yNode *n = &basic;
         if (n->id == 0uLL) continue;
         int32_t ix = find_entry_locked(a, n->id);
         bool is_new = (ix < 0);

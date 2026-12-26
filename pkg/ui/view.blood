@@ -1717,6 +1717,9 @@ pub enum InputKind {
     Focus
     /// This node lost keyboard focus.
     Blur
+    /// A screen reader wants row `row` (from 0) of the list this node is or holds in view:
+    /// scroll there (`VList.reveal`) and reply `.Send`.
+    RevealRow { row: u64 }
 }
 
 /// Snapshot of one input event delivered to `View.on_input`.
@@ -2992,6 +2995,28 @@ pub fn View.on_key<Msg>(mut v: ui.View<Msg>, key: ui.KeyIn, mods: ui.Mods, move 
 
 namespace ui.engine
 
+/// Payload kind for `Mark.extra` (0 is the node's semantic value from `View.describe`).
+/// 1 to 11 are upstream's numbers; the ones not listed here have no reader in this tree yet.
+pub const MARK_RADIO: u8 = 1u8
+pub const MARK_IMAGE: u8 = 2u8
+pub const MARK_RANGE: u8 = 5u8
+pub const MARK_RANGE_ADJ: u8 = 6u8
+pub const MARK_SLIDER: u8 = 7u8
+/// Ours start at 64: `aux0` is a `Role.raw()` that replaces the node's own role.
+pub const MARK_ROLE: u8 = 64u8
+/// A secure field: its label is `field_label`, and no value of any kind leaves the tree.
+pub const MARK_SECURE: u8 = 65u8
+/// The node's spoken name, in place of its text or the name derived from its children.
+pub const MARK_NAME: u8 = 66u8
+/// What activating the node does, said after a pause.
+pub const MARK_HELP: u8 = 67u8
+/// A heading's level, 1 to 6, in `aux0`.
+pub const MARK_LEVEL: u8 = 68u8
+/// One element in place of the container's plain texts, named by them.
+pub const MARK_COMBINE: u8 = 69u8
+/// `ui.ACT_*` bits in `aux0`, from `View.on_action`.
+pub const MARK_ACTIONS: u8 = 70u8
+
 /// What `View.describe` said about node `node`: its flags, and a value of `value_len` bytes
 /// of `Decl.bytes` from `value_at`.
 @derive(Copy)
@@ -3005,9 +3030,13 @@ pub struct Mark {
     decorative: bool = false
     draggable: bool = false
     input_handler: bool = false
+    pub extra: u8 = 0u8
     flags: u8
     value_at: u32
     value_len: u32
+    pub aux0: u32 = 0u32
+    pub aux1: u32 = 0u32
+    pub aux2: u32 = 0u32
 }
 
 namespace ui
@@ -3040,6 +3069,107 @@ pub fn View.describe_switch<Msg>(mut v: ui.View<Msg>, checked: bool) {
     ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
         node, is_switch: true, flags: if checked { ui.CHECKED } else { 0u8 },
         value_at: 0u32, value_len: 0u32
+    })
+    v.memo_edit(node.to_u64())
+}
+
+/// Mark the target control as a radio button with its checked state.
+pub fn View.describe_radio<Msg>(mut v: ui.View<Msg>, checked: bool) {
+    push_extra_mark(mut v, ui.engine.MARK_RADIO, if checked { ui.CHECKED } else { 0u8 }, 0u32, 0u32, 0u32)
+}
+
+/// Mark the target node as an image with an accessible label (empty keeps its existing label).
+pub fn View.describe_image<Msg>(mut v: ui.View<Msg>, label: str) {
+    push_extra_text(mut v, ui.engine.MARK_IMAGE, label)
+}
+
+/// Attach a floating-point range (`current` in `min..=max`) to the target node.
+/// Set `adjustable` to expose step/set-progress actions, and `slider` for a seek-bar role.
+pub fn View.describe_range<Msg>(mut v: ui.View<Msg>, current: f32, min: f32, max: f32, adjustable: bool = false, slider: bool = false) {
+    let extra = if slider { ui.engine.MARK_SLIDER } else if adjustable { ui.engine.MARK_RANGE_ADJ } else { ui.engine.MARK_RANGE }
+    push_extra_mark(mut v, extra, 0u8, std.f32.to_bits(current), std.f32.to_bits(min), std.f32.to_bits(max))
+}
+
+/// Say what the target node is, where its shape alone does not: a button that is a `Link`, `Tab`,
+/// `CheckBox` or `MenuItem`, a row of tabs that is a `TabList`. State still comes from `describe`
+/// (`CHECKED`, `SELECTED`, `EXPANDED`); a `Tab`, a `RadioButton` and a `MenuItem` are read by it.
+/// `Role.SecureField` is ignored here: only `describe_secure_field` can promise it.
+pub fn View.describe_role<Msg>(mut v: ui.View<Msg>, role: ui.engine.Role) {
+    if role is .SecureField { return }
+    push_extra_mark(mut v, ui.engine.MARK_ROLE, 0u8, role.raw().to_u32(), 0u32, 0u32)
+}
+
+/// Declare the target node a checkbox that is off, on or in between.
+pub fn View.describe_checkbox<Msg>(mut v: ui.View<Msg>, checked: bool, mixed: bool = false) {
+    v.describe_role(.CheckBox)
+    v.describe(if checked && !mixed { ui.CHECKED } else { 0u8 }, if mixed { "mixed" } else { "" })
+}
+
+/// Declare the target node a field for a secret. The tree sends its label and never a value, a
+/// length or a selection, whatever else is said about the node. Keep the secret itself out of
+/// every other call too: `Decl.bytes` and the tree's own bytes are not wiped.
+pub fn View.describe_secure_field<Msg>(mut v: ui.View<Msg>, label: str) {
+    push_extra_text(mut v, ui.engine.MARK_SECURE, label)
+}
+
+/// Name the target node for a screen reader, in place of what it shows: an icon's button, or a
+/// row whose parts read badly one by one.
+pub fn View.describe_name<Msg>(mut v: ui.View<Msg>, name: str) {
+    if name.len() == 0u64 { return }
+    push_extra_text(mut v, ui.engine.MARK_NAME, name)
+}
+
+/// Say what activating the target node does, for a listener who waits after its name.
+pub fn View.describe_help<Msg>(mut v: ui.View<Msg>, help: str) {
+    if help.len() == 0u64 { return }
+    push_extra_text(mut v, ui.engine.MARK_HELP, help)
+}
+
+/// Make the preceding text a heading of `level` (1 to 6; anything else is clamped).
+pub fn View.describe_heading_level<Msg>(mut v: ui.View<Msg>, level: u32) {
+    let .Some(node) = last_scoped_node(v) else { return }
+    if !(v.decl.kind[node.to_u64()] is ui.engine.Kind.Text) { return }
+    v.describe_heading()
+    let kept = if level < 1u32 { 1u32 } else if level > 6u32 { 6u32 } else { level }
+    push_extra_mark(mut v, ui.engine.MARK_LEVEL, 0u8, kept, 0u32, 0u32)
+}
+
+/// Read the target container as one element named by the plain texts in it. Its controls stay
+/// elements of their own.
+pub fn View.describe_combined<Msg>(mut v: ui.View<Msg>) {
+    push_extra_mark(mut v, ui.engine.MARK_COMBINE, 0u8, 0u32, 0u32, 0u32)
+}
+
+/// Give the target node an action for a screen reader besides pressing it: one `ACT_*` bit and
+/// what it sends. The first message for the same bit on one node wins. An adjustable node with no
+/// `ACT_INCREMENT` or `ACT_DECREMENT` of its own answers with its Up and Down `View.on_key`.
+pub fn View.on_action<Msg>(mut v: ui.View<Msg>, act: u16, move msg: Msg) {
+    if act != ACT_INCREMENT && act != ACT_DECREMENT && act != ACT_SHOW_MENU { return }
+    let .Some(node) = last_scoped_node(v) else { return }
+    let owner = v.decl.id[node.to_u64()]
+    if owner.is_none() { return }
+    let at = v.msgs.len().to_u32()
+    v.msgs.push(move msg)
+    v.decl.has_routes = true
+    let id = owner.child("on_action").index(act.to_u64())
+    v.decl.keys.push(ui.engine.KeyBind { key: .F { n: 0u8 }, mods: ui.Mods {}, msg: at, id, scope: owner, owner, act })
+    push_extra_mark(mut v, ui.engine.MARK_ACTIONS, 0u8, act.to_u32(), 0u32, 0u32)
+}
+
+priv fn push_extra_mark<Msg>(mut v: ui.View<Msg>, extra: u8, flags: u8, aux0: u32, aux1: u32, aux2: u32) {
+    let .Some(node) = last_scoped_node(v) else { return }
+    ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
+        node, extra, flags, value_at: 0u32, value_len: 0u32, aux0, aux1, aux2
+    })
+    v.memo_edit(node.to_u64())
+}
+
+priv fn push_extra_text<Msg>(mut v: ui.View<Msg>, extra: u8, text: str) {
+    let .Some(node) = last_scoped_node(v) else { return }
+    let at = v.decl.bytes.len().to_u32()
+    if text.len() > 0u64 { std.buf.push_str(mut v.decl.bytes.items, text) }
+    ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
+        node, extra, flags: 0u8, value_at: at, value_len: text.len().to_u32()
     })
     v.memo_edit(node.to_u64())
 }
