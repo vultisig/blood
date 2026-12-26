@@ -353,7 +353,7 @@ test "a click into a native view ends a secret field's hold on the keyboard, and
         defer r.close()
         let store = ui.Secrets.new()
         let s = KApp { store, pw: store.text() }
-        assert s.pw.set(std.bytes.of_str("correct horse").view_of())
+        s.pw.set(std.bytes.of_str("correct horse").view_of())?
         let _ = r.next(mut s, k_shell, k_draw, k_update)
         r.live[0u64].session.scene.eph.focus = ui.key("pw")
         r.live[0u64].session.scene.eph.caret = .Some(ui.engine.Caret { field: ui.key("pw"), at: 0u32 })

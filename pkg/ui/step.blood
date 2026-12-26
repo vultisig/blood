@@ -188,6 +188,8 @@ pub struct Scene<Msg> {
     fullscreen: bool
     /// Field clipboard last written by Cmd+C/Cmd+X and read by Cmd+V.
     clipboard: str
+    /// The caret of a secret field of several lines that was last brought into view.
+    row_seen: RowSeen = RowSeen {}
     /// True after a local copy/cut until the next sync_field_clipboard_out flush attempt (not retried on failure without a host change counter).
     clipboard_dirty: bool = false
     /// What `Cmds.copy_secret` or `Cmds.forget_copied` asked for, until the host is at hand.
@@ -1426,6 +1428,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, w.eph)
             let scrolled = w.scroll_moved || w.slab.shown.scrolling || w.slab.prev.scrolling
             w.scroll_moved = false
+            if reveal_row_caret(mut w) { w.pending = w.pending.join(.Paint) }
             // Whatever moved on its own may have left the pointer, or come under it.
             let slid = w.slab.v.springs.show() && w.eph.pointer is .Hovers
             let repick = (scrolled || slid) && w.eph.pointer_x >= 0.0 && w.eph.pointer_y >= 0.0
@@ -3995,8 +3998,9 @@ priv fn focused_field_claims_key<Msg>(scene: ui.Scene<Msg>, key: ui.KeyIn, mods:
             match key {
                 .Space => true
                 .Char { ch } => !ui.is_function_key_scalar(ch)
-                .Up | .Down => std.os.macos()
-                .Tab | .Enter | .Escape | .Backspace | .Insert | .Delete
+                .Up | .Down => std.os.macos() || field.row_h > 0.0
+                .Enter => field.row_h > 0.0
+                .Tab | .Escape | .Backspace | .Insert | .Delete
                     | .Home | .End | .PageUp | .PageDown | .Left | .Right
                     | .F | .Hotkey => false
             }
@@ -4087,6 +4091,10 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
                 let field = w.eph.focus
                 return (.Idle, field_action(ui.engine.field_type(mut w, field, " ")))
             }
+            if !mods.cmd && ui.engine.field_has_rows(w, w.eph.focus) {
+                let field = w.eph.focus
+                return (.Idle, field_action(ui.engine.field_type(mut w, field, "\n")))
+            }
             if !mods.shift && !(key is ui.KeyIn.Space && w.eph.caret is Option.Some) {
                 if w.control(w.eph.focus) is .Some(p) {
                     if take_pick_msg(mut w, p) is .Some(msg) {
@@ -4108,6 +4116,7 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
             (ui.engine.FrameKind.Idle, .Done)
         }
         ui.KeyIn.Up | ui.KeyIn.Down => {
+            if ui.engine.step_row_key(mut w, key is ui.KeyIn.Down, mods.shift) { return (.Paint, .Done) }
             if !std.os.macos() || ui.engine.focused_single_field(w) is .None { return (.Idle, .Done) }
             caret_action(mut w, .Line, key is ui.KeyIn.Down, mods.shift)
         }

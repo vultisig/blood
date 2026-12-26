@@ -1838,6 +1838,9 @@ pub struct FieldBinding {
     editor: Option<EditorTarget> = .None
     /// Set by `View.secret_field`: the field shows dots and its characters go to this text.
     secret: Option<ui.SecretText> = .None
+    /// Of several lines (`View.secret_editor`), each this high; 0 for one line. The stops say which
+    /// row they are in.
+    row_h: f32 = 0.0
 }
 
 /// Whether a declared field is edited by `Scene` (`View.field` / `View.text_field`) or by a
@@ -2497,7 +2500,7 @@ pub fn View.text_field<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.TextFi
 
 priv fn secret_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, reveal: bool, spec: ui.FieldSpec) -> Option<ui.FieldChange> {
     let f = t.dots()
-    f.read_only = !t.is_live() || t.is_whole()
+    f.read_only = !t.is_live()
     let emitted = text_field_declare(mut v, key, label, f, spec)
     let last = v.fields.len() - 1
     v.fields[last].secret = .Some(t)
@@ -2513,8 +2516,7 @@ priv fn reveal_field<Msg>(mut v: View<Msg>, ix: u64, t: ui.SecretText, font: ui.
     let node = v.fields[ix].node
     let first = v.field_stops.len()
     v.reads_measure = true
-    // Only a text to copy can be longer.
-    let line = if t.len() > ui.SECRET_CAP { ui.engine.SecretStops.Refused } else { v.measure.secret_line(t, font.effective_pt(), font.measure_key()) }
+    let line = v.measure.secret_line(t, font.effective_pt(), font.measure_key())
     match move line {
         .At { x } => {
             let widest: f32 = 0.0
@@ -2623,6 +2625,135 @@ priv fn secret_before(b: [u8], x: (u64, u64), y: (u64, u64)) -> bool {
 pub fn View.secret_field<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, reveal: bool, spec: ui.FieldSpec, send: |move ui.FieldChange| -> Msg) {
     let emitted = secret_field_declare(mut v, key, label, t, reveal, spec)
     if emitted is .Some(change) { v.reply = .Some(send(move change)) }
+}
+
+/// How [[View.secret_editor]] is set.
+@derive(Copy)
+pub struct SecretEditorSpec {
+    /// The whole field's width in points: where the lines wrap depends on it.
+    width: f32
+    /// Colors and padding. The font is `font`, not the style's.
+    style: ui.StyleId = ui.StyleId.none()
+    /// Must be a monospaced face.
+    font: ui.Font = ui.Font { scale: 1.0, face: ui.FACE_MONO }
+    /// It is at least this many lines high, and as high as its text.
+    min_rows: u64 = 3u64
+}
+
+/// A field of several lines for a private key or another secret, bound to `t`. It always shows the
+/// text: keep it off the screen until the person asks to see it. Everything else is as in
+/// [[View.secret_field]], but Enter and paste put in line breaks. Lines wrap at a space where there
+/// is one. It grows with its text; put it in a `v.scroll` for a limit, and the caret stays in view.
+@inline
+pub fn View.secret_editor<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.SecretEditorSpec, send: |move ui.FieldChange| -> Msg) {
+    let emitted = secret_editor_declare(mut v, key, label, t, spec, std.os.macos())
+    if emitted is .Some(change) { v.reply = .Some(send(move change)) }
+}
+
+/// Where one character of a secret stands in its rows, in character cells. `len` 0 is the end.
+struct SecretCellAt { len: u32, row: u32, x: u32, w: u32, seen: bool, ascii: bool }
+
+priv const SECRET_TAB: u32 = 4u32
+
+/// Lays the characters of `b` out in rows of `cols` cells, with the end of the text last.
+fn secret_grid(b: [u8], cols: u32) -> Vec<SecretCellAt> {
+    let out: Vec<SecretCellAt> = []
+    let row = 0u32
+    let x = 0u32
+    // The first character of the word that is being laid out, and of the row.
+    let word = 0u64
+    let start = 0u64
+    let at = 0u64
+    while at < b.len {
+        let next = ui.next_utf8_cluster(b, at, b.len)
+        let len = (next - at).to_u32()
+        let c = ui.utf8_scalar(b, at, next).0
+        at = next
+        if c == 10u32 || c == 13u32 || c == 0x2028u32 || c == 0x2029u32 {
+            out.push(SecretCellAt { len, row, x, w: 0u32, seen: false, ascii: false })
+            row += 1u32
+            x = 0u32
+            word = out.len()
+            start = word
+            continue
+        }
+        let blank = c == 32u32 || c == 9u32
+        let w = if c == 9u32 { SECRET_TAB - x % SECRET_TAB } else if c >= 0x1100u32 { 2u32 } else { 1u32 }
+        if x + w > cols && x > 0u32 && !blank {
+            row += 1u32
+            x = 0u32
+            if word > start {
+                for k in word..out.len() {
+                    out[k].row = row
+                    out[k].x = x
+                    x += out[k].w
+                }
+                start = word
+            } else {
+                start = out.len()
+                word = start
+            }
+        }
+        // A space at the end of a row does not start the next one.
+        let fits = x + w <= cols
+        out.push(SecretCellAt { len, row, x, w: if fits || !blank { w } else { 0u32 }, seen: !blank && c > 32u32 && c != 127u32, ascii: c < 128u32 && len == 1u32 })
+        if fits || !blank { x += w }
+        if blank { word = out.len() }
+    }
+    out.push(SecretCellAt { len: 0u32, row, x, w: 0u32, seen: false, ascii: false })
+    out
+}
+
+/// With `whole`, the ASCII characters that follow each other in a row are one run: only for a host
+/// that keeps [[ui.engine.RUN_SECRET]] out of its caches. Else each is one of its own.
+fn secret_editor_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.SecretEditorSpec, whole: bool) -> Option<ui.FieldChange> {
+    let slot = resolve_style_slot(v.decl, spec.style)
+    // What the layout takes off for the padding, which is not none where the style has none.
+    let inside = ui.engine.button_text_rect(ui.Rect.new(0.0, 0.0, 1000.0, 1000.0), v.decl.styles[slot.to_u64()].pad)
+    let one = v.measure_text("0", spec.font)
+    let cell = if one > 0.0 { one } else { spec.font.effective_pt() * 0.62 }
+    let row_h = std.f32.ceil(spec.font.effective_pt() * 1.35)
+    // The caret takes 1.5 points at the end of a full row.
+    let room = ui.nonneg_f32(spec.width - (1000.0 - inside.w) - 1.5)
+    let cols = std.num.max<f32>(room / cell, 1.0).to_u32()
+    let grid = t.with_bytes(|b: [u8]| -> Vec<SecretCellAt> { secret_grid(b, cols) }) ?? secret_grid("", cols)
+    let rows = std.num.max<u64>(grid[grid.len() - 1u64].row.to_u64() + 1u64, spec.min_rows)
+    let f = t.dots()
+    f.read_only = !t.is_live()
+    let field = ui.FieldSpec { w: .Fixed { pt: spec.width }, h: .Fixed { pt: rows.to_f32() * row_h + (1000.0 - inside.h) }, font: .Some(spec.font), style: spec.style }
+    let emitted = text_field_declare(mut v, key, label, f, field)
+    let last = v.fields.len() - 1u64
+    v.fields[last].secret = .Some(t)
+    v.fields[last].row_h = row_h
+    v.describe_secure_field(label)
+    let node = v.fields[last].node
+    let first = v.field_stops.len()
+    let from = 0u32
+    let k = 0u64
+    while k < grid.len() {
+        let c = grid[k]
+        v.field_stops.push(ui.authority.GlyphStop { byte: k * ui.SECRET_DOT_LEN, x: c.x.to_f32() * cell, row: c.row })
+        k += 1u64
+        if !c.seen { from += c.len; continue }
+        let len = c.len
+        let w = c.w
+        while whole && c.ascii && k < grid.len() && grid[k].seen && grid[k].ascii && grid[k].row == c.row {
+            v.field_stops.push(ui.authority.GlyphStop { byte: k * ui.SECRET_DOT_LEN, x: grid[k].x.to_f32() * cell, row: c.row })
+            len += grid[k].len
+            w += grid[k].w
+            k += 1u64
+        }
+        let at = v.decl.bytes.len().to_u32()
+        std.buf.push_str(mut v.decl.bytes.items, secret_filler(len))
+        v.decl.secrets.push(ui.engine.SecretRun {
+            at, len, from, text: t, field: node
+            x: c.x.to_f32() * cell, w: w.to_f32() * cell, y: c.row.to_f32() * row_h, h: row_h
+        })
+        from += len
+    }
+    v.fields[last].first_stop = first.to_u32()
+    v.fields[last].stop_count = (v.field_stops.len() - first).to_u32()
+    emitted
 }
 
 /// How [[View.secret_text]] sets a secret.

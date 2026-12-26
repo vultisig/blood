@@ -24,7 +24,13 @@ fn reveal_node<Msg>(mut w: Scene<Msg>, id: ui.Id) -> bool {
     let .Some(node) = w.slab.v.decl.find(id) else { return false }
     let i = node.to_u64()
     if i >= w.slab.shown.presented.len() || w.slab.shown.id[i] != id { return false }
-    let at = w.slab.shown.presented[i]
+    reveal_rect(mut w, i, w.slab.shown.presented[i])
+}
+
+/// The same for a part of node `i`, given where it is on the screen.
+@budget(max_heap_allocs: 0)
+fn reveal_rect<Msg>(mut w: Scene<Msg>, i: u64, was: ui.Rect) -> bool {
+    let at = was
     let moved = false
     let p = w.slab.v.decl.parent[i]
     while p != ui.NO_NODE {
@@ -47,6 +53,26 @@ fn reveal_node<Msg>(mut w: Scene<Msg>, id: ui.Id) -> bool {
     }
     if moved { w.scroll_moved = true }
     moved
+}
+
+@derive(Copy, Eq)
+struct RowSeen { field: u64 = 0u64, at: u32 = 0u32, len: u32 = 0u32 }
+
+/// Scrolls the caret of a field of several lines into view when it, or the text, has changed since
+/// the last time. Scrolling away from it by hand stays possible.
+@budget(max_heap_allocs: 0)
+fn reveal_row_caret<Msg>(mut w: Scene<Msg>) -> bool {
+    let .Some(c) = w.eph.caret else { return false }
+    if c.field != w.eph.focus || w.slab.shown.ime_cursor.active != ui.IME_SECURE { return false }
+    for f in w.slab.v.fields {
+        if f.id != c.field { continue }
+        let now = RowSeen { field: f.id.bits, at: c.at, len: f.value_len }
+        if !(f.row_h > 0.0) || w.row_seen == now { return false }
+        w.row_seen = now
+        let at = w.slab.shown.ime_cursor
+        return reveal_rect(mut w, f.node.to_u64(), ui.Rect.new(at.x, at.y, at.w, at.h))
+    }
+    false
 }
 
 /// The list around node `id`, and the node's row in it, when the row is not wholly in view.
