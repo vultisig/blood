@@ -18,6 +18,10 @@ test "pacing: work waits for the tick, and never longer than the hold" {
     assert !p.holds(true, t + HZ120 + ui.PACE_HOLD_NS)
     assert p.hold_ms(t + HZ120) == 35u64 && p.hold_ms(t + 900u64 * MS) == 1u64
     p.hurry()
+    assert p.hurries() && p.holds(true, t + HZ120 + 3u64 * MS)
+    p.stepped()
+    assert !p.hurries()
+    p.resized()
     assert !p.holds(true, t + HZ120 + 3u64 * MS)
 }
 

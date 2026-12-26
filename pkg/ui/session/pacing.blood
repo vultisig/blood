@@ -3,9 +3,10 @@
 /// Input arrives between refreshes. Presenting at once for each piece of it hands the display more
 /// frames than it can show: they queue, the renderer then waits for a free drawable on the UI
 /// thread, and frames sampled at the moment input came move unevenly among those sampled at the
-/// refresh. So while the display link runs, a window's work is kept until its next tick, except what
-/// a key, text or a button caused. A window at rest has no link running and presents its first
-/// frame at once.
+/// refresh. So while the display link runs, a window's work is kept until its next tick. What a key,
+/// text or a button caused is worked out at once, and only its frame is kept: it could not be seen
+/// any sooner, but the next key needs the focus it leaves behind. A window at rest has no link
+/// running and presents its first frame at once.
 namespace ui
 
 /// Longest that work waits for a tick: the link stops for a window that cannot be seen, and work
@@ -25,8 +26,10 @@ pub struct FramePacer {
     /// The time that the last tick named: when a frame begun then is shown.
     priv tick_ns: u64 = 0u64
     priv refresh_ns: u64 = 0u64
-    /// A tick came since the last frame, or something that must not wait for one.
+    /// A tick or a resize came since the last frame.
     priv due: bool = false
+    /// A key, text or a button came since the last step.
+    priv hurried: bool = false
     priv frame_ns: u64 = 0u64
     /// The last two frames came closely one after the other.
     priv stream: bool = false
@@ -52,11 +55,23 @@ pub fn FramePacer.tick(mut p: ui.FramePacer, target_ns: u64, now_ns: u64) {
     p.due = true
 }
 
-/// The window changed its size, or a key or button came: the next frame must not wait.
+/// The window changed its size: the next frame must not wait.
 @budget(max_heap_allocs: 0)
-pub fn FramePacer.hurry(mut p: ui.FramePacer) { p.due = true }
+pub fn FramePacer.resized(mut p: ui.FramePacer) { p.due = true }
 
-/// Whether a window with work should wait for its next tick; `link_on` when the link runs.
+/// A key, text or a button came: the next step must not wait, though its frame may.
+@budget(max_heap_allocs: 0)
+pub fn FramePacer.hurry(mut p: ui.FramePacer) { p.hurried = true }
+
+/// Whether a window whose frame waits should be stepped all the same.
+@budget(max_heap_allocs: 0)
+pub fn FramePacer.hurries(p: ui.FramePacer) -> bool { p.hurried }
+
+/// The window was stepped.
+@budget(max_heap_allocs: 0)
+pub fn FramePacer.stepped(mut p: ui.FramePacer) { p.hurried = false }
+
+/// Whether a window should keep its frame for the next tick; `link_on` when the link runs.
 @budget(max_heap_allocs: 0)
 pub fn FramePacer.holds(p: ui.FramePacer, link_on: bool, now_ns: u64) -> bool {
     link_on && !p.due && p.heard_ns != 0u64 && now_ns < p.heard_ns + ui.PACE_HOLD_NS
@@ -96,6 +111,10 @@ pub fn FramePacer.presented(mut p: ui.FramePacer, link_was_on: bool, moving: boo
     p.due = false
     if !link_was_on { p.heard_ns = now_ns }
 }
+
+/// When the last frame was handed over.
+@budget(max_heap_allocs: 0)
+fn FramePacer.frame_at(p: ui.FramePacer) -> u64 { p.frame_ns }
 
 /// Whether the link should run on though nothing moves by itself: input is likely still coming.
 @budget(max_heap_allocs: 0)
