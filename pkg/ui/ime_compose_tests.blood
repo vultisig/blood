@@ -234,6 +234,32 @@ test "the input method is told the focused field's text, and never a secure fiel
     }
 }
 
+struct Vault { store: ui.Secrets, pw: ui.SecretText, reveal: bool }
+
+priv fn vault_draw(s: Vault, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        v.secret_field("f", "Password", s.pw, s.reveal, ui.FieldSpec {}, |move c| Msg.Changed { change: move c })
+    }
+}
+
+test "a secret field, shown or not, gives the host no text and says so in the cursor" {
+    for reveal in [false, true] {
+        let store = ui.Secrets.new()
+        let app = Vault { store, pw: store.text(), reveal }
+        assert app.pw.set("hunter-7431")
+        let w = ui.Scene.open<Msg>(64, 400.0, 120.0)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, vault_draw)
+        w.input_with(mut app, .Focus { id: id() }, vault_draw, |mut _s, move _m, move c| c)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, vault_draw)
+        assert sh.core.ime_cursor.active == ui.IME_SECURE
+        assert sh.core.ime_text.len() == 0
+        let .Some(n) = w.a11y.node(id()) else { assert false; return }
+        assert n.role is .SecureField && n.value_len == 0u32
+        app.store.close()
+    }
+}
+
 test "what the Mac shell replaces before text goes in" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let td = std.r#test.TempDir.with_prefix("ui_ime_replace")?

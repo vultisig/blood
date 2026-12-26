@@ -478,3 +478,33 @@ test "a native view's place in the page tells its slot, so that a host can read 
     assert n.role is .Embed && n.level == 4u32
     assert w.a11y.speak(root().child("map")) == "embed"
 }
+
+// ---- a shown secret in a box that reads as one ----
+
+struct Shown { store: ui.Secrets, pw: ui.SecretText, spoken: bool }
+
+priv fn shown_draw(s: Shown, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        v.col("card", ui.Box {}) { mut v =>
+            v.describe_combined()
+            v.text("name", "Vault", ui.StyleId.none())
+            v.secret_text("pw", "Your password", s.pw, ui.SecretTextSpec { spoken: s.spoken })
+        }
+    }
+}
+
+test "a box that reads as one does not tell how long a secret in it is" {
+    for spoken in [false, true] {
+        let store = ui.Secrets.new()
+        let app = Shown { store, pw: store.text(), spoken }
+        assert app.pw.set("hunter-7431")
+        let w = ui.Scene.open<Msg>(64, 400.0, 120.0)
+        let _ = w.step_with(app, mut ui.FakeShell {}, ui.OutlineText {}, shown_draw)
+        for n in w.a11y.curr.nodes {
+            let name = std.text.from_utf8_lossy(w.a11y.curr.bytes.view_of()[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()])
+            assert !name.contains("*") && !name.contains("•")
+        }
+        assert w.a11y.speak(root().child("card")) == "Vault, text"
+        app.store.close()
+    }
+}
