@@ -267,8 +267,11 @@ pub fn lto_mode_for(opt_in: str, opt_out: str, purpose: EmitPurpose, kind: LinkK
     LtoMode.Off
 }
 
-/// `lto_mode_for` fed from `BLOOD_LTO` / `BLOOD_NO_LTO` (and their `B2_` spellings).
+/// `lto_mode_for` fed from `BLOOD_LTO` / `BLOOD_NO_LTO` (and their `B2_` spellings). A
+/// `BLOOD_RELEASE_CC=libllvm` turns the default off: libLLVM writes no bitcode, so a shared library
+/// was compiled by clang whatever the variable named. An LTO mode asked for still wins over it.
 pub fn lto_mode_for_purpose(purpose: EmitPurpose, kind: LinkKind, target: Target) -> LtoMode needs { std.os.Libc } {
+    if std.text.trim(env_text("BLOOD_LTO")) == "" && std.text.trim(env_text("BLOOD_RELEASE_CC")) == "libllvm" { return LtoMode.Off }
     lto_mode_for(env_text("BLOOD_LTO"), env_text("BLOOD_NO_LTO"), purpose, kind, target)
 }
 
