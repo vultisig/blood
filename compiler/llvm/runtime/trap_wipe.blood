@@ -1,0 +1,57 @@
+/// The trap path's wipe of registered secret memory: `@__blood_trap_wipe` and
+/// `@__blood_trap_wipe_retag`. `std/rt/trap_wipe.blood` is the Blood half (who links what) and
+/// states the protocol; every word offset here is read from its constants.
+namespace compiler;
+
+/// What every trap that ends the process runs before `_exit(101)`: zero each region this thread
+/// has linked, whatever depth it is tagged with.
+pub const TRAP_WIPE_ALL_IR: str = "call void @__blood_trap_wipe(i64 0)\n"
+
+/// Takes `std.rt.ROOT_TRAP_WIPE_LOCK` into `%lk`, entering from the block before it and leaving in
+/// `locked`. Single-threaded Wasm has nobody to exclude, so its IR stays free of `cmpxchg`.
+priv fn trap_wipe_lock_ir(target: LlvmTarget) -> str {
+    let lock_at = std.rt.ROOT_TRAP_WIPE_LOCK
+    let head = "  %lk = getelementptr inbounds i8, ptr @__blood_rt_root, i64 ${lock_at}\n"
+    if target_is_wasm(target) { return "${head}  br label %locked\nlocked:\n" }
+    "${head}  br label %spin\nspin:\n  %cx = cmpxchg ptr %lk, i32 0, i32 1 acquire monotonic, align 4\n  %won = extractvalue { i32, i1 } %cx, 1\n  br i1 %won, label %locked, label %spin\nlocked:\n"
+}
+
+/// `@__blood_trap_wipe(depth)`: under the lock, walk this thread's list from its newest node and,
+/// for each node tagged `depth` or deeper, zero its region with a volatile `memset` (which the
+/// optimizer may not drop) and unlink it (`next = 0`, what `std.rt.trap_wipe_unlink` reads as
+/// "already off the list"). The list is ordered newest first and a newer node never has a
+/// smaller tag than an older one, so the walk stops at the first node tagged below `depth`: an
+/// outer frame's live secrets, or ones that outlived an earlier call. `depth == 0` takes them all.
+/// Unwinding the outermost frame also clears `std.rt.TLS_TRAP_WIPE_OPEN`, since nothing tagged
+/// above `0` is left.
+///
+/// `@__blood_trap_wipe_retag(depth)`: `@__blood_export_leave`'s slow path. The frame at `depth`
+/// is returning normally and some region linked inside it is still linked, so it now belongs to
+/// the caller: retag the leading run of nodes tagged `depth` or deeper to `depth - 1`.
+///
+/// Neither calls anything but `memset`, allocates, or can trap, and both are emitted for every
+/// mode: a program has no export frame, tags everything `0` and only ever calls the first with
+/// `0`.
+pub fn write_trap_wipe_runtime(mut out: str, link: str, target: LlvmTarget) {
+    let words = std.rt.TRAP_WIPE_NODE_BYTES / 8u64
+    let nty = "[${words} x i64]"
+    let w_prev = std.rt.TRAP_WIPE_NODE_PREV / 8u64
+    let w_addr = std.rt.TRAP_WIPE_NODE_ADDR / 8u64
+    let w_len = std.rt.TRAP_WIPE_NODE_LEN / 8u64
+    let w_depth = std.rt.TRAP_WIPE_NODE_DEPTH / 8u64
+    let anchor_w = std.rt.TLS_TRAP_WIPE_ANCHOR / 8u64
+    let open_w = std.rt.TLS_TRAP_WIPE_OPEN / 8u64
+    let lock = trap_wipe_lock_ir(target)
+    let head = "entry:\n  %tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %aw = getelementptr inbounds [64 x i64], ptr %tp, i64 0, i64 ${anchor_w}\n  %a = load i64, ptr %aw, align 8\n  %none = icmp eq i64 %a, 0\n  br i1 %none, label %done, label %take\ntake:\n  %ap = inttoptr i64 %a to ptr\n${lock}"
+    let tail = "unlock:\n  store atomic i32 0, ptr %lk release, align 4\n  %outer = icmp ule i64 %depth, 1\n  br i1 %outer, label %close, label %done\nclose:\n  %ow = getelementptr inbounds [64 x i64], ptr %tp, i64 0, i64 ${open_w}\n  store i64 0, ptr %ow, align 8\n  br label %done\ndone:\n  ret void\n}\n\n"
+    out.push("define ${link}void @__blood_trap_wipe(i64 %depth) cold noinline nounwind #0 {\n${head}  br label %next\nnext:\n  %nw = load i64, ptr %ap, align 8\n  %end = icmp eq i64 %nw, %a\n  br i1 %end, label %unlock, label %cmp\ncmp:\n  %n = inttoptr i64 %nw to ptr\n  %ndp = getelementptr inbounds ${nty}, ptr %n, i64 0, i64 ${w_depth}\n  %nd = load i64, ptr %ndp, align 8\n  %keep = icmp ult i64 %nd, %depth\n  br i1 %keep, label %unlock, label %wipe\nwipe:\n  %rap = getelementptr inbounds ${nty}, ptr %n, i64 0, i64 ${w_addr}\n  %ra = load i64, ptr %rap, align 8\n  %rlp = getelementptr inbounds ${nty}, ptr %n, i64 0, i64 ${w_len}\n  %rl = load i64, ptr %rlp, align 8\n  %rp = inttoptr i64 %ra to ptr\n  call void @llvm.memset.p0.i64(ptr %rp, i8 0, i64 %rl, i1 true)\n  %nx = load i64, ptr %n, align 8\n  store i64 %nx, ptr %ap, align 8\n  %nxp = inttoptr i64 %nx to ptr\n  %nxpp = getelementptr inbounds ${nty}, ptr %nxp, i64 0, i64 ${w_prev}\n  store i64 %a, ptr %nxpp, align 8\n  store i64 0, ptr %n, align 8\n  br label %next\n${tail}")
+    out.push("define ${link}void @__blood_trap_wipe_retag(i64 %depth) cold noinline nounwind #0 {\n${head}  %first = load i64, ptr %ap, align 8\n  %below = sub i64 %depth, 1\n  %base = icmp eq i64 %depth, 0\n  %to = select i1 %base, i64 0, i64 %below\n  br label %next\nnext:\n  %nw = phi i64 [ %first, %locked ], [ %nx, %retag ]\n  %end = icmp eq i64 %nw, %a\n  br i1 %end, label %unlock, label %cmp\ncmp:\n  %n = inttoptr i64 %nw to ptr\n  %ndp = getelementptr inbounds ${nty}, ptr %n, i64 0, i64 ${w_depth}\n  %nd = load i64, ptr %ndp, align 8\n  %keep = icmp ult i64 %nd, %depth\n  br i1 %keep, label %unlock, label %retag\nretag:\n  store i64 %to, ptr %ndp, align 8\n  %nx = load i64, ptr %n, align 8\n  br label %next\n${tail}")
+}
+
+/// `@__blood_export_leave`'s tail for a frame that may have left a region linked: `%mdp` is this
+/// thread's `@__blood_rt_tls` and `%mdw` its export depth word, both already in scope. A call
+/// that linked nothing reads one zero word and falls through.
+pub fn trap_wipe_leave_ir() -> str {
+    let open_w = std.rt.TLS_TRAP_WIPE_OPEN / 8u64
+    "  %two = getelementptr inbounds [64 x i64], ptr %mdp, i64 0, i64 ${open_w}\n  %twv = load i64, ptr %two, align 8\n  %twopen = icmp ne i64 %twv, 0\n  br i1 %twopen, label %tw_retag, label %tw_done\ntw_retag:\n  %twd = load i64, ptr %mdw, align 8\n  call void @__blood_trap_wipe_retag(i64 %twd)\n  br label %tw_done\ntw_done:\n"
+}

@@ -10,6 +10,7 @@ pub fn export_frame_mode(mode: RtMode) -> ExportFrameMode {
 }
 
 pub fn write_export_frame_runtime(mut out: str, link: str, mode: ExportFrameMode, target: LlvmTarget) {
+    write_trap_wipe_runtime(mut out, link, target)
     if mode is ExportFrameMode.Program {
         out.push("define ${link}void @__blood_export_enter(ptr %f, ptr %owned, i64 %wm) #0 {\nentry:\n  ret void\n}\n\ndefine ${link}void @__blood_export_leave(ptr %f) #0 {\nentry:\n  ret void\n}\n\n")
         return
@@ -29,8 +30,10 @@ pub fn write_export_frame_runtime(mut out: str, link: str, mode: ExportFrameMode
         "  store i64 %cs_sv, ptr %cs_lw, align 8",
         "",
     ], "\n")
+    // A region linked inside this frame and still linked now belongs to the caller: see
+    // `write_trap_wipe_runtime`.
     let depth_drop = std.text.join([
-        "${tls_ptr}${cs_restore}${depth_gep}  %mdd = load i64, ptr %mdw, align 8",
+        "${tls_ptr}${cs_restore}${depth_gep}${trap_wipe_leave_ir()}  %mdd = load i64, ptr %mdw, align 8",
         "  %mdo = icmp ugt i64 %mdd, 0",
         "  %mds = sub i64 %mdd, 1",
         "  %mdv = select i1 %mdo, i64 %mds, i64 0",
@@ -167,6 +170,7 @@ priv fn export_frame_pop_ir(ty: str, pal: u64, mode: ExportFrameMode, next_lbl: 
         "  %mdc_n = select i1 %mdc_o, i64 %mdc_s, i64 0",
         "  store i64 %mdc_n, ptr %mdc, align 8",
         "  call void @__blood_scope_unwind(ptr %stop_p)",
+        "  call void @__blood_trap_wipe(i64 %mdc_v)",
         "  %prev = load ptr, ptr %f, align $pal",
         "  store ptr %prev, ptr %hp, align $pal",
         "",

@@ -1196,6 +1196,9 @@ pub fn export_frame_sentinel_ir(pal: u64, sentinel: u64) -> str {
 /// 8 so `std.hot` rejects a mismatched host runtime before publishing a lease. Words 44
 /// ([[std.rt.TLS_STEPS_RESERVE]]) and 45 ([[std.rt.TLS_CONTRACT_STEPS]]) hold nested `@budget`
 /// reserve steps and the bitwise-inverted pre-contract step count, saved in frame slots 7 and 9.
+/// Words 47 and 48 ([[std.rt.TLS_TRAP_WIPE_ANCHOR]], [[std.rt.TLS_TRAP_WIPE_OPEN]]) hold the secret
+/// regions a trap zeroes: `@__blood_trap_wipe` runs once per popped frame, and a leave with word 48
+/// set hands the frame's surviving regions to its caller (see `write_trap_wipe_runtime`).
 @derive(Copy)
 pub enum ExportFrameMode {
     /// A program: it owns every thread it runs on and traps to `_exit(101)`, so no frame is kept and
