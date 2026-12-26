@@ -476,7 +476,10 @@ pub fn SigCleanup.parts(c: SigCleanup) -> (u32, u32, DeferKind) {
 
 @derive(bind.Pack)
 pub enum SigNode {
-    Fn { params: Vec<SigParam>, ret: TyId, needs: Vec<SlotPath>, fails: Vec<SlotPath>, has_requires: bool, intrinsic: Option<str>, inline: bool, budget: Option<SigBudget>, from: Vec<SigFromRow>, export_name: Option<str> = Option<str>.None, inline_uses: Vec<InlineBlockUse> = [], forwards_fails: bool = false, defaults: Vec<Option<u32>> = [] }
+    Fn { params: Vec<SigParam>, ret: TyId, needs: Vec<SlotPath>, fails: Vec<SlotPath>, has_requires: bool, intrinsic: Option<str>, inline: bool, budget: Option<SigBudget>, from: Vec<SigFromRow>, export_name: Option<str> = Option<str>.None, inline_uses: Vec<InlineBlockUse> = [], forwards_fails: bool = false, defaults: Vec<Option<u32>> = [],
+        /// `DefFn.constant_time`: the function is held to the secret-flow rules, so a
+        /// `@constant_time` caller may pass a secret to each parameter it does not list public.
+        constant_time: Option<DefConstantTime> = Option<DefConstantTime>.None }
     /// `repr` and `align` (0: none written) are interface: they decide every user's layout.
     /// `interior_mut`: std's `@interior_mut`, a value whose bytes change behind a shared reference.
     /// `lang`: the `@lang` word (`LANG_ITEMS`) the compiler knows this nominal by, `""` for none.

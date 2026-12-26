@@ -1536,6 +1536,35 @@ test "items more accepts @inline(never) and refuses @cold, @inline, repeats, bad
     }
 }
 
+/// `@constant_time` marks a top-level function and records its public parameters by position,
+/// ascending whatever order the source names them in.
+test "items more accepts @constant_time and refuses bad public lists, repeats, members and intrinsics" {
+    let bare = spec_resolve("namespace t; @constant_time fn f(k: u64) -> u64 { k }", spec_names([]))?.def
+    assert match bare.kind { blood.DefKind.Fn { func } => func.constant_time is .Some(ct) && ct.public.len() == 0, _ => false }
+    let listed = spec_resolve("namespace t; @constant_time(public: [c, a]) fn f(a: u64, b: u64, c: u64) -> u64 { b }", spec_names([]))?.def
+    assert match listed.kind { blood.DefKind.Fn { func } => func.constant_time is .Some(ct) && ct.public == [0u32, 2u32], _ => false }
+    let one = spec_resolve("namespace t; @constant_time(public: b) @overflow(wrap) fn f(a: u64, b: u64) -> u64 { a }", spec_names([]))?.def
+    assert match one.kind { blood.DefKind.Fn { func } => func.constant_time is .Some(ct) && ct.public == [1u32], _ => false }
+    let plain = spec_resolve("namespace t; fn f(k: u64) -> u64 { k }", spec_names([]))?.def
+    assert match plain.kind { blood.DefKind.Fn { func } => func.constant_time is .None, _ => false }
+    for row in [
+        ("namespace t; @constant_time(public: [z]) fn f(k: u64) -> u64 { k }", "not a parameter"),
+        ("namespace t; @constant_time(public: [k, k]) fn f(k: u64) -> u64 { k }", "public twice"),
+        ("namespace t; @constant_time(secret: [k]) fn f(k: u64) -> u64 { k }", "takes no arguments, or `public:"),
+        ("namespace t; @constant_time(k) fn f(k: u64) -> u64 { k }", "takes no arguments, or `public:"),
+        ("namespace t; @constant_time(public: [1]) fn f(k: u64) -> u64 { k }", "takes no arguments, or `public:"),
+        ("namespace t; @constant_time @constant_time fn f(k: u64) -> u64 { k }", "duplicate @constant_time"),
+        ("namespace t; impl T for u64 { @constant_time fn a(x: Self) -> Self { x } }", "only valid on a top-level function"),
+        ("namespace std.x; @constant_time fn f(x: u64) -> u64 = @intrinsic(\"cast\")", "cannot be placed on an @intrinsic"),
+    ] {
+        let (src, want) = row
+        assert try { spec_resolve(src, spec_names(["t.T"]))?; false } catch {
+            blood.Rejected { diags } => diags.len() == 1 && diags[0].args.len() != 0 && diags[0].args[0] is blood.DiagArg.Word { text } && text.contains(want)
+            blood.Unsupported {} => false
+        }
+    }
+}
+
 /// `@target_feature` is accepted only in the trusted std realm, composes with `@inline(never)` and
 /// `@cold`, and refuses bad keys, unknown or repeated features, inline or export marks and intrinsics.
 test "items more accepts @target_feature in the trusted std realm and refuses bad forms" {

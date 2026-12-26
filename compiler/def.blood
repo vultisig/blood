@@ -43,6 +43,11 @@ pub struct DefBudget { copies: Option<u64>, allocs: Option<u64>, steps: Option<u
 /// ceiling as defense in depth.
 pub const MAX_CONST_STEPS: u64 = 500000000
 pub const MAX_CONST_ALLOCS: u64 = 10000000
+/// `@constant_time` on a function: its body is held to the secret-flow rules
+/// (`blood.check.secret_flow_cfg`). Every parameter is secret unless `public` lists it, by
+/// position, ascending. A slice's length is public either way.
+@derive(Eq, bind.Pack)
+pub struct DefConstantTime { public: Vec<u32> = [] }
 pub struct DefFn {
     type_params: Vec<TypeParam>
     budget: Option<DefBudget>
@@ -81,6 +86,9 @@ pub struct DefFn {
     interpolator: bool = false
     /// `@target_feature(x86: "...")`: optional CPU feature bits (`compiler.TARGET_FEATURE_WORDS`, `0` when absent). Realm-gated to std/compiler; omitted from interface projection.
     target_features: u16 = 0u16
+    /// `@constant_time` or `@constant_time(public: [a, b])`: `None` when the function is not held
+    /// to the secret-flow rules. Interface: a caller's check reads it from the signature.
+    constant_time: Option<DefConstantTime> = Option<DefConstantTime>.None
 }
 
 /// One `@target(os = ..)` word and the bit it sets in `DefOpSig.target_mask`, keyed by `std.os.Os`.
