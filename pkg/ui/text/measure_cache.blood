@@ -456,7 +456,7 @@ priv fn resolve_secret_lines(mut c: TextMeasureCache) -> u64 needs { MeasureText
         if l.known { continue }
         l.known = true
         done += 1u64
-        let buf: Vec<u8> = Vec.with_capacity_u8(l.text.len())
+        let buf: Vec<u8> = Vec.with_capacity_u8(ui.SECRET_CAP)
         let _ = l.text.with_bytes(|b: [u8]| { buf.push_bytes(b) })
         let all: [u8] = buf.view_of()
         let n = all.len
