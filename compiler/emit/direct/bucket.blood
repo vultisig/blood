@@ -231,7 +231,7 @@ priv fn emit_direct_refs_reach_std_box(
 }
 
 /// Ascending indices into `kept` (`leaf_idx` maps a leaf id to one) of the leaves `f` (unit
-/// `self_id`) reaches within `DIRECT_LEAF_MAX_DEPTH` calls through `leaf_calls[kept[i]]`, plus the
+/// `self_id`) reaches through `leaf_calls[kept[i]]`, however many calls deep, plus the
 /// runtime helpers its ops need, skipping `skip_leaf_ids`. Reads no leaf body.
 priv fn emit_direct_pick_unit_leaf_idxs(
     self_id: blood.link.UnitId,
@@ -279,8 +279,10 @@ priv fn emit_direct_pick_unit_leaf_idxs(
         }
     }
     if frontier.len() == 0 { return [] }
-    let depth: u64 = 1u64
-    while depth < blood.link.DIRECT_LEAF_MAX_DEPTH && frontier.len() > 0 {
+    // To the end of the chain: `kept` is acyclic and already within the shard's budgets. A leaf
+    // attached here is skipped for every later unit, so one attached without its callees would leave
+    // them out of the whole shard.
+    while frontier.len() > 0 {
         let next_f: Vec<u64> = []
         for li in frontier {
             for sub in leaf_calls[kept[li]] {
@@ -292,7 +294,6 @@ priv fn emit_direct_pick_unit_leaf_idxs(
             }
         }
         frontier = next_f
-        depth = depth + 1u64
     }
     if out.len() > 1u64 { out.sort_unstable() }
     out
