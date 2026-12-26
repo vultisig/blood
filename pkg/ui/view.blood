@@ -2489,7 +2489,7 @@ pub fn View.text_field<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.TextFi
 
 priv fn secret_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, reveal: bool, spec: ui.FieldSpec) -> Option<ui.FieldChange> {
     let f = t.dots()
-    f.read_only = !t.is_live()
+    f.read_only = !t.is_live() || t.is_whole()
     let emitted = text_field_declare(mut v, key, label, f, spec)
     let last = v.fields.len() - 1
     v.fields[last].secret = .Some(t)
@@ -2505,7 +2505,8 @@ priv fn reveal_field<Msg>(mut v: View<Msg>, ix: u64, t: ui.SecretText, font: ui.
     let node = v.fields[ix].node
     let first = v.field_stops.len()
     v.reads_measure = true
-    let line = v.measure.secret_line(t, font.effective_pt(), font.measure_key())
+    // Only a text to copy can be longer.
+    let line = if t.len() > ui.SECRET_CAP { ui.engine.SecretStops.Refused } else { v.measure.secret_line(t, font.effective_pt(), font.measure_key()) }
     match move line {
         .At { x } => {
             let widest: f32 = 0.0

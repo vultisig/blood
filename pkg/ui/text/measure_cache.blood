@@ -456,16 +456,16 @@ priv fn resolve_secret_lines(mut c: TextMeasureCache) -> u64 needs { MeasureText
         if l.known { continue }
         l.known = true
         done += 1u64
-        // `ui.SECRET_CAP` bytes.
-        let buf: [u8; 1024] = [0u8; 1024]
-        let n = l.text.with_bytes(|b: [u8]| -> u64 { for k in 0u64..b.len { buf[k] = b[k] }; b.len }) ?? 0u64
-        let all: [u8] = buf
+        let buf: Vec<u8> = Vec.with_capacity_u8(l.text.len())
+        let _ = l.text.with_bytes(|b: [u8]| { buf.push_bytes(b) })
+        let all: [u8] = buf.view_of()
+        let n = all.len
         let bytes: Vec<u64> = [0u64]
         let at = 0u64
         while at < n { at = ui.next_utf8_cluster(all, at, n); bytes.push(at) }
         let xs: Vec<f32> = Vec.filled(bytes.len(), 0.0f32)
         let good = n > 0u64 && MeasureTextHost.secret_stops(handle, all[0u64..n], l.size_pt, l.face, bytes.view_of(), mut xs)
-        std.mem.volatile_zero(mut buf)
+        std.crypto.Wipe.wipe_in_place(mut buf)
         for x in xs { if !std.f32.is_finite(x) || x < 0.0 { good = false } }
         if good { l.x = move xs }
     }

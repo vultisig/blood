@@ -922,7 +922,7 @@ enum SecretOut { Copy { text: ui.SecretText, ms: u64 }, Forget }
 /// Copies `text` without a `str` in between, by way of one buffer that is wiped.
 fn host_copy_secret(host: u64, text: ui.SecretText, ms: u64) -> ui.SecretCopy needs { ui.WindowHost } {
     if host == 0u64 { return .Refused }
-    let buf: Vec<u8> = Vec.with_capacity_u8(ui.SECRET_CAP)
+    let buf: Vec<u8> = Vec.with_capacity_u8(text.len())
     let _ = text.with_bytes(|bytes: [u8]| { buf.push_bytes(bytes) })
     let done = if buf.is_empty() { 0u64 } else { ui.WindowHost.clipboard_write_secret(host, buf.view_of(), ms) }
     std.crypto.Wipe.wipe_in_place(mut buf)
