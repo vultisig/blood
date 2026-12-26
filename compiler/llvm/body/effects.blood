@@ -194,6 +194,9 @@ priv fn fn_memory_class(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: F
 priv fn fn_memory_class_in(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, ownership: FnOwnership, bounds: BoundsPolicy, steps: StepCount, mut seen: Vec<u32>, mut ok: Map<u32, FnMemory>) -> FnMemory {
     if budget_saves_deadline(m, mut memo, f) { return FnMemory.Impure }
     if !(steps is StepCount.Off) { return FnMemory.Impure }
+    // A `@scrub` definition writes the stack below its caller: a call to one is never dropped
+    // or merged as a pure read.
+    if f.scrub { return FnMemory.Impure }
     if abi.ret is RetAbi.Sret { return FnMemory.Impure }
     for p in abi.params {
         match p {

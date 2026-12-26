@@ -711,6 +711,9 @@ pub struct BirFunction {
     signal_safe: bool = false,
     /// `DefFn.target_features`: CPU feature bits (`TARGET_FEATURE_WORDS`, `0` when absent).
     target_features: u16 = 0u16,
+    /// `@scrub`: the definition wipes the stack its body used and the caller-saved registers
+    /// before it returns ([[IrFnDef.scrub]]). Never inlined: `inline_never` is set beside it.
+    scrub: bool = false,
 }
 
 pub struct BirFunctionEntry { def: u32, function: BirFunction }

@@ -135,6 +135,7 @@ priv fn cbr_check_headers(
         || before.target_mask != after.target_mask
         || before.signal_safe != after.signal_safe
         || before.target_features != after.target_features
+        || before.scrub != after.scrub
     {
         return .Some(.ContractMismatch)
     }

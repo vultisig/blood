@@ -891,6 +891,39 @@ test "@constant_time round-trips with its public positions and changes the inter
     assert try { let _ = encode(fn_def_of(blood.DefFn { constant_time: .Some(blood.DefConstantTime { public: [0u32] }), ..fn_ext_func(false, 0u16, std.meta.OverflowMode.Default) }))?; false } catch { Malformed { .. } => true, Unsupported { .. } => false }
 }
 
+/// `@scrub` is one bit of the extension byte: it changes the function's own stem and never the
+/// interface its callers read, and it is refused beside every inline mark, `@cold` and `@intrinsic`.
+test "@scrub round-trips in the extension byte and stays out of the interface projection" {
+    let plain_bytes = encode(fn_unit_def())?
+    let scrub_bytes = encode(fn_def_of(blood.DefFn { scrub: true, ..fn_ext_func(false, 0u16, std.meta.OverflowMode.Default) }))?
+    assert scrub_bytes.len() == plain_bytes.len() + 1
+    assert scrub_bytes[scrub_bytes.len() - 1] == EXT_SCRUB && (scrub_bytes[scrub_bytes.len() - 2] & TAIL_MODE) == TAIL_MODE
+    let back = decode(scrub_bytes.view_of())?
+    assert match back.kind { blood.DefKind.Fn { func } => func.scrub && !func.inline_never && func.overflow is std.meta.OverflowMode.Default, _ => false }
+    assert encode(back)? == scrub_bytes
+    let plain_back = decode(plain_bytes.view_of())?
+    assert match plain_back.kind { blood.DefKind.Fn { func } => !func.scrub, _ => false }
+    assert back.stem != plain_back.stem && back.iface_stem == plain_back.iface_stem
+
+    let wrap_tf = encode(fn_def_of(blood.DefFn { scrub: true, ..fn_ext_func(false, 3u16, std.meta.OverflowMode.Wrap) }))?
+    assert wrap_tf[wrap_tf.len() - 3] == (2u8 | EXT_TARGET_FEATURES | EXT_SCRUB)
+    assert match decode(wrap_tf.view_of())?.kind { blood.DefKind.Fn { func } => func.scrub && func.target_features == 3u16 && func.overflow is std.meta.OverflowMode.Wrap, _ => false }
+
+    let tail = plain_bytes.len() - 1
+    assert fn_read_rejects(fn_with_byte(scrub_bytes.view_of(), plain_bytes.len(), EXT_SCRUB | EXT_INLINE_NEVER))
+    assert fn_read_rejects(fn_with_byte(scrub_bytes.view_of(), tail, TAIL_MODE | TAIL_COLD))
+    assert fn_read_rejects(fn_with_byte(scrub_bytes.view_of(), tail, TAIL_MODE | TAIL_INLINE))
+    assert fn_read_rejects(fn_with_byte(scrub_bytes.view_of(), tail, TAIL_MODE | TAIL_INTRINSIC))
+    for bad in [
+        blood.DefFn { scrub: true, ..fn_ext_func(true, 0u16, std.meta.OverflowMode.Default) },
+        blood.DefFn { scrub: true, cold: true, ..fn_ext_func(false, 0u16, std.meta.OverflowMode.Default) },
+        blood.DefFn { scrub: true, inline_hint: true, ..fn_ext_func(false, 0u16, std.meta.OverflowMode.Default) },
+        blood.DefFn { scrub: true, always_inline: true, ..fn_ext_func(false, 0u16, std.meta.OverflowMode.Default) },
+    ] {
+        assert try { let _ = encode(fn_def_of(bad))?; false } catch { Malformed { .. } => true, Unsupported { .. } => false }
+    }
+}
+
 /// Malformed extension bytes and contradictory flag pairs are refused on both `put_fn_at` and `read_fn_at`.
 test "@inline(never) and @target_feature extension malformed forms are rejected" {
     let plain_bytes = encode(fn_unit_def())?
