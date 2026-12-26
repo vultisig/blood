@@ -1013,7 +1013,7 @@ pub struct SecretRun {
     len: u32
     from: u32
     text: ui.SecretText
-    /// The revealed `View.secret_field` this character stands in, in place of the field's dots, and
+    /// The revealed `View.secret_field` these characters stand in, in place of the field's dots, and
     /// where on its line, in points.
     field: u32 = ui.NO_NODE
     x: f32 = 0.0

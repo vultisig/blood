@@ -206,6 +206,8 @@ pub struct ImeCursor {
     sel_start: u32
     sel_end: u32
     active: u32
+    /// Not 0 while a change of focus is still under way: macOS then keeps the keys back, so that none is
+    /// taken for the field before.
     pad: u32
 }
 
@@ -213,6 +215,10 @@ pub struct ImeCursor {
 /// out and, where the system has it, turns on secure keyboard input until `active` is another
 /// value or the window is no longer key. Text arrives as uncomposed `EV_COMMIT`s whose `b` is 0.
 pub const IME_SECURE: u32 = 2u32
+
+/// Bit of `WindowHost.field_offsets`'s `face`: the text is a secret, and no copy of it may stay
+/// (`UI_FACE_SECRET`).
+pub const FACE_SECRET: u64 = 0x80000000u64
 
 @budget(max_heap_allocs: 0)
 pub fn ImeCursor.inactive() -> ui.ImeCursor {

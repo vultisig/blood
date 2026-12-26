@@ -1391,13 +1391,14 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
     }
 }
 
-/// Puts one run for each character of a revealed secret field in the place of `run`, its dots.
+/// Puts the runs of a revealed secret field, one or one for each character, in the place of `run`,
+/// its dots.
 /// `false` when node `i` is no such field.
 @budget(max_heap_allocs: 0)
 priv fn push_revealed(decl: ui.engine.Decl, i: u32, align: ui.TextAlign, box_w: f32, wide: bool, zoom: f32, run: TextRun, mut fb: FrameBuffers) -> bool {
     let line_w: f32 = 0.0
     let any = false
-    for s in decl.secrets { if s.field == i { any = true; line_w = s.x + s.w } }
+    for s in decl.secrets { if s.field == i { any = true; line_w = std.f32.max(line_w, s.x + s.w) } }
     if !any { return false }
     let from = field_align_offset(align, box_w, line_w, wide)
     let r = std.simd.f32x4.to_array(run.rect)
@@ -1407,7 +1408,7 @@ priv fn push_revealed(decl: ui.engine.Decl, i: u32, align: ui.TextAlign, box_w: 
         let one = run
         one.byte_off = s.at
         one.byte_len = s.len
-        one.align = run.align & 0xFCu8
+        one.align = (run.align & 0xFCu8) | RUN_SECRET
         let x = from + s.x
         // Wider than the glyph, so that the host never cuts it.
         if zoom == 1.0 { one.rect = std.simd.f32x4.from_array([r[0] + x, r[1], s.w + 4.0, r[3]]) }

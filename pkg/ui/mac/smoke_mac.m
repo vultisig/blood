@@ -1004,6 +1004,21 @@ static bool verify_label_cache(void) {
     ok = ok && label_pixels(m, &t, text, after, sizeof(after)) && memcmp(before, after, sizeof(before)) != 0 &&
          label_pixels(m, &t, text, after, sizeof(after)) &&
          ui_metal_test_label_builds(m) == lines && ui_metal_test_label_trunc_builds(m) == cuts + 1;
+    // A secret's run is shaped as an ordinary label is, kerning and all: the same pixels and the
+    // same caret stops. But the cache never has it: each frame builds its line again.
+    static const uint8_t pair[] = "AVATAR To Wa";
+    enum { PAIR = sizeof(pair) - 1 };
+    TextRun plain = run(8, 4, 200, 30, 0, PAIR, 16, 0), hidden = plain;
+    hidden.align = UI_RUN_SECRET;
+    uint64_t at[PAIR + 1];
+    float xs[PAIR + 1] = { 0 }, ys[PAIR + 1] = { 0 };
+    for (uint64_t i = 0; i <= PAIR; i++) at[i] = i;
+    ok = ok && label_pixels(m, &hidden, pair, after, sizeof(after)) && label_pixels(m, &hidden, pair, after, sizeof(after)) &&
+         ui_metal_test_label_builds(m) == lines + 2 && label_pixels(m, &plain, pair, before, sizeof(before)) &&
+         ui_metal_test_label_builds(m) == lines + 3 && memcmp(before, after, sizeof(before)) == 0 &&
+         ui_metal_field_offsets(m, pair, PAIR, 16, 0, at, PAIR + 1, xs, PAIR + 1) == PAIR + 1 &&
+         ui_metal_field_offsets(m, pair, PAIR, 16, UI_FACE_SECRET, at, PAIR + 1, ys, PAIR + 1) == PAIR + 1 &&
+         memcmp(xs, ys, sizeof(xs)) == 0 && xs[PAIR] > 0.0f;
     ui_metal_destroy(m);
     return ok;
 }

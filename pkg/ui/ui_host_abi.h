@@ -136,6 +136,10 @@
 // UiImeCursor.active while a secret field has the focus (ui.IME_SECURE in pkg/ui/host/abi.blood):
 // no input method, and secure keyboard input where the system has it and the window is key.
 #define UI_IME_SECURE 2u
+// Bits 0..1 of TextRun.align for a run of a secret (ui.engine.RUN_SECRET): left, and nothing of its
+// text goes into a cache. UI_FACE_SECRET says the same in the `face` of blood_ui_field_offsets.
+#define UI_RUN_SECRET 3u
+#define UI_FACE_SECRET 0x80000000u
 // UiA11yNode.role discriminants matching pkg/ui/a11y.blood's Role.raw().
 #define UI_A11Y_ROLE_GROUP       0u
 #define UI_A11Y_ROLE_GRID        1u

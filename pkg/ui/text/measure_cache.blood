@@ -27,6 +27,9 @@ priv const DEFAULT_MEASURE_FALLBACK: f32 = 7.8
 /// `face` packs the low-byte `ui.FACE_*` slot with `Font.feature_bits` in `face >> 8`.
 service MeasureTextHost {
     fn measure(handle: u64, text: [u8], size_pt: f32, face: u32) -> f32
+    /// Where the caret goes in the secret line `text` at each of `bytes`, shaped as it is drawn,
+    /// into `out`. The host keeps nothing of `text`. `false`: it has no caret map.
+    fn secret_stops(handle: u64, text: [u8], size_pt: f32, face: u32, bytes: [u64], mut out: [f32]) -> bool
 }
 
 /// Calls `ui.WindowHost.measure_text` with an empty family slice so the host resolves the packed
@@ -42,7 +45,25 @@ layer LiveMeasureTextHost: MeasureTextHost needs { ui.WindowHost } {
     fn measure(handle: u64, text: [u8], size_pt: f32, face: u32) -> f32 {
         measure_host_text(handle, text, size_pt, face)
     }
+    fn secret_stops(handle: u64, text: [u8], size_pt: f32, face: u32, bytes: [u64], mut out: [f32]) -> bool {
+        ui.WindowHost.field_offsets(handle, text, size_pt, face.to_u64() | ui.FACE_SECRET, bytes, mut out) == bytes.len
+    }
 }
+
+/// The caret stops of the secret `text` as it was at `rev`: positions, and none of its bytes.
+priv struct SecretLine {
+    text: ui.SecretText
+    rev: u64
+    size_pt: f32
+    face: u32
+    last_frame: u32
+    /// Asked of the host. `x` is empty after that where the host has no caret map.
+    known: bool = false
+    x: Vec<f32> = []
+}
+
+/// What `TextMeasureCache.secret_line` knows of a line.
+enum SecretStops { Pending, Refused, At { x: Vec<f32> } }
 
 @derive(Copy)
 priv struct MeasureEntry {
@@ -83,6 +104,8 @@ struct TextMeasureCache {
     priv pending: Vec<MeasurePending> = []
     priv pending_buckets: Vec<u32> = []
     priv pending_bytes: Vec<u8> = []
+    priv secrets: Vec<SecretLine> = []
+    priv secrets_pending: u64 = 0u64
 }
 
 @inline(always)
@@ -226,7 +249,7 @@ priv fn compact_stale_entries(mut c: TextMeasureCache) {
 @inline(always)
 @budget(max_heap_allocs: 0)
 fn TextMeasureCache.pending_len(c: TextMeasureCache) -> u64 {
-    c.pending.len()
+    c.pending.len() + c.secrets_pending
 }
 
 @inline(always)
@@ -244,6 +267,11 @@ priv fn reset_pending_buffers(mut c: TextMeasureCache) {
 @inline(always)
 @budget(max_heap_allocs: 0)
 fn TextMeasureCache.clear_pending(mut c: TextMeasureCache) {
+    if c.secrets_pending > 0u64 {
+        drop_secret_lines(mut c, false)
+        c.drop_rev = c.drop_rev.wrapping_add(1u64)
+        bump_seq(mut c)
+    }
     if c.pending.len() == 0u64 && c.pending_bytes.len() == 0u64 { return }
     if c.pending.len() > 0u64 {
         c.drop_rev = c.drop_rev.wrapping_add(1u64)
@@ -282,6 +310,7 @@ fn TextMeasureCache.sync_host(mut c: TextMeasureCache, text: HostText) {
     c.fontset_rev = text.fontset_rev
     c.fallback_adv = adv
     clear_entries(mut c)
+    drop_secret_lines(mut c, true)
     c.clear_pending()
     c.font_epoch = c.font_epoch.wrapping_add(1u64)
     bump_seq(mut c)
@@ -290,12 +319,14 @@ fn TextMeasureCache.sync_host(mut c: TextMeasureCache, text: HostText) {
 /// Advances the per-frame eviction stamp before a fresh (non-retry) draw pass.
 @budget(max_heap_allocs: 0)
 fn TextMeasureCache.advance_frame(mut c: TextMeasureCache) {
-    if c.entries.len() == 0u64 && c.pending.len() == 0u64 { return }
+    if c.entries.len() == 0u64 && c.pending.len() == 0u64 && c.secrets.len() == 0u64 { return }
+    drop_unused_secret_lines(mut c)
     let next = c.frame_id.wrapping_add(1u32)
     if next == 0u32 {
         for entry in mut c.entries {
             entry.last_frame = 0u32
         }
+        for line in mut c.secrets { line.last_frame = 0u32 }
         c.frame_id = 1u32
     } else {
         c.frame_id = next
@@ -371,17 +402,92 @@ priv fn insert_resolved(
     true
 }
 
+/// Drops the lines that are still to be asked for, or with `every` all of them.
+@budget(max_heap_allocs: 0)
+priv fn drop_secret_lines(mut c: TextMeasureCache, every: bool) {
+    let i = c.secrets.len()
+    while i > 0u64 {
+        i -= 1u64
+        if every || !c.secrets[i].known { forget_secret_line(mut c, i) }
+    }
+    c.secrets_pending = 0u64
+}
+
+/// Drops the lines that the last frame did not draw: a hidden or changed secret's.
+@budget(max_heap_allocs: 0)
+priv fn drop_unused_secret_lines(mut c: TextMeasureCache) {
+    let i = c.secrets.len()
+    while i > 0u64 {
+        i -= 1u64
+        if c.secrets[i].last_frame != c.frame_id && c.secrets[i].known { forget_secret_line(mut c, i) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn forget_secret_line(mut c: TextMeasureCache, i: u64) {
+    let last = c.secrets.len() - 1u64
+    if i < last { c.secrets.swap(i, last) }
+    c.secrets.truncate(last)
+}
+
+/// The caret stops of the whole of `text` in a font, or a note to ask the host for them before the
+/// next pass. Only `text`'s handle and revision are kept.
+fn TextMeasureCache.secret_line(mut c: TextMeasureCache, text: ui.SecretText, size_pt: f32, face: u32) -> SecretStops {
+    if c.handle == 0u64 { return .Refused }
+    for l in mut c.secrets {
+        if l.text != text || l.rev != text.rev() || l.size_pt != size_pt || l.face != face { continue }
+        l.last_frame = c.frame_id
+        if !l.known { return .Pending }
+        if l.x.len() == 0u64 { return .Refused }
+        return .At { x: l.x.clone() }
+    }
+    c.secrets.push(SecretLine { text, rev: text.rev(), size_pt, face, last_frame: c.frame_id })
+    c.secrets_pending += 1u64
+    bump_seq(mut c)
+    .Pending
+}
+
+/// Asks the host for the noted lines, each from an array that is wiped; answers how many.
+priv fn resolve_secret_lines(mut c: TextMeasureCache) -> u64 needs { MeasureTextHost } {
+    if c.secrets_pending == 0u64 { return 0u64 }
+    let done = 0u64
+    let handle = c.handle
+    for l in mut c.secrets {
+        if l.known { continue }
+        l.known = true
+        done += 1u64
+        let buf: Vec<u8> = Vec.with_capacity_u8(ui.SECRET_CAP)
+        let _ = l.text.with_bytes(|b: [u8]| { buf.push_bytes(b) })
+        let all: [u8] = buf.view_of()
+        let n = all.len
+        let bytes: Vec<u64> = [0u64]
+        let at = 0u64
+        while at < n { at = ui.next_utf8_cluster(all, at, n); bytes.push(at) }
+        let xs: Vec<f32> = Vec.filled(bytes.len(), 0.0f32)
+        let good = n > 0u64 && MeasureTextHost.secret_stops(handle, all[0u64..n], l.size_pt, l.face, bytes.view_of(), mut xs)
+        std.crypto.Wipe.wipe_in_place(mut buf)
+        for x in xs { if !std.f32.is_finite(x) || x < 0.0 { good = false } }
+        if good { l.x = move xs }
+    }
+    c.secrets_pending = 0u64
+    c.fill_rev = c.fill_rev.wrapping_add(1u64)
+    bump_seq(mut c)
+    done
+}
+
 /// Resolves every queued pending key against `MeasureTextHost`, stores non-finite or non-positive
 /// host replies as the deterministic fallback width (so they never miss again), clears the pending
 /// queue, increments `fill_rev` when at least one entry was inserted, and returns that count.
 fn TextMeasureCache.resolve_pending(mut c: TextMeasureCache) -> u64 needs { MeasureTextHost } {
     let pn = c.pending.len()
-    if pn == 0u64 { return 0u64 }
+    if pn == 0u64 && c.secrets_pending == 0u64 { return 0u64 }
     let handle = c.handle
     if handle == 0u64 {
         c.clear_pending()
         return 0u64
     }
+    let lines = resolve_secret_lines(mut c)
+    if pn == 0u64 { return lines }
     let inserted: u64 = 0u64
     let compacted = false
     let skipped = false
@@ -435,7 +541,7 @@ fn TextMeasureCache.resolve_pending(mut c: TextMeasureCache) -> u64 needs { Meas
         c.drop_rev = c.drop_rev.wrapping_add(1u64)
         bump_seq(mut c)
     }
-    inserted
+    inserted + lines
 }
 
 namespace ui

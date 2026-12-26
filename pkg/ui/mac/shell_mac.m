@@ -45,6 +45,7 @@
 #include "../ui_ime.h"
 #include "../ui_inbox.h"
 #include "secret_mac.h"
+#include "../ui_key_hold.h"
 #define UI_SYSTEM_HAS_PLATFORM 1
 #include "../ui_system.h"
 
@@ -90,6 +91,7 @@ typedef struct HotkeySlot {
 
 typedef struct MacShell {
     bool               headless;
+    UiKeyHold          key_hold;
     bool               custom_headless;
     const char        *png_path;
     int                script_step;
@@ -335,6 +337,31 @@ static bool any_live_inbox_pending(void) {
     return ui_host_table_for_each(&g_shells, match_live_inbox_pending, NULL);
 }
 
+static bool count_key_hold(void *ptr, void *ctx) {
+    (void)ctx;
+    ui_key_hold_turn(&((MacShell *)ptr)->key_hold);
+    return false;
+}
+
+static bool match_key_hold(void *ptr, void *ctx) {
+    (void)ctx;
+    MacShell *cand = (MacShell *)ptr;
+    return !cand->headless && ui_key_hold_on(&cand->key_hold);
+}
+
+static bool match_key_due(void *ptr, void *ctx) {
+    (void)ctx;
+    return ui_key_hold_due(&((MacShell *)ptr)->key_hold);
+}
+
+// Keys and buttons wait while a key or click before them may still move some window's focus.
+static NSEventMask pump_mask(void) {
+    if (!ui_host_table_for_each(&g_shells, match_key_hold, NULL)) return NSEventMaskAny;
+    return NSEventMaskAny & ~(NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged
+        | NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown | NSEventMaskRightMouseUp
+        | NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp);
+}
+
 static bool match_live_windowed_shell(void *ptr, void *ctx) {
     (void)ctx;
     MacShell *cand = (MacShell *)ptr;
@@ -362,9 +389,10 @@ static void sync_secure_input(NSWindow *leaving) {
     mac_secure_input_set(ui_host_table_for_each(&g_shells, match_secure_key_window, (__bridge void *)leaving));
 }
 
+// Also when it is not known where the focus is, though the keys had to be let in.
 static bool shell_takes_secret(MacShell *s) {
     pthread_mutex_lock(&s->mu);
-    bool secure = s->ime_cursor.active == UI_IME_SECURE;
+    bool secure = s->ime_cursor.active == UI_IME_SECURE || ui_key_hold_blind(&s->key_hold);
     pthread_mutex_unlock(&s->mu);
     return secure;
 }
@@ -3210,6 +3238,7 @@ static uint64_t blood_ui_poll_impl(
     bool wake_pending = s->wake_pending || s->fd_overflow || s->quit_pending;
     s->wake_pending = false;
     pthread_mutex_unlock(&s->mu);
+    ui_key_hold_asked(&s->key_hold);
     // Check all live shell inboxes before blocking on NSApp; wait_ms == 0 is strictly non-blocking.
     bool has_pending = any_live_inbox_pending();
     if (wake_pending) has_pending = true;
@@ -3228,11 +3257,17 @@ static uint64_t blood_ui_poll_impl(
     };
 
     @autoreleasepool {
+        (void)ui_host_table_for_each(&g_shells, count_key_hold, NULL);
+        NSEventMask mask = pump_mask();
+        // A key that waits does not end a sleep. With one to be handled there is none; until the focus
+        // has moved it is short, so that the frames in between come on time.
+        if (ui_host_table_for_each(&g_shells, match_key_due, NULL)) has_pending = true;
+        else if (mask != NSEventMaskAny && wait_ms > 4uLL) wait_ms = 4uLL;
         NSDate *until = (has_pending || wait_ms == 0uLL)
             ? [NSDate distantPast]
             : [NSDate dateWithTimeIntervalSinceNow:(double)wait_ms / 1000.0];
 
-        NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
+        NSEvent *e = [NSApp nextEventMatchingMask:mask untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
         sys_note_input(e);
         while (e) {
             NSEventType t = e.type;
@@ -3260,6 +3295,7 @@ static uint64_t blood_ui_poll_impl(
                         || (is_middle_ev && t == NSEventTypeOtherMouseDown));
                     bool is_btn_up = (t == NSEventTypeLeftMouseUp || t == NSEventTypeRightMouseUp
                         || (is_middle_ev && t == NSEventTypeOtherMouseUp));
+                    if (is_btn_down) ui_key_hold_begin(&dst->key_hold);
                     bool is_extra_mouse = (t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp || t == NSEventTypeOtherMouseDragged)
                         && !is_middle_ev;
                     if (t == NSEventTypeMouseMoved || is_btn_drag) {
@@ -3490,6 +3526,7 @@ static uint64_t blood_ui_poll_impl(
                         // and nowhere else; Edit chords stay with Blood fields when no hosted sibling owns focus.
                         // Release borrow before menu dispatch and re-borrow afterward in case the window closed.
                         bool by_menu = false;
+                        ui_key_hold_begin(&dst->key_hold);
                         if ((mods & 1u) != 0) {
                             bool pass_close = dst->tabbed;
                             bool is_key = (e.window == [NSApp keyWindow]);
@@ -3597,7 +3634,7 @@ static uint64_t blood_ui_poll_impl(
                     }
                 }
             }
-            e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
+            e = [NSApp nextEventMatchingMask:pump_mask() untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
             sys_note_input(e);
         }
         [NSApp updateWindows];
@@ -3610,6 +3647,7 @@ static uint64_t blood_ui_poll_impl(
     flush_fd_overflow(host, s_out);
     pthread_mutex_lock(&s_out->mu);
     uint64_t written = inbox_drain_locked(s_out, ev_buf, ev_cap);
+    ui_key_hold_taken(&s_out->key_hold, s_out->inbox_head == s_out->inbox_tail);
     bool more_fd = s_out->fd_overflow && written > 0u;
     pthread_mutex_unlock(&s_out->mu);
     if (more_fd) flush_fd_overflow(host, s_out);
@@ -4744,6 +4782,7 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     bool secure_change = (s->ime_cursor.active == UI_IME_SECURE) != (next.active == UI_IME_SECURE);
     deactivated = (s->ime_cursor.active == 1u && next.active != 1u);
     s->ime_cursor = next;
+    s->key_hold.moving = next.pad != 0u;
     if (next.active != 1u) {
         s->ime_preedit_len = 0u;
         s->ime_preedit_sel_start = 0u;
