@@ -263,16 +263,17 @@ test "typing: the focus that a letter moves is known before the next key, though
 }
 
 @derive(Copy)
-priv struct Drag { frames: u64 = 0u64, blocked_ns: u64 = 0u64, stale_ns: u64 = 0u64, first_ns: u64 = 0u64 }
+priv struct Drag { frames: u64 = 0u64, selected: u64 = 0u64, blocked_ns: u64 = 0u64, stale_ns: u64 = 0u64, first_ns: u64 = 0u64 }
 
-/// Half a second of a drag that widens a bar, by a mouse that reports every 2 ms. With `kept`, the
+/// Half a second of a drag that widens a bar, or without `slides` selects in a field of 60 letters, by a mouse that reports every 2 ms. With `kept`, the
 /// moves behind the press stay in the system's queue until the next poll. `stale_ns` is the most
 /// that the pointer moved on before a frame that shows an earlier place was handed over.
-priv fn drag(kept: bool) -> Drag needs { ui.WindowHost } {
-    let d = desk(true, false, false)
+priv fn drag(kept: bool, slides: bool = true, secret: bool = false) -> Drag needs { ui.WindowHost } {
+    let d = desk(true, secret, false)
     defer { d.s.store.close(); d.r.close() }
-    d.s.slides = true
+    d.s.slides = slides
     d.begin()
+    if !slides { let _ = d.burst(60u64, 60u64) }
     for _ in 0u64..1_000u64 { d.turn(0u64) }
     d.got = Typed {}
     let out = Drag {}
@@ -284,7 +285,8 @@ priv fn drag(kept: bool) -> Drag needs { ui.WindowHost } {
         let moves: Vec<(u32, i32, u64)> = []
         while sent < due {
             let at = began + sent * 2_000_000u64
-            let x = 160i32 + (sent % 200u64).to_i32() * 16i32
+            // A brisk selection: several letters a refresh.
+            let x = 160i32 + (if slides { (sent % 200u64).to_i32() * 16i32 } else { (sent % 60u64).to_i32() * 64i32 })
             moves.push((if sent == 0u64 { ui.engine.EV_DOWN } else { ui.engine.EV_MOVE }, x, at))
             sent += 1u64
             if kept && sent == 1u64 { break }
@@ -299,6 +301,7 @@ priv fn drag(kept: bool) -> Drag needs { ui.WindowHost } {
             if out.first_ns == 0u64 { out.first_ns = d.now - began }
         }
     }
+    if d.r.live[0u64].session.scene.eph.selection is .Some(sel) { out.selected = std.num.max(sel.anchor, sel.head).to_u64() - std.num.min(sel.anchor, sel.head).to_u64() }
     out.frames = d.got.frames
     out.blocked_ns = d.got.blocked_ns
     out
@@ -346,5 +349,19 @@ test "typing: a scroll goes on evenly while letters are typed, and no letter wai
         // Every scroll arrived, and each refresh got one frame though letters came between ticks.
         assert scrolls == 250u64 && d.s.x == 250.0
         assert d.got.frames >= 59u64 && d.got.frames <= 62u64 && d.got.blocked_ns == 0u64
+    }
+}
+
+test "typing: selecting with the mouse gets one frame a refresh, in a plain and in a secret field" {
+    provide { ui.WindowHost } {
+        for secret in [false, true] {
+            for kept in [false, true] {
+                let g = drag(kept, false, secret)
+                assert g.frames >= 59u64 && g.frames <= 63u64 && g.blocked_ns == 0u64
+                assert g.stale_ns <= 3_000_000u64 && g.first_ns <= 3u64 * TURN_NS
+                // It ends where the pointer is: six letters, or six dots.
+                assert g.selected == (if secret { 6u64 * ui.SECRET_DOT_LEN } else { 6u64 })
+            }
+        }
     }
 }
