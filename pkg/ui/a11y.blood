@@ -797,6 +797,16 @@ priv fn a11y_node_area(
     }
 }
 
+/// What is told of a node whose height would say how much it holds (`MARK_IN_VIEW`): the part inside
+/// its clip and the window. Scrolled out of view it is one row high, so that it can still be reached.
+@budget(max_heap_allocs: 0)
+fn a11y_part_in_view(clip: ui.Rect, area: ui.Rect, row_h: f32, vh: f32) -> ui.Rect {
+    let window = ui.Rect.new(area.x, 0.0, area.w, vh)
+    let seen = ui.engine.clip_to(window, if ui.engine.is_no_clip(clip) { area } else { ui.engine.clip_to(clip, area) })
+    if seen.w > 0.0 && seen.h > 0.0 { return seen }
+    ui.Rect.new(area.x, area.y, area.w, std.num.min<f32>(area.h, row_h))
+}
+
 /// Hash of which declared nodes are visible this frame, so a paint-only frame
 /// that fades/clips/covers a control rebuilds the tree without repainting layout.
 @budget(max_heap_allocs: 0)
@@ -991,13 +1001,6 @@ priv fn resolve_pending_names(src: Vec<u8>, n_nodes: u64, mut a: ui.engine.Acces
     }
 }
 
-/// The part of `area` in sight; of one that is out of sight a line's height.
-@budget(max_heap_allocs: 0)
-priv fn secure_area(clip: ui.Rect, area: ui.Rect) -> ui.Rect {
-    let seen = clip_to(clip, area)
-    if seen.w > 0.0 && seen.h > 0.0 { seen } else { ui.Rect { h: std.f32.min(area.h, 20.0), ..area } }
-}
-
 /// Pass 2: this frame's nodes in declaration order, then the VoiceOver row when it is no longer
 /// declared: it stays as it was last committed, so scrolling never pulls the cursor away.
 /// Returns the same FNV-1a visibility signature as `visibility_signature`.
@@ -1027,6 +1030,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         let is_image = false
         let is_secure = false
         let is_combined = false
+        let rows = Option<(f32, f32)>.None
         let said_role = Option<ui.engine.Role>.None
         let said_name = Option<(u32, u32)>.None
         let help = (0u32, 0u32)
@@ -1091,6 +1095,8 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                     tag = (mk.value_at, mk.value_len)
                 } else if mk.extra == MARK_LEVEL {
                     level = mk.aux0
+                } else if mk.extra == MARK_IN_VIEW {
+                    rows = .Some((std.f32.from_bits(mk.aux0), std.f32.from_bits(mk.aux1)))
                 } else if mk.extra == MARK_COMBINE {
                     is_combined = is_container(k)
                 } else if mk.extra == MARK_ACTIONS {
@@ -1211,8 +1217,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         let pending_ix: u32 = ui.NO_NODE
         if role is .Some(value) {
             let p = decl.parent[i]
-            // How high a secret's editor is tells how many lines it has: only what is in sight counts.
-            let r = if is_secure { secure_area(shown.clip[i], area) } else { area }
+            let r = if rows is .Some((row_h, vh)) { a11y_part_in_view(shown.clip[i], area, row_h, vh) } else { area }
             let (sem_parent, o) = if p == ui.NO_NODE {
                 (ui.Id.none(), ui.Rect.zero())
             } else if i >= origins.overflow_until {

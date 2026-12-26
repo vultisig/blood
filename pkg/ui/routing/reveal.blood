@@ -198,7 +198,7 @@ fn hidden_tab_stop<Msg>(w: Scene<Msg>, visible: ui.Id, reverse: bool) -> Option<
         if cur == n { continue }
         let id = w.slab.v.decl.id[cur]
         if id == visible || id == w.eph.focus { return .None }
-        if w.control(id) is .Some(_) || !scrolled_out(w, cur) { continue }
+        if w.control(id) is .Some(_) || !scrolled_out(w, cur) || ui.engine.is_no_tab_stop(w.slab.v.decl, id) { continue }
         let .Some(r) = w.authority.right(id.bits) else { continue }
         if !r.enabled || r.target.window != w.routing.window { continue }
         if r.target.action != ui.engine.Action.Press.to_u32() && r.target.action != ui.engine.Action.Field.to_u32() { continue }

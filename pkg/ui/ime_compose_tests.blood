@@ -347,6 +347,40 @@ int main(void) {
     }
 }
 
+priv fn shown_lines_draw(s: Vault, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        v.scroll("in", ui.Box { h: .Fixed { pt: 60.0 } }) { mut v => v.secret_lines("f", "Private key", s.pw, ui.SecretEditorSpec { width: 200.0 }, s.reveal) }
+        v.button("b", "Other", .Other)
+    }
+}
+
+test "a secret of several lines to read: its text only where the app says so, no stop for Tab, no count of its lines" {
+    for spoken in [false, true] {
+        let seen: Vec<str> = []
+        for lines in [6u64, 60u64] {
+            let store = ui.Secrets.new()
+            let app = Vault { store, pw: store.text(), reveal: spoken }
+            let t = ""
+            for _i in 0u64..lines { t.push("key\n") }
+            app.pw.set(t)?
+            let w = ui.Scene.open<Msg>(64, 400.0, 200.0)
+            let sh = ui.Window.headless(.Dark)
+            let _ = w.step_with(app, mut sh, ui.OutlineText {}, shown_lines_draw)
+            let .Some(n) = w.a11y.node(ui.key("root").child("in").child("f")) else { assert false; return }
+            assert n.role is .Label && (n.value_len > 0u32) == spoken && n.bounds.h <= 60.0
+            seen.push("${n.bounds.y} ${n.bounds.h}")
+            for _i in 0u64..3u64 {
+                w.input_with(mut app, .Key { key: .Tab }, shown_lines_draw, |mut _s, move _m, move c| c)
+                let _ = w.step_with(app, mut sh, ui.OutlineText {}, shown_lines_draw)
+                assert w.focused() == ui.key("root").child("b")
+            }
+            assert sh.core.ime_text.len() == 0
+            app.store.close()
+        }
+        assert seen[0] == seen[1]
+    }
+}
+
 priv fn scrolled_draw(s: Vault, mut v: ui.View<Msg>) {
     v.col("root", ui.Box {}) { mut v =>
         v.scroll("in", ui.Box { h: .Fixed { pt: 60.0 } }) { mut v =>

@@ -546,3 +546,8 @@ test "Tab passes over a box that says so, both ways, and it still takes the whee
     w.input_with(mut app, .Wheel { x: 5.0, y: 5.0, dy: 3.0 }, stops_draw, on)
     assert app.menus == 1u64
 }
+
+test "no two kinds of mark have one number" {
+    let all: [u8; 15] = [ui.engine.MARK_RADIO, ui.engine.MARK_IMAGE, ui.engine.MARK_RANGE, ui.engine.MARK_RANGE_ADJ, ui.engine.MARK_SLIDER, ui.engine.MARK_ROLE, ui.engine.MARK_SECURE, ui.engine.MARK_NAME, ui.engine.MARK_HELP, ui.engine.MARK_LEVEL, ui.engine.MARK_COMBINE, ui.engine.MARK_ACTIONS, ui.engine.MARK_TAG, ui.engine.MARK_IN_VIEW, ui.engine.MARK_NO_TAB]
+    for i in 0u64..all.len() { for j in 0u64..i { assert all[i] != all[j] } }
+}
