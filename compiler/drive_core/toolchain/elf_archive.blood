@@ -3,7 +3,7 @@
 /// and `--rt-prefix` need a tool here (`ld.lld -r`, `llvm-objcopy`), and they are ELF only.
 namespace blood.drive_core;
 
-/// `passkey.entry.put_hex` for `blood$passkey_passkey.entry.put_hex$fdd0..`: a Blood linker symbol without
+/// `app.text.put_hex` for `blood$app_app.text.put_hex$fdd0..`: a Blood linker symbol without
 /// its package and hash. `""` for any other symbol.
 priv fn blood_symbol_name(sym: str) -> str {
     if !sym.starts_with("blood$") { return "" }

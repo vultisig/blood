@@ -482,7 +482,8 @@ test "typed runtime declarations preserve named types and aligns and cover every
         if l.starts_with("define ") && !l.starts_with("define private ")
             && !l.contains("@blood_restore_abnormal_exit")
             && !l.contains("@__b2_stage_ids_ptr")
-            && !l.contains("@__blood_arena_thread_attach") { def_count = def_count + 1 }
+            && !l.contains("@__blood_arena_thread_attach")
+            && !l.contains("@__blood_trap_wipe") { def_count = def_count + 1 }
         // The root, TLS and thread-id singletons each unit declares itself, at its mode (`rt_cell_global`).
         else if l.starts_with("@__blood_rt_root ") || l.starts_with("@__blood_rt_tls ") || l.starts_with("@__blood_tls_tid ") { continue }
         else if l.starts_with("@") && l.contains(" = hidden ") { glob_count = glob_count + 1 }
