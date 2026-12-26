@@ -1,6 +1,6 @@
 namespace ui.system_tests
 
-priv enum Msg { Over { at: u8 }, Left { at: u8 }, Got { at: u8, paths: Vec<str>, x: f32 } }
+priv enum Msg { Over { at: u8 }, Left { at: u8 }, Got { at: u8, paths: Vec<str>, x: f32 }, Item { at: u8, item: str, dropped: bool }, ItemLeft { at: u8 } }
 
 priv struct App { log: Vec<Msg> = [], inner_takes: bool = true, outer_takes: bool = true, show_inner: bool = true }
 
@@ -10,6 +10,9 @@ priv fn reply(takes: bool, at: u8, move e: ui.InputEvent) -> ui.Reply<Msg> {
         .FilesOver => .Send(.Over { at })
         .FilesLeave => .Send(.Left { at })
         .FilesDropped { paths } => .Send(.Got { at, paths: paths.clone(), x: e.x })
+        .ItemOver { item } => .Send(.Item { at, item: item.clone(), dropped: false })
+        .ItemDropped { item } => .Send(.Item { at, item: item.clone(), dropped: true })
+        .ItemLeave => .Send(.ItemLeft { at })
         _ => .Pass
     }
 }
@@ -37,6 +40,8 @@ priv fn log_of(s: App) -> str {
         match m {
             .Over { at } => out.push("o${at} ")
             .Left { at } => out.push("l${at} ")
+            .Item { at, item, dropped } => out.push("${if dropped { "D" } else { "O" }}${at}${item} ")
+            .ItemLeft { at } => out.push("L${at} ")
             .Got { at, paths, .. } => out.push("g${at}:${paths.len()} ")
         }
     }
@@ -108,6 +113,21 @@ test "a view that disappears under the files is not told they left" {
     assert log_of(app) == "o1 "
 }
 
+test "an item of the app's own goes the way of files, under its own names, and leaves as an item" {
+    let sh = ui.Window.headless(.Dark)
+    let app = App {}
+    let w = opened(app, mut sh)
+    w.input_with(mut app, .Files { phase: .Over, x: 10.0, y: 10.0, item: "f1" }, draw, on)
+    w.input_with(mut app, .Files { phase: .Over, x: 100.0, y: 10.0, item: "f1" }, draw, on)
+    w.input_with(mut app, .Files { phase: .Dropped, x: 100.0, y: 10.0, item: "f1" }, draw, on)
+    assert log_of(app) == "O1f1 O2f1 L1 D2f1 "
+    // Files after an item: the item leaves as an item although files push it out.
+    app.log.clear()
+    w.input_with(mut app, .Files { phase: .Over, x: 10.0, y: 10.0, item: "f1" }, draw, on)
+    drag(mut w, mut app, 100.0, 10.0)
+    assert log_of(app) == "O1f1 o2 L1 "
+}
+
 test "EV_DROP decodes to files over and gone, and a drop whose paths were lost counts as gone" {
     let ev = ui.engine.HostEvent { kind: ui.engine.EV_DROP, mods: ui.engine.DROP_OVER, a: 160i32, b: 32i32, t_ns: 1u64 }
     assert ev.input(0.0, 0.0) is .Some(.Files { phase: .Over, x, y, .. }) && x == 10.0 && y == 2.0
@@ -136,8 +156,11 @@ test "records from the host decode whole, and a short, long or unreadable one is
     assert ui.engine.sys_decode(bytes([4, 0, 1, 0, 0, 0, 97])) == .Some(.App { ev: .OpenLink { link: "a" } })
     assert ui.engine.sys_decode(bytes([5, 7, 0, 0, 0, 9, 0, 0, 0, 1, 0, 0, 0, 47])) == .Some(.App { ev: .FileWanted { id: 7u32, token: 9u32, path: "/" } })
     assert ui.engine.sys_decode(bytes([6, 7, 0, 0, 0, 1])) == .Some(.App { ev: .DragEnded { id: 7u32, taken: true } })
+    assert ui.engine.sys_decode(bytes([7, 3, 0, 0, 0, 1, 5, 0, 0, 0, 1, 0, 0, 0])) == .Some(.Surface { host: 4294967301u64, slot: 3u32, focused: true })
+    assert ui.engine.sys_decode(bytes([8, 1])) == .Some(.App { ev: .Reopen { visible: true } })
+    assert ui.engine.sys_decode(bytes([9])) == .Some(.Quit)
     assert ui.engine.sys_decode(bytes([])) is .None
-    assert ui.engine.sys_decode(bytes([9])) is .None
+    assert ui.engine.sys_decode(bytes([99])) is .None
     assert ui.engine.sys_decode(bytes([2, 1, 1, 0])) is .None
     assert ui.engine.sys_decode(bytes([2, 1, 1, 0, 0, 0])) is .None
     assert ui.engine.sys_decode(bytes([4, 1, 9, 0, 0, 0, 47])) is .None

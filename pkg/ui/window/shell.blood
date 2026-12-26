@@ -1358,7 +1358,8 @@ priv fn flush_ime(mut sh: ui.Window) needs { ui.WindowHost } {
 /// Tells the host where the slots of the frame about to be presented are, so that it moves the
 /// native views in the same transaction.
 priv fn flush_surfaces(mut sh: ui.Window) needs { ui.WindowHost } {
-    if !sh.core.surfaces_unsent { return }
+    // Asked again each frame while a slot is empty, since its view may have come meanwhile.
+    if !sh.core.surfaces_unsent && (sh.core.host_places || sh.core.last_surfaces.is_empty()) { return }
     sh.core.surfaces_unsent = false
     ui.engine.sys_encode_surfaces(sh.core.last_surfaces.view_of(), mut sh.core.sys_buf)
     sh.core.host_places = ui.WindowHost.system_set(sh.core.host_handle(), ui.engine.SYS_SURFACES, sh.core.sys_buf.view_of()) != 0u64
