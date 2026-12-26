@@ -221,6 +221,9 @@ test "records from the host decode whole, and a short, long or unreadable one is
     assert ui.engine.sys_decode(bytes([7, 3, 0, 0, 0, 1, 5, 0, 0, 0, 1, 0, 0, 0])) == .Some(.Surface { host: 4294967301u64, slot: 3u32, focused: true })
     assert ui.engine.sys_decode(bytes([8, 1])) == .Some(.App { ev: .Reopen { visible: true } })
     assert ui.engine.sys_decode(bytes([9])) == .Some(.Quit)
+    let day = ui.Day { year: 2031u32, month: 7u32, day: 8u32 }
+    assert ui.engine.sys_decode(bytes([10, 3, 0, 0, 0, 239, 7, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0])) == .Some(.Date { host: 4294967301u64, slot: 3u32, day })
+    assert ui.engine.sys_decode(bytes([10, 3, 0, 0, 0, 239, 7, 0, 0, 2, 0, 0, 0, 30, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0])) is .None
     assert ui.engine.sys_decode(bytes([])) is .None
     assert ui.engine.sys_decode(bytes([99])) is .None
     assert ui.engine.sys_decode(bytes([2, 1, 1, 0])) is .None
@@ -228,6 +231,13 @@ test "records from the host decode whole, and a short, long or unreadable one is
     assert ui.engine.sys_decode(bytes([4, 1, 9, 0, 0, 0, 47])) is .None
     assert ui.engine.sys_decode(bytes([4, 1, 1, 0, 0, 0, 255])) is .None
     assert ui.engine.sys_decode_paths(bytes([1, 0, 0, 0, 47, 9, 0, 0, 0])).is_empty()
+}
+
+test "a day is real by the Gregorian calendar, leap years included" {
+    let real = [(2028u32, 2u32, 29u32), (2000u32, 2u32, 29u32), (1u32, 1u32, 1u32), (9999u32, 12u32, 31u32), (2031u32, 4u32, 30u32)]
+    for (year, month, day) in real { assert ui.Day { year, month, day }.is_real() }
+    let none = [(2031u32, 2u32, 29u32), (1900u32, 2u32, 29u32), (0u32, 1u32, 1u32), (10000u32, 1u32, 1u32), (2031u32, 4u32, 31u32), (2031u32, 13u32, 1u32), (2031u32, 0u32, 1u32), (2031u32, 1u32, 0u32), (2031u32, 1u32, 32u32)]
+    for (year, month, day) in none { assert !(ui.Day { year, month, day }.is_real()) }
 }
 
 test "sys_wipe leaves no byte behind" {

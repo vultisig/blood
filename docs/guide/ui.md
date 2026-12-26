@@ -59,6 +59,7 @@ Declared on `ui.app.Shell` each turn; carried out on macOS only for now (elsewhe
 - Inside the app: declare `sh.carry(item)` from a `v.on_drag` until its `End` or `Cancel`; views get `.ItemOver { item }`, `.ItemLeave` and `.ItemDropped { item }`, answered like files. The app draws what is carried.
 - Links and files opened with the app: `SystemEvent.OpenLink` (untrusted) and `OpenFile`.
 - Windows: `sh.remember_frame(name)` keeps size and place between runs. To stay open without a window, use `QuitPolicy.Explicit`: `sh.on_close` hears a window close, `sh.on_quit` only a real quit (with no window too), and `SystemEvent.Reopen` a click on the Dock icon. `ui.idle_ms()` is the time since the last input.
+- Dates: `ui.date_field_size()` gives the size of the system's own date field, or `.None` where the app draws its own. Leave room with `v.surface(key, slot, .Fixed(w), .Fixed(h))`, declare `sh.date_field(slot, label, day)`, and take `SystemEvent.DatePicked { slot, day }`.
 - Native views: `v.surface(key, slot, w, h)` leaves room; from Objective-C, `blood_mac_surface_attach(host, slot, view)` fills it (`r.window_handle(id)` is the host). The host keeps the view placed, clipped and hidden with the frame. `sh.focus_surface(slot)` gives it the keyboard, `blood_mac_surface_tab` returns it, and `SystemEvent.NativeFocus` says when a click or Tab moved it.
 
 ## Terminal UIs
