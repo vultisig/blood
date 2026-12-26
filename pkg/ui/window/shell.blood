@@ -133,7 +133,11 @@ pub fn Window.open(w: f32, h: f32, title: str, theme: ui.tokens.Theme, mode: ui.
     if handle != 0u64 && defer_show {
         sh.set_visible(true)
     }
-    if handle != 0u64 && !(mode is ui.SurfaceMode.Headless) && frames_wanted() { sh.record_frames() }
+    if handle != 0u64 && !(mode is ui.SurfaceMode.Headless) {
+        if frames_wanted() { sh.record_frames() }
+        let none: [u8; 0] = []
+        sh.core.takes_spins = ui.WindowHost.system_set(handle, ui.engine.SYS_SPINS, none) != 0u64
+    }
     sh
 }
 
@@ -1402,6 +1406,18 @@ priv fn flush_surfaces(mut sh: ui.Window) needs { ui.WindowHost } {
         && !sh.core.last_surfaces.is_empty()
 }
 
+/// Tells the host which spinners it turns, in the transaction of the frame that no longer has them, or
+/// has them again. A host that refuses gets no more: the next frame draws them.
+priv fn flush_spins(mut sh: ui.Window) needs { ui.WindowHost } {
+    if !sh.core.spins_unsent { return }
+    sh.core.spins_unsent = false
+    if sh.core.spins_out { ui.engine.sys_encode_spins(sh.core.spins, mut sh.core.sys_buf) } else { sh.core.sys_buf.clear() }
+    if ui.WindowHost.system_set(sh.core.host_handle(), ui.engine.SYS_SPINS, sh.core.sys_buf.view_of()) == 0u64 {
+        sh.core.takes_spins = false
+        sh.core.spins_out = false
+    }
+}
+
 priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool, animating: bool, req_flags: u64) -> u64 needs { ui.WindowHost } {
     if sh.core.host_handle() == 0u64 {
         // No display, but a runner without a host still learns what it asked for.
@@ -1420,6 +1436,7 @@ priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
     let unsettled = sh.core.text_unsettled()
     if onscreen {
         flush_surfaces(mut sh)
+        flush_spins(mut sh)
         flush_overlay_hits(mut sh)
         sh.core.sync_moving_run_loose(animating)
     }

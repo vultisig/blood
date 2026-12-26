@@ -208,6 +208,13 @@ pub struct ShellCore {
     surfaces_unsent: bool = false
     /// True when the host itself keeps a native view in every visible slot in step with the frame.
     host_places: bool = false
+    /// The host turns spinners by itself (`SYS_SPINS`); those of the last frame, the same if they may be
+    /// handed over, whether they are, and whether the host has yet to hear of it.
+    takes_spins: bool = false
+    spins: Vec<ui.engine.Spin> = []
+    spins_before: Vec<ui.engine.Spin> = []
+    spins_out: bool = false
+    spins_unsent: bool = false
     /// The item the app carries over this window; empty for none.
     carry: str = ""
     /// Reused bytes of the `SYS_SURFACES` message.
@@ -332,7 +339,12 @@ pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown:
     c.plan_frame()
     c.presented = c.presented + 1u64
     c.last_kind = kind
+    let sync = false
     let surf_changed = ui.engine.surfaces_differ(c.last_surfaces.view_of(), shown.surfaces.view_of())
+    if c.hand_spins(decl, shown) {
+        c.spins_unsent = true
+        sync = true
+    }
     if surf_changed {
         c.last_surfaces.clear()
         for sp in shown.surfaces { c.last_surfaces.push(sp) }
@@ -341,12 +353,12 @@ pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown:
     c.pending_onscreen = PendingSubmit {
         pending: true
         kind: if c.pending_onscreen.pending { c.pending_onscreen.kind.join(kind) } else { kind }
-        sync_surfaces: c.pending_onscreen.sync_surfaces || surf_changed
+        sync_surfaces: c.pending_onscreen.sync_surfaces || surf_changed || sync
     }
     c.pending_offscreen = PendingSubmit {
         pending: true
         kind: if c.pending_offscreen.pending { c.pending_offscreen.kind.join(kind) } else { kind }
-        sync_surfaces: c.pending_offscreen.sync_surfaces || surf_changed
+        sync_surfaces: c.pending_offscreen.sync_surfaces || surf_changed || sync
     }
 }
 

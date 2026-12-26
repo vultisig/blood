@@ -1,0 +1,115 @@
+/// Spinners that the host turns (`window/spins.blood`): when they are handed over, and that nobody
+/// sees it.
+namespace ui.spins_tests
+
+enum Msg { None }
+struct App { x: f32 = 0.0, over: f32 = 0.0, over_seen: bool = false, menu: bool = false, fade: f32 = 1.0, ring: bool = false, clip: f32 = 100.0, on: bool = true, second: bool = false }
+
+priv const INK: ui.Color = ui.Color.srgb(232u8, 184u8, 64u8, 1.0)
+
+priv fn draw(s: App, mut v: ui.View<Msg>) {
+    let cut = v.style(ui.Style { clip_children: true })
+    let faint = v.style(ui.Style { opacity: s.fade })
+    let solid = v.style(ui.Style { bg: .Some(INK) })
+    let above = v.style(ui.Style { bg: .Some(INK), overlay: true })
+    v.stack("page", ui.Box.fill()) { mut v =>
+        v.row("row", ui.Box { pad: ui.Insets.xy(s.x, 0.0), h: .Fixed { pt: 40.0 }, w: .Fill, style: faint }) { mut v =>
+            v.row("cut", ui.Box { w: .Fixed { pt: s.clip }, h: .Fixed { pt: 40.0 }, style: cut }) { mut v =>
+                if s.on { ui.kit.spinner(mut v, "busy", 24.0, INK) }
+                if s.second { ui.kit.spinner(mut v, "busy2", 16.0, INK) }
+                if s.ring {
+                    v.canvas("ring", ui.Size { w: 20.0, h: 20.0 }) { mut c, _ =>
+                        c.ring(ui.canvas.Pt.new(10.0, 10.0), 8.0, 0.0, 6.28, 1.0, ui.canvas.StrokeStyle { width: 2.0, ink: INK, drift: ui.canvas.Drift.Fill { period_ns: 1_000_000_000u64 } })
+                    }
+                }
+            }
+        }
+        if s.over > 0.0 { v.rect("over", ui.Box { w: .Fixed { pt: s.over }, h: .Fixed { pt: s.over }, style: if s.over_seen { solid } else { ui.StyleId.none() } }) }
+        if s.menu { v.rect("menu", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: above }) }
+    }
+}
+
+priv struct Rig { w: ui.Scene<Msg>, sh: ui.Window, s: App, t: u64 = 1_000_000_000u64 }
+
+priv fn rig(takes: bool, move s: App) -> Rig {
+    let r = Rig { w: ui.Scene.new<Msg>(300.0, 200.0), sh: ui.Window.headless(.Dark), s: move s }
+    r.sh.core.takes_spins = takes
+    r
+}
+
+/// Draws the next refresh as a turn does; the ink of the arcs that Blood itself shows.
+priv fn Rig.frame(mut r: Rig) -> f32 {
+    r.t += 8_333_333u64
+    r.w.now_ns = r.t
+    r.w.pending = .Rebuild(.Msg)
+    let _ = r.w.step_outline_with(r.s, mut r.sh, ui.OutlineText {}, draw)
+    r.w.eph.spins_out = r.sh.core.spins_out
+    let ink: f32 = 0.0
+    for st in r.sh.core.fb.strokes { ink += std.simd.f16x4.to_array(st.ink)[3u64].to_f32() }
+    ink
+}
+
+/// As the host does once it was told.
+priv fn Rig.told(mut r: Rig) -> bool {
+    let was = r.sh.core.spins_unsent
+    r.sh.core.spins_unsent = false
+    r.sh.core.pending_onscreen.sync_surfaces = false
+    was
+}
+
+test "a spinner at rest is handed to the host with its second frame, and then no frame is due" {
+    let r = rig(true, App {})
+    assert r.frame() == 1.0 && !r.sh.core.spins_out && r.w.wants_frame_now()
+    assert r.frame() == 0.0 && r.sh.core.spins_out && !r.w.wants_frame_now()
+    // The frame without it and the host's own go to the display together, once.
+    assert r.sh.core.pending_onscreen.sync_surfaces && r.told()
+    let s = r.sh.core.spins[0u64]
+    assert s.x == 12.0 && s.y == 12.0 && s.radius == 10.5 && s.half_w == 1.5 && s.a0 == 0.0 && (s.a1 - 4.712389).abs() < 0.0001
+    let m: Vec<u8> = []
+    ui.engine.sys_encode_spins(r.sh.core.spins, mut m)
+    assert m.len() == 44u64
+    // Another frame, for whatever reason, leaves it with the host and says nothing new.
+    assert r.frame() == 0.0 && r.sh.core.spins_out && !r.told() && !r.sh.core.pending_onscreen.sync_surfaces
+    // It is over.
+    r.s.on = false
+    assert r.frame() == 0.0 && !r.sh.core.spins_out && r.told()
+    assert !r.frame().is_nan() && !r.told()
+}
+
+test "a spinner that moves, fades, changes or gets company is drawn until all is still again" {
+    let r = rig(true, App {})
+    let _ = r.frame()
+    let _ = r.frame()
+    assert r.sh.core.spins_out && r.told()
+    for step in 0u64..3u64 {
+        match step {
+            0u64 => { r.s.x = 7.0 }
+            1u64 => { r.s.fade = 0.5 }
+            _ => { r.s.second = true }
+        }
+        let ink = r.frame()
+        // In one frame Blood draws it again and the host takes its own away.
+        assert ink > 0.4 && !r.sh.core.spins_out && r.w.wants_frame_now() && r.told()
+        assert r.frame() == 0.0 && r.sh.core.spins_out && r.told()
+    }
+    assert r.sh.core.spins.len() == 2u64
+}
+
+test "a spinner that the host cannot turn, or could not turn unseen, stays Blood's" {
+    let cases: Vec<(str, bool, App)> = [
+        ("no such host", false, App {})
+        ("under a menu", true, App { menu: true })
+        ("something drawn over it", true, App { over: 20.0, over_seen: true })
+        ("cut off", true, App { clip: 20.0 })
+        ("beside another motion", true, App { ring: true })
+    ]
+    for (name, takes, s) in cases {
+        let r = rig(takes, App { ..s })
+        for _ in 0u64..4u64 { assert r.frame() >= 1.0 && !r.sh.core.spins_out && r.w.wants_frame_now() && name.len() > 0u64 }
+        assert !r.told()
+    }
+    // What is over it but not seen does not count.
+    let r = rig(true, App { over: 20.0 })
+    let _ = r.frame()
+    assert r.frame() == 0.0 && r.sh.core.spins_out
+}

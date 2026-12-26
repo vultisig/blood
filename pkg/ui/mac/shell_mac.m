@@ -153,6 +153,8 @@ typedef struct MacShell {
     bool               surface_watched;  // g_sys_observer watches window.firstResponder
     NSMutableDictionary<NSNumber *, NSView *> *surface_boxes;
     NSMutableDictionary<NSNumber *, NSData *> *surface_places;
+    // Views of the spinners that the window server turns (UI_SYS_SPINS), on the metal view.
+    NSMutableArray<NSView *> *spins;
     // Native glass and frost behind the whole window, made the first time blood_ui_set_glass asks
     // for them; glass_native says glass_view is an NSGlassEffectView rather than its fallback.
     NSView            *glass_view;
@@ -2452,6 +2454,7 @@ static void detach_appkit(MacShell *s) {
     sys_unwatch_surfaces(s);
     s->surface_boxes = nil;
     s->surface_places = nil;
+    s->spins = nil;
     ui_system_forget_host(s->handle);
     s->metal_view = nil;
     s->vibrancy = nil;

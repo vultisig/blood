@@ -798,6 +798,71 @@ static uint64_t sys_set_surfaces(uint64_t host, const uint8_t *data, uint64_t le
     return all;
 }
 
+// ---- Spinners ----
+
+// Seen only: clicks go to what Blood drew under it.
+@interface UiSpinView : NSView
+@end
+
+@implementation UiSpinView
+- (BOOL)isFlipped { return YES; }
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)isAccessibilityElement { return NO; }
+@end
+
+static UiSpinView *sys_spin_view(MacShell *s, const UiSysSpin *sp) {
+    const CGFloat k = s->ui_scale > 0.0f ? (CGFloat)s->ui_scale : 1.0;
+    const CGFloat half = ((CGFloat)sp->radius + (CGFloat)sp->half_w + 1.0) * k;
+    UiSpinView *v = [[UiSpinView alloc] initWithFrame:NSMakeRect((CGFloat)sp->x * k - half, (CGFloat)sp->y * k - half, half * 2.0, half * 2.0)];
+    v.wantsLayer = YES;
+    [s->metal_view addSubview:v];
+    CAShapeLayer *arc = [CAShapeLayer layer];
+    arc.frame = NSMakeRect(0.0, 0.0, half * 2.0, half * 2.0);
+    arc.contentsScale = s->window.backingScaleFactor;
+    // Blood's angles run clockwise, as y does downwards; in a layer that counts upwards they are mirrored.
+    const CGFloat way = [v.layer contentsAreFlipped] ? 1.0 : -1.0;
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathAddArc(path, NULL, half, half, (CGFloat)sp->radius * k, (CGFloat)sp->a0 * way, (CGFloat)sp->a1 * way, way < 0.0);
+    arc.path = path;
+    CGPathRelease(path);
+    arc.fillColor = NULL;
+    arc.lineWidth = (CGFloat)sp->half_w * 2.0 * k;
+    arc.lineCap = kCALineCapRound;
+    const CGFloat a = (CGFloat)sp->ink[3], by = a > 0.0 ? 1.0 / a : 0.0;
+    CGColorSpaceRef linear = CGColorSpaceCreateWithName(kCGColorSpaceLinearSRGB);
+    CGColorRef ink = CGColorCreate(linear, (const CGFloat[]){ (CGFloat)sp->ink[0] * by, (CGFloat)sp->ink[1] * by, (CGFloat)sp->ink[2] * by, a });
+    arc.strokeColor = ink;
+    CGColorRelease(ink);
+    CGColorSpaceRelease(linear);
+    // At the angle Blood drew it: whole turns are counted from time 0 of the same clock.
+    CABasicAnimation *turn = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+    const double speed = fabs((double)sp->rad_per_s), whole = 2.0 * M_PI / speed;
+    turn.fromValue = @0.0;
+    turn.toValue = @((sp->rad_per_s < 0.0f ? -2.0 : 2.0) * M_PI * (double)way);
+    turn.duration = whole;
+    turn.repeatCount = HUGE_VALF;
+    turn.removedOnCompletion = NO;
+    turn.beginTime = [arc convertTime:floor(CACurrentMediaTime() / whole) * whole fromLayer:nil];
+    [v.layer addSublayer:arc];
+    [arc addAnimation:turn forKey:@"turn"];
+    return v;
+}
+
+// Runs just before the frame that no longer has them, or has them again, in one transaction with it.
+static uint64_t sys_set_spins(uint64_t host, const uint8_t *data, uint64_t len) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->window || !s->metal_view) return 0u;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (NSView *v in s->spins) [v removeFromSuperview];
+    s->spins = [NSMutableArray array];
+    UiSysReader r = ui_sys_reader(data, len);
+    UiSysSpin sp;
+    while (ui_sys_spin(&r, &sp)) [s->spins addObject:sys_spin_view(s, &sp)];
+    [CATransaction commit];
+    return 1u;
+}
+
 // Tells Blood that the keyboard went into a slot's view or out of it, however that came about: a
 // click, Tab, VoiceOver, or blood_ui_system_set.
 static void sys_keyboard_moved(NSWindow *win) {
@@ -1130,6 +1195,7 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
                 return 1u;
             }
             case UI_SYS_SURFACES:      return sys_set_surfaces(host, data, len);
+            case UI_SYS_SPINS:         return sys_set_spins(host, data, len);
             case UI_SYS_FRAME_NAME:    return sys_frame_name(host, data, len);
             case UI_SYS_FOCUS_SURFACE: return sys_focus_surface(host, data, len);
             case UI_SYS_DRAG_FILE:     return len > 0u ? sys_drag_file(host, data, len) : 0u;

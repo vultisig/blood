@@ -30,6 +30,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 //   Keys    1..31  system: 1..14 set, 16..21 get; 15 and 22..31 are free
 //           32..63 accessibility and input: 32
 //           64..95 frame recorder: 64..67
+//           96..127 motion that the host carries out: 96
 //   Records (UI_SYS_EV_*) 1..10
 //   Events of the inbox (ui_host_abi.h, ui_inbox.h, window/core.blood) 1..21 and 256; 22 is set
 //           aside for accessibility, 23 for secure text; the runner's own 0x4002
@@ -65,6 +66,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 // UI_SYS_FRAME_TIME_BYTES a frame, oldest first, taken once copied: as many whole ones as fit in
 // `cap`, and the bytes copied are returned.
 #define UI_SYS_FRAME_TIMES 66u
+#define UI_SYS_SPINS        96u // arcs that turn by themselves, UiSysSpin each; without data: none, and answers whether the host can
 #define UI_SYS_FRAME_WANTED 67u // 1 when BLOOD_UI_FRAMES names a file
 #define UI_SYS_FRAME_TIME_BYTES 24u // u64 frame number, u64 ns when shown (0: not known, all ones: never, one less: UI_FRAME_UNCHANGED), u64 ns on the GPU
 #define UI_SYS_PICTURE_BYTES 20u // key | token << 32: taken once copied
@@ -134,6 +136,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_SURFACE_VISIBLE 1u
 #define UI_SYS_SURFACE_CLIPPED 2u
 #define UI_SYS_MAX_SURFACES    64u
+#define UI_SYS_MAX_SPINS       16u
 
 #define UI_SYS_MAX_BYTES   (1u << 20) // one message or payload
 #define UI_SYS_MAX_QUEUED  256u       // events not yet read
@@ -181,6 +184,12 @@ typedef struct UiSysSurface {
     float    radius;
     float    clip[4];
 } UiSysSurface;
+
+// In points of the window from its top left, and radians, clockwise as seen. From `a0` to `a1` at
+// time 0 of blood_ui_now_ns. `ink` is linear sRGB, premultiplied.
+typedef struct UiSysSpin {
+    float x, y, radius, half_w, a0, a1, rad_per_s, ink[4];
+} UiSysSpin;
 
 // Supplied by the host. `set` sees only messages ui_system_check accepted; `wake` makes the
 // app's event wait return, after an event was queued.
@@ -342,6 +351,19 @@ static inline bool ui_sys_surface(UiSysReader *r, UiSysSurface *out) {
     return !r->bad;
 }
 
+static inline bool ui_sys_spin(UiSysReader *r, UiSysSpin *out) {
+    if (r->bad || r->at == r->end) return false;
+    float v[11];
+    for (int i = 0; i < 11; i++) v[i] = ui_sys_f32(r);
+    if (r->bad) return false;
+    *out = (UiSysSpin){ v[0], v[1], v[2], v[3], v[4], v[5], v[6], { v[7], v[8], v[9], v[10] } };
+    float speed = out->rad_per_s < 0.0f ? -out->rad_per_s : out->rad_per_s;
+    bool ok = out->radius > 0.0f && out->half_w > 0.0f && out->a1 > out->a0 && speed >= 0.1f && speed <= 100.0f;
+    for (int i = 0; i < 4; i++) ok = ok && out->ink[i] >= 0.0f && out->ink[i] <= 1.0f;
+    if (!ok) r->bad = true;
+    return ok;
+}
+
 // The name becomes one component of a path the receiver chose.
 static inline bool sys_file_name_ok(UiSysStr name) {
     return name.len > 0u && name.len <= 255u && !memchr(name.ptr, '/', name.len) &&
@@ -373,7 +395,7 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
     UiSysReader r = ui_sys_reader(data, len);
     if (r.bad) return false;
     if (key == UI_SYS_FIELD_TEXT) return len <= UI_SYS_FIELD_TEXT_MAX;
-    if (len == 0u) return (key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE) || key == UI_SYS_FRAME_LOG;
+    if (len == 0u) return (key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE) || key == UI_SYS_FRAME_LOG || key == UI_SYS_SPINS;
     // A name for the user's settings: letters, digits, '.', '-' and '_'.
     if (key == UI_SYS_FRAME_NAME) {
         UiSysStr name = ui_sys_str(&r);
@@ -415,6 +437,12 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
                 for (uint32_t i = 0u; i < n; i++) if (seen[i] == sf.slot) return false;
                 seen[n++] = sf.slot;
             }
+            return !r.bad;
+        }
+        case UI_SYS_SPINS: {
+            UiSysSpin sp;
+            uint32_t n = 0u;
+            while (ui_sys_spin(&r, &sp)) if (++n > UI_SYS_MAX_SPINS) return false;
             return !r.bad;
         }
         case UI_SYS_FOCUS_SURFACE:

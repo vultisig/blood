@@ -218,6 +218,7 @@ priv fn slot_hurries<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>) -> bool {
 
 priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, ix: u64, pace: Pace, kind: ui.engine.FrameKind) needs { ui.WindowHost } {
     lw.pace.stepped()
+    lw.session.scene.eph.spins_out = lw.sh.core.spins_out
     // The encoded frame stays pending; the next one joins it. The poll tells the host the focus.
     if slot_holds(lw, pace) { return }
     let real = !(kind is ui.engine.FrameKind.Idle) || lw.sh.has_pending_submit()

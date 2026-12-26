@@ -1,0 +1,139 @@
+/// Spinners that the host turns by itself. A spinner that Blood draws asks for a whole new window at
+/// every refresh, for as long as the app waits for something. macOS can turn a small layer without
+/// the app: then no frame is drawn at all. Where the host cannot, or a spinner is not alone and at
+/// rest, it is drawn as before, at the same angle, so that nobody sees the change.
+namespace ui.engine
+
+/// An arc that turns about its centre, in window points and radians: `a0` to `a1` at time 0 of the
+/// host's clock. `ink` is linear, premultiplied.
+@derive(Eq, Copy)
+pub struct Spin { x: f32, y: f32, radius: f32, half_w: f32, a0: f32, a1: f32, rad_per_s: f32, ink: [f32; 4] }
+
+/// `UI_SYS_MAX_SPINS`.
+pub const SYS_MAX_SPINS: u64 = 16u64
+
+@budget(max_heap_allocs: 0)
+priv fn paints(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64) -> bool {
+    if decl.text_len[i] > 0u32 || decl.kind[i] is .Text | .Button | .Icon | .Surface { .. } { return true }
+    let st = shown.style[i]
+    st.bg is .Some(_) || st.hover_bg is .Some(_) || st.pressed_bg is .Some(_) || st.border is .Some(_)
+        || st.border_w > 0.0 || st.shadow_alpha > 0.0 || st.frost > 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn overlaps(r: ui.Rect, box: ui.Rect) -> bool {
+    r.w > 0.0 && r.h > 0.0 && r.x < box.x + box.w && r.x + r.w > box.x && r.y < box.y + box.h && r.y + r.h > box.y
+}
+
+/// The turning arcs of the frame into `out`; false when one stroke that moves is anything
+/// else, or something is drawn over it or cuts it off.
+@budget(max_heap_allocs: 0)
+priv fn spins_of(decl: ui.engine.Decl, shown: ui.engine.Shown, mut out: Vec<ui.engine.Spin>) -> bool {
+    out.clear()
+    // What fades out lies over the rest, and is no part of the declaration any more.
+    if shown.presented.len() != decl.len() { return false }
+    for ci in 0u64..decl.canvases.len() {
+        let rec: ui.canvas.Rec = decl.canvases[ci]
+        if !rec.drifts { continue }
+        let node = rec.node.to_u64()
+        if node >= shown.presented.len() || shown.scale_at(node) != 1.0 || shown.scale_y_at(node) != 1.0 { return false }
+        let li: Option<u64> = for k in 0u64..shown.lives.len() { if shown.lives[k].node == rec.node { break .Some(k) } } else { .None }
+        let .Some(l) = li else { return false }
+        let live = shown.lives[l]
+        if live.to - live.from != rec.to - rec.from || live.overlay { return false }
+        let at = shown.presented[node]
+        for i in 0u64..(rec.to - rec.from).to_u64() {
+            let .Spin { rad_per_s } = decl.drift[rec.from.to_u64() + i] else { return false }
+            let was = decl.strokes[rec.from.to_u64() + i]
+            let now = shown.live[live.from.to_u64() + i]
+            let arc = std.simd.f16x4.to_array(now.arc)
+            let meta = std.simd.u32x4.to_array(now.meta)
+            let whole = arc[0u64].to_f32() == 0.0 && arc[1u64].to_f32() == 1.0 && arc[2u64].to_f32() == 0.0
+            if meta[3u64] & 0xFFu32 != ui.engine.STROKE_ARC || meta[2u64] != ui.CAP_ROUND || !whole { return false }
+            let speed = rad_per_s.abs()
+            if !(speed >= 0.1 && speed <= 100.0) || out.len() == SYS_MAX_SPINS || out.len() == out.cap() { return false }
+            let c = std.simd.f32x4.to_array(ui.canvas.shifted(now, at.x, at.y).ctrl)
+            let rest = std.simd.f32x4.to_array(was.ctrl)
+            let e = std.simd.f32x4.to_array(now.end_w)
+            let half = e[0u64] + e[2u64]
+            let box = ui.Rect.new(c[0u64] - half, c[1u64] - half, half * 2.0, half * 2.0)
+            let k = live.clip
+            if !ui.engine.is_no_clip(k) && !(box.x >= k.x && box.y >= k.y && box.x + box.w <= k.x + k.w && box.y + box.h <= k.y + k.h) { return false }
+            // The host's layers lie over all that Blood draws, menus included.
+            for j in 0u64..decl.len() {
+                if (j > node || shown.style[j].overlay) && overlaps(shown.presented[j], box) && paints(decl, shown, j) { return false }
+            }
+            for oi in 0u64..decl.canvases.len() {
+                let o = decl.canvases[oi].node.to_u64()
+                if o > node && o < shown.presented.len() && overlaps(shown.presented[o], box) { return false }
+            }
+            let ink = std.simd.f16x4.to_array(now.ink)
+            out.push(Spin {
+                x: c[0u64], y: c[1u64], radius: e[0u64], half_w: e[2u64], a0: rest[2u64], a1: rest[3u64], rad_per_s
+                ink: [ink[0u64].to_f32(), ink[1u64].to_f32(), ink[2u64].to_f32(), ink[3u64].to_f32()]
+            })
+        }
+    }
+    out.len() > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn same_spins(a: Vec<ui.engine.Spin>, b: Vec<ui.engine.Spin>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Decides for the frame just encoded into `c.fb` who turns its spinners, and takes those that the host
+/// turns out of it. True when what the host was told no longer holds: then both change together.
+fn ShellCore.hand_spins(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown: ui.engine.Shown) -> bool {
+    let had = c.spins_out
+    if !c.takes_spins || !decl.drifting() {
+        c.spins.clear()
+        c.spins_before.clear()
+        c.spins_out = false
+        return had
+    }
+    ui.engine.grow_vec(mut c.spins, SYS_MAX_SPINS)
+    ui.engine.grow_vec(mut c.spins_before, SYS_MAX_SPINS)
+    let told = if had { same_spins_as(mut c, decl, shown) } else { false }
+    if told { hide_spins(mut c); return false }
+    // One that slides or fades is elsewhere in each frame: it is handed over once it stood still.
+    let fit = spins_of(decl, shown, mut c.spins)
+    c.spins_out = fit && same_spins(c.spins, c.spins_before)
+    c.spins_before.clear()
+    if fit { for s in c.spins { c.spins_before.push(s) } }
+    if c.spins_out { hide_spins(mut c) }
+    had || c.spins_out
+}
+
+priv fn same_spins_as(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown: ui.engine.Shown) -> bool {
+    spins_of(decl, shown, mut c.spins) && same_spins(c.spins, c.spins_before)
+}
+
+/// Makes the strokes that the host shows invisible: taking them out would move all that follows them.
+@budget(max_heap_allocs: 0)
+priv fn hide_spins(mut c: ui.engine.ShellCore) {
+    for i in 0u64..c.fb.strokes.len() {
+        let st = c.fb.strokes[i]
+        if std.simd.u32x4.to_array(st.meta)[3u64] & 0xFFu32 != ui.engine.STROKE_ARC { continue }
+        let p = std.simd.f32x4.to_array(st.ctrl)
+        let e = std.simd.f32x4.to_array(st.end_w)
+        for s in c.spins {
+            let ink = std.simd.f16x4.to_array(st.ink)
+            if p[0u64] == s.x && p[1u64] == s.y && e[0u64] == s.radius && e[2u64] == s.half_w && ink[3u64].to_f32() == s.ink[3u64]
+                && ink[0u64].to_f32() == s.ink[0u64] && ink[1u64].to_f32() == s.ink[1u64] && ink[2u64].to_f32() == s.ink[2u64] {
+                let none = (0.0f32).to_f16()
+                c.fb.strokes[i] = ui.engine.StrokeInst { ink: std.simd.f16x4.from_array([none, none, none, none]), ..st }
+            }
+        }
+    }
+}
+
+/// `SYS_SPINS`: eleven numbers each.
+pub fn sys_encode_spins(spins: Vec<ui.engine.Spin>, mut m: Vec<u8>) {
+    m.clear()
+    for s in spins {
+        for v in [s.x, s.y, s.radius, s.half_w, s.a0, s.a1, s.rad_per_s, s.ink[0u64], s.ink[1u64], s.ink[2u64], s.ink[3u64]] { sys_put_f32(mut m, v) }
+    }
+}

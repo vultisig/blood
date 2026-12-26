@@ -11,7 +11,7 @@ priv enum One { Main }
 
 priv enum KMsg { Plain { change: ui.FieldChange }, Secret { change: ui.FieldChange }, Slide { x: f32 } }
 
-priv struct Form { store: ui.Secrets, name: ui.TextField, pw: ui.SecretText, secret: bool, hop: bool, slides: bool = false, x: f32 = 0.0 }
+priv struct Form { store: ui.Secrets, name: ui.TextField, pw: ui.SecretText, secret: bool, hop: bool, slides: bool = false, waits: bool = false, x: f32 = 0.0 }
 
 priv fn form(secret: bool, hop: bool) -> Form {
     let store = ui.Secrets.new()
@@ -20,6 +20,7 @@ priv fn form(secret: bool, hop: bool) -> Form {
 
 priv fn draw_form(_w: One, s: Form, mut v: ui.View<KMsg>) {
     v.col("form", ui.Box.fill()) { mut v =>
+        if s.waits { ui.kit.spinner(mut v, "busy", 24.0, ui.Color.srgb(232u8, 184u8, 64u8, 1.0)) }
         if s.slides {
             v.rect("handle", ui.Box { w: .Fixed(400.0), h: .Fixed(30.0) })
             v.on_drag(|ev| .Some(KMsg.Slide { x: ev.x }))
@@ -362,6 +363,28 @@ test "typing: selecting with the mouse gets one frame a refresh, in a plain and 
                 // It ends where the pointer is: six letters, or six dots.
                 assert g.selected == (if secret { 6u64 * ui.SECRET_DOT_LEN } else { 6u64 })
             }
+        }
+    }
+}
+
+test "a spinner that the host turns costs no frame, and one that Blood draws costs each refresh" {
+    provide { ui.WindowHost } {
+        for takes in [false, true] {
+            let d = desk(true, false, false)
+            defer { d.s.store.close(); d.r.close() }
+            d.r.live[0u64].sh.core.takes_spins = takes
+            d.s.waits = true
+            d.begin()
+            for _ in 0u64..1_000u64 { d.turn(0u64) }
+            d.got = Typed {}
+            // Three tenths of a second.
+            for _ in 0u64..1_000u64 { d.turn(0u64) }
+            assert d.r.live[0u64].sh.core.spins_out == takes && slot_link(d.r.live[0u64], 0u64, pace_of(d.r)) != takes
+            assert if takes { d.got.frames == 0u64 } else { d.got.frames >= 35u64 && d.got.frames <= 37u64 }
+            // Typing beside it leaves it where it is, and is one frame a letter.
+            d.turn(1u64)
+            let _ = d.settle()
+            assert d.typed() == 1u64 && d.r.live[0u64].sh.core.spins_out == takes
         }
     }
 }
