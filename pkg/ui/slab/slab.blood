@@ -988,6 +988,8 @@ pub struct Decl {
     icons: Vec<ui.engine.IconAt>
     surfaces: Vec<ui.engine.SurfaceAt> = []
     tris: Vec<ui.engine.TriAt> = []
+    /// Where `bytes` holds dots in place of a shown secret's characters.
+    secrets: Vec<ui.engine.SecretRun> = []
     keys: Vec<ui.engine.KeyBind>
     has_routes: bool = false
     /// Conservative latch: `true` once any `Style` with `overlay == true` is interned since `clear`.
@@ -999,6 +1001,11 @@ pub struct Decl {
     /// Empty in trees with no controls.
     owner_gen: Vec<u64>
 }
+
+/// `len` bytes of `Decl.bytes` from `at` are dots that stand for the bytes of `text` from `from`.
+/// The window puts those in for the length of one `WindowHost.present_frame` and wipes them.
+@derive(Eq, Copy)
+pub struct SecretRun { at: u32, len: u32, from: u32, text: ui.SecretText }
 
 /// Node `node` shows uploaded image `image`, stretched over its rect.
 @derive(Eq, Copy)
@@ -1170,6 +1177,7 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
     d.icons.clear()
     d.surfaces.clear()
     d.tris.clear()
+    d.secrets.clear()
     d.keys.clear()
     d.has_routes = false
     d.has_overlay = false

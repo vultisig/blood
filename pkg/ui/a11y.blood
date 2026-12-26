@@ -83,6 +83,8 @@ pub const SELECTED: u8 = 4u8
 pub const DISABLED: u8 = 8u8
 pub const SELECTABLE: u8 = 16u8
 pub const READ_ONLY: u8 = 32u8
+/// A field whose text is not shown, or a box that shows a secret. Its value is dots.
+pub const SECURE: u8 = 64u8
 
 namespace ui.engine
 
@@ -106,6 +108,9 @@ pub struct Sem {
     pos_in_set: u64
     set_size: u64
     bounds: ui.Rect
+    /// The secret whose characters replace the dots of `value` for the host call, when the app
+    /// asked for it to be read out.
+    secret: Option<ui.SecretText> = .None
 }
 
 @budget(max_heap_allocs: 0)
@@ -889,6 +894,9 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         let is_draggable = false
         let is_input_handler = false
         let field_label = Option<(u32, u32)>.None
+        let secret_label = Option<(u32, u32)>.None
+        let secret = Option<ui.SecretText>.None
+        let secret_rev = 0u64
         let flags: u8 = 0u8
         let vat: u32 = 0u32
         let vlen: u32 = 0u32
@@ -905,6 +913,10 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 is_draggable = is_draggable || mk.draggable
                 is_input_handler = is_input_handler || mk.input_handler
                 if mk.field_label is .Some(_) { field_label = mk.field_label }
+                if mk.secret_label is .Some(_) {
+                    secret_label = mk.secret_label
+                    if mk.value_len > 0u32 { secret = mk.secret; secret_rev = mk.secret_rev }
+                }
                 flags = flags | mk.flags
                 if mk.value_len > 0u32 {
                     vat = mk.value_at
@@ -1028,9 +1040,9 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 a11y_emitted_ancestor_overflow(decl, shown, a.curr.ids, p, origins)
             }
             let raw_llen = if k is ui.engine.Kind.Text || k is ui.engine.Kind.Button { decl.text_len[i] } else { 0u32 }
-            let (label_at, label_len) = field_label ?? (decl.text_at[i], raw_llen)
+            let (label_at, label_len) = field_label ?? (secret_label ?? (decl.text_at[i], raw_llen))
             let (lat, llen) = if label_len != 0u32 { put_text(mut a.curr, decl.bytes, label_at, label_len) } else { (0u32, 0u32) }
-            let final_role = if field_label is .Some(_) { ui.engine.Role.TextField } else if is_switch { ui.engine.Role.Switch } else if is_dialog { ui.engine.Role.Dialog } else { value }
+            let final_role = if field_label is .Some(_) { ui.engine.Role.TextField } else if secret_label is .Some(_) { ui.engine.Role.Label } else if is_switch { ui.engine.Role.Switch } else if is_dialog { ui.engine.Role.Dialog } else { value }
             let (vstart, vcopied) = if vlen == 0u32 { (0u32, 0u32) } else { put_text(mut a.curr, decl.bytes, vat, vlen) }
             let pos: u64 = if seat is ui.engine.Seat.Row { pos, of: _ } { pos } else { 0 }
             let of: u64 = if seat is ui.engine.Seat.Row { pos: _, of } { of } else { 0 }
@@ -1046,11 +1058,12 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 label: text_hash(a.curr.bytes, lat, llen)
                 value_at: vstart
                 value_len: vcopied
-                value: if vcopied == 0u32 { std.hash.FNV_BASIS } else { text_hash(decl.bytes, vat, vcopied) }
+                value: if vcopied == 0u32 { std.hash.FNV_BASIS } else { text_hash(decl.bytes, vat, vcopied) ^ secret_rev }
                 flags
                 pos_in_set: pos
                 set_size: of
                 bounds: ui.Rect { x: r.x - o.x, y: r.y - o.y, w: r.w, h: r.h }
+                secret
             })
             let sem_ix = a.curr.nodes.len() - 1u64
             let has_children = decl.end[i].to_u64() > i + 1u64
@@ -1206,6 +1219,9 @@ fn mark_signature(decl: Decl) -> u64 {
             | (if mark.is_heading { 128u64 } else { 0u64 })
         h = (h ^ mark.node.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
         h = (h ^ ((mark.flags.to_u64() << 8u64) | bits)).wrapping_mul(std.hash.FNV_PRIME)
+        if mark.secret_label is .Some((sat, slen)) {
+            h = (h ^ text_hash(decl.bytes, sat, slen) ^ mark.secret_rev).wrapping_mul(std.hash.FNV_PRIME)
+        }
         if mark.field_label is .Some((lat, llen)) {
             h = (h ^ llen.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
             if llen != 0u32 {
@@ -1316,6 +1332,12 @@ pub fn Access.pack_update(
     a.update.focus
 }
 
+/// The nodes of the committed tree that read a secret out, with that secret.
+fn Access.read_secrets(a: ui.engine.Access, mut out: Vec<(u64, ui.SecretText)>) {
+    out.clear()
+    for n in a.curr.nodes { if n.secret is .Some(t) { out.push((n.id.bits, t)) } }
+}
+
 /// Packs the entire committed `a.curr` tree into caller-owned C ABI buffers (used when coalescing
 /// multiple uncommitted `step` updates before a single native `flush`).
 pub fn Access.pack_full(
@@ -1398,6 +1420,7 @@ pub fn Access.speak(a: ui.engine.Access, id: ui.Id) -> str {
         if (value.flags & ui.SELECTED) != 0u8 { out.push(", selected") }
         if (value.flags & ui.DISABLED) != 0u8 { out.push(", dimmed") }
         if (value.flags & ui.READ_ONLY) != 0u8 { out.push(", read-only") }
+        if (value.flags & ui.SECURE) != 0u8 { out.push(", secure") }
         if value.set_size > 0 {
             out.push(", ")
             out.push_u64(value.pos_in_set)

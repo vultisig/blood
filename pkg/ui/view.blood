@@ -1816,6 +1816,8 @@ pub struct FieldBinding {
     read_only: bool = false
     pub input_owner: FieldBinding.InputOwner = .Scene
     editor: Option<EditorTarget> = .None
+    /// Set by `View.secret_field`: the field shows dots and its characters go to this text.
+    secret: Option<ui.SecretText> = .None
 }
 
 /// Whether a declared field is edited by `Scene` (`View.field` / `View.text_field`) or by a
@@ -2473,6 +2475,109 @@ pub fn View.text_field<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.TextFi
     if emitted is .Some(change) { v.reply = .Some(send(move change)) }
 }
 
+priv fn secret_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.FieldSpec) -> Option<ui.FieldChange> {
+    let f = t.dots()
+    f.read_only = !t.is_live()
+    let emitted = text_field_declare(mut v, key, label, f, spec)
+    v.fields[v.fields.len() - 1].secret = .Some(t)
+    v.decl.marks[v.decl.marks.len() - 1].flags |= ui.SECURE
+    emitted
+}
+
+/// A single-line field for a password or another secret, bound to `t`. It shows a dot for each
+/// character; `send`'s change carries dots too, so a message never holds the text. Pass it to
+/// [[SecretText.apply_change]].
+///
+/// While it has the focus and the window is key, the Mac host turns on secure keyboard input and
+/// keeps the input method, autocorrection and composition out. Paste works; copy, cut and undo do
+/// not. A screen reader is told that it is a secure field, and reads dots.
+@inline
+pub fn View.secret_field<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.FieldSpec, send: |move ui.FieldChange| -> Msg) {
+    let emitted = secret_field_declare(mut v, key, label, t, spec)
+    if emitted is .Some(change) { v.reply = .Some(send(move change)) }
+}
+
+/// How [[View.secret_text]] sets a secret.
+@derive(Copy)
+pub struct SecretTextSpec {
+    /// Colors and padding of each character. The font is `font`, not the style's.
+    style: ui.StyleId = ui.StyleId.none()
+    /// Must be a monospaced face: every character gets the same width.
+    font: ui.Font = ui.Font { scale: 1.0, face: ui.FACE_MONO }
+    /// Characters in one line; `0` keeps them all in one.
+    per_row: u64 = 0u64
+    /// Hands the text itself to the screen reader. Without it only `label` is read.
+    spoken: bool = false
+}
+
+/// Shows the secret `t`, for as long as `draw` declares it.
+///
+/// Each character is a run of its own, so the system's text caches never see two of them
+/// together. The declaration holds dots; the host gets the characters in a buffer that is wiped
+/// when its call returns. Not recorded in an enclosing memo.
+pub fn View.secret_text<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.SecretTextSpec) {
+    v.memo.recording = .None
+    v.memo_poisoned = true
+    let lens: Vec<u32> = []
+    let wides: Vec<bool> = []
+    let _ = t.with_bytes(|bytes: [u8]| {
+        let at = 0u64
+        while at < bytes.len {
+            let next = ui.next_utf8_cluster(bytes, at, bytes.len)
+            lens.push((next - at).to_u32())
+            wides.push(ui.utf8_scalar(bytes, at, next).0 >= 0x1100u32)
+            at = next
+        }
+    })
+    let one = v.measure_text("0", spec.font)
+    let cell = if one > 0.0 { one } else { spec.font.effective_pt() * 0.62 }
+    let slot = resolve_style_slot(v.decl, spec.style)
+    let count = lens.len()
+    let per_row = if spec.per_row == 0u64 { std.num.max<u64>(count, 1u64) } else { spec.per_row }
+    let box = v.open_col(key, ui.Box { w: .Hug, h: .Hug, gap: 0.0 })
+    let node = (v.decl.len() - 1u64).to_u32()
+    let label_at = v.decl.bytes.len().to_u32()
+    std.buf.push_str(mut v.decl.bytes.items, label)
+    let value_at = v.decl.bytes.len().to_u32()
+    if spec.spoken { for n in lens { std.buf.push_str(mut v.decl.bytes.items, secret_filler(n)) } }
+    let value_len = v.decl.bytes.len().to_u32() - value_at
+    v.decl.marks.push(ui.engine.Mark {
+        node, secret_label: .Some((label_at, label.len().to_u32())), secret: .Some(t), secret_rev: t.rev()
+        flags: ui.SECURE, value_at, value_len
+    })
+    let from = 0u32
+    let i = 0u64
+    let row = 0u64
+    while i < count {
+        let line = v.open_row_ix(row, ui.Box { w: .Hug, h: .Hug, gap: 0.0 })
+        let stop = std.num.min<u64>(i + per_row, count)
+        while i < stop {
+            let len = lens[i]
+            let dots = secret_filler(len)
+            let id = scope_id(v).index(i)
+            let w = if wides[i] { cell * 2.0 } else { cell }
+            let glyph = put_id_styled(mut v, id, .Text, .Fixed { pt: w }, .Hug, 0.0, .None, dots, spec.font, slot)
+            v.decl.marks.push(ui.engine.Mark { node: glyph, decorative: true, flags: 0u8, value_at: 0u32, value_len: 0u32 })
+            v.decl.secrets.push(ui.engine.SecretRun { at: v.decl.text_at[glyph.to_u64()], len, from, text: t })
+            from += len
+            i += 1u64
+        }
+        v.end(move line)
+        row += 1u64
+    }
+    v.end(move box)
+}
+
+/// `len` bytes of dots or, where three do not go into it, of something as plain.
+priv fn secret_filler(len: u32) -> str {
+    let out = ""
+    let left = len
+    while left >= 3u32 { out.push("•"); left -= 3u32 }
+    if left == 2u32 { out.push("·") }
+    if left == 1u32 { out.push("*") }
+    out
+}
+
 priv fn take_field_change<Msg>(mut v: View<Msg>, f: ui.TextField) -> Option<ui.FieldChange> {
     if v.request is .Some(request) {
         if request.route.target.owner.key == v.last_id().bits {
@@ -3005,6 +3110,11 @@ pub struct Mark {
     decorative: bool = false
     draggable: bool = false
     input_handler: bool = false
+    /// Set by `View.secret_text`: what a screen reader calls the box, and the text it stands for
+    /// with its revision, since the dots of two secrets may be the same.
+    secret_label: Option<(u32, u32)> = Option.None
+    secret: Option<ui.SecretText> = .None
+    secret_rev: u64 = 0u64
     flags: u8
     value_at: u32
     value_len: u32

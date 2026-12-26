@@ -1,5 +1,5 @@
 // Native Windows desktop shell for Blood UI (pkg/ui/win/shell_win.c):
-// Implements all 59 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
+// Implements all 61 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
 // - pkg/ui/ui_host_table.h (Win32 SRWLOCK + CONDITION_VARIABLE 16-slot ABA-safe handle table)
 // - pkg/ui/ui_ime.h (RFC-3629 UTF-8 clamping + UiImeCommitQueue FIFO)
 // - pkg/ui/win/d3d12_win.c (owned D3D12 renderer + offline signed DXIL)
@@ -3806,6 +3806,7 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     BORROW_SHELL(s, host);
     if (!s || !cursor || count == 0uLL) return 0uLL;
     UiImeCursor next = cursor[0];
+    if (next.active == UI_IME_SECURE) next = (UiImeCursor){ 0 };
     bool deactivated = false;
     AcquireSRWLockExclusive(&s->mu);
     deactivated = (s->ime_cursor.active != 0u && next.active == 0u);
@@ -3905,3 +3906,10 @@ uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
 uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t len) {
     return ui_win_clipboard_set_utf8(host, text, len) ? 1 : 0;
 }
+
+// Not yet written for Windows: refuse, so that the app does not take a plain copy for a secret one.
+uint64_t blood_ui_clipboard_write_secret(uint64_t host, const uint8_t *text, uint64_t len, uint64_t ms) {
+    (void)host; (void)text; (void)len; (void)ms;
+    return 0uLL;
+}
+uint64_t blood_ui_clipboard_forget(uint64_t host) { (void)host; return 0uLL; }

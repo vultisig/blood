@@ -2,7 +2,7 @@
 /// C ABI layout, multi-window isolation, HUD panel flags & stacking levels, display queries,
 /// capability-gated short-circuiting, live cross-platform FFI dispatch, synchronous live-resize
 /// callbacks + re-entrancy guard, SurfaceMode min_w_pt/min_h_pt/scale_1x, zero-PNG BGRA8
-/// read_pixels + HostText, and 59-symbol parity
+/// read_pixels + HostText, and 61-symbol parity
 /// across `ui.WindowHost`, derived `pkg/ui/ui_host_abi_gen.h`, `pkg/ui/ui_host_abi.h`, and the native OS hosts.
 namespace ui.window_host_tests
 
@@ -167,7 +167,7 @@ priv fn host_bin_name(stem: str) -> str {
 
 priv fn all_blood_ui_syms() -> Vec<str> {
     [
-        // Core (32)
+        // Core (36)
         "blood_ui_capabilities",
         "blood_ui_now_ns",
         "blood_ui_open",
@@ -192,6 +192,8 @@ priv fn all_blood_ui_syms() -> Vec<str> {
         "blood_ui_field_offsets",
         "blood_ui_clipboard_read",
         "blood_ui_clipboard_write",
+        "blood_ui_clipboard_write_secret",
+        "blood_ui_clipboard_forget",
         "blood_ui_measure_text",
         "blood_ui_font_metrics",
         "blood_ui_image",
@@ -1039,20 +1041,20 @@ test "SurfaceMode unified_toolbar and min_w_pt/min_h_pt defaults, headless live-
     }
 }
 
-test "ui_host_abi_gen.h matches @derive(abi.C) byte-for-byte and all 59 WindowHost symbols pass C23 ABI and export checks" {
+test "ui_host_abi_gen.h matches @derive(abi.C) byte-for-byte and all 61 WindowHost symbols pass C23 ABI and export checks" {
     assert ui.OVERLAY_HIT_CAP == ui.engine.MAX_CLIPS
     let syms = all_blood_ui_syms()
-    assert syms.len() == 59u64
+    assert syms.len() == 61u64
 
     let raw_svc: str = ui.C_for_WindowHost()
     assert raw_svc.contains("blood_ui_live_relayout_cb")
     assert !raw_svc.contains("set_external_texture") && !raw_svc.contains("blood_mac_")
     assert !raw_svc.contains("nswindow") && !raw_svc.contains("post_pass")
     let raw_syms = extract_extern_blood_ui_syms(raw_svc)
-    assert raw_syms.len() == 60u64
+    assert raw_syms.len() == 62u64
     let derived_header: str = ui.host_abi_c_header()
     let gen_syms = extract_extern_blood_ui_syms(derived_header)
-    assert gen_syms.len() == 59u64
+    assert gen_syms.len() == 61u64
     for i in 0u64..syms.len() {
         assert gen_syms[i] == syms[i]
     }

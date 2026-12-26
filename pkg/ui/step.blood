@@ -172,6 +172,10 @@ pub struct Scene<Msg> {
     clipboard: str
     /// True after a local copy/cut until the next sync_field_clipboard_out flush attempt (not retried on failure without a host change counter).
     clipboard_dirty: bool = false
+    /// What `Cmds.copy_secret` or `Cmds.forget_copied` asked for, until the host is at hand.
+    secret_out: Option<ui.engine.SecretOut> = .None
+    /// How the last `Cmds.copy_secret` went.
+    secret_copy: ui.SecretCopy = ui.SecretCopy.Refused
     host_clip: HostClip = .Local
     /// True iff the most recent painted step changed any `View.surface` placement; cleared on `Idle`.
     surfaces_dirty: bool = false
@@ -1610,6 +1614,8 @@ priv fn run_effect<Msg>(mut w: ui.Scene<Msg>, move effect: ui.Effect<Msg>) {
         }
         ui.Effect.Quit => { w.quit = true }
         ui.Effect.Fullscreen => { w.fullscreen = !w.fullscreen }
+        ui.Effect.CopySecret { text, ms } => { w.secret_out = .Some(ui.engine.SecretOut.Copy { text, ms }) }
+        ui.Effect.ForgetCopied => { w.secret_out = .Some(ui.engine.SecretOut.Forget) }
         ui.Effect.Authority(change) => {
             if ui.engine.authorize(mut w, change) { w.live_routes_hash = std.hash.mix64(w.live_routes_hash ^ 1u64) }
             validate_pending_focus(mut w)

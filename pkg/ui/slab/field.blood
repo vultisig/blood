@@ -374,6 +374,7 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), sel_lo.to_u64(), sel_lo.to_u64())
         let u16_hi = if sel_lo == sel_hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), sel_hi.to_u64(), sel_hi.to_u64()) }
         shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + oy, 1.5, h), u16_lo, u16_hi)
+        if f.secret is .Some(_) { shown.ime_cursor.active = ui.IME_SECURE }
     }
 }
 
@@ -680,7 +681,26 @@ fn field_change<Msg>(mut w: ui.Scene<Msg>,
     .Some(field_change_at(w, field, operation, move text, sel, f.text_rev))
 }
 
+/// The text a field hands its characters to, when it is a `View.secret_field`.
+@budget(max_heap_allocs: 0)
+fn field_secret<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<ui.SecretText> {
+    let .Some(f) = current_field(w, field) else { return .None }
+    f.secret
+}
+
+/// The change for what waits in `t`'s inlet: as many dots as there are characters.
+fn secret_change<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, t: ui.SecretText, operation: ui.FieldOperation) -> Option<PendingField> {
+    let n = t.offered()
+    if n == 0u64 { return .None }
+    field_change(mut w, field, operation, ui.secret_dots(n))
+}
+
 fn field_type<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, move text: str) -> Option<PendingField> {
+    if field_secret(w, field) is .Some(t) {
+        let _ = t.offer(text)
+        std.text.zeroize(mut text)
+        return secret_change(mut w, field, t, .Type)
+    }
     field_change(mut w, field, ui.FieldOperation.Type, move text)
 }
 
@@ -709,12 +729,15 @@ fn field_select_all<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField>
 }
 
 fn field_undo<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, redo: bool) -> Option<PendingField> {
+    if field_secret(w, field) is .Some(_) { return .None }
     let op = if redo { ui.FieldOperation.Redo } else { ui.FieldOperation.Undo }
     field_change(mut w, field, op, "")
 }
 
+/// The selected text, for copy and cut. A secret field has none to give.
 fn field_selection_text<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<str> {
     let .Some(f) = current_field(w, field) else { return .None }
+    if f.secret is .Some(_) { return .None }
     let sel = input_selection(w, field, f)
     let .Some(span) = current_span(w, field) else { return .None }
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
@@ -785,6 +808,50 @@ fn host_write_selection<Msg>(mut w: ui.Scene<Msg>, host: u64, id: ui.Id) -> ui.H
     .Wrote
 }
 
+/// Where secret characters come from: the oldest committed text and the pasteboard.
+service SecretReadHost {
+    fn commit(host: u64, mut out: [u8]) -> u64
+    fn clipboard(host: u64, mut out: [u8]) -> u64
+}
+
+priv layer SecretReadHost.Live: SecretReadHost needs { ui.WindowHost } {
+    fn commit(host: u64, mut out: [u8]) -> u64 { ui.WindowHost.ime_commit(host, mut out) }
+    fn clipboard(host: u64, mut out: [u8]) -> u64 { ui.WindowHost.clipboard_read(host, mut out) }
+}
+
+priv fn secret_from_clipboard(t: ui.SecretText, host: u64) -> bool needs { ui.WindowHost } {
+    provide { SecretReadHost.Live } { secret_read_clipboard(t, host) }
+}
+
+/// Reads the pasteboard straight into `t`'s inlet, by way of one buffer that is wiped.
+fn secret_read_clipboard(t: ui.SecretText, host: u64) -> bool needs { SecretReadHost } {
+    t.withdraw()
+    let buf: Vec<u8> = Vec.with_capacity_u8(ui.SECRET_CAP)
+    for _i in 0u64..ui.SECRET_CAP { buf.push(0u8) }
+    let got = SecretReadHost.clipboard(host, mut buf)
+    let n = if got <= ui.SECRET_CAP { t.offer(buf.view_of()[0u64..got]) } else { 0u64 }
+    std.mem.volatile_zero(mut buf)
+    n > 0u64
+}
+
+/// Takes the oldest committed text of the host straight into the focused secret field's inlet.
+/// `false` when the focus is on no such field; then the text is still the host's to hand out.
+fn secret_from_commit<Msg>(w: ui.Scene<Msg>, host: u64, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
+    if host == 0u64 || ev.kind != ui.engine.EV_COMMIT { return false }
+    let .Some(f) = focused_single_field(w) else { return false }
+    let .Some(t) = f.secret else { return false }
+    provide { SecretReadHost.Live } { secret_read_commit(t, host) }
+    true
+}
+
+fn secret_read_commit(t: ui.SecretText, host: u64) needs { SecretReadHost } {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let got = SecretReadHost.commit(host, mut buf)
+    let all: [u8] = buf
+    let _ = t.offer(all[0u64..std.num.min<u64>(got, 1024u64)])
+    std.mem.volatile_zero(mut buf)
+}
+
 pub fn sync_field_clipboard_in<Msg>(mut w: ui.Scene<Msg>, host: u64, ev: ui.engine.HostEvent) needs { ui.WindowHost } {
     w.host_clip = .Local
     if host == 0u64 { return }
@@ -798,6 +865,10 @@ pub fn sync_field_clipboard_in<Msg>(mut w: ui.Scene<Msg>, host: u64, ev: ui.engi
     let .Some(f) = focused_single_field(w) else { return }
     match edit {
         .Paste => {
+            if f.secret is .Some(t) {
+                w.host_clip = if secret_from_clipboard(t, host) { .Read } else { .Rejected }
+                return
+            }
             w.clipboard_dirty = false
             match host_clipboard_read(host) {
                 .Some(sys_text) => { w.clipboard = move sys_text; w.host_clip = .Read }
@@ -809,10 +880,30 @@ pub fn sync_field_clipboard_in<Msg>(mut w: ui.Scene<Msg>, host: u64, ev: ui.engi
     }
 }
 
+@derive(Copy)
+enum SecretOut { Copy { text: ui.SecretText, ms: u64 }, Forget }
+
+/// Copies `text` without a `str` in between, by way of one buffer that is wiped.
+fn host_copy_secret(host: u64, text: ui.SecretText, ms: u64) -> ui.SecretCopy needs { ui.WindowHost } {
+    if host == 0u64 { return .Refused }
+    let buf: Vec<u8> = Vec.with_capacity_u8(ui.SECRET_CAP)
+    let _ = text.with_bytes(|bytes: [u8]| { buf.push_bytes(bytes) })
+    let done = if buf.is_empty() { 0u64 } else { ui.WindowHost.clipboard_write_secret(host, buf.view_of(), ms) }
+    std.crypto.Wipe.wipe_in_place(mut buf)
+    match done { 1u64 => .Guarded, 2u64 => .WhileRunning, _ => .Refused }
+}
+
 /// Flushes once to the host clipboard and always clears `clipboard_dirty`: `WindowHost` has no
 /// clipboard change counter, so retrying later could overwrite newer clipboard data or keep allocating.
 pub fn sync_field_clipboard_out<Msg>(mut w: ui.Scene<Msg>, host: u64) needs { ui.WindowHost } {
     w.host_clip = .Local
+    if w.secret_out is .Some(out) {
+        w.secret_out = .None
+        match out {
+            .Copy { text, ms } => { w.secret_copy = host_copy_secret(host, text, ms) }
+            .Forget => { if host != 0u64 { let _ = ui.WindowHost.clipboard_forget(host) } }
+        }
+    }
     if !w.clipboard_dirty { return }
     w.clipboard_dirty = false
     if host != 0u64 && w.clipboard.len > 0u64 {
@@ -848,6 +939,11 @@ fn field_cut<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField> {
 fn field_paste<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField> {
     let gate = w.host_clip
     w.host_clip = .Local
+    if field_secret(w, field) is .Some(t) {
+        if gate is .Rejected { return .None }
+        if !(gate is .Read) { let _ = t.offer(w.clipboard) }
+        return secret_change(mut w, field, t, .Paste)
+    }
     if gate is .Rejected || w.clipboard.len == 0 { return .None }
     let clean = ui.field_single_line(w.clipboard)
     if clean.len == 0u64 { return .None }
@@ -886,6 +982,7 @@ priv fn field_single_line_with_cursors(text: str, cursor_start: u32, cursor_end:
 
 fn field_preedit<Msg>(mut w: ui.Scene<Msg>, text: str, cursor_start: u32, cursor_end: u32) -> bool {
     let .Some(f) = focused_single_field(w) else { return false }
+    if f.secret is .Some(_) { return w.eph.clear_preedit() }
     let (clean, cs, ce) = field_single_line_with_cursors(text, cursor_start, cursor_end)
     if clean.len == 0u64 {
         return w.eph.clear_preedit()
@@ -898,6 +995,11 @@ fn field_commit<Msg>(mut w: ui.Scene<Msg>, text: str, composed: bool) -> CommitP
     let .Some(f) = focused_single_field(w) else { return CommitPrep { pending: .None, had: false } }
     let field = f.id
     let (had, pre) = w.eph.take_commit_preedit(field)
+    if f.secret is .Some(t) {
+        // An empty text says that `secret_from_commit` took the characters already.
+        if text.len > 0u64 { let _ = t.offer(text) }
+        return CommitPrep { pending: secret_change(mut w, field, t, .Type), had }
+    }
     let clean = ui.field_single_line(text)
     if clean.len == 0u64 {
         let flushed = flush_deferred_selection(mut w)

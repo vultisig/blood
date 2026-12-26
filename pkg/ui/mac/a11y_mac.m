@@ -78,12 +78,16 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, assign) uint32_t     setSize;
 @property (nonatomic, copy)   NSString    *labelText;
 @property (nonatomic, copy)   NSString    *valueText;
+// A shown secret that the app lets a screen reader read: bytes of ours, wiped when they change or
+// go. A string is made from them only when it is asked for.
+@property (nonatomic, strong) NSMutableData *secretValue;
 @property (nonatomic, assign) NSUInteger   orderIndex;
 @property (nonatomic, assign) uint64_t     seenSeq;
 @property (nonatomic, assign) uint64_t     addedSeq;
 @property (nonatomic, assign) uint8_t      visitState;
 @property (nonatomic, strong) NSMutableArray<UiA11yElement *> *childList;
 - (void)invalidateElement;
+- (void)wipeSecret;
 @end
 
 @interface UiA11yStore : NSObject
@@ -117,6 +121,17 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     return self;
 }
 
+- (void)wipeSecret {
+    if (_secretValue) {
+        void *p = _secretValue.mutableBytes;
+        memset(p, 0, _secretValue.length);
+        __asm__ __volatile__("" : : "r"(p) : "memory"); // Keeps the store.
+    }
+    _secretValue = nil;
+}
+
+- (void)dealloc { [self wipeSecret]; }
+
 - (BOOL)isAccessibilityElement {
     return YES;
 }
@@ -128,6 +143,9 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 - (NSAccessibilitySubrole)accessibilitySubrole {
     if (self.roleRaw == UI_A11Y_ROLE_LIST_ITEM) return NSAccessibilityTableRowSubrole;
     if (self.roleRaw == UI_A11Y_ROLE_DIALOG) return NSAccessibilityDialogSubrole;
+    if (self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD && (self.flagsRaw & UI_A11Y_FLAG_SECURE) != 0u) {
+        return NSAccessibilitySecureTextFieldSubrole;
+    }
     return nil;
 }
 
@@ -149,7 +167,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     // A switch speaks its label through accessibilityTitle and its state through the @0/@1 value.
     if (self.roleRaw == UI_A11Y_ROLE_SWITCH) return nil;
     if ((self.roleRaw == UI_A11Y_ROLE_LABEL || self.roleRaw == UI_A11Y_ROLE_HEADING) &&
-        self.valueText.length == 0) {
+        self.valueText.length == 0 && self.secretValue.length == 0) {
         return nil;
     }
     if (self.valueText.length > 0 && [self.labelText isEqualToString:self.valueText]) return nil;
@@ -171,6 +189,9 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
         if ([self.valueText isEqualToString:@"mixed"]) return @2;
         return @0;
     }
+    if (self.secretValue.length > 0) {
+        return [[NSString alloc] initWithData:self.secretValue encoding:NSUTF8StringEncoding];
+    }
     if (self.valueText.length > 0) {
         if (self.roleRaw == UI_A11Y_ROLE_BUTTON && [self.valueText isEqualToString:self.labelText]) {
             return (self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u ? @1 : nil;
@@ -186,6 +207,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 
 // The OS may retain a removed object across a later reuse of the same id.
 - (void)invalidateElement {
+    [self wipeSecret];
     self.store = nil;
     self.flagsRaw = UI_A11Y_FLAG_DISABLED;
     [self.childList removeAllObjects];
@@ -635,7 +657,17 @@ bool ui_mac_a11y_update(
                 have_prev_any = true;
             }
             NSString *next_label = utf8_slice(text_bytes, text_len, n->label_at, n->label_len);
-            NSString *next_value = utf8_slice(text_bytes, text_len, n->value_at, n->value_len);
+            // The value of a shown secret goes to bytes of ours and never into `valueText`.
+            bool secret = n->role != UI_A11Y_ROLE_TEXT_FIELD && (n->flags & UI_A11Y_FLAG_SECURE) != 0u;
+            bool has_secret = secret && text_bytes && n->value_len > 0u && n->value_at <= text_len &&
+                n->value_len <= text_len - n->value_at;
+            bool secret_diff = el.secretValue.length != (has_secret ? n->value_len : 0u) ||
+                (has_secret && memcmp(el.secretValue.bytes, text_bytes + n->value_at, n->value_len) != 0);
+            if (secret_diff) {
+                [el wipeSecret];
+                if (has_secret) el.secretValue = [NSMutableData dataWithBytes:text_bytes + n->value_at length:n->value_len];
+            }
+            NSString *next_value = secret ? @"" : utf8_slice(text_bytes, text_len, n->value_at, n->value_len);
             if (!is_new) {
                 if (el.relX != n->x || el.relY != n->y || el.relW != n->w || el.relH != n->h ||
                     el.roleRaw != n->role) {
@@ -643,7 +675,7 @@ bool ui_mac_a11y_update(
                 }
                 if (view) {
                     bool label_diff = ![el.labelText isEqualToString:next_label];
-                    bool value_diff = ![el.valueText isEqualToString:next_value];
+                    bool value_diff = secret_diff || ![el.valueText isEqualToString:next_value];
                     bool checked_diff = ((el.flagsRaw ^ n->flags) & UI_A11Y_FLAG_CHECKED) != 0u;
                     if ((n->role == UI_A11Y_ROLE_BUTTON || n->role == UI_A11Y_ROLE_SWITCH) && label_diff) {
                         if (!title_changed_els) title_changed_els = [NSMutableArray array];

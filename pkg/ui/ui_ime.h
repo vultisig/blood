@@ -79,6 +79,12 @@ static inline uint32_t ui_utf8_scalar_at(const uint8_t *s, size_t len, size_t i)
     return (cp != 0u || s[i] == 0u) ? cp : 0xFFFDu;
 }
 
+// Overwrites a slot that held committed text, which may be a password; the barrier keeps the store.
+static inline void ui_ime_wipe(char *slot, size_t n) {
+    memset(slot, 0, n);
+    __asm__ __volatile__("" : : "r"(slot) : "memory");
+}
+
 // Fixed-capacity FIFO queue of NUL-terminated UTF-8 IME commit payloads (zero-init is empty).
 typedef struct UiImeCommitQueue {
     char     slots[UI_IME_COMMIT_MAX][UI_IME_BUF_CAP];
@@ -107,7 +113,7 @@ static inline uint32_t ui_ime_commit_queue_push(UiImeCommitQueue *q, const uint8
 static inline void ui_ime_commit_queue_unpush(UiImeCommitQueue *q) {
     if (!q || q->count == 0u) return;
     uint32_t slot = (q->tail + UI_IME_COMMIT_MAX - 1u) % UI_IME_COMMIT_MAX;
-    q->slots[slot][0] = '\0';
+    ui_ime_wipe(q->slots[slot], q->lens[slot]);
     q->lens[slot] = 0u;
     q->tail = slot;
     q->count--;
@@ -135,7 +141,7 @@ static inline size_t ui_ime_commit_queue_pop(UiImeCommitQueue *q, uint8_t *out, 
     if (out_cap < valid) return 0u;
     if (valid > 0u) memcpy(out, q->slots[slot], valid);
     if (valid < out_cap) out[valid] = 0u;
-    q->slots[slot][0] = '\0';
+    ui_ime_wipe(q->slots[slot], slen);
     q->lens[slot] = 0u;
     q->head = (slot + 1u) % UI_IME_COMMIT_MAX;
     q->count--;

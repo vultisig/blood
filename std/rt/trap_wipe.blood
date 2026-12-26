@@ -212,3 +212,9 @@ pub fn trap_wipe_linked() -> u64 {
     trap_wipe_unlock()
     count
 }
+
+/// [[trap_wipe_node_new]] over `bytes`. `0` under the VM.
+pub fn trap_wipe_node_for_bytes(bytes: [u8]) -> u64 {
+    if std.perf.steps() != 0u64 { return 0u64 }
+    trap_wipe_node_new(trap_wipe_slice_ptr(bytes), bytes.len())
+}

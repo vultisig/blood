@@ -43,6 +43,7 @@
 #include "../ui_shell_core.h"
 #include "../ui_ime.h"
 #include "../ui_inbox.h"
+#include "secret_mac.h"
 
 #define INBOX_CAP 256
 #define BENCH_MAX 512
@@ -317,6 +318,30 @@ static bool match_live_windowed_shell(void *ptr, void *ctx) {
 
 static bool any_live_windowed_shell(void) {
     return ui_host_table_for_each(&g_shells, match_live_windowed_shell, NULL);
+}
+
+// Secure keyboard input is on while a secret field has the focus in the key window, and at no
+// other time. `leaving` is a window that is giving up key or closing, which may still claim it.
+static bool match_secure_key_window(void *ptr, void *ctx) {
+    MacShell *cand = (MacShell *)ptr;
+    if (cand->headless || !cand->window || (__bridge void *)cand->window == ctx) return false;
+    pthread_mutex_lock(&cand->mu);
+    bool secure = cand->ime_cursor.active == UI_IME_SECURE;
+    pthread_mutex_unlock(&cand->mu);
+    return secure && cand->window.isKeyWindow;
+}
+
+static void sync_secure_input(NSWindow *leaving) {
+    if (![NSThread isMainThread]) return;
+    mac_secure_dead_reset();
+    mac_secure_input_set(ui_host_table_for_each(&g_shells, match_secure_key_window, (__bridge void *)leaving));
+}
+
+static bool shell_takes_secret(MacShell *s) {
+    pthread_mutex_lock(&s->mu);
+    bool secure = s->ime_cursor.active == UI_IME_SECURE;
+    pthread_mutex_unlock(&s->mu);
+    return secure;
 }
 
 static bool match_headless_inbox_pending(void *ptr, void *ctx) {
@@ -640,6 +665,22 @@ static uint64_t inbox_drain_locked(MacShell *s, HostEvent *ev_buf, uint64_t ev_c
     if (s->quit_pending) (void)inbox_flush_quit_locked(s);
     (void)inbox_flush_repaint_locked(s);
     return written;
+}
+
+// Queues typed secret text. The event says how long it is and nothing else.
+static void inbox_push_secret(MacShell *s, const uint8_t *utf8, size_t len, bool repeat, uint64_t ts) {
+    pthread_mutex_lock(&s->mu);
+    uint32_t queued = ui_ime_commit_queue_push(&s->ime_commits, utf8, len);
+    if (queued > 0u) {
+        while (inbox_free_locked(s) < 1u) {
+            if (!ui_inbox_evict_one(s->inbox, INBOX_CAP, s->inbox_head, &s->inbox_tail)) break;
+        }
+        if (inbox_free_locked(s) == 0u || !inbox_push_locked(s, (HostEvent){
+                .kind = UI_EV_COMMIT, .mods = repeat ? UI_MOD_REPEAT : 0u, .a = (int32_t)queued, .t_ns = ts })) {
+            ui_ime_commit_queue_unpush(&s->ime_commits);
+        }
+    }
+    pthread_mutex_unlock(&s->mu);
 }
 
 static bool inbox_push(MacShell *s, HostEvent ev) {
@@ -1874,7 +1915,8 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     if (ui_edit_action_key(action, NULL, NULL, NULL)) {
         if (!edit_action_targets_view(self)) return NO;
         BORROW_SHELL(s, self.shellHandle);
-        return (s != NULL && !ui_shell_core_is_closing(&s->core)) ? YES : NO;
+        if (!s || ui_shell_core_is_closing(&s->core)) return NO;
+        return (action == @selector(paste:) || action == @selector(selectAll:) || !shell_takes_secret(s)) ? YES : NO;
     }
     return [self respondsToSelector:action];
 }
@@ -2111,7 +2153,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     );
 }
 - (void)windowDidResignKey:(NSNotification *)n {
-    (void)n;
+    sync_secure_input(n.object);
     NSWindow *win = nil;
     bool resync = false;
     {
@@ -2143,6 +2185,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
         }
     }
     if (have) sync_close_menu_item(tabbed);
+    sync_secure_input(nil);
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
@@ -2211,6 +2254,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
 // only when it is assigned, and free(s) assigns nothing, so each one goes to nil here first.
 // Leaves the singleton NSApp delegate intact for any other open or future windows.
 static void detach_appkit(MacShell *s) {
+    sync_secure_input(s->window);
     if (s->display_link) {
         if (@available(macOS 14.0, *)) {
             CADisplayLink *dl = (CADisplayLink *)s->display_link;
@@ -3288,9 +3332,20 @@ static uint64_t blood_ui_poll_impl(
                             if (!by_menu) dst = borrow_shell(dst_handle);
                         }
                         bool by_ime = false;
-                        if (dst && !by_menu && (mods & (1u | 8u)) == 0 && dst->metal_view) {
+                        if (dst && !by_menu && (mods & (1u | 8u)) == 0 && shell_takes_secret(dst)) {
+                            // A space after a dead key is text (the accent alone), else a named key.
+                            if (named == 0 || (named == UI_KEY_SPACE && g_secure_dead != 0u)) {
+                                uint8_t typed[32];
+                                size_t typed_len = mac_secure_key_utf8(e, typed);
+                                if (typed_len > 0u) inbox_push_secret(dst, typed, typed_len, e.isARepeat == YES, ts);
+                                ui_secret_wipe(typed, sizeof typed);
+                                by_ime = true;
+                            } else {
+                                mac_secure_dead_reset();
+                            }
+                        } else if (dst && !by_menu && (mods & (1u | 8u)) == 0 && dst->metal_view) {
                             pthread_mutex_lock(&dst->mu);
-                            bool ime_on = dst->ime_cursor.active != 0u && (named == 0 || dst->ime_preedit_len > 0u);
+                            bool ime_on = dst->ime_cursor.active == 1u && (named == 0 || dst->ime_preedit_len > 0u);
                             // Default to true so candidate-panel navigation keys consumed silently by
                             // the IME without calling insertText:/setMarkedText:/doCommandBySelector:
                             // never leak through to the app; doCommandBySelector: clears it to false.
@@ -3348,9 +3403,11 @@ static uint64_t blood_ui_poll_impl(
                         } else {
                             uint32_t mods = translate_mods(e.modifierFlags);
                             int32_t named = named_key_code(e.keyCode);
-                            int32_t hw_kc = (int32_t)e.keyCode;
+                            // The release of a letter names it as well as the press does.
+                            bool secret = named == 0 && (mods & (1u | 8u)) == 0 && shell_takes_secret(dst);
+                            int32_t hw_kc = secret ? 0 : (int32_t)e.keyCode;
                             int32_t a = named;
-                            if (a == 0) {
+                            if (a == 0 && !secret) {
                                 NSString *base = [e charactersByApplyingModifiers:0];
                                 uint32_t ch = first_scalar(base.length ? base : e.charactersIgnoringModifiers);
                                 if (ch >= 'A' && ch <= 'Z') ch += 32u;
@@ -3811,6 +3868,18 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
         [pb clearContents];
         return [pb setString:str forType:NSPasteboardTypeString] ? 1 : 0;
     }
+}
+
+uint64_t blood_ui_clipboard_write_secret(uint64_t host, const uint8_t *text, uint64_t len, uint64_t ms) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->window || ![NSThread isMainThread]) return 0uLL;
+    return mac_copy_secret(text, (size_t)len, ms);
+}
+
+uint64_t blood_ui_clipboard_forget(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->window || ![NSThread isMainThread]) return 0uLL;
+    return ui_clip_forget() ? 1uLL : 0uLL;
 }
 
 float blood_ui_measure_text(
@@ -4496,9 +4565,10 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     UiImeCursor next = cursor[0];
     bool deactivated = false;
     pthread_mutex_lock(&s->mu);
-    deactivated = (s->ime_cursor.active != 0u && next.active == 0u);
+    bool secure_change = (s->ime_cursor.active == UI_IME_SECURE) != (next.active == UI_IME_SECURE);
+    deactivated = (s->ime_cursor.active == 1u && next.active != 1u);
     s->ime_cursor = next;
-    if (next.active == 0u) {
+    if (next.active != 1u) {
         s->ime_preedit_len = 0u;
         s->ime_preedit_sel_start = 0u;
         s->ime_preedit_sel_end = 0u;
@@ -4512,6 +4582,7 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
             [s->metal_view.inputContext discardMarkedText];
         }
     }
+    if (secure_change && !s->headless) sync_secure_input(nil);
     return 1u;
 }
 
@@ -5000,6 +5071,8 @@ static void finish_close_shell(MacShell *s) {
     pthread_cond_destroy(&s->cv);
     pthread_mutex_destroy(&s->mu);
     pthread_mutex_destroy(&s->a11y_mu);
+    ui_secret_wipe(&s->ime_commits, sizeof s->ime_commits);
+    ui_secret_wipe(s->ime_preedit, sizeof s->ime_preedit);
     free(s);
 }
 
@@ -5116,7 +5189,10 @@ uint64_t blood_ui_adopt(uint64_t host) {
             }
         }
     }
-    if (!s->headless) post_wakeup_event();
+    if (!s->headless) {
+        sync_secure_input(nil);
+        post_wakeup_event();
+    }
     return host;
 }
 

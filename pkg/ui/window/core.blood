@@ -575,6 +575,29 @@ pub fn Window.clipboard_write(sh: ui.Window, text: str) -> bool needs { ui.Windo
     ui.engine.host_clipboard_write(sh.core.host_handle(), text)
 }
 
+/// What became of a copied secret.
+@derive(Copy, Eq, Show)
+pub enum SecretCopy {
+    /// Nothing was copied: the text is empty, or this host cannot conceal a copy (Linux, Windows).
+    Refused
+    /// Copied. It is cleared when its time is up or this program ends, by a trap or a crash too.
+    Guarded
+    /// Copied. No guard process could be started, so it is cleared only while this program runs.
+    WhileRunning
+}
+
+/// Copies a secret for `ms` milliseconds (at most an hour): marked for clipboard managers to leave
+/// alone, not sent to other devices, and cleared afterwards unless something else was copied.
+/// A plain copy never takes its place: `.Refused` means that nothing was copied.
+pub fn Window.copy_secret(sh: ui.Window, text: ui.SecretText, ms: u64) -> ui.SecretCopy needs { ui.WindowHost } {
+    ui.engine.host_copy_secret(sh.core.host_handle(), text, ms)
+}
+
+/// Clears the last copied secret now, unless something else was copied since.
+pub fn Window.forget_copied(sh: ui.Window) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && ui.WindowHost.clipboard_forget(sh.core.host_handle()) == 1u64
+}
+
 namespace ui.engine
 
 @derive(Copy, Eq)
@@ -700,6 +723,8 @@ priv fn route_start_dispatch<Msg: std.Clone>(move d: RouteDriver, sh: ui.Window,
     w.host_clip = .Local
     let decoded: Option<ui.Input> = if d.ev.kind == EV_KEY_UP || d.ev.kind == EV_MODS {
         .None
+    } else if secret_from_commit(w, sh.core.host_handle(), d.ev) {
+        .Some(ui.Input.Commit { text: "" })
     } else {
         sh.event_input(d.ev, w.eph.pointer_x, w.eph.pointer_y)
     }

@@ -21,6 +21,10 @@ pub enum Effect<Msg> {
     Quit,
     /// Take the window into full screen, or back out of it.
     Fullscreen,
+    /// Copy a secret: concealed, and cleared after `ms` milliseconds.
+    CopySecret { text: ui.SecretText, ms: u64 },
+    /// Clear the last such copy now, unless something else was copied since.
+    ForgetCopied,
     Authority { change: ui.engine.AuthorityChange },
 }
 
@@ -34,6 +38,8 @@ pub fn Effect.map<Msg, Out>(move e: ui.Effect<Msg>, wrap: |move Msg| -> Out) -> 
         .Animate { key, prop, to, token } => return .Animate { key, prop, to, token }
         .Quit => return .Quit
         .Fullscreen => return .Fullscreen
+        .CopySecret { text, ms } => return .CopySecret { text, ms }
+        .ForgetCopied => return .ForgetCopied
         .Authority { change } => return .Authority { change }
     }
     let mapped = wrap(move payload)
@@ -119,6 +125,18 @@ pub fn Cmds.fullscreen<Msg>(mut c: ui.Cmds<Msg>) {
     c.items.push(ui.Effect<Msg>.Fullscreen)
 }
 
+/// Copy `text` for `ms` milliseconds (at most an hour), as [[Window.copy_secret]] does. The text is
+/// read after `update` returned, so do not clear it in the same turn. Whether it worked is in
+/// [[Scene.secret_copy]] from the next frame on.
+pub fn Cmds.copy_secret<Msg>(mut c: ui.Cmds<Msg>, text: ui.SecretText, ms: u64) {
+    c.items.push(ui.Effect<Msg>.CopySecret { text, ms })
+}
+
+/// Clear the last copied secret now, for a lock. Does nothing when something else was copied.
+pub fn Cmds.forget_copied<Msg>(mut c: ui.Cmds<Msg>) {
+    c.items.push(ui.Effect<Msg>.ForgetCopied)
+}
+
 /// Run `body` with a child command sink and append its effects to `c` in exact FIFO order,
 /// mapping `Send` and `After` payloads through `wrap`. Allocates nothing when `body` emits
 /// no commands. Returns whatever `body` returns (in non-tail positions without an expected type
@@ -142,6 +160,8 @@ pub fn Cmds.scope<Msg, Child, R>(mut c: ui.Cmds<Msg>, wrap: |move Child| -> Msg,
                 .Animate { key, prop, to, token } => { c.items.push(.Animate { key, prop, to, token }); continue }
                 .Quit => { c.items.push(.Quit); continue }
                 .Fullscreen => { c.items.push(.Fullscreen); continue }
+                .CopySecret { text, ms } => { c.items.push(.CopySecret { text, ms }); continue }
+                .ForgetCopied => { c.items.push(.ForgetCopied); continue }
                 .Authority { change } => { c.items.push(.Authority { change }); continue }
             }
             let mapped = wrap(move payload)
