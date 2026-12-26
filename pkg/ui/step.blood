@@ -1429,6 +1429,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             let scrolled = w.scroll_moved || w.slab.shown.scrolling || w.slab.prev.scrolling
             w.scroll_moved = false
             if reveal_row_caret(mut w) { w.pending = w.pending.join(.Paint) }
+            place_secret_rows(mut w)
             // Whatever moved on its own may have left the pointer, or come under it.
             let slid = w.slab.v.springs.show() && w.eph.pointer is .Hovers
             let repick = (scrolled || slid) && w.eph.pointer_x >= 0.0 && w.eph.pointer_y >= 0.0
@@ -2640,6 +2641,11 @@ fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<
                     return start_probe(mut d, mut w, p.target.owner.key, .DownLeft { grip, x, y }, make_pos_ev(.Down { button: .Left, clicks }, x, y, rect, meta.mods, meta.time_ns))
                 }
                 w.eph.input_clicks.reset()
+                // Without a time of its own a press is a first click.
+                w.eph.field_press = match picked {
+                    .Some(p) => FieldPress { shift: meta.mods.shift, clicks: if meta.time_ns == 0u64 { 1u32 } else { w.eph.field_clicks.record(p.target.owner, p.target.epoch, .Left, x, y, meta.time_ns) } }
+                    .None => FieldPress {}
+                }
                 leave_if_outside_hover(mut d, mut w)
                 let had_drag = w.eph.drag is .Some(_)
                 let plan = ui.input_begin(mut w, ev, d.input_serial)
@@ -4399,7 +4405,9 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
                 if rel { w.hover_only_paint = false }
                 (hover_need.join(paint_if(rel)), .Done)
             } else {
-                (hover_need, .Done)
+                let selected = ui.engine.drag_field_select(mut w, x)
+                if selected { w.hover_only_paint = false }
+                (hover_need.join(paint_if(selected)), .Done)
             }
         }
         ui.Input.Down { x, y } => {

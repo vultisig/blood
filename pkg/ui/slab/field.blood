@@ -132,42 +132,19 @@ fn field_hit_stops(stops: [ui.authority.GlyphStop], first: u32, count: u32, loca
     field_u64_to_u32(stops[f + best_k].byte)
 }
 
-/// The stop of the caret at `byte` in a field of several lines.
+/// The byte of the dots at which the caret nearest to a point is, `x` and `y` from the text's corner.
 @budget(max_heap_allocs: 0)
-fn field_row_stop(stops: [ui.authority.GlyphStop], first: u32, count: u32, byte: u32) -> ui.authority.GlyphStop {
-    if !field_stops_valid(stops, first, count) { return ui.authority.GlyphStop { byte: 0u64, x: 0.0 } }
-    let f = first.to_u64()
-    let lo = 0u64
-    let hi = count.to_u64()
-    while lo + 1u64 < hi {
-        let mid = (lo + hi) / 2u64
-        if stops[f + mid].byte <= byte.to_u64() { lo = mid } else { hi = mid }
-    }
-    stops[f + lo]
+fn field_row_hit(f: ui.engine.FieldBinding, x: f32, y: f32) -> u32 {
+    let .Some(t) = f.secret else { return 0u32 }
+    field_u64_to_u32(t.hit(ui.nonneg_f32(y / f.row_h).to_u64(), x / f.cell) * ui.SECRET_DOT_LEN)
 }
 
-/// The byte whose caret is nearest to `x` in `row`, or in the last row when there are fewer.
+/// The caret at `byte` in a field of several lines: its row, and how far along it stands.
 @budget(max_heap_allocs: 0)
-fn field_row_hit(stops: [ui.authority.GlyphStop], first: u32, count: u32, row: u32, x: f32) -> u32 {
-    if !field_stops_valid(stops, first, count) { return 0u32 }
-    let f = first.to_u64()
-    let n = count.to_u64()
-    let want = std.num.min<u32>(row, stops[f + n - 1u64].row)
-    let best = f + n - 1u64
-    let best_d = std.f32.MAX
-    for k in f..f + n {
-        let s = stops[k]
-        let d = std.f32.abs(x - s.x)
-        if s.row == want && d < best_d { best = k; best_d = d }
-    }
-    field_u64_to_u32(stops[best].byte)
-}
-
-/// The start or the end of the row that the caret at `byte` is in.
-@budget(max_heap_allocs: 0)
-fn field_row_edge(stops: [ui.authority.GlyphStop], first: u32, count: u32, byte: u32, right: bool) -> u32 {
-    let row = field_row_stop(stops, first, count, byte).row
-    field_row_hit(stops, first, count, row, if right { std.f32.MAX } else { 0.0 })
+fn field_row_at(f: ui.engine.FieldBinding, byte: u32) -> (u64, f32) {
+    let .Some(t) = f.secret else { return (0u64, 0.0) }
+    let (row, col) = t.place(byte.to_u64() / ui.SECRET_DOT_LEN)
+    (row, col.to_f32() * f.cell)
 }
 
 @budget(max_heap_allocs: 0)
@@ -298,7 +275,7 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         let sel_lo = clamp_field_offset(bytes, text_at, value_len, (if anchor < head { anchor } else { head }).to_u64())
         let sel_hi = clamp_field_offset(bytes, text_at, value_len, (if anchor < head { head } else { anchor }).to_u64())
         if f.row_h > 0.0 {
-            refresh_rows(f, at, tr, stops, focused, anchor, head, caret_color, selection_color, mut shown)
+            refresh_rows(f, at, tr, focused, anchor, head, caret_color, selection_color, mut shown)
             continue
         }
         let pre_bytes: [u8] = eph.preedit_text()
@@ -439,7 +416,7 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
 
 /// Selection and caret of a secret field of several lines.
 @budget(max_heap_allocs: 0)
-priv fn refresh_rows(f: ui.engine.FieldBinding, at: ui.Rect, tr: ui.Rect, stops: [ui.authority.GlyphStop], focused: bool, anchor: u32, head: u32,
+priv fn refresh_rows(f: ui.engine.FieldBinding, at: ui.Rect, tr: ui.Rect, focused: bool, anchor: u32, head: u32,
     caret_color: ui.Color, selection_color: ui.Color, mut shown: ui.engine.Shown) {
     // The hint stands in the first row, not in the middle.
     let dy = if f.value_len == 0u32 { (f.row_h - tr.h) / 2.0 } else { 0.0 }
@@ -447,22 +424,25 @@ priv fn refresh_rows(f: ui.engine.FieldBinding, at: ui.Rect, tr: ui.Rect, stops:
     if !focused { return }
     let ox = tr.x - at.x
     let oy = tr.y - at.y
-    let a = field_row_stop(stops, f.first_stop, f.stop_count, if anchor < head { anchor } else { head })
-    let b = field_row_stop(stops, f.first_stop, f.stop_count, if anchor < head { head } else { anchor })
-    if a.byte != b.byte {
-        for row in a.row..b.row + 1u32 {
-            let x0 = if row == a.row { a.x } else { 0.0 }
-            let x1 = if row == b.row { b.x } else { tr.w }
-            if x1 > x0 {
+    if anchor != head {
+        let (row_a, xa) = field_row_at(f, if anchor < head { anchor } else { head })
+        let (row_b, xb) = field_row_at(f, if anchor < head { head } else { anchor })
+        // The rows between are one rectangle.
+        let middle = row_b > row_a + 1u64
+        for part in 0u64..3u64 {
+            let (x0, x1, y0, n) = if part == 0u64 { (xa, if row_a == row_b { xb } else { tr.w }, row_a, 1u64) }
+                else if part == 1u64 { (0.0f32, if middle { tr.w } else { 0.0f32 }, row_a + 1u64, if middle { row_b - row_a - 1u64 } else { 0u64 }) }
+                else { (0.0f32, if row_a == row_b { 0.0f32 } else { xb }, row_b, 1u64) }
+            if x1 > x0 && n > 0u64 {
                 shown.field_paints.push(ui.engine.PaintAt {
                     node: f.node
-                    mark: ui.PaintRect { at: ui.Rect.new(ox + x0, oy + row.to_f32() * f.row_h, x1 - x0, f.row_h), fill: selection_color }
+                    mark: ui.PaintRect { at: ui.Rect.new(ox + x0, oy + y0.to_f32() * f.row_h, x1 - x0, n.to_f32() * f.row_h), fill: selection_color }
                 })
             }
         }
     }
-    let c = field_row_stop(stops, f.first_stop, f.stop_count, head)
-    let caret = ui.Rect.new(ox + c.x, oy + c.row.to_f32() * f.row_h, 1.5, f.row_h)
+    let (row, x) = field_row_at(f, head)
+    let caret = ui.Rect.new(ox + x, oy + row.to_f32() * f.row_h, 1.5, f.row_h)
     shown.field_paints.push(ui.engine.PaintAt { node: f.node, mark: ui.PaintRect { at: caret, fill: caret_color }, caret_ink: true })
     shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + caret.x, at.y + caret.y, 1.5, f.row_h), 0u32, 0u32)
     shown.ime_cursor.active = ui.IME_SECURE
@@ -810,19 +790,27 @@ fn delete_field<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, forward: bool, unit: ui
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
     let avail = field_span_avail(bytes, span.0, span.1).to_u64()
     let caret = ui.edit_snap(bytes, span.0.to_u64(), avail, sel.caret)
-    let to = if f.row_h > 0.0 { row_step(w, f, caret.to_u32(), forward).to_u64() }
-        else { ui.edit_step(bytes, span.0.to_u64(), avail, caret, forward, unit) }
+    let to = match secret_unit_step(f, caret.to_u32(), forward, unit) {
+        .Some(at) => at.to_u64()
+        .None => ui.edit_step(bytes, span.0.to_u64(), avail, caret, forward, unit)
+    }
     // From the start of a row it takes the line break before it.
     if to == caret && f.row_h > 0.0 { to = ui.edit_step(bytes, span.0.to_u64(), avail, caret, forward, .Grapheme) }
     if to == caret { return .None }
     .Some(field_change_at(w, field, op, "", ui.FieldSelection { anchor: caret, caret: to }, f.text_rev))
 }
 
-/// The start or the end of the caret's row. A word in dots cannot be told, so it goes for one too.
+/// Where one `unit` from `caret` lands in a field that shows a secret, by the secret's own words and
+/// rows. `.None`: the dots say it.
 @budget(max_heap_allocs: 0)
-priv fn row_step<Msg>(w: ui.Scene<Msg>, f: FieldBinding, caret: u32, right: bool) -> u32 {
-    let stops: [ui.authority.GlyphStop] = if w.staged { w.draft.field_stops.view_of() } else { w.slab.v.field_stops.view_of() }
-    field_row_edge(stops, f.first_stop, f.stop_count, caret, right)
+priv fn secret_unit_step(f: FieldBinding, caret: u32, right: bool, unit: ui.CaretUnit) -> Option<u32> {
+    let .Some(t) = f.secret else { return .None }
+    let ix = caret.to_u64() / ui.SECRET_DOT_LEN
+    match unit {
+        .Word => if f.by_word { .Some(field_u64_to_u32(t.word_step(ix, right) * ui.SECRET_DOT_LEN)) } else { .None }
+        .Line => if f.row_h > 0.0 { .Some(field_u64_to_u32(t.hit(t.place(ix).0, if right { 1.0e6 } else { 0.0 }) * ui.SECRET_DOT_LEN)) } else { .None }
+        .Grapheme => .None
+    }
 }
 
 fn field_select_all<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField> {
@@ -1238,17 +1226,16 @@ fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui
     }
     let tr = df.text_rect
     let base_x = (x - tr.x) - df.slide_dx
+    if f.row_h > 0.0 {
+        let off = field_row_hit(f, x - tr.x, w.eph.pointer_y - tr.y)
+        return place_pressed(mut w, id, f, off, fallback) || canceled
+    }
     let rstops: [ui.authority.GlyphStop] = if w.routing.pointer_frozen { w.routing.pointer_routes.stops.view_of() } else { w.latch.routes().stops.view_of() }
     if field_stops_valid(rstops, route.first_stop, route.stop_count) {
-        if f.row_h > 0.0 {
-            let row = ui.nonneg_f32((w.eph.pointer_y - tr.y) / f.row_h).to_u32()
-            let off = field_row_hit(rstops, route.first_stop, route.stop_count, row, x - tr.x)
-            return sync_field_eph(mut w, id, ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
-        }
         let line_w = if df.value_len == 0u32 { 0.0 } else { field_stops_width(rstops, route.first_stop, route.stop_count) }
         let local = base_x - field_align_offset(df.align, tr.w, line_w, df.wide_field)
         let off = if df.value_len == 0u32 { 0u32 } else { field_hit_stops(rstops, route.first_stop, route.stop_count, local) }
-        return sync_field_eph(mut w, id, ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
+        return place_pressed(mut w, id, f, off, fallback) || canceled
     }
     let .Some(span) = current_span(w, id) else { return sync_field_eph(mut w, id, fallback) || canceled }
     if span.1 != df.value_len { return sync_field_eph(mut w, id, fallback) || canceled }
@@ -1256,7 +1243,61 @@ fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui
     let total = if span.1 == 0u32 { 0.0 } else { df.line_w }
     let local = base_x - field_align_offset(df.align, tr.w, total, df.wide_field)
     let off = field_hit_clusters(bytes, span, local, total)
-    sync_field_eph(mut w, id, ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
+    place_pressed(mut w, id, f, off, fallback) || canceled
+}
+
+/// How the left button went down: with Shift, and for which time in a row.
+@derive(Copy, Eq)
+struct FieldPress { shift: bool = false, clicks: u32 = 1u32 }
+
+/// What a press at byte `off` of a field selects: nothing, up to there with Shift, the word at the
+/// second click and the line at the third. A secret behind dots has no words: all of it.
+@budget(max_heap_allocs: 0)
+priv fn place_pressed<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, f: FieldBinding, off: u32, before: ui.FieldSelection) -> bool {
+    let at = off.to_u64()
+    let press = w.eph.field_press
+    let sel = if press.clicks >= 2u32 {
+        let (lo, hi) = pressed_run(w, id, f, at, press.clicks == 2u32)
+        ui.FieldSelection { anchor: lo, caret: hi }
+    } else { ui.FieldSelection { anchor: if press.shift { before.anchor } else { at }, caret: at } }
+    sync_field_eph(mut w, id, sel)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pressed_run<Msg>(w: ui.Scene<Msg>, id: ui.Id, f: FieldBinding, at: u64, word: bool) -> (u64, u64) {
+    let all = (0u64, f.value_len.to_u64())
+    if f.secret is .Some(t) {
+        if !f.by_word || (!word && !(f.row_h > 0.0)) { return all }
+        let ix = at / ui.SECRET_DOT_LEN
+        let (lo, hi) = if word { t.run_at(ix) } else { t.line_at(ix) }
+        return (lo * ui.SECRET_DOT_LEN, hi * ui.SECRET_DOT_LEN)
+    }
+    if !word { return all }
+    let .Some(span) = current_span(w, id) else { return all }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    ui.edit_run(bytes, span.0.to_u64(), field_span_avail(bytes, span.0, span.1).to_u64(), at)
+}
+
+/// Extends the selection of the field that the left button went down in to the pointer.
+@budget(max_heap_allocs: 0)
+fn drag_field_select<Msg>(mut w: ui.Scene<Msg>, x: f32) -> bool {
+    let id = w.eph.focus
+    if id.is_none() || w.eph.press != id || w.eph.preedit is .Some(_) { return false }
+    let .Some(g) = w.eph.grip else { return false }
+    if g.target.owner.key != id.bits { return false }
+    let .Some(f) = current_field(w, id) else { return false }
+    if !(f.kind is .SingleLine) || f.read_only { return false }
+    let before = input_selection(w, id, f)
+    // The hit test of a press, and the end it finds.
+    let press = w.eph.field_press
+    w.eph.field_press = FieldPress {}
+    let _ = place_field_hit(mut w, id, x, .Some(before))
+    w.eph.field_press = press
+    let .Some(c) = w.eph.caret else { return false }
+    // After a double click the drag starts from the word's far end.
+    let anchor = if press.clicks >= 2u32 && c.at.to_u64() < before.start() { before.end() } else if press.clicks >= 2u32 { before.start() } else { before.anchor }
+    let _ = if anchor == c.at.to_u64() { w.eph.caret_to(id, c.at) } else { w.eph.select(id, field_u64_to_u32(anchor), c.at) }
+    anchor != before.anchor || c.at.to_u64() != before.caret
 }
 
 @budget(max_heap_allocs: 0)
@@ -1282,9 +1323,9 @@ fn step_caret_key<Msg>(mut w: ui.Scene<Msg>, unit: ui.CaretUnit, go_right: bool,
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
     let avail = field_span_avail(bytes, span.0, span.1)
     let caret = field_clamp_u32(value.at, avail)
-    let next = match current_field(w, value.field) {
-        .Some(f) => if f.row_h > 0.0 && !(unit is .Grapheme) { row_step(w, f, caret, go_right) }
-            else { ui.edit_step(bytes, span.0.to_u64(), avail.to_u64(), caret.to_u64(), go_right, unit).to_u32() }
+    let own: Option<u32> = match current_field(w, value.field) { .Some(f) => secret_unit_step(f, caret, go_right, unit), .None => .None }
+    let next = match own {
+        .Some(at) => at
         .None => ui.edit_step(bytes, span.0.to_u64(), avail.to_u64(), caret.to_u64(), go_right, unit).to_u32()
     }
     if shift {
@@ -1303,6 +1344,11 @@ fn step_caret_key<Msg>(mut w: ui.Scene<Msg>, unit: ui.CaretUnit, go_right: bool,
     }
 }
 
+/// Where the caret went by the last Up or Down, and the column it started from: past a shorter row the
+/// next step takes that column again.
+@derive(Copy, Eq)
+struct RowGoal { field: u64 = 0u64, at: u32 = 0u32, x: f32 = 0.0 }
+
 /// Moves the caret of a field of several lines one row up or down, or to the text's start or end from
 /// the first or the last one. `false` when the focus is on no such field.
 @budget(max_heap_allocs: 0)
@@ -1310,11 +1356,13 @@ fn step_row_key<Msg>(mut w: ui.Scene<Msg>, down: bool, shift: bool) -> bool {
     let .Some(value) = w.eph.caret else { return false }
     let .Some(f) = current_field(w, value.field) else { return false }
     if !(f.row_h > 0.0) || w.eph.focus != f.id { return false }
-    let stops: [ui.authority.GlyphStop] = if w.staged { w.draft.field_stops.view_of() } else { w.slab.v.field_stops.view_of() }
-    let here = field_row_stop(stops, f.first_stop, f.stop_count, value.at)
-    let last = field_row_stop(stops, f.first_stop, f.stop_count, f.value_len).row
-    let next = if !down && here.row == 0u32 { 0u32 } else if down && here.row == last { f.value_len }
-        else { field_row_hit(stops, f.first_stop, f.stop_count, if down { here.row + 1u32 } else { here.row - 1u32 }, here.x) }
+    let (row, col) = field_row_at(f, value.at)
+    let goal = w.eph.row_goal
+    let x = if goal.field == f.id.bits && goal.at == value.at { goal.x } else { col }
+    let (last, _) = field_row_at(f, f.value_len)
+    let next = if !down && row == 0u64 { 0u32 } else if down && row == last { f.value_len }
+        else { field_row_hit(f, x, ((if down { row + 1u64 } else { row - 1u64 }).to_f32() + 0.5) * f.row_h) }
+    w.eph.row_goal = RowGoal { field: f.id.bits, at: next, x }
     let anchor: u32 = match w.eph.selection {
         .Some(sel) => if sel.field == value.field { sel.anchor } else { value.at }
         .None => value.at

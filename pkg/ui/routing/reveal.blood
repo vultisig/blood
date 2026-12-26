@@ -75,6 +75,50 @@ fn reveal_row_caret<Msg>(mut w: Scene<Msg>) -> bool {
     false
 }
 
+/// Makes the runs for the rows of each secret editor that its scroll shows, and for no others.
+fn place_secret_rows<Msg>(mut w: Scene<Msg>) {
+    let any = false
+    for f in w.slab.v.fields { if f.row_h > 0.0 { any = true } }
+    if !any { return }
+    for f in w.slab.v.fields {
+        if !(f.row_h > 0.0) || f.value_len == 0u32 { continue }
+        let .Some(t) = f.secret else { continue }
+        let i = f.node.to_u64()
+        // Those of the frame before.
+        let keep = 0u64
+        for k in 0u64..w.slab.v.decl.secrets.len() {
+            if w.slab.v.decl.secrets[k].field == f.node { continue }
+            w.slab.v.decl.secrets[keep] = w.slab.v.decl.secrets[k]
+            keep += 1u64
+        }
+        w.slab.v.decl.secrets.truncate(keep)
+        // An empty one says that the field's dot is not to be drawn, even when no row is in view.
+        w.slab.v.decl.secrets.push(ui.engine.SecretRun { at: f.secret_at, len: 0u32, from: 0u32, text: t, field: f.node, h: f.row_h })
+        if i >= w.slab.shown.presented.len() { continue }
+        let at = ui.engine.button_text_rect(w.slab.shown.presented[i], w.slab.shown.style[i].pad)
+        // What is around it cuts it, and the window; no rectangle says that nothing does.
+        let clip = w.slab.shown.clip[i]
+        let top = if clip.h > 0.0 { std.num.max<f32>(clip.y, 0.0) } else { 0.0 }
+        let bottom = if clip.h > 0.0 { std.num.min<f32>(clip.y + clip.h, w.slab.v.vh) } else { w.slab.v.vh }
+        let zoom = w.slab.shown.scale_y_at(i)
+        let row_h = f.row_h * (if zoom > 0.0 { zoom } else { 1.0 })
+        if bottom <= top { continue }
+        let lo = ui.nonneg_f32((top - at.y) / row_h).to_u64()
+        let hi = if bottom > at.y { ((bottom - at.y) / row_h).to_u64() + 1u64 } else { 0u64 }
+        let runs: Vec<ui.engine.SecretRun> = []
+        t.ask(false, |s: SecretLines, b: [u8]| -> bool {
+            s.pieces(b, lo, hi, f.whole, |from: u64, len: u64, row: u64, x: u32, cells: u32| {
+                runs.push(ui.engine.SecretRun {
+                    at: f.secret_at + from.to_u32(), len: len.to_u32(), from: from.to_u32(), text: t, field: f.node
+                    x: x.to_f32() * f.cell, w: cells.to_f32() * f.cell, y: row.to_f32() * f.row_h, h: f.row_h
+                })
+            })
+            true
+        })
+        for r in runs { w.slab.v.decl.secrets.push(r) }
+    }
+}
+
 /// The list around node `id`, and the node's row in it, when the row is not wholly in view.
 @budget(max_heap_allocs: 0)
 fn hidden_row_of<Msg>(w: Scene<Msg>, id: ui.Id) -> Option<(ui.Id, u64)> {
