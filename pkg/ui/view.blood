@@ -1922,6 +1922,18 @@ fn is_input_handler_node(d: ui.engine.Decl, node: u64) -> bool {
     has_node_mark(d, node, .InputHandler)
 }
 
+/// Whether `View.no_tab_stop` was said of `id`.
+@budget(max_heap_allocs: 0)
+fn is_no_tab_stop(d: ui.engine.Decl, id: ui.Id) -> bool {
+    let .Some(node) = d.find(id) else { return false }
+    let at = mark_lower_bound(d, node)
+    while at < d.marks.len() && d.marks[at].node == node {
+        if d.marks[at].extra == MARK_NO_TAB { return true }
+        at += 1u64
+    }
+    false
+}
+
 /// Inserts `m` into `d.marks` preserving non-decreasing `node` preorder (O(1) fast path when
 /// appending at the back, keeping declaration order among marks on the same `node`).
 pub fn insert_mark_sorted(mut d: ui.engine.Decl, m: ui.engine.Mark) {
@@ -3225,6 +3237,8 @@ pub const MARK_COMBINE: u8 = 69u8
 pub const MARK_ACTIONS: u8 = 70u8
 /// A name for test programs, never spoken.
 pub const MARK_TAG: u8 = 71u8
+/// Tab passes over the node (`View.no_tab_stop`).
+pub const MARK_NO_TAB: u8 = 72u8
 
 /// What `View.describe` said about node `node`: its flags, and a value of `value_len` bytes
 /// of `Decl.bytes` from `value_at`.
@@ -3345,6 +3359,11 @@ pub fn View.describe_identifier<Msg>(mut v: ui.View<Msg>, tag: str) {
     if tag.len() == 0u64 { return }
     push_extra_text(mut v, ui.engine.MARK_TAG, tag)
 }
+
+/// Keep Tab from stopping at the target node. For a box whose `on_input` only passes the wheel on or
+/// watches the keys of a field inside it: the control in it is the stop. The box can still take the
+/// focus by a click or a command, so never say it of the only way to something.
+pub fn View.no_tab_stop<Msg>(mut v: ui.View<Msg>) { push_extra_mark(mut v, ui.engine.MARK_NO_TAB, 0u8, 0u32, 0u32, 0u32) }
 
 /// Make the preceding text a heading of `level` (1 to 6; anything else is clamped).
 pub fn View.describe_heading_level<Msg>(mut v: ui.View<Msg>, level: u32) {

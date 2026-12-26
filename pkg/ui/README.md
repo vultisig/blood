@@ -223,6 +223,7 @@ Text, buttons, fields, switches, lists and the `ui.kit` controls tell a screen r
 | `v.describe_combined()` | a container reads as one element, named by its texts |
 | `v.describe_secure_field("Password")` | the field's value is never told; keep the secret out of every other call |
 | `v.on_action(ui.ACT_SHOW_MENU, msg)` | an action besides pressing; also `ACT_INCREMENT` and `ACT_DECREMENT` |
+| `v.no_tab_stop()` | Tab passes over it: for a box that has `on_input` only for the wheel, or for the keys of a field inside it |
 
 A virtual list has to scroll when a reader asks for a row that is not built. Answer `InputKind.RevealRow { row }` in the `v.on_input` at or around the list with a message that calls `list.reveal(row)`.
 

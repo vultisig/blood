@@ -3864,6 +3864,7 @@ fn tab_focus<Msg>(w: Scene<Msg>, reverse: bool) -> ui.Id {
         let p = ui.authority.Pick { stamp: table.stamp, target }
         if ui.authority.admit(w.authority, p) is .None { continue }
         let id = ui.Id { bits: target.owner.key }
+        if id != w.eph.focus && ui.engine.is_no_tab_stop(w.slab.v.decl, id) { continue }
         if first.is_none() { first = id }
         if seen { return id }
         if id == w.eph.focus { seen = true }
