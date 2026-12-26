@@ -209,6 +209,11 @@ pub struct ImeCursor {
     pad: u32
 }
 
+/// `ImeCursor.active` while a [[View.secret_field]] has the focus. The host keeps the input method
+/// out and, where the system has it, turns on secure keyboard input until `active` is another
+/// value or the window is no longer key. Text arrives as uncomposed `EV_COMMIT`s whose `b` is 0.
+pub const IME_SECURE: u32 = 2u32
+
 @budget(max_heap_allocs: 0)
 pub fn ImeCursor.inactive() -> ui.ImeCursor {
     ui.ImeCursor { x: 0.0, y: 0.0, w: 0.0, h: 0.0, sel_start: 0u32, sel_end: 0u32, active: 0u32, pad: 0u32 }
@@ -466,6 +471,12 @@ pub extern service WindowHost {
     fn field_offsets(host: u64, text: [u8], size_pt: f32, face: u64, bytes: [u64], mut out: [f32]) -> u64 = "blood_ui_field_offsets"
     fn clipboard_read(host: u64, mut out: [u8]) -> u64 = "blood_ui_clipboard_read"
     fn clipboard_write(host: u64, text: [u8]) -> u64 = "blood_ui_clipboard_write"
+    /// Copies a secret: concealed from clipboard managers, kept on this computer, cleared after `ms`
+    /// if still there. `0` nothing copied (or unsupported), `1` cleared even if this program dies,
+    /// `2` cleared only while it runs.
+    fn clipboard_write_secret(host: u64, text: [u8], ms: u64) -> u64 = "blood_ui_clipboard_write_secret"
+    /// Clears the last such copy now; `0` when the clipboard holds something else.
+    fn clipboard_forget(host: u64) -> u64 = "blood_ui_clipboard_forget"
     fn measure_text(host: u64, text: [u8], size_pt: f32, weight: u64, family: [u8]) -> f32 = "blood_ui_measure_text"
     /// Fills `out` with `ui.FONT_METRICS_LEN` points (ascent, descent, leading, cap height) of
     /// slot `face` at `size_pt`; returns how many it wrote, zero when the host has no metrics.
@@ -559,7 +570,7 @@ priv fn host_abi_c_protos() -> str {
 }
 
 /// `ui_host_abi_gen.h`: the C declarations for `DisplayMetrics`, `A11yNode`, `ImeCursor`, and
-/// the 61 `WindowHost` `blood_ui_*` prototypes, derived from Blood via `@derive(abi.C)`.
+/// the 63 `WindowHost` `blood_ui_*` prototypes, derived from Blood via `@derive(abi.C)`.
 /// `window_host_tests.blood` verifies the checked-in header matches this output byte-for-byte.
 pub fn host_abi_c_header() -> str {
     let dm: Option<ui.DisplayMetrics> = .None

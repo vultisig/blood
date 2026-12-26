@@ -314,6 +314,8 @@ pub fn menu_with<Msg: std.Clone>(
                             opacity: MENU_DISABLED_OPACITY
                         })
                         v.row_ix(i, ui.Box { h: .Fixed { pt: MENU_ROW_H }, gap: MENU_GAP, align: .Center, style: row_st }, |mut v| {
+                            v.describe_role(.MenuItem)
+                            v.describe_combined()
                             v.describe(ui.DISABLED, "")
                             let lbl_st = v.style(ui.Style {
                                 font: ui.Font.sized(MENU_FONT_PT, ui.FACE_REGULAR)
@@ -338,6 +340,7 @@ pub fn menu_with<Msg: std.Clone>(
                                 })
                                 v.button_box("item", label, .Fill, .Fill, item_st, on_select(i.to_u32()))
                                 let flags = if is_hl { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+                                v.describe_role(.MenuItem)
                                 v.describe(flags, shortcut)
                                 if has_shortcut {
                                     let orn_st = v.style(ui.Style {

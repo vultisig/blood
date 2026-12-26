@@ -39,6 +39,8 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_FRAME_LOG     10u // u8 1 starts noting when each frame of the window is shown
 #define UI_SYS_FRAME_REPORT  11u // frames of UI_SYS_FRAME_NUMBERS u64 each, added to the file named by BLOOD_UI_FRAMES
 #define UI_SYS_FRAME_NUMBERS 13u // ui.FrameLog.pack; an empty frame (number 0) begins a window
+#define UI_SYS_FIELD_TEXT    32u // UTF-8: the focused field's text, for the input method; never a secure field's
+#define UI_SYS_FIELD_TEXT_MAX 4096u
 
 // Keys of blood_ui_system_get: returns the full length, and copies only when `cap` holds it all.
 #define UI_SYS_NEXT_EVENT 16u // taken off the queue once copied
@@ -304,6 +306,7 @@ static inline bool sys_check_items(UiSysReader *r, bool bar) {
 static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t len) {
     UiSysReader r = ui_sys_reader(data, len);
     if (r.bad) return false;
+    if (key == UI_SYS_FIELD_TEXT) return len <= UI_SYS_FIELD_TEXT_MAX;
     if (len == 0u) return (key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE) || key == UI_SYS_FRAME_LOG;
     switch (key) {
         case UI_SYS_MENU_BAR:

@@ -56,7 +56,10 @@ uint32_t blood_mac_register_material(uint64_t host, uint32_t slot, const char *m
 // Native macOS accessibility adapter internal C interface (a11y_mac.m -> shell_mac.m).
 typedef struct UiMacA11y UiMacA11y;
 typedef void (*UiA11yActionCb)(void *ctx, uint32_t action, uint64_t node_id);
+// The NSView shown in surface slot `slot`, not retained, or NULL. Asked on the main thread.
+typedef void *(*UiA11yEmbedFn)(void *ctx, uint32_t slot);
 UiMacA11y *ui_mac_a11y_create(void *ns_view_or_null, UiA11yActionCb cb, void *ctx);
+void       ui_mac_a11y_set_embed(UiMacA11y *a, UiA11yEmbedFn fn, void *ctx);
 void       ui_mac_a11y_set_ui_scale(UiMacA11y *a, float ui_scale);
 bool       ui_mac_a11y_update(
     UiMacA11y *a,
@@ -69,7 +72,9 @@ bool       ui_mac_a11y_announce(UiMacA11y *a, const uint8_t *text, uint64_t text
 void       ui_mac_a11y_reset_cursor_rects(UiMacA11y *a);
 void       ui_mac_a11y_set_cursor_override(UiMacA11y *a, bool active);
 void       ui_mac_a11y_sync_cursor_rects(UiMacA11y *a);
+// Every root node, and the same with boxes that only lay things out replaced by what is in them.
 void      *ui_mac_a11y_root_children(UiMacA11y *a);
+void      *ui_mac_a11y_shown_roots(UiMacA11y *a);
 void      *ui_mac_a11y_focused_element(UiMacA11y *a);
 void      *ui_mac_a11y_hit_test(UiMacA11y *a, float screen_x, float screen_y);
 uint64_t   ui_mac_a11y_node_count(UiMacA11y *a);

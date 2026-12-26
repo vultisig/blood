@@ -33,6 +33,7 @@ pub fn tabs<Msg>(
     v.col(key, ui.Box { w: outer_w, h: .Hug }, |mut v| {
         let align: ui.Align = if underline { .End } else { .Center }
         v.row("items", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align }, |mut v| {
+            v.describe_role(.TabList)
             for i in 0..labels.len() {
                 let selected = i == active
                 let ink = if selected { active_ink } else { idle_ink }
@@ -52,6 +53,7 @@ pub fn tabs<Msg>(
                         focus_for: owner
                     })
                     v.button_styled("tab", labels[i], tab_st, pick(i))
+                    v.describe_role(.Tab)
                     v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
                     if underline {
                         let bar = if selected { indicator } else { ui.Color.clear() }

@@ -2356,6 +2356,7 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     if (!s || s->dead || !cursor || count == 0u) return 0u;
 #if UI_LINUX_HAS_TEXT_INPUT
     UiImeCursor next = cursor[0];
+    if (next.active == UI_IME_SECURE) next = (UiImeCursor){ 0 };
     if (next.active == 0u) {
         pthread_mutex_lock(&s->mu);
         s->ime_preedit_len = 0u;
@@ -2734,6 +2735,13 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
     return 0uLL;
 }
 #endif
+
+// Not yet written for Linux: refuse, so that the app does not take a plain copy for a secret one.
+uint64_t blood_ui_clipboard_write_secret(uint64_t host, const uint8_t *text, uint64_t len, uint64_t ms) {
+    (void)host; (void)text; (void)len; (void)ms;
+    return 0uLL;
+}
+uint64_t blood_ui_clipboard_forget(uint64_t host) { (void)host; return 0uLL; }
 
 // Linux has no native caret map: pkg/ui/field_offsets.blood lays the line out in Blood
 // over blood_ui_measure_text when this returns 0.

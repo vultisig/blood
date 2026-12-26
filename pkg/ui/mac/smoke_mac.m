@@ -2907,7 +2907,7 @@ static bool verify_a11y_row_updates(void) {
     UiMacA11y *ax = ui_mac_a11y_create(NULL, NULL, NULL);
     if (!ax) return false;
     UiA11yNode tree[] = {
-        {.id = 1, .role = UI_A11Y_ROLE_GROUP},
+        {.id = 1, .role = UI_A11Y_ROLE_GRID},
         {.id = 2, .parent = 1, .role = UI_A11Y_ROLE_LIST},
         {.id = 3, .parent = 2, .role = UI_A11Y_ROLE_LIST_ITEM},
         {.id = 4, .parent = 2, .role = UI_A11Y_ROLE_LIST_ITEM, .flags = UI_A11Y_FLAG_SELECTED},
@@ -2995,9 +2995,9 @@ static bool verify_a11y_headless(void) {
             && [[roots[1] accessibilityValue] isEqualToString:@"Hello"]
             && [roots[1] accessibilityLabel] == nil
             && [roots[1] accessibilityTitle] == nil
-            && [[roots[2] accessibilityValue] isEqualToString:@"Title"]
+            && [[roots[2] accessibilityTitle] isEqualToString:@"Title"]
             && [roots[2] accessibilityLabel] == nil
-            && [roots[2] accessibilityTitle] == nil;
+            && [roots[2] accessibilityValue] == nil;
 
         // 2. Single-node property update preserves its declaration slot (middle stays middle).
         UiA11yNode upd_mid[1] = {
@@ -3009,7 +3009,7 @@ static bool verify_a11y_headless(void) {
             && [[roots[0] accessibilityTitle] isEqualToString:@"Flag"]
             && [[roots[1] accessibilityLabel] isEqualToString:@"Status"]
             && [[roots[1] accessibilityValue] isEqualToString:@"Online"]
-            && [[roots[2] accessibilityValue] isEqualToString:@"Title"];
+            && [[roots[2] accessibilityTitle] isEqualToString:@"Title"];
 
         // 3. Matching label == value speaks only once (for LABEL and BUTTON).
         UiA11yNode dup_speech[3] = {
@@ -3023,7 +3023,7 @@ static bool verify_a11y_headless(void) {
         ok = ok && roots.count == 4
             && [roots[0] accessibilityLabel] == nil && [[roots[0] accessibilityValue] isEqualToString:@"Same"]
             && [[roots[1] accessibilityTitle] isEqualToString:@"Flag"] && [roots[1] accessibilityValue] == nil
-            && [[roots[2] accessibilityValue] isEqualToString:@"Title"]
+            && [[roots[2] accessibilityTitle] isEqualToString:@"Title"]
             && [[roots[3] accessibilityLabel] isEqualToString:@"Row"] && [roots[3] accessibilityValue] == nil;
 
         // 4. Insert new node before existing node in same batch anchors it before that node.
@@ -3034,8 +3034,8 @@ static bool verify_a11y_headless(void) {
         ok = ok && ui_mac_a11y_update(ax, ins_before, 2u, NULL, 0u, tb, tl, 0uLL, false);
         roots = (__bridge NSArray *)ui_mac_a11y_root_children(ax);
         ok = ok && roots.count == 5
-            && [[roots[2] accessibilityValue] isEqualToString:@"Hello"]
-            && [[roots[3] accessibilityValue] isEqualToString:@"Title"];
+            && [[roots[2] accessibilityTitle] isEqualToString:@"Hello"]
+            && [[roots[3] accessibilityTitle] isEqualToString:@"Title"];
 
         // 5. Focus guard: live focus returns element; unknown/removed focus clears to NULL.
         ok = ok && ui_mac_a11y_focused_element(ax) != NULL;
@@ -3063,13 +3063,13 @@ static bool verify_a11y_headless(void) {
         UiMacA11y *cax = ui_mac_a11y_create(NULL, NULL, NULL);
         if (!cax) return false;
         UiA11yNode cyc[7] = {
-            make_ax_node(3uLL, 5uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
-            make_ax_node(5uLL, 3uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
-            make_ax_node(40uLL, 10uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
-            make_ax_node(10uLL, 20uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
-            make_ax_node(20uLL, 30uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
-            make_ax_node(30uLL, 10uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
-            make_ax_node(7uLL, 7uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
+            make_ax_node(3uLL, 5uLL, UI_A11Y_ROLE_GRID, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
+            make_ax_node(5uLL, 3uLL, UI_A11Y_ROLE_GRID, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
+            make_ax_node(40uLL, 10uLL, UI_A11Y_ROLE_GRID, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
+            make_ax_node(10uLL, 20uLL, UI_A11Y_ROLE_GRID, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
+            make_ax_node(20uLL, 30uLL, UI_A11Y_ROLE_GRID, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
+            make_ax_node(30uLL, 10uLL, UI_A11Y_ROLE_GRID, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
+            make_ax_node(7uLL, 7uLL, UI_A11Y_ROLE_GRID, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
         };
         ok = ok && ui_mac_a11y_update(cax, cyc, 7u, NULL, 0u, NULL, 0u, 0uLL, false);
         NSArray<NSAccessibilityElement *> *croots = (__bridge NSArray *)ui_mac_a11y_root_children(cax);

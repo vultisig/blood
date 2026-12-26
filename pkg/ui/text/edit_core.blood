@@ -162,6 +162,21 @@ pub fn edit_run(bytes: [u8], base: u64, len: u64, at: u64) -> (u64, u64) {
     (lo - base, hi - base)
 }
 
+/// The other way round from `edit_utf16`: how many bytes of the span its first `units` UTF-16
+/// code units take, or all of them. Half a surrogate pair counts as the whole character.
+@budget(max_heap_allocs: 0)
+pub fn edit_byte_at(bytes: [u8], base: u64, len: u64, units: u64) -> u64 {
+    let limit = base + edit_len(bytes, base, len)
+    let seen: u64 = 0u64
+    let p = base
+    while p < limit && seen < units {
+        let (cp, step) = ui.utf8_scalar(bytes, p, limit)
+        seen += if cp >= 0x10000u32 { 2u64 } else { 1u64 }
+        p += step
+    }
+    p - base
+}
+
 /// UTF-16 code units in the span's first `upto` bytes, for the IME ranges AppKit and TSF read.
 @budget(max_heap_allocs: 0)
 pub fn edit_utf16(bytes: [u8], base: u64, len: u64, upto: u64) -> u32 {

@@ -35,9 +35,10 @@ enum { WantsFrame = 1, WantsKeyboard = 2, Snapshot = 4, Dragging = 16 };
 
 static UIAccessibilityTraits a11yTraitsForNode(const UiA11yNode *node) {
     UIAccessibilityTraits traits = UIAccessibilityTraitStaticText;
-    if (node->role == UI_A11Y_ROLE_BUTTON || node->role == UI_A11Y_ROLE_SWITCH) {
+    uint8_t role = ui_a11y_basic_role(node->role);
+    if (role == UI_A11Y_ROLE_BUTTON || role == UI_A11Y_ROLE_SWITCH) {
         traits = UIAccessibilityTraitButton;
-        if (node->role == UI_A11Y_ROLE_SWITCH) {
+        if (role == UI_A11Y_ROLE_SWITCH) {
             if (@available(iOS 17.0, *)) {
                 traits |= UIAccessibilityTraitToggleButton;
             }
