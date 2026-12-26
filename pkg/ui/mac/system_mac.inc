@@ -960,6 +960,12 @@ static uint64_t sys_accept(uint64_t host, uint8_t takes) {
     return 1u;
 }
 
+// The renderer does not note yet when a frame is shown; the recorder then uses the hand-over.
+static uint64_t ui_system_platform_frame_times(uint64_t host, uint8_t *out, uint64_t cap) {
+    (void)host; (void)out; (void)cap;
+    return 0u;
+}
+
 static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_t *data, uint64_t len) {
     if (key == UI_SYS_FILE_DONE) {
         UiSysReader r = ui_sys_reader(data, len);

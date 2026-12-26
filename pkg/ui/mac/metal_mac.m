@@ -34,6 +34,7 @@
 #include <dispatch/dispatch.h>
 #include "ui_abi.h"
 #include "../ui_clips.h"
+#include "secret_text_mac.h"
 
 // C23 embeds the guarded types followed by the shaders as one NUL-terminated MSL string.
 #include "shaders_msl.h"
@@ -1471,16 +1472,21 @@ static void ui_ct_fill_caret_table(CTLineRef line, CFIndex utf16_len,
 uint64_t ui_metal_field_offsets(UiMetal *m, const uint8_t *text, uint64_t len, float size,
                                 uint64_t face, const uint64_t *bytes, uint64_t count,
                                 float *out, uint64_t cap) {
+    bool secret = (face & UI_FACE_SECRET) != 0u;
+    face &= ~(uint64_t)UI_FACE_SECRET;
     if (!m || !text || !len || len > 1048576 || !bytes || !out || !count || count > cap ||
         !isfinite(size) || size <= 0 || face >= FACE_SLOTS) return 0;
     uint16_t sm = txb_size_milli(size);
     if (sm == 0u) return 0;
     CTFontRef font = copy_font(m, sm, (uint8_t)face);
     if (!font) return 0;
-    NSString *string = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+    NSString *string = secret ? (NSString *)CFBridgingRelease(mac_secret_string(text, len))
+        : [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
     if (!string) { CFRelease(font); return 0; }
-    NSAttributedString *attr = [[NSAttributedString alloc] initWithString:string
-        attributes:@{ (__bridge NSString *)kCTFontAttributeName: (__bridge id)font }];
+    NSDictionary *attrs = @{ (__bridge NSString *)kCTFontAttributeName: (__bridge id)font };
+    NSAttributedString *attr = secret
+        ? (NSAttributedString *)CFBridgingRelease(mac_secret_attributed((__bridge CFStringRef)string, (__bridge CFDictionaryRef)attrs))
+        : [[NSAttributedString alloc] initWithString:string attributes:attrs];
     CTLineRef line = attr ? CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attr) : NULL;
     if (!line) { CFRelease(font); return 0; }
 
@@ -3334,6 +3340,8 @@ static bool emit_ct_line_glyphs(
     return true;
 }
 
+static inline bool run_is_secret(const TextRun *run) { return (run->align & 0x03u) == UI_RUN_SECRET; }
+
 // Return an owned, full-width line and, when it is cacheable, the slot that keeps it. Layout and
 // truncation stay separate: two views with different widths share this line, never its ellipsis.
 static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
@@ -3341,7 +3349,8 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
     uint32_t len = run->byte_len;
     Label *slot = NULL;
     *out_slot = NULL;
-    if (len <= LABEL_MAX_BYTES) {
+    bool secret = run_is_secret(run);
+    if (len <= LABEL_MAX_BYTES && !secret) {
         uint64_t h = text_hash(text, len, run->size_milli, run->face);
         Label *set = m->labels[(h ^ (h >> 32)) & (LABEL_SETS - 1)];
         slot = set;
@@ -3367,12 +3376,13 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
 
     // The caller lends its text only until present returns. A cached CTLine
     // may keep its attributed string, so it needs a copy even on ASCII input.
-    CFStringRef str = slot
+    CFStringRef str = secret ? mac_secret_string(text, len) : slot
         ? CFStringCreateWithBytes(NULL, text, len, kCFStringEncodingUTF8, false)
         : CFStringCreateWithBytesNoCopy(NULL, text, len, kCFStringEncodingUTF8, false, kCFAllocatorNull);
     if (!str) return NULL;
     CFDictionaryRef attrs = font_attrs_for_ctfont(m, font);
-    CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
+    CFAttributedStringRef astr = !attrs ? NULL
+        : secret ? mac_secret_attributed(str, attrs) : CFAttributedStringCreate(NULL, str, attrs);
     CTLineRef line = astr ? CTLineCreateWithAttributedString(astr) : NULL;
     if (line && __builtin_expect(m->trace.enabled, 0)) m->trace.cur.line_builds++;
 #ifdef UI_METAL_TEST
@@ -3702,7 +3712,8 @@ static bool shape_runs_to_glyphs(
         float size_pt = (float)tr->size_milli / 16.0f;
         bool ok = true;
         bool trim_cap = (tr->align & UI_RUN_TRIM_CAP) != 0u;
-        if (!trim_cap && tr->rect[3] > size_pt * 2.2f) {
+        // A secret has one line, and the frame cache must not have it.
+        if (!trim_cap && !run_is_secret(tr) && tr->rect[3] > size_pt * 2.2f) {
             const uint8_t *run_text = text_bytes + tr->byte_off;
             uint32_t run_len = tr->byte_len;
             double w_milli_d = round((double)tr->rect[2] * 1000.0);

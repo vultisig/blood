@@ -1,0 +1,160 @@
+/// `ui.FrameLog`: phases, the ring, late reports from the display, and the summary's numbers.
+namespace ui.frames_tests
+
+priv const MS: u64 = 1_000_000u64
+
+/// One finished frame, handed over and shown at the given milliseconds (in tenths).
+priv fn put(mut l: ui.FrameLog, seq: u64, shown_ns: u64, clock_ns: u64, active: bool) {
+    l.clock(clock_ns)
+    l.enter(.Submit)
+    l.finish(seq, 1u8, if active { ui.FrameNext.Motion } else { ui.FrameNext.Rest })
+    if shown_ns != 0u64 { assert l.shown(seq, shown_ns, 2u64 * MS) }
+}
+
+test "frames: off records nothing and allocates nothing" {
+    let l = ui.FrameLog.new()
+    let a = std.perf.heap_allocs()
+    for i in 0u64..100u64 {
+        l.enter(.Draw)
+        l.leave()
+        l.finish(i, 1u8, .Motion)
+    }
+    assert !l.shown(3u64, 5u64, 0u64)
+    assert std.perf.heap_allocs() == a
+    assert l.total() == 0u64 && l.len() == 0u64 && !l.is_on()
+}
+
+test "frames: the ring keeps the newest in order and recording allocates nothing" {
+    let l = ui.FrameLog.new()
+    l.start(4u64)
+    let a = std.perf.heap_allocs()
+    for i in 1u64..=10u64 {
+        l.enter(.Update)
+        l.enter(.Draw)
+        l.finish(i, 3u8, .Motion)
+    }
+    assert std.perf.heap_allocs() == a
+    assert l.total() == 10u64 && l.len() == 4u64
+    for i in 0u64..4u64 { assert l.at(i).seq == 7u64 + i && l.at(i).kind == 3u8 }
+    assert !l.shown(3u64, 1u64, 1u64)
+    assert l.shown(8u64, 77u64, 5u64)
+    assert l.at(1u64).shown_ns == 77u64 && l.at(1u64).gpu_ns == 5u32
+}
+
+priv fn spin(ns: u64) {
+    let until = std.perf.now_ns() + ns
+    while std.perf.now_ns() < until {}
+}
+
+test "frames: time is charged to the phase it was spent in, and waiting to none" {
+    let l = ui.FrameLog.new()
+    l.start(8u64)
+    let from = std.perf.now_ns()
+    l.enter(.Update)
+    spin(2u64 * MS)
+    l.enter(.Layout)
+    spin(MS)
+    l.leave()
+    spin(5u64 * MS)
+    l.enter(.Update)
+    spin(MS)
+    l.enter(.Submit)
+    l.finish(1u64, 1u8, .Rest)
+    let until = std.perf.now_ns()
+    let s = l.at(0u64)
+    assert s.spent[0u64].to_u64() >= 3u64 * MS
+    assert s.spent[2u64].to_u64() >= MS
+    assert s.spent[1u64] == 0u32
+    // The five milliseconds away from the frame are in no phase.
+    assert s.work_ns() + 5u64 * MS <= until - from
+    assert s.work_ns() == s.spent[0u64].to_u64() + s.spent[2u64].to_u64() + s.spent[3u64].to_u64() + s.spent[4u64].to_u64()
+}
+
+test "frames: summary counts late frames, not pauses, on the display's clock" {
+    let l = ui.FrameLog.new()
+    l.start(64u64)
+    let hz: u64 = 8_333_333u64
+    let t: u64 = 1_000u64 * MS
+    // Ten even frames, the last of them the end of the motion.
+    for i in 0u64..10u64 { put(mut l, i + 1u64, t + i * hz, t + i * hz, i < 9u64) }
+    // A pause of a second, then motion again with one frame two refreshes late.
+    let u = t + 1_000u64 * MS
+    put(mut l, 11u64, u, u, true)
+    put(mut l, 12u64, u + 3u64 * hz, u + hz, true)
+    put(mut l, 13u64, u + 4u64 * hz, u + 2u64 * hz, false)
+    let s = l.summary()
+    assert s.on_display && s.frames == 13u64 && s.lost == 0u64
+    assert s.intervals == 11u64
+    assert s.over_120 == 1u64 && s.over_60 == 1u64
+    assert s.interval.median == hz && s.interval.most == 3u64 * hz
+    // The late frame showed motion of one refresh after three.
+    assert s.judder.most == 2u64 * hz && s.judder.median == 0u64
+    assert s.gpu.median == 2u64 * MS
+}
+
+test "frames: a frame never shown is lost and its time joins the next interval" {
+    let l = ui.FrameLog.new()
+    l.start(16u64)
+    let hz: u64 = 8_333_333u64
+    let t: u64 = 500u64 * MS
+    put(mut l, 1u64, t, t, true)
+    put(mut l, 2u64, ui.FRAME_NEVER_SHOWN, t + hz, true)
+    put(mut l, 3u64, t + 2u64 * hz, t + 2u64 * hz, false)
+    put(mut l, 4u64, ui.FRAME_NEVER_SHOWN, t + 900u64 * MS, true)
+    put(mut l, 5u64, t + 901u64 * MS, t + 901u64 * MS, true)
+    // Handed over, not yet reported.
+    put(mut l, 6u64, 0u64, t + 902u64 * MS, true)
+    let s = l.summary()
+    assert s.lost == 2u64
+    // The lost fourth frame began after a pause, which its successor does not inherit as lateness.
+    assert s.intervals == 1u64 && s.interval.most == 2u64 * hz
+    assert s.over_120 == 1u64 && s.over_60 == 0u64
+}
+
+test "frames: spread by nearest rank" {
+    let v: Vec<u64> = []
+    assert ui.Spread.of(mut v) == ui.Spread {}
+    for i in 0u64..200u64 { v.push(200u64 - i) }
+    assert ui.Spread.of(mut v) == ui.Spread { median: 100u64, p99: 198u64, most: 200u64 }
+    let one: Vec<u64> = [7u64]
+    assert ui.Spread.of(mut one) == ui.Spread { median: 7u64, p99: 7u64, most: 7u64 }
+}
+
+test "frames: text, and packed numbers that come back the same" {
+    assert ui.frame_ms(8_333_333u64) == "8.333" && ui.frame_ms(1_002_600u64) == "1.003" && ui.frame_ms(0u64) == "0.000"
+    let l = ui.FrameLog.new()
+    l.start(4u64)
+    put(mut l, 1u64, 10u64 * MS, 9u64 * MS, true)
+    put(mut l, 2u64, ui.FRAME_NEVER_SHOWN, 9u64 * MS, true)
+    let t = l.summary().text()
+    assert t.starts_with("frames 2 lost 1 intervals 0 (display)\n") && t.contains("over-8.3ms 0")
+    let b: Vec<u8> = []
+    l.pack(0u64, 9u64, mut b)
+    assert b.len() == 2u64 * ui.FRAME_PACKED * 8u64
+    // Little-endian: the first frame's number, kind, what it followed, and its clock.
+    assert b[0u64] == 1u8 && b[8u64] == 1u8 && b[16u64] == 0u8 && b[24u64] == 0x40u8 && b[25u64] == 0x54u8 && b[26u64] == 0x89u8
+    let second = ui.FRAME_PACKED * 8u64
+    assert b[second] == 2u8 && b[second + 16u64] == 2u8
+    for i in 0u64..8u64 { assert b[second + 40u64 + i] == 255u8 }
+    let m = ui.FrameLog.new()
+    m.put(l.at(0u64))
+    assert m.len() == 0u64
+    m.start(4u64)
+    m.put(l.at(0u64))
+    m.put(l.at(1u64))
+    assert m.len() == 2u64 && m.summary().lost == 1u64
+}
+
+test "frames: during input a short gap is judged and the hand at rest is not" {
+    let l = ui.FrameLog.new()
+    l.start(8u64)
+    let t: u64 = 1_000u64 * MS
+    let at: [u64; 4] = [t, t + 25u64 * MS, t + 90u64 * MS, t + 98u64 * MS]
+    for i in 0u64..4u64 {
+        l.enter(.Submit)
+        l.finish(i + 1u64, 1u8, .Input)
+        assert l.shown(i + 1u64, at[i], 0u64)
+    }
+    let s = l.summary()
+    assert s.intervals == 2u64 && s.over_60 == 1u64 && s.interval.most == 25u64 * MS
+}

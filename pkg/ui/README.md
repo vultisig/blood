@@ -204,11 +204,14 @@ v.secret_text("show", "Your password", s.pw, ui.SecretTextSpec { per_row: 16u64 
 .Lock => { s.secrets.wipe_all(); c.forget_copied() }
 ```
 
-- Read the bytes with `pw.with_bytes(|b| ..)`, load them with `pw.set(bytes)`. A text holds up to 1,024 bytes.
+- Read the bytes with `pw.with_bytes(|b| ..)`, load them with `pw.set(bytes)`. **`set` keeps every byte, line breaks too, or refuses and changes nothing**: it fails with `ui.SecretRefused` (`TooLong` over 1 MiB, `NotText`, `Closed`), which the caller has to handle.
+- `v.secret_editor("key", "Private key", s.key, ui.SecretEditorSpec { width: 440.0 }, send)` edits one of several lines, in a monospaced face. It always shows the text.
 - The field shows dots, or the characters when its fourth argument is true, and refuses copy, cut, undo and composition. On macOS it turns on secure keyboard input while it has the focus in the key window.
 - A shown secret is read to a screen reader as its label. `spoken: true` hands over the text.
 - `Window.copy_secret` and `Cmds.copy_secret` copy nothing where a copy cannot be concealed (Linux and Windows so far).
-- Memory is wiped, not locked: the system may still write it to its swap file.
+- On macOS a revealed field is shaped as any other text, kerning included, and stays out of the text caches. Elsewhere it is drawn one character at a time, without kerning, because the caches there would keep the line.
+- Memory is wiped, not locked: the system may still write it to its swap file. While a secret is shown, its picture and the positions of its glyphs are in ordinary memory.
+
 ## Screen readers
 
 Text, buttons, fields, switches, lists and the `ui.kit` controls tell a screen reader what they are. Say the rest right after the node:

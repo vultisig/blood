@@ -497,7 +497,7 @@ test "a box that reads as one does not tell how long a secret in it is" {
     for spoken in [false, true] {
         let store = ui.Secrets.new()
         let app = Shown { store, pw: store.text(), spoken }
-        assert app.pw.set("hunter-7431")
+        app.pw.set("hunter-7431")?
         let w = ui.Scene.open<Msg>(64, 400.0, 120.0)
         let _ = w.step_with(app, mut ui.FakeShell {}, ui.OutlineText {}, shown_draw)
         for n in w.a11y.curr.nodes {

@@ -437,7 +437,10 @@ pub struct Style {
     snap_children: bool = false
     /// Draw keyboard focus around this shape instead of the larger action box.
     focus_for: ui.Id = ui.NO_KEY
+    /// Points below its place that the node comes from when it appears.
     enter_dy: f32 = 0.0
+    /// Part of its `scale` that the node grows from when it appears, about `anchor_x`/`anchor_y`.
+    enter_scale: f32 = 1.0
     vibrancy: bool = false
     /// Clips descendants, local group marks, canvas strokes, and attached triangles to the
     /// presented bounds inset inward by `nonneg_f32(border_w)` with concentric radii.
@@ -1010,11 +1013,14 @@ pub struct SecretRun {
     len: u32
     from: u32
     text: ui.SecretText
-    /// The revealed `View.secret_field` this character stands in, in place of the field's dots, and
+    /// The revealed `View.secret_field` these characters stand in, in place of the field's dots, and
     /// where on its line, in points.
     field: u32 = ui.NO_NODE
     x: f32 = 0.0
     w: f32 = 0.0
+    /// Its row in a field of several lines: how far below the text's top, and how high. 0: one line.
+    y: f32 = 0.0
+    h: f32 = 0.0
 }
 
 /// Node `node` shows uploaded image `image`, stretched over its rect.
