@@ -2671,6 +2671,8 @@ pub struct SecretEditorSpec {
 /// text: keep it off the screen until the person asks to see it. Everything else is as in
 /// [[View.secret_field]], but Enter and paste put in line breaks. Lines wrap at a space where there
 /// is one. It grows with its text; put it in a `v.scroll` for a limit, and the caret stays in view.
+/// Without a scroll of a fixed height its own height tells how many lines there are, also to
+/// programs that read the window as a screen reader does.
 @inline
 pub fn View.secret_editor<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.SecretEditorSpec, send: |move ui.FieldChange| -> Msg) {
     let emitted = secret_editor_declare(mut v, key, label, t, spec, std.os.macos())

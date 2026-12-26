@@ -994,6 +994,13 @@ priv fn resolve_pending_names(src: Vec<u8>, n_nodes: u64, mut a: ui.engine.Acces
 /// Pass 2: this frame's nodes in declaration order, then the VoiceOver row when it is no longer
 /// declared: it stays as it was last committed, so scrolling never pulls the cursor away.
 /// Returns the same FNV-1a visibility signature as `visibility_signature`.
+/// The part of `area` in sight; of one that is out of sight a line's height.
+@budget(max_heap_allocs: 0)
+priv fn secure_area(clip: ui.Rect, area: ui.Rect) -> ui.Rect {
+    let seen = clip_to(clip, area)
+    if seen.w > 0.0 && seen.h > 0.0 { seen } else { ui.Rect { h: std.f32.min(area.h, 20.0), ..area } }
+}
+
 priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a: ui.engine.Access) -> u64 {
     clear_tree(mut a.curr)
     a.vis_text.clear()
@@ -1204,7 +1211,8 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         let pending_ix: u32 = ui.NO_NODE
         if role is .Some(value) {
             let p = decl.parent[i]
-            let r = area
+            // How high a secret's editor is tells how many lines it has: only what is in sight counts.
+            let r = if is_secure { secure_area(shown.clip[i], area) } else { area }
             let (sem_parent, o) = if p == ui.NO_NODE {
                 (ui.Id.none(), ui.Rect.zero())
             } else if i >= origins.overflow_until {
