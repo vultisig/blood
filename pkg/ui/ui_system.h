@@ -66,7 +66,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 // `cap`, and the bytes copied are returned.
 #define UI_SYS_FRAME_TIMES 66u
 #define UI_SYS_FRAME_WANTED 67u // 1 when BLOOD_UI_FRAMES names a file
-#define UI_SYS_FRAME_TIME_BYTES 24u // u64 frame number, u64 ns when shown (all ones: never), u64 ns on the GPU
+#define UI_SYS_FRAME_TIME_BYTES 24u // u64 frame number, u64 ns when shown (0: not known, all ones: never, one less: UI_FRAME_UNCHANGED), u64 ns on the GPU
 #define UI_SYS_PICTURE_BYTES 20u // key | token << 32: taken once copied
 #define UI_SYS_DATE_SIZE     21u // u32 u32 width and height in points of a date field; nothing where there is none
 

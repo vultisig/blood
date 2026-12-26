@@ -2385,8 +2385,12 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     double target_s = 0.0;
     if (@available(macOS 14.0, *)) {
         CADisplayLink *dl = (CADisplayLink *)link;
-        if (dl) target_s = shell_next_refresh_s(dl.targetTimestamp, dl.timestamp, shell_now_ns(s));
+        if (dl) {
+            target_s = shell_next_refresh_s(dl.targetTimestamp, dl.timestamp, shell_now_ns(s));
+            ui_metal_note_tick(s->metal, dl.timestamp, dl.targetTimestamp - dl.timestamp);
+        }
     }
+    if (!s->in_live_resize && ui_metal_should_let_tick_pass(s->metal)) return;
     uint64_t now_ns = shell_now_ns(s);
     bool live_modal = tl_live_poll.active && tl_live_poll.fn && !tl_live_poll.in_callback &&
         (s->in_live_resize || tl_live_poll.in_appkit_send);
