@@ -68,6 +68,8 @@ pub struct Window {
     focus_moving: bool = false
     /// Text with the secrets put in. Zero but for the length of one host call.
     secret_scratch: Vec<u8> = []
+    /// The host is still to be told to forget the texts it drew.
+    forgets: bool = false
 }
 
 priv fn new_window_shell(move core: ui.engine.ShellCore, mode: ui.SurfaceMode, caps: ui.Capabilities) -> ui.Window {
@@ -1103,6 +1105,24 @@ priv fn clear_staged_a11y(mut sh: ui.Window) {
     sh.a11y_dirty = false
 }
 
+/// Overwrites what the window's own buffers still hold of frames before the encoded one.
+fn wipe_old_window_texts(mut sh: ui.Window) {
+    std.crypto.wipe_spare(mut sh.a11y_bytes)
+    std.crypto.wipe_spare(mut sh.core.fb.text)
+    std.crypto.wipe_spare(mut sh.core.ime_text)
+    std.crypto.wipe_spare(mut sh.core.sys_buf)
+}
+
+/// For a window that has closed.
+fn wipe_window_texts(mut sh: ui.Window) {
+    clear_staged_a11y(mut sh)
+    sh.core.fb.text.clear()
+    sh.core.ime_text.clear()
+    sh.core.sys_buf.clear()
+    wipe_old_window_texts(mut sh)
+    sh.forgets = false
+}
+
 /// Overwrites the scratch buffer, to the end of its block.
 fn wipe_secret_scratch(mut sh: ui.Window) { std.crypto.Wipe.wipe_in_place(mut sh.secret_scratch) }
 
@@ -1391,6 +1411,11 @@ priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
         let _ = ui.WindowHost.toggle_fullscreen(sh.core.host_handle())
         sh.core.fullscreen = false
     }
+    if sh.forgets {
+        // Before the frame, so that what stays in the host's caches is this frame's.
+        sh.forgets = false
+        let _ = ui.WindowHost.system_set(sh.core.host_handle(), ui.engine.SYS_FORGET_TEXTS, [])
+    }
     flush_ime(mut sh)
     if sh.a11y_dirty && sh.caps.has(ui.CAP_A11Y) { let _ = sh.flush_a11y() }
     let .Some(fence) = sh.begin_gpu() else { return 0 }
@@ -1590,6 +1615,7 @@ pub fn Window.close(mut sh: ui.Window) needs { ui.WindowHost } {
         retire_live_state(mut sh)
         sh.last_onscreen_active = false
         clear_staged_a11y(mut sh)
+        wipe_window_texts(mut sh)
         sh.overlay_hits.clear()
         sh.overlay_hits_blocking = 0u64
         sh.overlay_hits_dirty = false
@@ -1616,4 +1642,8 @@ impl ui.engine.Backend for ui.Window {
     }
     fn fullscreen(mut sh: ui.Window) { sh.core.toggle_fullscreen() }
     fn projects_paint() -> bool { false }
+    fn forget_drawn(mut sh: ui.Window) {
+        wipe_old_window_texts(mut sh)
+        sh.forgets = sh.core.host_handle() != 0u64
+    }
 }

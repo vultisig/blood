@@ -1123,6 +1123,12 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
         return 1u;
     }
     if (![NSThread isMainThread]) return 0u;
+    if (key == UI_SYS_FORGET_TEXTS) {
+        BORROW_SHELL(s, host);
+        if (!s || !s->metal) return 0u;
+        ui_metal_forget_texts(s->metal);
+        return 1u;
+    }
     if (key == UI_SYS_CARET_MOVED) {
         BORROW_SHELL(s, host);
         if (!s) return 0u;

@@ -7,6 +7,11 @@ pub fn grow_vec<T>(mut v: Vec<T>, cap: u64) {
     if cap > used { v.reserve(cap - used) }
 }
 
+/// `grow_vec` for texts: the block left behind is overwritten.
+fn grow_bytes(mut v: Vec<u8>, cap: u64) {
+    if cap > v.len() { std.crypto.reserve_wiping(mut v, cap - v.len()) }
+}
+
 pub fn reserve_floor(cap: u64, floor: u64, scaled: u64) -> u64 {
     if cap == 0u64 { 0u64 } else { std.num.max<u64>(floor, scaled) }
 }
@@ -92,7 +97,7 @@ pub fn reserve_decl(mut d: ui.engine.Decl, cap: u64) {
     grow_vec(mut d.text_at, cap)
     grow_vec(mut d.text_len, cap)
     grow_vec(mut d.font, cap)
-    grow_vec(mut d.bytes, reserve_floor(cap, 256u64, cap * 32u64))
+    grow_bytes(mut d.bytes, reserve_floor(cap, 256u64, cap * 32u64))
     grow_vec(mut d.tracks, reserve_floor(cap, 16u64, cap))
     grow_vec(mut d.lists, quarter)
     grow_vec(mut d.shares, reserve_floor(cap, 16u64, cap))
@@ -143,7 +148,7 @@ fn reserve_laid(mut l: ui.engine.Laid, cap: u64) {
     if limit > old_limit {
         if l.memo.next == old_limit { l.memo.next = limit }
         l.memo.limit = limit
-        grow_vec(mut l.memo.entries, limit)
+        l.memo.make_room(limit)
     }
 }
 
@@ -361,8 +366,8 @@ pub fn ensure_sidecars(
     }
     if need_fb > shown.fade_bytes_cap || need_fb > prev.fade_bytes_cap {
         let next = next_pow2_from(FADE_BYTE_FLOOR, need_fb)
-        if next > shown.fade_bytes_cap { grow_vec(mut shown.fade_bytes, next); shown.fade_bytes_cap = next }
-        if next > prev.fade_bytes_cap { grow_vec(mut prev.fade_bytes, next); prev.fade_bytes_cap = next }
+        if next > shown.fade_bytes_cap { grow_bytes(mut shown.fade_bytes, next); shown.fade_bytes_cap = next }
+        if next > prev.fade_bytes_cap { grow_bytes(mut prev.fade_bytes, next); prev.fade_bytes_cap = next }
     }
     if need_ft > 0u64 || need_fi > 0u64 {
         let need_gp = std.num.max<u64>(std.num.max<u64>(shown.ghost_cap, prev.ghost_cap), primary.len())
@@ -376,7 +381,7 @@ pub fn ensure_sidecars(
 
 pub fn reserve_ephemera(mut e: ui.engine.Ephemera, cap: u64) {
     let sc = if cap == 0u64 { 0u64 } else { std.num.max<u64>(SCROLL_RESERVE, cap) }
-    grow_vec(mut e.preedit_bytes, if cap == 0u64 { 0u64 } else { std.num.max<u64>(PREEDIT_RESERVE, cap * 16u64) })
+    grow_bytes(mut e.preedit_bytes, if cap == 0u64 { 0u64 } else { std.num.max<u64>(PREEDIT_RESERVE, cap * 16u64) })
     grow_vec(mut e.scroll, sc)
     if sc > e.scroll_cap { e.scroll_cap = sc }
 }
@@ -682,8 +687,11 @@ fn trim_sidecars(
     } else { 0u64 }
     let target_fb = if need_fb == 0u64 { 0u64 } else { next_pow2_from(FADE_BYTE_FLOOR, need_fb) }
     if shown.fade_bytes_cap > target_fb || prev.fade_bytes_cap > target_fb {
-        shrink_copy_vec(mut shown.fade_bytes, target_fb)
+        let old = std.mem.replace(mut shown.fade_bytes, Vec.with_capacity_u8(std.num.max<u64>(target_fb, shown.fade_bytes.len())))
+        shown.fade_bytes.push_bytes(old.view_of())
+        std.crypto.Wipe.wipe_in_place(mut old)
         shown.fade_bytes_cap = target_fb
+        std.crypto.Wipe.wipe_in_place(mut prev.fade_bytes)
         reset_vec(mut prev.fade_bytes, target_fb)
         prev.fade_bytes_cap = target_fb
     }
@@ -711,7 +719,7 @@ fn trim_sidecars(
 priv fn reserve_sem_tree(mut t: ui.engine.SemTree, cap: u64) {
     grow_vec(mut t.nodes, cap)
     grow_vec(mut t.ids, cap)
-    grow_vec(mut t.bytes, cap * 16u64 + 256u64)
+    grow_bytes(mut t.bytes, cap * 16u64 + 256u64)
     reserve_id_index(mut t.index, t.ids, cap)
 }
 

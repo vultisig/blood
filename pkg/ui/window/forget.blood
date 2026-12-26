@@ -1,0 +1,82 @@
+/// Overwriting the texts of frames that are no longer shown, for an app that locks.
+///
+/// A window keeps what it declared, laid out and told a screen reader in blocks that it uses again and
+/// again. What a frame put there stays until a later frame happens to be longer. [[Scene.forget_drawn]]
+/// overwrites it. Blocks that these texts grew out of are overwritten where they are left (`put_drawn`).
+namespace ui.engine
+
+/// Puts `text` into a frame's bytes. What a larger block leaves behind is overwritten: these are the
+/// words on the screen, and [[ui.Scene.forget_drawn]] reaches only the blocks that are still held.
+pub fn put_drawn(mut b: Vec<u8>, text: str) {
+    std.crypto.reserve_wiping(mut b, text.len())
+    std.buf.push_str(mut b.items, text)
+}
+
+pub fn put_drawn_bytes(mut b: Vec<u8>, text: [u8]) {
+    std.crypto.reserve_wiping(mut b, text.len)
+    b.push_bytes(text)
+}
+
+fn Shown.wipe_old_texts(mut s: Shown) {
+    std.crypto.wipe_spare(mut s.field_text)
+    std.crypto.wipe_spare(mut s.fade_bytes)
+}
+
+namespace ui
+
+/// Draws again, and then overwrites the texts of every frame before that one: declarations, memos,
+/// measured lines, the accessibility tree, compositions, and the shell's and host's copies. Call it
+/// after the state has lost what is to be forgotten: whatever the next frame shows, stays. Nothing of
+/// the old frame fades out. [[ui.SecretText]] has a wipe of its own, and so do the app's own strings.
+///
+/// Out of reach are the picture of the last frame, which the system's window server and the GPU hold
+/// until another is shown, single glyphs in the atlas, and what the system's text and accessibility
+/// services allocate for themselves.
+@budget(max_heap_allocs: 0)
+pub fn Scene.forget_drawn<Msg>(mut w: ui.Scene<Msg>) {
+    w.forgets = true
+    w.hover_only_paint = false
+    w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg })
+}
+
+fn View.wipe_texts<Msg>(mut v: ui.View<Msg>) {
+    v.decl.clear()
+    std.crypto.Wipe.wipe_in_place(mut v.decl.bytes)
+    v.reset_memo()
+}
+
+/// All but the frame just drawn. The one before it goes too: the next commit writes over it unread.
+fn Scene.wipe_old_texts<Msg>(mut w: ui.Scene<Msg>) {
+    w.slab.v.reset_memo()
+    std.crypto.wipe_spare(mut w.slab.v.decl.bytes)
+    w.draft.wipe_texts()
+    match move w.probe_view {
+        .Some(old) => { old.wipe_texts(); w.probe_view = .Some(move old) }
+        .None => { w.probe_view = .None }
+    }
+    ui.engine.Shown.clear(mut w.slab.prev)
+    std.crypto.Wipe.wipe_in_place(mut w.slab.prev.field_text)
+    std.crypto.Wipe.wipe_in_place(mut w.slab.prev.fade_bytes)
+    w.prev_pose_gen = 0u64
+    w.slab.shown.wipe_old_texts()
+    w.slab.laid.wipe_measured()
+    w.slab.v.measure.wipe_old_texts()
+    w.draft.measure.wipe_old_texts()
+    w.a11y.wipe_old_texts()
+    std.crypto.wipe_spare(mut w.eph.preedit_bytes)
+    // Not when it still has to go to the system's clipboard.
+    if !w.clipboard_dirty { std.text.zeroize(mut w.clipboard); w.clipboard = "" }
+}
+
+/// For a window that has closed: nothing is shown any more.
+fn Scene.wipe_all_texts<Msg>(mut w: ui.Scene<Msg>) {
+    w.clipboard_dirty = false
+    w.slab.v.wipe_texts()
+    w.eph.preedit_bytes.clear()
+    w.slab.shown.field_text.clear()
+    w.slab.shown.fade_bytes.clear()
+    w.wipe_old_texts()
+    w.a11y.wipe_all_texts()
+    w.slab.v.measure.wipe_all_texts()
+    w.draft.measure.wipe_all_texts()
+}

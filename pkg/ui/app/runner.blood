@@ -470,6 +470,8 @@ priv fn finish_closed_live_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix
     if sn > r.last_now_ns { r.last_now_ns = sn }
     let seq = r.live[ix].seq
     detach_fds_for_seq(mut r, seq)
+    // The app may live on without this window.
+    r.live[ix].session.scene.wipe_all_texts()
     let _ = vec_remove_opt(mut r.live, ix)
     if r.live.is_empty() {
         r.live_pool.close()
@@ -489,6 +491,7 @@ priv fn prune_closed_live_slots<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
         if r.live[wi].sh.is_open() {
             wi += 1u64
         } else {
+            r.live[wi].session.scene.wipe_all_texts()
             let _ = vec_remove_opt(mut r.live, wi)
         }
     }

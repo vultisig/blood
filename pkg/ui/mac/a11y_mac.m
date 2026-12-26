@@ -13,6 +13,10 @@
 #include <string.h>
 #include "ui_abi.h"
 #include "a11y_map.h"
+#if __has_include(<CoreFoundation/CoreFoundation.h>) // Not in the stand-in for AppKit of the tests.
+#include "secret_text_mac.h"
+#define UI_AX_WIPED_STRINGS 1
+#endif
 
 typedef struct {
     int32_t x;
@@ -33,9 +37,14 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     uint64_t start = (uint64_t)at;
     uint64_t span = (uint64_t)len;
     if (start > total || span > total - start) return @"";
+#ifdef UI_AX_WIPED_STRINGS
+    // Overwritten when the last element that says it is gone.
+    NSString *s = (NSString *)CFBridgingRelease(mac_secret_string(bytes + start, span));
+#else
     NSString *s = [[NSString alloc] initWithBytes:bytes + start
                                            length:(NSUInteger)span
                                          encoding:NSUTF8StringEncoding];
+#endif
     if (!s) {
         // Invalid UTF-8 bytes fall back to lossy ASCII '?' replacement rather than returning nil.
         NSMutableString *safe = [NSMutableString stringWithCapacity:(NSUInteger)span];

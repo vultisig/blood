@@ -63,7 +63,7 @@ pub fn ensure_field_text(fields: [ui.engine.FieldBinding], eph: ui.engine.Epheme
         if f.id == pre.field {
             let need = f.value_len.to_u64() + eph.preedit_bytes.len()
             let used = shown.field_text.len()
-            if need > used { shown.field_text.reserve(need - used) }
+            if need > used { std.crypto.reserve_wiping(mut shown.field_text, need - used) }
             return
         }
     }

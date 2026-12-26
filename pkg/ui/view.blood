@@ -599,7 +599,7 @@ priv fn put_id_styled<Msg>(mut v: ui.View<Msg>, id: ui.Id, kind: ui.engine.Kind,
     v.decl.text_at.push(v.decl.bytes.len().to_u32())
     v.decl.text_len.push(text.len.to_u32())
     v.decl.font.push(font)
-    std.buf.push_str(mut v.decl.bytes.items, text)
+    ui.engine.put_drawn(mut v.decl.bytes, text)
     v.edit_gen = v.edit_gen.wrapping_add(1u64)
     v.last_closed = ix.to_u32()
     ix.to_u32()
@@ -2451,7 +2451,7 @@ priv fn declare_field_with_hint<Msg>(mut v: View<Msg>, key: str, label: str, hin
         put_id_styled(mut v, id, .Button, w, h, 0.0, .None, text, font, style_slot)
     }
     let at = v.decl.bytes.len().to_u32()
-    std.buf.push_str(mut v.decl.bytes.items, label)
+    ui.engine.put_drawn(mut v.decl.bytes, label)
     let value_len = text.len.to_u32()
     v.decl.marks.push(ui.engine.Mark {
         node, multiline_field: kind is .MultiLine, field_label: .Some((at, label.len().to_u32()))
@@ -2581,7 +2581,7 @@ priv fn reveal_field<Msg>(mut v: View<Msg>, ix: u64, t: ui.SecretText, font: ui.
 /// `len` bytes of `t` from `from`, `x` points along the line of the field `node`.
 priv fn reveal_run<Msg>(mut v: View<Msg>, t: ui.SecretText, node: u32, from: u32, len: u32, x: f32, w: f32) {
     let at = v.decl.bytes.len().to_u32()
-    std.buf.push_str(mut v.decl.bytes.items, secret_filler(len))
+    ui.engine.put_drawn(mut v.decl.bytes, secret_filler(len))
     v.decl.secrets.push(ui.engine.SecretRun { at, len, from, text: t, field: node, x, w })
 }
 
@@ -2729,7 +2729,7 @@ priv fn secret_rows_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.S
         // it keeps one, which the rows take the place of (`place_secret_rows`).
         v.decl.text_len[node.to_u64()] = ui.SECRET_DOT_LEN.to_u32()
         v.fields[last].secret_at = v.decl.bytes.len().to_u32()
-        std.buf.push_str(mut v.decl.bytes.items, secret_filler(t.len().to_u32()))
+        ui.engine.put_drawn(mut v.decl.bytes, secret_filler(t.len().to_u32()))
     }
     v.fields[last].secret = .Some(t)
     v.fields[last].by_word = true
@@ -2781,9 +2781,9 @@ pub fn View.secret_text<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.Secre
     let box = v.open_col(key, ui.Box { w: .Hug, h: .Hug, gap: 0.0 })
     let node = (v.decl.len() - 1u64).to_u32()
     let label_at = v.decl.bytes.len().to_u32()
-    std.buf.push_str(mut v.decl.bytes.items, label)
+    ui.engine.put_drawn(mut v.decl.bytes, label)
     let value_at = v.decl.bytes.len().to_u32()
-    if spec.spoken { for n in lens { std.buf.push_str(mut v.decl.bytes.items, secret_filler(n)) } }
+    if spec.spoken { for n in lens { ui.engine.put_drawn(mut v.decl.bytes, secret_filler(n)) } }
     let value_len = v.decl.bytes.len().to_u32() - value_at
     v.decl.marks.push(ui.engine.Mark {
         node, secret_label: .Some((label_at, label.len().to_u32())), secret: .Some(t), secret_rev: t.rev()
@@ -3542,7 +3542,7 @@ priv fn push_extra_mark<Msg>(mut v: ui.View<Msg>, extra: u8, flags: u8, aux0: u3
 priv fn push_extra_text<Msg>(mut v: ui.View<Msg>, extra: u8, text: str) {
     let .Some(node) = last_scoped_node(v) else { return }
     let at = v.decl.bytes.len().to_u32()
-    if text.len() > 0u64 { std.buf.push_str(mut v.decl.bytes.items, text) }
+    if text.len() > 0u64 { ui.engine.put_drawn(mut v.decl.bytes, text) }
     ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
         node, extra, flags: 0u8, value_at: at, value_len: text.len().to_u32()
     })
@@ -3560,7 +3560,7 @@ priv fn push_describe_mark<Msg>(mut v: ui.View<Msg>, node: u32, flags: u8, value
 pub fn View.describe<Msg>(mut v: ui.View<Msg>, flags: u8, value: str) {
     let .Some(node) = last_scoped_node(v) else { return }
     let at = v.decl.bytes.len().to_u32()
-    std.buf.push_str(mut v.decl.bytes.items, value)
+    ui.engine.put_drawn(mut v.decl.bytes, value)
     push_describe_mark(mut v, node, flags, at, value.len().to_u32())
 }
 
@@ -3568,7 +3568,7 @@ pub fn View.describe<Msg>(mut v: ui.View<Msg>, flags: u8, value: str) {
 pub fn View.describe_bytes<Msg>(mut v: ui.View<Msg>, flags: u8, value: [u8]) {
     let .Some(node) = last_scoped_node(v) else { return }
     let at = v.decl.bytes.len().to_u32()
-    v.decl.bytes.push_bytes(value)
+    ui.engine.put_drawn_bytes(mut v.decl.bytes, value)
     push_describe_mark(mut v, node, flags, at, value.len().to_u32())
 }
 
@@ -3579,7 +3579,7 @@ pub fn View.describe_u64<Msg>(mut v: ui.View<Msg>, flags: u8, value: u64) {
     let digits: [u8; 24] = [0u8; 24]
     let len = std.text.write_decimal(mut digits, 0u64, value)
     let at = v.decl.bytes.len().to_u32()
-    v.decl.bytes.push_bytes(digits[0u64..len])
+    ui.engine.put_drawn_bytes(mut v.decl.bytes, digits[0u64..len])
     push_describe_mark(mut v, node, flags, at, len.to_u32())
 }
 

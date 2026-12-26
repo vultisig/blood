@@ -23,6 +23,9 @@ pub trait Backend {
     /// its own buffers answers `false`, so a frame builds only the hit targets it needs and no
     /// second projection of the same nodes that `present` would throw away.
     fn projects_paint() -> bool
+    /// Overwrite the texts of earlier frames that the shell holds, once this frame is on its way.
+    /// A shell that keeps none leaves this out.
+    fn forget_drawn(mut _sh: Self) {}
 }
 
 namespace ui
@@ -256,6 +259,8 @@ pub struct Scene<Msg> {
     priv has_staged_backup: bool = false
     priv staged_measure_dropped: bool = false
     priv drag_cleared_leave_target: Option<ui.engine.InputTarget> = .None
+    /// `Scene.forget_drawn` was called and no frame has been drawn since.
+    forgets: bool = false
 }
 
 /// A window of `vw` by `vh` with room for `cap` live nodes (and `cap` simultaneous ghosts);
@@ -1411,7 +1416,11 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             }
             w.slab.swap_shown()
             w.prev_pose_gen = old_shown_gen
+            // What fades out would keep the old frame's words on the screen, and in memory.
+            let pref = w.motion.pref
+            if w.forgets { w.motion.pref = .Instant }
             ui.engine.commit(w.slab.v.decl, w.slab.laid, w.eph, w.slab.prev, mut w.motion, kind, w.now_ns, mut w.slab.shown)
+            w.motion.pref = pref
             w.surfaces_dirty = ui.engine.surfaces_differ(w.slab.prev.surfaces.view_of(), w.slab.shown.surfaces.view_of())
             let focus_before = w.eph.focus
             let vis_before = w.slab.shown.focus_visible
@@ -1537,6 +1546,11 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             w.refresh_pending_input_leave()
         }
         if !w.a11y.update.is_empty() { ui.engine.Backend.access(mut shell, w.a11y) }
+        if w.forgets && build && !w.staged {
+            w.forgets = false
+            w.wipe_old_texts()
+            ui.engine.Backend.forget_drawn(mut shell)
+        }
         w.slab.ran.push(ui.engine.Phase.Present)
         w.motion.sweep(w.now_ns)
         w.shown_ns = w.now_ns
@@ -1637,6 +1651,7 @@ priv fn run_effect<Msg>(mut w: ui.Scene<Msg>, move effect: ui.Effect<Msg>) {
         ui.Effect.Quit => { w.quit = true }
         ui.Effect.Fullscreen => { w.fullscreen = !w.fullscreen }
         ui.Effect.CopySecret { text, ms } => { w.secret_out = .Some(ui.engine.SecretOut.Copy { text, ms }) }
+        ui.Effect.ForgetDrawn => { w.forget_drawn() }
         ui.Effect.ForgetCopied => { w.secret_out = .Some(ui.engine.SecretOut.Forget) }
         ui.Effect.Authority(change) => {
             if ui.engine.authorize(mut w, change) { w.live_routes_hash = std.hash.mix64(w.live_routes_hash ^ 1u64) }

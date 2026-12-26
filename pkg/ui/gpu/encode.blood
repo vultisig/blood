@@ -324,7 +324,7 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
         ui.engine.grow_vec(mut fb.runs, ui.sat_add_u64(ui.sat_add_u64(decl.len(), decl.paint_texts.len()), ui.sat_add_u64(ghost_runs, decl.secrets.len())))
     }
     if shown.field_text.len() > 0 || ghost_bytes > 0 {
-        ui.engine.grow_vec(mut fb.text, ui.sat_add_u64(ui.sat_add_u64(decl.bytes.len(), shown.field_text.len()), ghost_bytes))
+        ui.engine.grow_bytes(mut fb.text, ui.sat_add_u64(ui.sat_add_u64(decl.bytes.len(), shown.field_text.len()), ghost_bytes))
     }
     ui.engine.grow_vec(mut fb.icons, decl.icons.len() + ghost_icons)
     ui.engine.grow_vec(mut fb.tris, std.num.max<u64>(decl.tris.len(), shown.tris.len()))

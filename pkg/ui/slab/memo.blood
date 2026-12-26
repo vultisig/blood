@@ -169,10 +169,23 @@ fn memo_reindex<Msg>(mut m: MemoBook<Msg>) {
     for i in 0..m.entries.len() { memo_insert(mut m.buckets, m.entries[i].hash, i.to_u32()) }
 }
 
+/// Overwrites the texts of the entries, or only of those that this draw did not use, before they are
+/// dropped.
+@budget(max_heap_allocs: 0)
+priv fn wipe_memos<Msg>(mut m: MemoBook<Msg>, unused: bool) {
+    let draw = m.draw
+    for e in mut m.entries {
+        if unused && e.seen == draw { continue }
+        std.crypto.Wipe.wipe_in_place(mut e.key)
+        std.crypto.Wipe.wipe_in_place(mut e.decl.bytes)
+    }
+}
+
 /// Release the backing blocks too. A receipt issued before the reset
 /// must never close a later recording at the same depth.
 @budget(max_heap_allocs: 0)
 fn release_memos<Msg>(mut m: MemoBook<Msg>) {
+    wipe_memos(mut m, false)
     let serial = m.serial
     m = MemoBook<Msg> { entries: [], serial }
 }
@@ -193,6 +206,7 @@ fn MemoBook.trim<Msg>(mut m: MemoBook<Msg>, keep_runs: bool) {
         m.runs_cap = 0u64
         if m.active < m.entries.len() {
             let draw = m.draw
+            wipe_memos(mut m, true)
             m.entries.retain(|e: MemoEntry<Msg>| -> bool { e.seen == draw })
             if m.entries.len() == 0u64 {
                 release_memos(mut m)
@@ -246,6 +260,7 @@ pub fn MemoBook.advance<Msg>(mut m: MemoBook<Msg>) {
     m.spans.clear()
     if m.active < m.entries.len() {
         let draw = m.draw
+        wipe_memos(mut m, true)
         m.entries.retain(|e: MemoEntry<Msg>| -> bool { e.seen == draw })
         m.buckets.truncate(table_size(m.entries.len()))
         for slot in mut m.buckets { slot = NO_SLOT }
@@ -424,6 +439,7 @@ priv fn append_nodes_with(src: Decl, a: MemoStart, parent: u32, msgs: u64, style
     append_tail(src.max_h, a.nodes, mut dst.max_h)
     append_tail(src.snap, a.nodes, mut dst.snap)
     append_tail(src.pad, a.nodes, mut dst.pad)
+    if src.bytes.len() > a.bytes { std.crypto.reserve_wiping(mut dst.bytes, src.bytes.len() - a.bytes) }
     append_tail(src.bytes, a.bytes, mut dst.bytes)
     let indexed = false
     if bulk_kind && src.tracks.len() == a.tracks && src.lists.len() == a.lists {

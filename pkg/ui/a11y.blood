@@ -276,6 +276,21 @@ priv fn clear_tree(mut t: ui.engine.SemTree) {
     t.bytes.clear()
 }
 
+/// Overwrites the texts of the tree before this one and what this one's block still holds of others.
+fn Access.wipe_old_texts(mut a: ui.engine.Access) {
+    std.crypto.Wipe.wipe_in_place(mut a.was.bytes)
+    clear_tree(mut a.was)
+    a.was.index.fill(a.was.ids)
+    std.crypto.wipe_spare(mut a.curr.bytes)
+}
+
+fn Access.wipe_all_texts(mut a: ui.engine.Access) {
+    a.wipe_old_texts()
+    std.crypto.Wipe.wipe_in_place(mut a.curr.bytes)
+    clear_tree(mut a.curr)
+    seal(mut a.curr)
+}
+
 priv fn seal(mut t: ui.engine.SemTree) { t.index.fill(t.ids) }
 
 @budget(max_heap_allocs: 0)
@@ -1527,7 +1542,7 @@ priv fn pack_bytes(mut dst: Vec<u8>, src: Vec<u8>, at: u32, len: u32) -> (u32, u
         return (0u32, 0u32)
     }
     let start = dst_len.to_u32()
-    dst.reserve(n)
+    std.crypto.reserve_wiping(mut dst, n)
     std.buf.copy_from_slice(mut dst.items, dst_len, src, from, n)
     (start, len)
 }

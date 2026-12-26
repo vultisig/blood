@@ -25,6 +25,8 @@ pub enum Effect<Msg> {
     CopySecret { text: ui.SecretText, ms: u64 },
     /// Clear the last such copy now, unless something else was copied since.
     ForgetCopied,
+    /// Overwrite the texts of every frame but the next.
+    ForgetDrawn,
     Authority { change: ui.engine.AuthorityChange },
 }
 
@@ -40,6 +42,7 @@ pub fn Effect.map<Msg, Out>(move e: ui.Effect<Msg>, wrap: |move Msg| -> Out) -> 
         .Fullscreen => return .Fullscreen
         .CopySecret { text, ms } => return .CopySecret { text, ms }
         .ForgetCopied => return .ForgetCopied
+        .ForgetDrawn => return .ForgetDrawn
         .Authority { change } => return .Authority { change }
     }
     let mapped = wrap(move payload)
@@ -137,6 +140,12 @@ pub fn Cmds.forget_copied<Msg>(mut c: ui.Cmds<Msg>) {
     c.items.push(ui.Effect<Msg>.ForgetCopied)
 }
 
+/// For a lock: once the next frame is drawn, overwrite the texts of all the frames before it, as
+/// [[Scene.forget_drawn]] does. Leave out of the state that `draw` sees what is to be forgotten.
+pub fn Cmds.forget_drawn<Msg>(mut c: ui.Cmds<Msg>) {
+    c.items.push(ui.Effect<Msg>.ForgetDrawn)
+}
+
 /// Run `body` with a child command sink and append its effects to `c` in exact FIFO order,
 /// mapping `Send` and `After` payloads through `wrap`. Allocates nothing when `body` emits
 /// no commands. Returns whatever `body` returns (in non-tail positions without an expected type
@@ -162,6 +171,7 @@ pub fn Cmds.scope<Msg, Child, R>(mut c: ui.Cmds<Msg>, wrap: |move Child| -> Msg,
                 .Fullscreen => { c.items.push(.Fullscreen); continue }
                 .CopySecret { text, ms } => { c.items.push(.CopySecret { text, ms }); continue }
                 .ForgetCopied => { c.items.push(.ForgetCopied); continue }
+                .ForgetDrawn => { c.items.push(.ForgetDrawn); continue }
                 .Authority { change } => { c.items.push(.Authority { change }); continue }
             }
             let mapped = wrap(move payload)

@@ -363,7 +363,7 @@ fn TextMeasureCache.lookup_or_queue(
         let slot = c.pending.len()
         ensure_pending_buckets(mut c.pending_buckets, c.pending, slot + 1u64)
         let off = c.pending_bytes.len().to_u32()
-        c.pending_bytes.push_bytes(text)
+        put_drawn_bytes(mut c.pending_bytes, text)
         c.pending.push(MeasurePending { hash, off, len: n.to_u32(), size_pt, sc, face })
         bucket_insert(mut c.pending_buckets, hash, slot.to_u32())
         bump_seq(mut c)
@@ -388,7 +388,7 @@ priv fn insert_resolved(
     let slot = entries.len()
     ensure_entry_buckets(mut buckets, entries, slot + 1u64)
     let off = bytes.len().to_u32()
-    bytes.push_bytes(text)
+    put_drawn_bytes(mut bytes, text)
     entries.push(MeasureEntry {
         hash
         off
@@ -400,6 +400,19 @@ priv fn insert_resolved(
     })
     bucket_insert(mut buckets, hash, slot.to_u32())
     true
+}
+
+/// Overwrites the texts of what the last frame did not measure.
+fn TextMeasureCache.wipe_old_texts(mut c: TextMeasureCache) {
+    compact_stale_entries(mut c)
+    std.crypto.wipe_spare(mut c.bytes)
+    std.crypto.wipe_spare(mut c.pending_bytes)
+}
+
+fn TextMeasureCache.wipe_all_texts(mut c: TextMeasureCache) {
+    clear_entries(mut c)
+    c.clear_pending()
+    c.wipe_old_texts()
 }
 
 /// Drops the lines that are still to be asked for, or with `every` all of them.
