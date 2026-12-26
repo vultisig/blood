@@ -340,27 +340,43 @@ static bool any_live_inbox_pending(void) {
 
 static bool count_key_hold(void *ptr, void *ctx) {
     (void)ctx;
-    ui_key_hold_turn(&((MacShell *)ptr)->key_hold);
+    MacShell *cand = (MacShell *)ptr;
+    pthread_mutex_lock(&cand->mu);
+    ui_key_hold_turn(&cand->key_hold);
+    pthread_mutex_unlock(&cand->mu);
     return false;
 }
 
 static bool match_key_hold(void *ptr, void *ctx) {
     (void)ctx;
     MacShell *cand = (MacShell *)ptr;
-    return !cand->headless && ui_key_hold_on(&cand->key_hold);
+    pthread_mutex_lock(&cand->mu);
+    bool on = !cand->headless && ui_key_hold_on(&cand->key_hold);
+    pthread_mutex_unlock(&cand->mu);
+    return on;
 }
 
 static bool match_key_due(void *ptr, void *ctx) {
     (void)ctx;
-    return ui_key_hold_due(&((MacShell *)ptr)->key_hold);
+    MacShell *cand = (MacShell *)ptr;
+    pthread_mutex_lock(&cand->mu);
+    bool due = !cand->headless && ui_key_hold_due(&cand->key_hold);
+    pthread_mutex_unlock(&cand->mu);
+    return due;
 }
 
-// Keys and buttons wait while a key or click before them may still move some window's focus.
+// Keys and buttons wait while an event before them may still move some window's focus. Behind a
+// button that waits, motion waits too: a move must not overtake the release before it.
 static NSEventMask pump_mask(void) {
     if (!ui_host_table_for_each(&g_shells, match_key_hold, NULL)) return NSEventMaskAny;
-    return NSEventMaskAny & ~(NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged
-        | NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown | NSEventMaskRightMouseUp
-        | NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp);
+    const NSEventMask keys = NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged;
+    const NSEventMask buttons = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown
+        | NSEventMaskRightMouseUp | NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp;
+    const NSEventMask motion = NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged
+        | NSEventMaskOtherMouseDragged | NSEventMaskScrollWheel;
+    bool button_waits = [NSApp nextEventMatchingMask:buttons untilDate:[NSDate distantPast]
+                                              inMode:NSDefaultRunLoopMode dequeue:NO] != nil;
+    return NSEventMaskAny & ~(keys | buttons | (button_waits ? motion : 0));
 }
 
 static bool match_live_windowed_shell(void *ptr, void *ctx) {
@@ -479,7 +495,23 @@ static inline uint64_t shell_display_link_ns(double target_s, uint64_t now_ns, u
     return ts < last_ns ? last_ns : ts;
 }
 
+// What the app may answer by moving the focus. All events come through inbox_push_core_locked, from
+// the pump or not (a menu, a native view's Tab, an accessibility action), so the hold begins there.
+// Not here: what carries no choice of a person, such as data at a file descriptor; a stream of it
+// would keep the keys back for ever.
+static bool event_moves_focus(uint32_t kind) {
+    switch (kind) {
+        case UI_INBOX_EV_DOWN: case UI_INBOX_EV_UP: case UI_INBOX_EV_KEY: case UI_INBOX_EV_TEXT: case UI_INBOX_EV_MENU:
+        case UI_EV_HOTKEY: case UI_EV_BLUR: case UI_EV_FOCUS: case UI_EV_PREEDIT: case UI_EV_COMMIT: case UI_EV_SELECT:
+        case UI_EV_A11Y_ACTION: case UI_EV_REOPEN: case UI_EV_SYSTEM: case UI_EV_DROP:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static bool inbox_push_core_locked(MacShell *s, HostEvent ev) {
+    if (event_moves_focus(ev.kind)) ui_key_hold_begin(&s->key_hold);
     // Keep EV_TICK and EV_RESIZE non-decreasing against a prior CADisplayLink targetTimestamp so
     // async wake frames (on_icon_ready same-size EV_RESIZE / on_shader_ready EV_TICK) neither
     // overwrite a newer tick nor get dropped by route_start_dispatch, and modal EV_RESIZE never
@@ -3229,8 +3261,8 @@ static uint64_t blood_ui_poll_impl(
     (void)inbox_flush_repaint_locked(s);
     bool wake_pending = s->wake_pending || s->fd_overflow || s->quit_pending;
     s->wake_pending = false;
-    pthread_mutex_unlock(&s->mu);
     ui_key_hold_asked(&s->key_hold);
+    pthread_mutex_unlock(&s->mu);
     // Check all live shell inboxes before blocking on NSApp; wait_ms == 0 is strictly non-blocking.
     bool has_pending = any_live_inbox_pending();
     if (wake_pending) has_pending = true;
@@ -3287,7 +3319,6 @@ static uint64_t blood_ui_poll_impl(
                         || (is_middle_ev && t == NSEventTypeOtherMouseDown));
                     bool is_btn_up = (t == NSEventTypeLeftMouseUp || t == NSEventTypeRightMouseUp
                         || (is_middle_ev && t == NSEventTypeOtherMouseUp));
-                    if (is_btn_down) ui_key_hold_begin(&dst->key_hold);
                     bool is_extra_mouse = (t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp || t == NSEventTypeOtherMouseDragged)
                         && !is_middle_ev;
                     if (t == NSEventTypeMouseMoved || is_btn_drag) {
@@ -3518,7 +3549,6 @@ static uint64_t blood_ui_poll_impl(
                         // and nowhere else; Edit chords stay with Blood fields when no hosted sibling owns focus.
                         // Release borrow before menu dispatch and re-borrow afterward in case the window closed.
                         bool by_menu = false;
-                        ui_key_hold_begin(&dst->key_hold);
                         if ((mods & 1u) != 0) {
                             bool pass_close = dst->tabbed;
                             bool is_key = (e.window == [NSApp keyWindow]);
