@@ -848,18 +848,27 @@ static UiSpinView *sys_spin_view(MacShell *s, const UiSysSpin *sp) {
     return v;
 }
 
-// Runs just before the frame that no longer has them, or has them again, in one transaction with it.
-static uint64_t sys_set_spins(uint64_t host, const uint8_t *data, uint64_t len) {
-    BORROW_SHELL(s, host);
-    if (!s || s->headless || !s->window || !s->metal_view) return 0u;
+// Makes the views of the last message. They are made for one zoom and one display, and Blood, which
+// counts in points, sends nothing new when those change: then the shell calls this again.
+static void sys_make_spins(MacShell *s) {
+    if (!s->spins_told && s->spins.count == 0u) return;
+    if (!s->window || !s->metal_view) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (NSView *v in s->spins) [v removeFromSuperview];
     s->spins = [NSMutableArray array];
-    UiSysReader r = ui_sys_reader(data, len);
+    UiSysReader r = ui_sys_reader(s->spins_told.bytes, s->spins_told.length);
     UiSysSpin sp;
-    while (ui_sys_spin(&r, &sp)) [s->spins addObject:sys_spin_view(s, &sp)];
+    while (s->spins_told && ui_sys_spin(&r, &sp)) [s->spins addObject:sys_spin_view(s, &sp)];
     [CATransaction commit];
+}
+
+// Runs just before the frame that no longer has them, or has them again, in one transaction with it.
+static uint64_t sys_set_spins(uint64_t host, const uint8_t *data, uint64_t len) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->window || !s->metal_view) return 0u;
+    s->spins_told = len > 0u ? [NSData dataWithBytes:data length:len] : nil;
+    sys_make_spins(s);
     return 1u;
 }
 

@@ -12,12 +12,40 @@ pub struct Spin { x: f32, y: f32, radius: f32, half_w: f32, a0: f32, a1: f32, ra
 /// `UI_SYS_MAX_SPINS`.
 pub const SYS_MAX_SPINS: u64 = 16u64
 
+/// Whether `st` could show anything. Asked the safe way round: what is named here is known to show
+/// nothing by itself, and all else counts as seen, a field added to `Style` later too.
+@budget(max_heap_allocs: 0)
+priv fn style_shows(st: ui.Style) -> bool {
+    let d = ui.Style {}
+    ui.Style {
+        direction: d.direction, pad: d.pad, radius: d.radius, radii: d.radii, squircle: d.squircle, corners: d.corners
+        color: d.color, hover_color: d.hover_color, pressed_color: d.pressed_color, caret_ink: d.caret_ink, font: d.font
+        text_align: d.text_align, text_trim: d.text_trim, skip_text_measure: d.skip_text_measure
+        scale: d.scale, anchor_x: d.anchor_x, anchor_y: d.anchor_y
+        opacity: d.opacity, hover_opacity: d.hover_opacity, pressed_opacity: d.pressed_opacity, inherit_hover: d.inherit_hover
+        opacity_window: d.opacity_window, transition: d.transition, animate: d.animate, fade_enter: d.fade_enter, fade_exit: d.fade_exit
+        snap_children: d.snap_children, focus_for: d.focus_for, enter_dy: d.enter_dy, enter_scale: d.enter_scale
+        clip_children: d.clip_children, overlay: d.overlay, blocks_input: d.blocks_input
+        ..st
+    } != d
+}
+
+/// Whether node `i` may show anything itself. Only an empty box does not: a picture, a mark, triangles
+/// or a view of the app's hang on boxes without a style too.
 @budget(max_heap_allocs: 0)
 priv fn paints(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64) -> bool {
-    if decl.text_len[i] > 0u32 || decl.kind[i] is .Text | .Button | .Icon | .Surface { .. } { return true }
-    let st = shown.style[i]
-    st.bg is .Some(_) || st.hover_bg is .Some(_) || st.pressed_bg is .Some(_) || st.border is .Some(_)
-        || st.border_w > 0.0 || st.shadow_alpha > 0.0 || st.frost > 0.0
+    let box = decl.kind[i] is .Row(_) | .Col(_) | .Stack | .Grid { .. } | .Scroll | .List { .. } | .Spacer
+    // What can be pressed can have the focus ring.
+    if !box || decl.text_len[i] > 0u32 || decl.msg[i] is .Some(_) || style_shows(shown.style[i]) { return true }
+    let n = i.to_u32()
+    for a in decl.canvases { if a.node == n { return true } }
+    for a in decl.images { if a.node == n { return true } }
+    for a in decl.icons { if a.node == n { return true } }
+    for a in decl.surfaces { if a.node == n { return true } }
+    for a in decl.live_boxes { if a.node == n { return true } }
+    for a in decl.paints { if a.node == n { return true } }
+    for a in decl.paint_texts { if a.node == n { return true } }
+    false
 }
 
 @budget(max_heap_allocs: 0)
@@ -63,10 +91,8 @@ priv fn spins_of(decl: ui.engine.Decl, shown: ui.engine.Shown, mut out: Vec<ui.e
             for j in 0u64..decl.len() {
                 if (j > node || shown.style[j].overlay) && overlaps(shown.presented[j], box) && paints(decl, shown, j) { return false }
             }
-            for oi in 0u64..decl.canvases.len() {
-                let o = decl.canvases[oi].node.to_u64()
-                if o > node && o < shown.presented.len() && overlaps(shown.presented[o], box) { return false }
-            }
+            // Triangles may lie outside the box they belong to.
+            for a in decl.tris { if a.node.to_u64() >= node { return false } }
             let ink = std.simd.f16x4.to_array(now.ink)
             out.push(Spin {
                 x: c[0u64], y: c[1u64], radius: e[0u64], half_w: e[2u64], a0: rest[2u64], a1: rest[3u64], rad_per_s

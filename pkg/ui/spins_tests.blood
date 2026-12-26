@@ -3,7 +3,10 @@
 namespace ui.spins_tests
 
 enum Msg { None }
-struct App { x: f32 = 0.0, over: f32 = 0.0, over_seen: bool = false, menu: bool = false, fade: f32 = 1.0, ring: bool = false, clip: f32 = 100.0, on: bool = true, second: bool = false }
+@derive(Copy, Eq)
+enum Over { Nothing, Empty, Fill, Picture, Text, Glass, Gradient, Button, Mark, Triangle, Ring }
+
+struct App { x: f32 = 0.0, over: Over = .Nothing, menu: bool = false, fade: f32 = 1.0, ring: bool = false, clip: f32 = 100.0, on: bool = true, second: bool = false }
 
 priv const INK: ui.Color = ui.Color.srgb(232u8, 184u8, 64u8, 1.0)
 
@@ -24,7 +27,20 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                 }
             }
         }
-        if s.over > 0.0 { v.rect("over", ui.Box { w: .Fixed { pt: s.over }, h: .Fixed { pt: s.over }, style: if s.over_seen { solid } else { ui.StyleId.none() } }) }
+        let size = ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 } }
+        match s.over {
+            .Nothing => ()
+            .Empty => v.rect("over", size)
+            .Fill => v.rect("over", ui.Box { style: solid, ..size })
+            .Picture => v.image("over", ui.Size { w: 20.0, h: 20.0 }, ui.ImageId { raw: 1u32 })
+            .Text => v.text("over", "over it", ui.StyleId.none())
+            .Glass => { let g = v.style(ui.Style { glass: .Surface }); v.rect("over", ui.Box { style: g, ..size }) }
+            .Gradient => { let g = v.style(ui.Style { gradient: .Some(ui.Gradient { from: INK, to: INK }) }); v.rect("over", ui.Box { style: g, ..size }) }
+            .Button => { v.rect("over", size); v.on_click(Msg.None) }
+            .Mark => v.row("over", size) { mut v => let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 9.0, 9.0), fill: INK }) }
+            .Triangle => v.row("over", size) { mut v => v.tri(ui.engine.tri_solid(0.0, 0.0, 9.0, 0.0, 0.0, 9.0, INK, 1.0, ui.engine.NO_CLIP, 0u32)) }
+            .Ring => v.canvas("over", ui.Size { w: 20.0, h: 20.0 }) { mut c, _ => c.ring(ui.canvas.Pt.new(10.0, 10.0), 8.0, 0.0, 6.0, 1.0, ui.canvas.StrokeStyle { width: 2.0, ink: INK }) }
+        }
         if s.menu { v.rect("menu", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: above }) }
     }
 }
@@ -99,7 +115,15 @@ test "a spinner that the host cannot turn, or could not turn unseen, stays Blood
     let cases: Vec<(str, bool, App)> = [
         ("no such host", false, App {})
         ("under a menu", true, App { menu: true })
-        ("something drawn over it", true, App { over: 20.0, over_seen: true })
+        ("a fill over it", true, App { over: .Fill })
+        ("a picture over it", true, App { over: .Picture })
+        ("text over it", true, App { over: .Text })
+        ("glass over it", true, App { over: .Glass })
+        ("a gradient over it", true, App { over: .Gradient })
+        ("a button over it", true, App { over: .Button })
+        ("a mark painted over it", true, App { over: .Mark })
+        ("a triangle over it", true, App { over: .Triangle })
+        ("a ring over it", true, App { over: .Ring })
         ("cut off", true, App { clip: 20.0 })
         ("beside another motion", true, App { ring: true })
     ]
@@ -108,8 +132,21 @@ test "a spinner that the host cannot turn, or could not turn unseen, stays Blood
         for _ in 0u64..4u64 { assert r.frame() >= 1.0 && !r.sh.core.spins_out && r.w.wants_frame_now() && name.len() > 0u64 }
         assert !r.told()
     }
-    // What is over it but not seen does not count.
-    let r = rig(true, App { over: 20.0 })
+    // An empty box over it does not count.
+    let r = rig(true, App { over: .Empty })
     let _ = r.frame()
     assert r.frame() == 0.0 && r.sh.core.spins_out
+}
+
+test "the Mac makes a handed-over spinner again when the zoom or the display changes" {
+    // Its view is made for one of each, and Blood, which counts in points, has nothing new to say then.
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let shell = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        for (from, to) in [("uint64_t blood_ui_set_ui_scale(uint64_t host", "[s->metal_view setFrameSize"), ("- (void)viewDidChangeBackingProperties {", "HostEvent ev")] {
+            let a = std.text.find(shell, from)?
+            let part = shell[a..shell.len()]
+            let body = part[0u64..std.text.find(part, to)?]
+            assert body.contains("sys_make_spins(s);")
+        }
+    }
 }
