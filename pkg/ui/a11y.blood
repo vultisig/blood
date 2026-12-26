@@ -991,9 +991,6 @@ priv fn resolve_pending_names(src: Vec<u8>, n_nodes: u64, mut a: ui.engine.Acces
     }
 }
 
-/// Pass 2: this frame's nodes in declaration order, then the VoiceOver row when it is no longer
-/// declared: it stays as it was last committed, so scrolling never pulls the cursor away.
-/// Returns the same FNV-1a visibility signature as `visibility_signature`.
 /// The part of `area` in sight; of one that is out of sight a line's height.
 @budget(max_heap_allocs: 0)
 priv fn secure_area(clip: ui.Rect, area: ui.Rect) -> ui.Rect {
@@ -1001,6 +998,9 @@ priv fn secure_area(clip: ui.Rect, area: ui.Rect) -> ui.Rect {
     if seen.w > 0.0 && seen.h > 0.0 { seen } else { ui.Rect { h: std.f32.min(area.h, 20.0), ..area } }
 }
 
+/// Pass 2: this frame's nodes in declaration order, then the VoiceOver row when it is no longer
+/// declared: it stays as it was last committed, so scrolling never pulls the cursor away.
+/// Returns the same FNV-1a visibility signature as `visibility_signature`.
 priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a: ui.engine.Access) -> u64 {
     clear_tree(mut a.curr)
     a.vis_text.clear()
