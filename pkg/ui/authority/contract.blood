@@ -111,12 +111,7 @@ pub struct Region {
 pub enum FieldKind { SingleLine, MultiLine }
 
 @derive(Copy)
-pub struct GlyphStop {
-    byte: u64
-    x: f32
-    /// Which row of a field of several lines.
-    row: u32 = 0u32
-}
+pub struct GlyphStop { byte: u64, x: f32 }
 
 /// The stop range belongs to this table only. Map offsets from text_rev
 /// through committed edits or ask for fresh selection; never replay draw.

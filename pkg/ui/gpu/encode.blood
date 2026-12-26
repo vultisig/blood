@@ -1405,7 +1405,7 @@ priv fn push_revealed(decl: ui.engine.Decl, i: u32, align: ui.TextAlign, box_w: 
     let r = std.simd.f32x4.to_array(run.rect)
     let by = std.simd.f32x2.to_array(run.shift)
     for s in decl.secrets {
-        if s.field != i { continue }
+        if s.field != i || s.len == 0u32 { continue }
         let one = run
         one.byte_off = s.at
         one.byte_len = s.len

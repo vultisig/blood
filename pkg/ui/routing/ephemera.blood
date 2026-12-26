@@ -154,6 +154,10 @@ pub struct Ephemera {
     input_focused: Option<ui.engine.InputTarget> = .None
     input_focused_rect: ui.Rect = ui.Rect.zero()
     input_clicks: ui.engine.InputClickTracker = ui.engine.InputClickTracker {}
+    /// The presses on fields, and how the last one was made.
+    field_clicks: ui.engine.InputClickTracker = ui.engine.InputClickTracker {}
+    field_press: ui.engine.FieldPress = ui.engine.FieldPress {}
+    row_goal: ui.engine.RowGoal = ui.engine.RowGoal {}
     focus: ui.Id
     /// The live incarnation `focus` was last confirmed against, so a retired
     /// and reattached key cannot inherit focus while it is offscreen.
