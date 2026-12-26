@@ -45,6 +45,7 @@
 #include "../ui_ime.h"
 #include "../ui_inbox.h"
 #include "secret_mac.h"
+#include "../ui_key_hold.h"
 #define UI_SYSTEM_HAS_PLATFORM 1
 #include "../ui_system.h"
 
@@ -90,6 +91,7 @@ typedef struct HotkeySlot {
 
 typedef struct MacShell {
     bool               headless;
+    UiKeyHold          key_hold;
     bool               custom_headless;
     const char        *png_path;
     int                script_step;
@@ -336,6 +338,47 @@ static bool any_live_inbox_pending(void) {
     return ui_host_table_for_each(&g_shells, match_live_inbox_pending, NULL);
 }
 
+static bool count_key_hold(void *ptr, void *ctx) {
+    (void)ctx;
+    MacShell *cand = (MacShell *)ptr;
+    pthread_mutex_lock(&cand->mu);
+    ui_key_hold_turn(&cand->key_hold);
+    pthread_mutex_unlock(&cand->mu);
+    return false;
+}
+
+static bool match_key_hold(void *ptr, void *ctx) {
+    (void)ctx;
+    MacShell *cand = (MacShell *)ptr;
+    pthread_mutex_lock(&cand->mu);
+    bool on = !cand->headless && ui_key_hold_on(&cand->key_hold);
+    pthread_mutex_unlock(&cand->mu);
+    return on;
+}
+
+static bool match_key_due(void *ptr, void *ctx) {
+    (void)ctx;
+    MacShell *cand = (MacShell *)ptr;
+    pthread_mutex_lock(&cand->mu);
+    bool due = !cand->headless && ui_key_hold_due(&cand->key_hold);
+    pthread_mutex_unlock(&cand->mu);
+    return due;
+}
+
+// Keys and buttons wait while an event before them may still move some window's focus. Behind a
+// button that waits, motion waits too: a move must not overtake the release before it.
+static NSEventMask pump_mask(void) {
+    if (!ui_host_table_for_each(&g_shells, match_key_hold, NULL)) return NSEventMaskAny;
+    const NSEventMask keys = NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged;
+    const NSEventMask buttons = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown
+        | NSEventMaskRightMouseUp | NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp;
+    const NSEventMask motion = NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged
+        | NSEventMaskOtherMouseDragged | NSEventMaskScrollWheel;
+    bool button_waits = [NSApp nextEventMatchingMask:buttons untilDate:[NSDate distantPast]
+                                              inMode:NSDefaultRunLoopMode dequeue:NO] != nil;
+    return NSEventMaskAny & ~(keys | buttons | (button_waits ? motion : 0));
+}
+
 static bool match_live_windowed_shell(void *ptr, void *ctx) {
     (void)ctx;
     MacShell *cand = (MacShell *)ptr;
@@ -363,9 +406,10 @@ static void sync_secure_input(NSWindow *leaving) {
     mac_secure_input_set(ui_host_table_for_each(&g_shells, match_secure_key_window, (__bridge void *)leaving));
 }
 
+// Also when it is not known where the focus is, though the keys had to be let in.
 static bool shell_takes_secret(MacShell *s) {
     pthread_mutex_lock(&s->mu);
-    bool secure = s->ime_cursor.active == UI_IME_SECURE;
+    bool secure = s->ime_cursor.active == UI_IME_SECURE || ui_key_hold_blind(&s->key_hold);
     pthread_mutex_unlock(&s->mu);
     return secure;
 }
@@ -451,7 +495,23 @@ static inline uint64_t shell_display_link_ns(double target_s, uint64_t now_ns, u
     return ts < last_ns ? last_ns : ts;
 }
 
+// What the app may answer by moving the focus. All events come through inbox_push_core_locked, from
+// the pump or not (a menu, a native view's Tab, an accessibility action), so the hold begins there.
+// Not here: what carries no choice of a person, such as data at a file descriptor; a stream of it
+// would keep the keys back for ever.
+static bool event_moves_focus(uint32_t kind) {
+    switch (kind) {
+        case UI_INBOX_EV_DOWN: case UI_INBOX_EV_UP: case UI_INBOX_EV_KEY: case UI_INBOX_EV_TEXT: case UI_INBOX_EV_MENU:
+        case UI_EV_HOTKEY: case UI_EV_BLUR: case UI_EV_FOCUS: case UI_EV_PREEDIT: case UI_EV_COMMIT: case UI_EV_SELECT:
+        case UI_EV_A11Y_ACTION: case UI_EV_REOPEN: case UI_EV_SYSTEM: case UI_EV_DROP:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static bool inbox_push_core_locked(MacShell *s, HostEvent ev) {
+    if (event_moves_focus(ev.kind)) ui_key_hold_begin(&s->key_hold);
     // Keep EV_TICK and EV_RESIZE non-decreasing against a prior CADisplayLink targetTimestamp so
     // async wake frames (on_icon_ready same-size EV_RESIZE / on_shader_ready EV_TICK) neither
     // overwrite a newer tick nor get dropped by route_start_dispatch, and modal EV_RESIZE never
@@ -3201,6 +3261,7 @@ static uint64_t blood_ui_poll_impl(
     (void)inbox_flush_repaint_locked(s);
     bool wake_pending = s->wake_pending || s->fd_overflow || s->quit_pending;
     s->wake_pending = false;
+    ui_key_hold_asked(&s->key_hold);
     pthread_mutex_unlock(&s->mu);
     // Check all live shell inboxes before blocking on NSApp; wait_ms == 0 is strictly non-blocking.
     bool has_pending = any_live_inbox_pending();
@@ -3220,11 +3281,17 @@ static uint64_t blood_ui_poll_impl(
     };
 
     @autoreleasepool {
+        (void)ui_host_table_for_each(&g_shells, count_key_hold, NULL);
+        NSEventMask mask = pump_mask();
+        // A key that waits does not end a sleep. With one to be handled there is none; until the focus
+        // has moved it is short, so that the frames in between come on time.
+        if (ui_host_table_for_each(&g_shells, match_key_due, NULL)) has_pending = true;
+        else if (mask != NSEventMaskAny && wait_ms > 4uLL) wait_ms = 4uLL;
         NSDate *until = (has_pending || wait_ms == 0uLL)
             ? [NSDate distantPast]
             : [NSDate dateWithTimeIntervalSinceNow:(double)wait_ms / 1000.0];
 
-        NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
+        NSEvent *e = [NSApp nextEventMatchingMask:mask untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
         sys_note_input(e);
         while (e) {
             NSEventType t = e.type;
@@ -3589,7 +3656,7 @@ static uint64_t blood_ui_poll_impl(
                     }
                 }
             }
-            e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
+            e = [NSApp nextEventMatchingMask:pump_mask() untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
             sys_note_input(e);
         }
         [NSApp updateWindows];
@@ -3602,6 +3669,7 @@ static uint64_t blood_ui_poll_impl(
     flush_fd_overflow(host, s_out);
     pthread_mutex_lock(&s_out->mu);
     uint64_t written = inbox_drain_locked(s_out, ev_buf, ev_cap);
+    ui_key_hold_taken(&s_out->key_hold, s_out->inbox_head == s_out->inbox_tail);
     bool more_fd = s_out->fd_overflow && written > 0u;
     pthread_mutex_unlock(&s_out->mu);
     if (more_fd) flush_fd_overflow(host, s_out);
@@ -4733,6 +4801,7 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     bool secure_change = (s->ime_cursor.active == UI_IME_SECURE) != (next.active == UI_IME_SECURE);
     deactivated = (s->ime_cursor.active == 1u && next.active != 1u);
     s->ime_cursor = next;
+    s->key_hold.moving = next.pad != 0u;
     if (next.active != 1u) {
         s->ime_preedit_len = 0u;
         s->ime_preedit_sel_start = 0u;

@@ -591,7 +591,7 @@ pub struct TextRun {
     size_milli: u16
     /// The face slot (`ui.FACE_*`): a built-in system face, or one the app registered.
     face: u8
-    /// Bits 0..1 align (0..2); bit 2 RUN_TRIM_CAP; bit 3 RUN_BANDED; bits 4..5 RUN_ON_LIGHT / RUN_ON_DARK; bit 6 RUN_CLIP_INDEX; bit 7 overlay.
+    /// Bits 0..1 align (0..2, or RUN_SECRET); bit 2 RUN_TRIM_CAP; bit 3 RUN_BANDED; bits 4..5 RUN_ON_LIGHT / RUN_ON_DARK; bit 6 RUN_CLIP_INDEX; bit 7 overlay.
     align: u8
     /// sRGB rgba, 0..255.
     rgba: [u8; 4]
@@ -623,6 +623,9 @@ namespace ui.engine
 /// `TextRun.align` backdrop polarity bits (bits 4..5; `0` = auto).
 pub const RUN_ON_LIGHT: u8 = 16u8
 pub const RUN_ON_DARK: u8 = 32u8
+/// `TextRun.align` bits 0..1 of a secret's run: left, and the host keeps nothing of its text in a
+/// cache (`UI_RUN_SECRET`).
+pub const RUN_SECRET: u8 = 3u8
 
 /// One native icon (an SF Symbol, a file or bundle icon, a color emoji, or an atlas prewarm) the
 /// Mac shell rasterizes into its 2048x2048 BGRA8 icon atlas: 48 bytes, 16-aligned, no padding.

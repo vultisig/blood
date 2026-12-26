@@ -64,6 +64,8 @@ pub struct Window {
     /// The shown secrets of the encoded frame and of the staged accessibility update.
     secret_runs: Vec<ui.engine.SecretRun> = []
     a11y_secrets: Vec<(u64, ui.SecretText)> = []
+    /// What the host was last told of a change of focus still under way.
+    focus_moving: bool = false
     /// Text with the secrets put in. Zero but for the length of one host call.
     secret_scratch: Vec<u8> = []
 }
@@ -506,6 +508,7 @@ pub fn Window.poll_window<Msg>(
 ) -> u64 needs { ui.WindowHost } {
     let handle = sh.core.host_handle()
     if handle == 0u64 || ev.len == 0u64 { return 0u64 }
+    note_focus_moving(mut sh, w.needs_routes_step())
     flush_ime(mut sh)
     if false {
         let _ = live_relayout_cb(0u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }, 0u64)
@@ -712,6 +715,7 @@ pub fn LiveRelayoutPool.park<Msg>(
 ) -> bool needs { ui.WindowHost } {
     let handle = sh.core.host_handle()
     if handle == 0u64 { return false }
+    note_focus_moving(mut sh, w.needs_routes_step())
     flush_ime(mut sh)
     if false {
         let _ = live_relayout_cb(0u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }, 0u64)
@@ -1339,6 +1343,19 @@ priv fn flush_overlay_hits(mut sh: ui.Window) needs { ui.WindowHost } {
     }
 }
 
+/// Whether the next frame still moves the focus or changes what can take it.
+@budget(max_heap_allocs: 0)
+fn note_focus_moving(mut sh: ui.Window, moving: bool) {
+    if moving == sh.focus_moving { return }
+    sh.focus_moving = moving
+    sh.core.ime_dirty = true
+}
+
+@budget(max_heap_allocs: 0)
+fn Window.ime_to_send(sh: ui.Window) -> ui.ImeCursor {
+    ui.ImeCursor { pad: if sh.focus_moving { 1u32 } else { 0u32 }, ..sh.core.ime_cursor }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn flush_ime(mut sh: ui.Window) needs { ui.WindowHost } {
     if sh.core.cancel_ime && sh.set_ime_cursor(ui.ImeCursor.inactive()) {
@@ -1350,7 +1367,7 @@ priv fn flush_ime(mut sh: ui.Window) needs { ui.WindowHost } {
         let _ = ui.WindowHost.system_set(sh.core.host_handle(), ui.engine.SYS_FIELD_TEXT, sh.core.ime_text.view_of())
         sh.core.ime_text_dirty = false
     }
-    if sh.core.ime_dirty && sh.set_ime_cursor(sh.core.ime_cursor) {
+    if sh.core.ime_dirty && sh.set_ime_cursor(sh.ime_to_send()) {
         sh.core.ime_dirty = false
     }
 }

@@ -1385,21 +1385,23 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
             }
             let shown_run = apply_run_clip_and_band(run, run_clip, run_r, run_band, mut fb, zoom, f.run_style(), zoom_y)
             if has_field && decl.secrets.len() > 0u64
-                && push_revealed(decl, i.to_u32(), al_enum, tr.w / zoom, wide_field, zoom, shown_run, mut fb) { continue }
+                && push_revealed(decl, i.to_u32(), al_enum, tr.w / zoom, wide_field, zoom, (tr.y - run_tr.y) / zoom, shown_run, mut fb) { continue }
             fb.runs.push(shown_run)
         }
     }
 }
 
-/// Puts one run for each character of a revealed secret field in the place of `run`, its dots.
+/// Puts the runs of a revealed secret field, one or one for each character, in the place of `run`,
+/// its dots.
 /// `false` when node `i` is no such field.
 @budget(max_heap_allocs: 0)
-priv fn push_revealed(decl: ui.engine.Decl, i: u32, align: ui.TextAlign, box_w: f32, wide: bool, zoom: f32, run: TextRun, mut fb: FrameBuffers) -> bool {
+priv fn push_revealed(decl: ui.engine.Decl, i: u32, align: ui.TextAlign, box_w: f32, wide: bool, zoom: f32, top: f32, run: TextRun, mut fb: FrameBuffers) -> bool {
     let line_w: f32 = 0.0
     let any = false
-    for s in decl.secrets { if s.field == i { any = true; line_w = s.x + s.w } }
+    let rows = false
+    for s in decl.secrets { if s.field == i { any = true; rows = s.h > 0.0; line_w = std.f32.max(line_w, s.x + s.w) } }
     if !any { return false }
-    let from = field_align_offset(align, box_w, line_w, wide)
+    let from = if rows { 0.0f32 } else { field_align_offset(align, box_w, line_w, wide) }
     let r = std.simd.f32x4.to_array(run.rect)
     let by = std.simd.f32x2.to_array(run.shift)
     for s in decl.secrets {
@@ -1407,13 +1409,14 @@ priv fn push_revealed(decl: ui.engine.Decl, i: u32, align: ui.TextAlign, box_w: 
         let one = run
         one.byte_off = s.at
         one.byte_len = s.len
-        one.align = run.align & 0xFCu8
+        one.align = (run.align & 0xFCu8) | RUN_SECRET
         let x = from + s.x
+        let (y, h) = if rows { (top + s.y, s.h) } else { (0.0f32, 0.0f32) }
         // Wider than the glyph, so that the host never cuts it.
-        if zoom == 1.0 { one.rect = std.simd.f32x4.from_array([r[0] + x, r[1], s.w + 4.0, r[3]]) }
+        if zoom == 1.0 { one.rect = std.simd.f32x4.from_array([r[0] + x, r[1] + y, s.w + 4.0, if rows { h } else { r[3] }]) }
         else {
-            one.rect = std.simd.f32x4.from_array([r[0], r[1], (s.w + 4.0) * zoom, r[3]])
-            one.shift = std.simd.f32x2.from_array([by[0] + x * zoom, by[1]])
+            one.rect = std.simd.f32x4.from_array([r[0], r[1], (s.w + 4.0) * zoom, if rows { h * zoom } else { r[3] }])
+            one.shift = std.simd.f32x2.from_array([by[0] + x * zoom, by[1] + y * zoom])
         }
         fb.runs.push(one)
     }
