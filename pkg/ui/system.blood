@@ -14,20 +14,23 @@ pub const SYS_SURFACES: u64 = 6u64
 pub const SYS_FOCUS_SURFACE: u64 = 7u64
 pub const SYS_DRAG_FILE: u64 = 8u64
 pub const SYS_FILE_DONE: u64 = 9u64
-pub const SYS_FRAME_LOG: u64 = 10u64
+pub const SYS_FRAME_LOG: u64 = 12u64
 pub const SYS_FRAME_REPORT: u64 = 11u64
+pub const SYS_FRAME_NAME: u64 = 10u64
 pub const SYS_FIELD_TEXT: u64 = 32u64
 pub const SYS_NEXT_EVENT: u64 = 16u64
 pub const SYS_APPEARANCE: u64 = 17u64
 pub const SYS_DROP_PATHS: u64 = 18u64
-pub const SYS_FRAME_TIMES: u64 = 19u64
+pub const SYS_FRAME_TIMES: u64 = 21u64
 pub const SYS_FRAME_WANTED: u64 = 20u64
+pub const SYS_IDLE_MS: u64 = 19u64
 
 pub const SYS_OP_ITEM: u8 = 1u8
 pub const SYS_OP_SEPARATOR: u8 = 2u8
 pub const SYS_OP_SUBMENU: u8 = 3u8
 pub const SYS_OP_END: u8 = 4u8
 pub const SYS_OP_ROLE: u8 = 5u8
+pub const SYS_OP_HELP: u8 = 6u8
 
 /// Largest message or payload either side sends.
 pub const SYS_MAX_BYTES: u64 = 1048576u64
@@ -74,6 +77,14 @@ pub fn system_appearance() -> Option<ui.Appearance> needs { ui.WindowHost } {
     .Some(ui.Appearance.from_bits(out[0u64].to_u32()))
 }
 
+/// Milliseconds since the user last typed, clicked, scrolled or moved the pointer in one of the
+/// app's windows, native views included; `.None` where the host cannot say. For locking an idle app.
+pub fn idle_ms() -> Option<u64> needs { ui.WindowHost } {
+    let out: [u8; 4] = [0u8; 4]
+    if ui.WindowHost.system_get(0u64, ui.engine.SYS_IDLE_MS, mut out) != 4u64 { return .None }
+    .Some(out[0u64].to_u64() | (out[1u64].to_u64() << 8u64) | (out[2u64].to_u64() << 16u64) | (out[3u64].to_u64() << 24u64))
+}
+
 /// Something the desktop tells the whole app, delivered through `ui.app.Shell.on_system`.
 /// New variants may be added; end matches with `_ =>`.
 @derive(Eq, Show)
@@ -89,6 +100,13 @@ pub enum SystemEvent {
     /// The drag that `Shell.drag_file(id, ..)` began is over; `taken` when something accepted it.
     /// `FileWanted` can still follow.
     DragEnded { id: u32, taken: bool }
+    /// The native view in slot `slot` got the keyboard (`focused`) or gave it up, by a click, Tab,
+    /// VoiceOver or `Shell.focus_surface`. Blood's own focus was cleared unless the app declares
+    /// `Shell.focus_surface(slot)`; start or stop declaring that to follow.
+    NativeFocus { slot: u32, focused: bool }
+    /// The user asked for the app again (Dock icon, a second launch); `visible` when a window is
+    /// open. Declare a window when none is.
+    Reopen { visible: bool }
 }
 
 /// Answers `SystemEvent.FileWanted`: `ok` when the file was written.
@@ -119,6 +137,8 @@ pub enum MenuRole {
     CloseWindow
     FullScreen
     BringAllToFront
+    /// The system's Services submenu, for the application menu.
+    Services
 }
 
 @budget(max_heap_allocs: 0)
@@ -140,6 +160,7 @@ pub fn MenuRole.raw(r: ui.MenuRole) -> u8 {
         .CloseWindow => 14u8
         .FullScreen => 15u8
         .BringAllToFront => 16u8
+        .Services => 17u8
     }
 }
 
@@ -216,6 +237,9 @@ pub enum SysRecord {
     Menu { menu: u64, rev: u32, id: u32 }
     PopupClosed { rev: u32 }
     App { ev: ui.SystemEvent }
+    Surface { host: u64, slot: u32, focused: bool }
+    /// Asked to quit with no window open.
+    Quit
 }
 
 pub fn sys_decode(data: [u8]) -> Option<ui.engine.SysRecord> {
@@ -242,6 +266,14 @@ pub fn sys_decode(data: [u8]) -> Option<ui.engine.SysRecord> {
             let id = r.word(data)
             .App { ev: .DragEnded { id, taken: r.byte(data) != 0u8 } }
         }
+        7u8 => {
+            let slot = r.word(data)
+            let focused = r.byte(data) != 0u8
+            let low = r.word(data).to_u64()
+            .Surface { host: low | (r.word(data).to_u64() << 32u64), slot, focused }
+        }
+        8u8 => .App { ev: .Reopen { visible: r.byte(data) != 0u8 } }
+        9u8 => .Quit
         _ => return .None
     }
     if r.bad || r.at != data.len { return .None }

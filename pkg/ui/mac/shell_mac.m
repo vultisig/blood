@@ -146,6 +146,8 @@ typedef struct MacShell {
     // being dragged out, and the native views in View.surface slots with where each slot is.
     bool               drop_takes;
     uint32_t           drag_id;
+    uint32_t           surface_keys;     // slot whose view has the keyboard, plus one; 0 for none
+    bool               surface_watched;  // g_sys_observer watches window.firstResponder
     NSMutableDictionary<NSNumber *, NSView *> *surface_boxes;
     NSMutableDictionary<NSNumber *, NSData *> *surface_places;
     // Native glass and frost behind the whole window, made the first time blood_ui_set_glass asks
@@ -240,6 +242,8 @@ static bool            g_close_menu_syncing = false;
 static bool            g_close_menu_app_title = false;
 static NSString       *g_app_title = nil;
 static void sys_start(void);
+static void sys_note_input(NSEvent *e);
+static void sys_unwatch_surfaces(MacShell *s);
 static bool sys_perform_app_item(NSMenu *menu, NSEvent *e);
 static void sync_close_menu_item(bool tabbed);
 static void sync_close_menu_for_key_window(NSWindow *ignoring);
@@ -2054,6 +2058,8 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
 // Process-wide application delegate initialized once across all open shells.
 @interface UiAppDelegate : NSObject <NSApplicationDelegate>
 - (void)cmdQuit:(id)sender;
+- (void)handleQuitAppleEvent:(NSAppleEventDescriptor *)event
+              withReplyEvent:(NSAppleEventDescriptor *)replyEvent;
 @end
 
 @implementation UiAppDelegate
@@ -2063,11 +2069,32 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
     // NSTerminateLater would block inside AppKit's nested NSModalPanelRunLoopMode loop; returning
     // NSTerminateCancel returns immediately so Blood receives EV_QUIT(UI_QUIT_APP).
     uint32_t live = fan_out_quit_app();
+    // With no window left there is no inbox for EV_QUIT; a program that reads system events still
+    // gets to clean up first.
+    if (live == 0u && ui_system_has_reader() && ui_system_emit_quit()) return NSTerminateCancel;
     return live > 0u ? NSTerminateCancel : NSTerminateNow;
 }
 - (void)cmdQuit:(id)sender {
     (void)sender;
-    (void)fan_out_quit_app();
+    if (fan_out_quit_app() == 0u && ui_system_has_reader()) (void)ui_system_emit_quit();
+}
+- (void)handleQuitAppleEvent:(NSAppleEventDescriptor *)event
+              withReplyEvent:(NSAppleEventDescriptor *)replyEvent {
+    (void)event;
+    (void)replyEvent;
+    // AppKit's default kAEQuitApplication handler calls terminate:, which turns
+    // applicationShouldTerminate:'s NSTerminateCancel into userCanceledErr (-128) even when
+    // Blood proceeds to exit. Deliver EV_QUIT(UI_QUIT_APP) directly and leave the reply at noErr;
+    // because the host has no async quit-reply callback, a quit later declined by the app also
+    // answers noErr.
+    // Skip fan_out_quit_app() when no live windowed shell is open so an open headless shell does
+    // not latch a pending event that makes blood_ui_wait return before the deferred terminate:.
+    if (!any_live_windowed_shell() || fan_out_quit_app() == 0u) {
+        // Defer terminate: until after this handler returns so the noErr reply is sent first.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSApp terminate:nil];
+        });
+    }
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     (void)sender;
@@ -2090,6 +2117,7 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
         }
         if (woke) post_wakeup_event();
     }
+    (void)ui_system_emit_reopen(flag);
     return YES;
 }
 @end
@@ -2356,6 +2384,7 @@ static void detach_appkit(MacShell *s) {
     s->right_drag_sibling = nil;
     s->middle_drag_sibling = nil;
     s->pointer_on_sibling = false;
+    sys_unwatch_surfaces(s);
     s->surface_boxes = nil;
     s->surface_places = nil;
     ui_system_forget_host(s->handle);
@@ -2499,6 +2528,12 @@ static void ensure_app_initialized(NSString *title) {
     g_app_title = [title copy];
     build_native_menus(g_app_delegate, title);
     [NSApp finishLaunching];
+    // Install after finishLaunching so AppKit does not replace it with its default quit handler.
+    [[NSAppleEventManager sharedAppleEventManager]
+        setEventHandler:g_app_delegate
+            andSelector:@selector(handleQuitAppleEvent:withReplyEvent:)
+          forEventClass:kCoreEventClass
+             andEventID:kAEQuitApplication];
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     pid_t self_pid = getpid();
     if (front && front.processIdentifier > 0 && front.processIdentifier != self_pid &&
@@ -3198,6 +3233,7 @@ static uint64_t blood_ui_poll_impl(
             : [NSDate dateWithTimeIntervalSinceNow:(double)wait_ms / 1000.0];
 
         NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
+        sys_note_input(e);
         while (e) {
             NSEventType t = e.type;
             if (t != NSEventTypeApplicationDefined) {
@@ -3562,6 +3598,7 @@ static uint64_t blood_ui_poll_impl(
                 }
             }
             e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
+            sys_note_input(e);
         }
         [NSApp updateWindows];
     }

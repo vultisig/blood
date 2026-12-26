@@ -1122,6 +1122,8 @@ priv fn clone_input_kind(k: ui.InputKind) -> ui.InputKind {
         .Text { text } => .Text { text: text.clone() }
         .Composing { text, caret } => .Composing { text: text.clone(), caret }
         .FilesDropped { paths } => .FilesDropped { paths: paths.clone() }
+        .ItemOver { item } => .ItemOver { item: item.clone() }
+        .ItemDropped { item } => .ItemDropped { item: item.clone() }
         _ => k
     }
 }
@@ -1722,6 +1724,12 @@ pub enum InputKind {
     FilesLeave
     /// Files dropped on the node, as absolute paths.
     FilesDropped { paths: Vec<str> }
+    /// The item the app carries (`ui.app.Shell.carry`) is held over the node; answered like `FilesOver`.
+    ItemOver { item: str }
+    /// The item this node accepted moved elsewhere, or the drag was given up.
+    ItemLeave
+    /// The item was let go over the node.
+    ItemDropped { item: str }
     /// This node gained keyboard focus.
     Focus
     /// This node lost keyboard focus.
