@@ -379,19 +379,30 @@ pub fn FrameSummary.text(s: ui.FrameSummary) -> str {
     out
 }
 
-pub const FRAME_CSV_HEAD: str = "seq,kind,after,clock_ns,submit_ns,shown_ns,gpu_ns,update_ns,draw_ns,layout_ns,encode_ns,submit_work_ns,allocs\n"
+/// Numbers in one packed frame: `seq`, `kind`, `after` (0 rest, 1 input, 2 motion), `clock_ns`,
+/// `submit_ns`, `shown_ns`, `gpu_ns`, the five of `spent`, `allocs`.
+pub const FRAME_PACKED: u64 = 13u64
 
-/// Held frames `from..to` as lines of `FRAME_CSV_HEAD`; a frame never shown has `lost` as its time.
-pub fn FrameLog.csv(l: ui.FrameLog, from: u64, to: u64) -> str {
-    let out: str = ""
+/// Appends held frames `from..to` to `out`, each as `FRAME_PACKED` little-endian `u64`.
+pub fn FrameLog.pack(l: ui.FrameLog, from: u64, to: u64, mut out: Vec<u8>) {
     let end = if to < l.len() { to } else { l.len() }
     for i in from..end {
         let s = l.at(i)
-        let shown = if s.shown_ns == ui.FRAME_NEVER_SHOWN { "lost" } else { "${s.shown_ns}" }
-        let exp = match s.after { .Rest => "rest", .Input => "input", .Motion => "motion" }
-        out.push("${s.seq},${s.kind},${exp},${s.clock_ns},${s.submit_ns},${shown},${s.gpu_ns}")
-        for p in 0u64..ui.FRAME_PHASES { out.push(",${s.spent[p]}") }
-        out.push(",${s.allocs}\n")
+        let after: u64 = match s.after { .Rest => 0u64, .Input => 1u64, .Motion => 2u64 }
+        let n: [u64; 13] = [
+            s.seq, s.kind.to_u64(), after, s.clock_ns, s.submit_ns, s.shown_ns, s.gpu_ns.to_u64(),
+            s.spent[0u64].to_u64(), s.spent[1u64].to_u64(), s.spent[2u64].to_u64(), s.spent[3u64].to_u64(), s.spent[4u64].to_u64(),
+            s.allocs.to_u64(),
+        ]
+        for k in 0u64..ui.FRAME_PACKED {
+            for b in 0u64..8u64 { out.push(((n[k] >> (b * 8u64)) & 255u64).to_u8()) }
+        }
     }
-    out
+}
+
+/// Puts back a frame read from a report, after those already held.
+pub fn FrameLog.put(mut l: ui.FrameLog, s: ui.FrameSample) {
+    if l.cap == 0u64 { return }
+    if l.kept.len() < l.cap { l.kept.push(s) } else { l.kept[l.total % l.cap] = s }
+    l.total += 1u64
 }

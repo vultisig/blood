@@ -37,7 +37,8 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_DRAG_FILE     8u // u32 id, str file name, str uniform type identifier
 #define UI_SYS_FILE_DONE     9u // u32 token, u8 1 when the file was written
 #define UI_SYS_FRAME_LOG     10u // u8 1 starts noting when each frame of the window is shown
-#define UI_SYS_FRAME_REPORT  11u // text, added to the file named by BLOOD_UI_FRAMES
+#define UI_SYS_FRAME_REPORT  11u // frames of UI_SYS_FRAME_NUMBERS u64 each, added to the file named by BLOOD_UI_FRAMES
+#define UI_SYS_FRAME_NUMBERS 13u // ui.FrameLog.pack; an empty frame (number 0) begins a window
 
 // Keys of blood_ui_system_get: returns the full length, and copies only when `cap` holds it all.
 #define UI_SYS_NEXT_EVENT 16u // taken off the queue once copied
@@ -351,7 +352,7 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
             (void)ui_sys_u32(&r);
             return ui_sys_u8(&r) <= 1u && !r.bad && r.at == r.end;
         case UI_SYS_FRAME_REPORT:
-            return true;
+            return len % (UI_SYS_FRAME_NUMBERS * 8u) == 0u;
         default:
             return false;
     }
@@ -498,7 +499,18 @@ static uint64_t sys_frame_report(const uint8_t *data, uint64_t len) {
     if (!path) return 0u;
     sys_lock();
     FILE *f = fopen(path, begun ? "ab" : "wb");
-    bool ok = f && fwrite(data, 1u, (size_t)len, f) == (size_t)len;
+    bool ok = f != NULL;
+    for (uint64_t at = 0u; ok && at + UI_SYS_FRAME_NUMBERS * 8u <= len; at += UI_SYS_FRAME_NUMBERS * 8u) {
+        uint64_t n[UI_SYS_FRAME_NUMBERS] = { 0 };
+        for (uint32_t i = 0u; i < UI_SYS_FRAME_NUMBERS * 8u; i++) n[i / 8u] |= (uint64_t)data[at + i] << (8u * (i % 8u));
+        if (n[0] == 0u) {
+            ok = fputs("window,kind,after,clock_ns,submit_ns,shown_ns,gpu_ns,update_ns,draw_ns,layout_ns,encode_ns,submit_work_ns,allocs\n", f) >= 0;
+            continue;
+        }
+        for (uint32_t i = 0u; ok && i < UI_SYS_FRAME_NUMBERS; i++) {
+            ok = fprintf(f, "%llu%c", (unsigned long long)n[i], i + 1u < UI_SYS_FRAME_NUMBERS ? ',' : '\n') > 0;
+        }
+    }
     if (f && fclose(f) != 0) ok = false;
     if (ok) begun = true;
     sys_unlock();

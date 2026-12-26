@@ -120,19 +120,29 @@ test "frames: spread by nearest rank" {
     assert ui.Spread.of(mut one) == ui.Spread { median: 7u64, p99: 7u64, most: 7u64 }
 }
 
-test "frames: text and csv" {
+test "frames: text, and packed numbers that come back the same" {
     assert ui.frame_ms(8_333_333u64) == "8.333" && ui.frame_ms(1_002_600u64) == "1.003" && ui.frame_ms(0u64) == "0.000"
     let l = ui.FrameLog.new()
     l.start(4u64)
     put(mut l, 1u64, 10u64 * MS, 9u64 * MS, true)
     put(mut l, 2u64, ui.FRAME_NEVER_SHOWN, 9u64 * MS, true)
-    let csv = l.csv(0u64, 9u64)
-    assert std.text.lines(csv).len() == 2u64
-    assert csv.contains("1,1,rest,9000000,") && csv.contains(",lost,")
-    let cols = std.text.split(std.text.lines(csv)[0u64], ",").len()
-    assert cols == std.text.split(ui.FRAME_CSV_HEAD, ",").len()
     let t = l.summary().text()
     assert t.starts_with("frames 2 lost 1 intervals 0 (display)\n") && t.contains("over-8.3ms 0")
+    let b: Vec<u8> = []
+    l.pack(0u64, 9u64, mut b)
+    assert b.len() == 2u64 * ui.FRAME_PACKED * 8u64
+    // Little-endian: the first frame's number, kind, what it followed, and its clock.
+    assert b[0u64] == 1u8 && b[8u64] == 1u8 && b[16u64] == 0u8 && b[24u64] == 0x40u8 && b[25u64] == 0x54u8 && b[26u64] == 0x89u8
+    let second = ui.FRAME_PACKED * 8u64
+    assert b[second] == 2u8 && b[second + 16u64] == 2u8
+    for i in 0u64..8u64 { assert b[second + 40u64 + i] == 255u8 }
+    let m = ui.FrameLog.new()
+    m.put(l.at(0u64))
+    assert m.len() == 0u64
+    m.start(4u64)
+    m.put(l.at(0u64))
+    m.put(l.at(1u64))
+    assert m.len() == 2u64 && m.summary().lost == 1u64
 }
 
 test "frames: during input a short gap is judged and the hand at rest is not" {

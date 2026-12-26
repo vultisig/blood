@@ -1443,30 +1443,22 @@ priv fn finish_frame(mut sh: ui.Window, flags: u64, active: bool, moving: bool) 
     if sh.frame_no % FRAME_READ_EVERY == 0u64 { sh.read_frame_times() }
 }
 
-/// Adds the summary and every held frame to the file that `BLOOD_UI_FRAMES` names; `false` when it
-/// names none or the file could not be written. Called by itself when a window closes.
+/// Adds every held frame to the file that `BLOOD_UI_FRAMES` names; `false` when it names none or the
+/// file could not be written. Called by itself when a window closes; `ui-frames --read` sums it up.
 pub fn Window.report_frames(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     if sh.frames.total() == 0u64 || !frames_wanted() { return false }
     sh.read_frame_times()
-    let head = "# window\n${frame_lines(sh.frames.summary().text())}${ui.FRAME_CSV_HEAD}"
-    let ok = send_report(head)
+    // An empty frame says that a window's own begin.
+    let part: Vec<u8> = Vec.filled<u8>(ui.FRAME_PACKED * 8u64, 0u8)
     let at: u64 = 0u64
+    let ok = true
     while ok && at < sh.frames.len() {
-        ok = send_report(sh.frames.csv(at, at + 2000u64))
-        at += 2000u64
+        sh.frames.pack(at, at + 1_024u64, mut part)
+        ok = ui.WindowHost.system_set(0u64, ui.engine.SYS_FRAME_REPORT, part.view_of()) != 0u64
+        part.clear()
+        at += 1_024u64
     }
     ok
-}
-
-priv fn frame_lines(text: str) -> str {
-    let out: str = ""
-    for line in std.text.lines(text) { out.push("# ${line}\n") }
-    out
-}
-
-priv fn send_report(text: str) -> bool needs { ui.WindowHost } {
-    let b = ui.engine.shell_bytes(text)
-    ui.WindowHost.system_set(0u64, ui.engine.SYS_FRAME_REPORT, b.view_of()) != 0u64
 }
 
 /// Submits `sh.core.fb` and `text_bytes` to the active native host after any deferred full-screen toggle.

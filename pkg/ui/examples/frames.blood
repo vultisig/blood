@@ -6,6 +6,7 @@
 /// - `ui-frames --at-once ...` turns off `Runner.set_paced`, to see what pacing changes.
 /// - `ui-frames --windowless ...` steps the same scenes at 120 Hz without a window: the work of the
 ///   app and the toolkit for a frame, on any machine, and nothing of the display or the GPU.
+/// - `ui-frames --read FILE` sums up what any program wrote with `BLOOD_UI_FRAMES=FILE`, by window.
 /// - `ui-frames --seconds 10 ...` plays each scene for that long instead of six seconds.
 /// The first half second of a scene, in which glyphs are drawn for the first time, is left out.
 namespace ui.frames
@@ -338,6 +339,35 @@ priv fn live(play: ui.frames.Play, seconds: u64, paced: bool) -> bool needs { ui
     text.len() > 0u64
 }
 
+/// The frames of each window in a report, oldest first. A line that is no frame begins a window.
+pub fn read_report(text: str) -> Vec<ui.FrameLog> {
+    let out: Vec<ui.FrameLog> = []
+    let lines = std.text.lines(text)
+    let cur = ui.FrameLog.new()
+    cur.start(lines.len() + 1u64)
+    for line in lines {
+        let n: Vec<u64> = []
+        for part in std.text.split(line, ",") {
+            let v: Option<u64> = try { .Some(std.num.parse_u64(part)?) } catch { std.Malformed {} => .None, std.Overflow {} => .None }
+            if v is .Some(x) { n.push(x) }
+        }
+        if n.len() != ui.FRAME_PACKED {
+            if cur.len() > 0u64 { out.push(move cur); cur = ui.FrameLog.new(); cur.start(lines.len() + 1u64) }
+            continue
+        }
+        let s = ui.FrameSample {
+            seq: n[0u64], kind: (n[1u64] & 3u64).to_u8()
+            after: if n[2u64] == 2u64 { ui.FrameNext.Motion } else if n[2u64] == 1u64 { ui.FrameNext.Input } else { ui.FrameNext.Rest }
+            clock_ns: n[3u64], submit_ns: n[4u64], shown_ns: n[5u64], gpu_ns: (n[6u64] & 0xFFFF_FFFFu64).to_u32()
+            allocs: (n[12u64] & 0xFFFF_FFFFu64).to_u32()
+        }
+        for p in 0u64..ui.FRAME_PHASES { s.spent[p] = (n[7u64 + p] & 0xFFFF_FFFFu64).to_u32() }
+        cur.put(s)
+    }
+    if cur.len() > 0u64 { out.push(move cur) }
+    out
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let paced = true
@@ -348,6 +378,12 @@ pub fn main() -> u8 {
         let i: u64 = 0u64
         while i < args.len() {
             let a = args[i]
+            if a == "--read" && i + 1u64 < args.len() {
+                let text = std.sys.Fs.read_text(args[i + 1u64]) ?? ""
+                let logs = ui.frames.read_report(text)
+                for k in 0u64..logs.len() { std.sys.Stdio.write_out("== window ${k + 1u64}\n${logs[k].summary().text()}") ?? () }
+                return if logs.len() > 0u64 { 0u8 } else { 2u8 }
+            }
             if a == "--at-once" { paced = false }
             else if a == "--windowless" { window = false }
             else if a == "--seconds" && i + 1u64 < args.len() { i += 1u64; seconds = std.num.max(std.num.parse_u64(args[i]) ?? 6u64, 1u64) }

@@ -160,21 +160,33 @@ static int fuzz(void) {
 // The recorder's file: only the environment names it, the first report replaces it, later ones add.
 static int frame_checks(void) {
     const uint8_t one = 1u, two = 2u;
-    uint8_t out[64];
-    char path[] = "/tmp/ui-frames-XXXXXX", read[16];
+    const char *head = "window,kind,after,clock_ns,submit_ns,shown_ns,gpu_ns,update_ns,draw_ns,layout_ns,encode_ns,submit_work_ns,allocs\n";
+    uint8_t out[64], frames[2u * UI_SYS_FRAME_NUMBERS * 8u] = { 0 };
+    char path[] = "/tmp/ui-frames-XXXXXX", read[512], want[512];
+    // The second is a frame: its number 7, then 0x0101 for each, the largest number last.
+    for (uint32_t i = 0u; i < UI_SYS_FRAME_NUMBERS * 8u; i++) {
+        uint32_t k = i / 8u, b = i % 8u;
+        uint8_t v = k == 0u ? (b == 0u ? 7u : 0u) : k == UI_SYS_FRAME_NUMBERS - 1u ? 255u : (b < 2u ? 1u : 0u);
+        frames[UI_SYS_FRAME_NUMBERS * 8u + i] = v;
+    }
     int fd = mkstemp(path);
     CHECK(fd >= 0 && write(fd, "stale and longer", 16) == 16 && close(fd) == 0);
     CHECK(ui_system_check(UI_SYS_FRAME_LOG, &one, 1u) && ui_system_check(UI_SYS_FRAME_LOG, NULL, 0u));
     CHECK(!ui_system_check(UI_SYS_FRAME_LOG, &two, 1u) && !ui_system_check(UI_SYS_FRAME_REPORT, NULL, 0u));
+    CHECK(!ui_system_check(UI_SYS_FRAME_REPORT, frames, sizeof(frames) - 1u));
     unsetenv("BLOOD_UI_FRAMES");
     CHECK(blood_ui_system_get(0u, UI_SYS_FRAME_WANTED, NULL, 0u) == 0u);
-    CHECK(blood_ui_system_set(0u, UI_SYS_FRAME_REPORT, (const uint8_t *)"no", 2u) == 0u);
+    CHECK(blood_ui_system_set(0u, UI_SYS_FRAME_REPORT, frames, sizeof(frames)) == 0u);
     setenv("BLOOD_UI_FRAMES", path, 1);
     CHECK(blood_ui_system_get(0u, UI_SYS_FRAME_WANTED, NULL, 0u) == 1u);
-    CHECK(blood_ui_system_set(0u, UI_SYS_FRAME_REPORT, (const uint8_t *)"ab", 2u) == 1u);
-    CHECK(blood_ui_system_set(0u, UI_SYS_FRAME_REPORT, (const uint8_t *)"cd", 2u) == 1u);
+    CHECK(blood_ui_system_set(0u, UI_SYS_FRAME_REPORT, frames, sizeof(frames)) == 1u);
+    CHECK(blood_ui_system_set(0u, UI_SYS_FRAME_REPORT, frames + sizeof(frames) / 2u, sizeof(frames) / 2u) == 1u);
     FILE *f = fopen(path, "rb");
-    CHECK(f && fread(read, 1u, sizeof(read), f) == 4u && memcmp(read, "abcd", 4u) == 0);
+    size_t n = f ? fread(read, 1u, sizeof(read) - 1u, f) : 0u;
+    read[n] = 0;
+    const char *row = "7,257,257,257,257,257,257,257,257,257,257,257,18446744073709551615\n";
+    (void)snprintf(want, sizeof(want), "%s%s%s", head, row, row);
+    CHECK(f && strcmp(read, want) == 0);
     fclose(f);
     unlink(path);
     unsetenv("BLOOD_UI_FRAMES");

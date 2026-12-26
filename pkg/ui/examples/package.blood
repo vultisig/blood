@@ -4,7 +4,7 @@
 /// `provide { ui.WindowHost }` example entries.
 Package {
     name: "ui.examples"
-    caps: [.Env, .Stdio]
+    caps: [.Env, .Fs, .Stdio]
     test_caps: [.Env, .Stdio]
     deps: [
         Dep { name: "ui", allow_ffi: true },
