@@ -358,6 +358,13 @@ priv fn walk(mut w: ui.Scene<Msg>, mut app: App, mut sh: ui.FakeShell, back: boo
         // Whatever has the focus is wholly in sight.
         let r = w.slab.shown.presented[at]
         assert ui.engine.clip_to(w.slab.shown.clip[at], r) == r
+        // So is its focus ring, but where the form itself ends: 2 pt off the control, 1.5 pt wide.
+        let ring = r.inset(-3.5)
+        let form = root().child("form")
+        if w.eph.focus != stop(0) && w.eph.focus != stop(7) && w.scroll_of(form) > 0.0 && w.eph.focus != root().child("end") && w.eph.focus != root().child("top") {
+            let c = w.slab.shown.clip[at]
+            assert ring.y >= c.y && ring.y + ring.h <= c.y + c.h
+        }
     }
     seen
 }
@@ -382,10 +389,10 @@ test "revealing a control scrolls the least that shows it, and one in sight move
     let w = ui.Scene.open<Msg>(64, 300.0, 200.0)
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, form_draw)
     let form = root().child("form")
-    w.input_with(mut app, host_event(stop(1), ui.engine.A11Y_ACT_REVEAL), form_draw, on)
+    w.input_with(mut app, host_event(stop(0), ui.engine.A11Y_ACT_REVEAL), form_draw, on)
     assert w.scroll_of(form) == 0.0
     w.input_with(mut app, host_event(stop(4), ui.engine.A11Y_ACT_REVEAL), form_draw, on)
-    assert w.scroll_of(form) == 90.0
+    assert w.scroll_of(form) == 94.0  // 4 pt more than the row itself needs, for the ring
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, form_draw)
     w.input_with(mut app, host_event(stop(4), ui.engine.A11Y_ACT_PRESS), form_draw, on)
     assert app.picked == .Some(4u64)

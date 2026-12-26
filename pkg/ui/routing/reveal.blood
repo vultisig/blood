@@ -2,6 +2,9 @@
 /// messages of the actions `View.on_action` declares.
 namespace ui
 
+/// Room for the focus ring, which is drawn outside the control.
+priv const REVEAL_MARGIN: f32 = 4.0
+
 /// How far to move the content of a viewport from `view_at` over `view_h` so that a span from
 /// `at` over `h` shows: nothing when it does, the least when it does not, and its top when it
 /// is the taller of the two.
@@ -13,7 +16,8 @@ pub fn reveal_delta(at: f32, h: f32, view_at: f32, view_h: f32) -> f32 {
     if past > 0.0 { past } else { 0.0 }
 }
 
-/// Scrolls every `Scroll` around node `id` until the node shows; true when any moved. A list's
+/// Scrolls every `Scroll` around node `id` until the node and its focus ring show; true when any
+/// moved. A list's
 /// rows are the app's to scroll, so the walk leaves lists alone (see `Input.RevealRow`).
 @budget(max_heap_allocs: 0)
 fn reveal_node<Msg>(mut w: Scene<Msg>, id: ui.Id) -> bool {
@@ -28,7 +32,7 @@ fn reveal_node<Msg>(mut w: Scene<Msg>, id: ui.Id) -> bool {
         if w.slab.v.decl.kind[px] is .Scroll && px < w.slab.shown.presented.len() {
             let sid = w.slab.v.decl.id[px]
             let view = ui.engine.a11y_inner_clip_rect(w.slab.shown, px)
-            let want = reveal_delta(at.y, at.h, view.y, view.h)
+            let want = reveal_delta(at.y - REVEAL_MARGIN, at.h + 2.0 * REVEAL_MARGIN, view.y, view.h)
             if want != 0.0 {
                 let extent = ui.engine.content_h_laid(w.slab.v.decl, px, w.slab.laid.target)
                 let most = ui.nonneg_f32(extent - ui.engine.scroll_viewport_h(w.slab.v.decl, px, w.slab.laid.target[px]))
