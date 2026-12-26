@@ -265,6 +265,9 @@ pub const ROOT_DEV_X64_TEST_HOST: u64 = 424u64;
 pub const ROOT_LIBLLVM_STATE_HI: u64 = 428u64;
 /// Mutex serializing macOS `Security.framework` trust-settings calls (`std/sys/darwin_tls_roots.blood`).
 pub const ROOT_DARWIN_TLS_LOCK: u64 = 432u64;
+/// Spin lock over every thread's list of trap-wiped regions (`u32`, `0` free, `1` held,
+/// `std/rt/trap_wipe.blood`): the emitted `@__blood_trap_wipe` walk takes it at this offset too.
+pub const ROOT_TRAP_WIPE_LOCK: u64 = 436
 pub const ROOT_DARWIN_TLS_OWNER: u64 = 440u64;
 /// Line 7: cached Linux `struct sigaction` ABI (`u32` at `448`, `std/rt/linux_sigaction.blood`;
 /// `0` unset, `1` glibc/musl, `2` Bionic LP64), cached Linux raw-syscall probeability gates
@@ -378,7 +381,7 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// Per-thread opt-in lockdep state pointer (word 30; `std/rt/lockdep.blood`): `0` unsettled,
 /// `1` (`LOCKDEP_TLS_OFF`) disabled, else pointer to a 4 KiB `LockdepThreadState` whose word 0
 /// is `unwind_epoch` and word 1 is `unwind_min_depth` (updated by `@__blood_mutex_unwind`).
-/// Reserved slots in the 512-byte `RtTls` (words 31..43; words 44..63 are free):
+/// Reserved slots in the 512-byte `RtTls` (words 31..45; words 46..63 are free):
 /// - word 31 (`248u64`): `TLS_TEMP_SIGBLOCK`
 /// - word 32 (`256u64`): [[TLS_DET_SCHED]]
 /// - word 33 (`264u64`): `TLS_HELD_HOT_LEASE`
@@ -392,6 +395,8 @@ pub const TLS_PROF_STATE: u64 = 136u64;
 /// - word 41 (`328u64`): [[TLS_BOX_DEPTH_16]]
 /// - word 42 (`336u64`): [[TLS_CONT_END]]
 /// - word 43 (`344u64`): [[TLS_PREEMPT_PTR]]
+/// - word 44 (`352u64`): [[TLS_TRAP_WIPE_ANCHOR]]
+/// - word 45 (`360u64`): [[TLS_TRAP_WIPE_OPEN]]
 pub const TLS_LOCKDEP: u64 = 240u64;
 /// Address of this thread's [[DetTlsSlot]] while it runs as a deterministic worker (word 32,
 /// `std/rt/det/runtime.blood`), else `0`. Read it through [[det_sched_slot]].

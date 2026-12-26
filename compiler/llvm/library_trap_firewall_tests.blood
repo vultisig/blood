@@ -273,7 +273,7 @@ test "library trap handlers guard recursive traps with @__blood_in_trap, clear o
         let lib_ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
         assert std.text.count(lib_ir, "@__blood_in_trap = internal thread_local global i8 0, align 1\n") == 1
         assert !lib_ir.contains("thread_local(initialexec)")
-        assert std.text.count(lib_ir, "  %retrap = icmp ne i8 %it, 0\n  br i1 %retrap, label %retrap_exit, label %trap_fresh\nretrap_exit:\n  call void @_exit(i32 101)\n  unreachable\ntrap_fresh:\n") == bodies
+        assert std.text.count(lib_ir, "  %retrap = icmp ne i8 %it, 0\n  br i1 %retrap, label %retrap_exit, label %trap_fresh\nretrap_exit:\n  call void @__blood_trap_wipe(i64 0)\n  call void @_exit(i32 101)\n  unreachable\ntrap_fresh:\n") == bodies
         assert std.text.count(lib_ir, "jump:\n  store i8 1, ptr %itp, align 1\n  store ptr null, ptr %jpa, align 8\n") == bodies
         assert std.text.count(lib_ir, "die:\n  store i8 1, ptr %itp, align 1\n") == bodies
         assert std.text.count(lib_ir, "call void @__blood_trap_common_lib(") == trap_names().len()

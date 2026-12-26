@@ -596,7 +596,7 @@ priv fn push_weak_default_stubs(mut out: str, mode: TrapBodyMode, target: LlvmTa
 
 /// Per-thread trap re-entrancy guard checked before decoding or formatting a library/host trap.
 /// A nested trap raised while handling or unwinding exits directly with 101.
-priv const IN_TRAP_ENTRY_IR: str = "  %itp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  %it = load i8, ptr %itp, align 1\n  %retrap = icmp ne i8 %it, 0\n  br i1 %retrap, label %retrap_exit, label %trap_fresh\nretrap_exit:\n  call void @_exit(i32 101)\n  unreachable\ntrap_fresh:\n"
+priv const IN_TRAP_ENTRY_IR: str = "  %itp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  %it = load i8, ptr %itp, align 1\n  %retrap = icmp ne i8 %it, 0\n  br i1 %retrap, label %retrap_exit, label %trap_fresh\nretrap_exit:\n  call void @__blood_trap_wipe(i64 0)\n  call void @_exit(i32 101)\n  unreachable\ntrap_fresh:\n"
 priv const IN_TRAP_ENTER_IR: str = "  store i8 1, ptr %itp, align 1\n  store ptr null, ptr %jpa, align 8\n"
 
 /// Define `@__blood_in_trap` once in the runtime module (`0` idle, `1` handling a trap).
@@ -686,7 +686,7 @@ pub fn push_among_handler_for(mut out: str, link: str, library: bool, pal: u64, 
     push_err_fmt_ir(mut out, target, "be", "%w_e", "ptr nonnull @.trap_among_or, i32 %e")
     out.push("br label %body_done\nbody_done:\n%i1 = add i32 %i, 1\nbr label %head\ntail:\n")
     push_err_fmt_ir(mut out, target, "tl", "%wt", "ptr nonnull @.trap_among_tail")
-    out.push("${RESTORE_ABNORMAL_IR}${TRAP_FRAME_ADDR_IR}${TRAP_UNWIND_WRITE_IR}call void @_exit(i32 101)\nunreachable\n}\n\n")
+    out.push("${TRAP_WIPE_ALL_IR}${RESTORE_ABNORMAL_IR}${TRAP_FRAME_ADDR_IR}${TRAP_UNWIND_WRITE_IR}call void @_exit(i32 101)\nunreachable\n}\n\n")
 }
 
 @derive(Copy)
@@ -746,6 +746,7 @@ priv fn push_trap_body(mut out: str, link: str, mode: TrapBodyMode, target: Llvm
         }
         TrapBodyKind.Bounds { .. } => ()
     }
+    out.push(TRAP_WIPE_ALL_IR)
     out.push(RESTORE_ABNORMAL_IR)
     match kind {
         TrapBodyKind.Bounds { .. } => out.push(TRAP_FRAME_ADDR_IR)

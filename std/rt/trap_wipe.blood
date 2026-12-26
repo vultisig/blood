@@ -1,0 +1,214 @@
+/// Trap-time wiping of registered secret memory.
+///
+/// A trap skips every `defer`, so a wipe written as cleanup never runs when the code between
+/// acquiring a secret and wiping it traps: a native program `_exit`s with the bytes in place, and
+/// a library `@export` returns its zero sentinel to the C caller with them still in memory. This
+/// file is the Blood half of the repair: code that holds a secret links one [[TrapWipeNode]] naming
+/// the bytes, and the runtime's trap path (`@__blood_trap_wipe`, emitted by
+/// `compiler/llvm/runtime/trap_wipe.blood`) zeroes every region the trap abandons before the
+/// process exits or the trapped call returns to its caller.
+///
+/// Which regions a trap abandons:
+/// - In a program (and on any path that ends in `_exit(101)`), every region this thread linked.
+/// - In a library, the regions linked inside the `@export` frames the trap unwinds: each node is
+///   tagged with the export depth ([[std.sync.TLS_EXPORT_DEPTH]]) it was linked at, and the unwind
+///   of the frame at depth `d` zeroes this thread's nodes tagged `d` or deeper. A region that is
+///   still linked when its frame returns normally belongs to the caller from then on, so
+///   `@__blood_export_leave` moves it to the caller's depth (`@__blood_trap_wipe_retag`); one that
+///   outlives the outermost frame is tagged `0` and no later call's trap touches it.
+///
+/// Every thread keeps its own list, newest first, circular through a heap anchor
+/// ([[TLS_TRAP_WIPE_ANCHOR]]) that outlives the thread, so a node can be unlinked from any thread
+/// (a `std.crypto.Secret` created on one thread and wiped on another) without naming the list it
+/// is on. One process-wide spin lock ([[ROOT_TRAP_WIPE_LOCK]]) guards every list: the sections
+/// under it are a few loads and stores with no call, no allocation and no trap site, and the trap
+/// path takes the same lock around its walk, so a region is never zeroed after its owner unlinked
+/// and freed it.
+///
+/// Under the BIR VM (`std.perf.steps() != 0`) nothing is linked: VM fibers have no raw memory and
+/// no native trap path.
+namespace std.rt;
+
+/// `std.rt.RtTls` word 44: the address of this thread's list anchor, a [[TRAP_WIPE_NODE_BYTES]]
+/// host heap block linked to itself when the list is empty, or `0` before the thread first links
+/// a region. The anchor is never freed: nodes other threads still hold may point at it.
+pub const TLS_TRAP_WIPE_ANCHOR: u64 = 352u64;
+/// `std.rt.RtTls` word 45: non-zero once this thread linked a region inside an `@export` frame,
+/// until the outermost frame's leave retagged what was left. `@__blood_export_leave` reads it so
+/// a call that links nothing pays one load and no lock.
+pub const TLS_TRAP_WIPE_OPEN: u64 = 360u64;
+
+/// The node protocol this file and the emitted walk share, stated once: five words
+/// `{ next, prev, addr, len, depth }`. `next` is the next older node (or the anchor) and is `0`
+/// while the node is on no list; `prev` is the next newer node (or the anchor); `addr` and `len`
+/// name the bytes to zero; `depth` is the export depth the region belongs to.
+pub const TRAP_WIPE_NODE_NEXT: u64 = 0u64;
+pub const TRAP_WIPE_NODE_PREV: u64 = 8u64;
+pub const TRAP_WIPE_NODE_ADDR: u64 = 16u64;
+pub const TRAP_WIPE_NODE_LEN: u64 = 24u64;
+pub const TRAP_WIPE_NODE_DEPTH: u64 = 32u64;
+/// The node's size, the `[5 x i64]` its slot is.
+pub const TRAP_WIPE_NODE_BYTES: u64 = 40u64;
+
+/// One linked region, as a stack value in the frame that owns the secret (see
+/// [[std.crypto.wipe_on_trap]]); a heap node from [[trap_wipe_node_new]] has the same five words.
+/// `@interior_mut`: its address is taken via `atomic_addr`, and its fields are written through
+/// raw atomic stores here and read by `@__blood_trap_wipe`.
+@repr(C) @interior_mut
+pub struct TrapWipeNode { priv next: u64, priv prev: u64, priv addr: u64, priv len: u64, priv depth: u64 }
+
+@inline priv fn trap_wipe_node_addr(node: TrapWipeNode) -> u64 = @intrinsic("atomic_addr");
+priv fn trap_wipe_slice_ptr(bytes: [u8]) -> u64 = @intrinsic("rt_slice_ptr");
+
+/// A zeroed [[TrapWipeNode]] for the caller's frame. Declare it in the scope that owns the secret
+/// so its address stays live until [[trap_wipe_leave]] runs.
+@inline(always)
+pub fn trap_wipe_blank() -> TrapWipeNode {
+    TrapWipeNode { next: 0u64, prev: 0u64, addr: 0u64, len: 0u64, depth: 0u64 }
+}
+
+@inline(always)
+priv fn trap_wipe_word(node: u64, off: u64) -> u64 {
+    std.rt.atomic_load_at<u64>(node.wrapping_add(off), std.sync.Ordering.Relaxed)
+}
+
+@inline(always)
+priv fn trap_wipe_set_word(node: u64, off: u64, val: u64) {
+    std.rt.atomic_store_at<u64>(node.wrapping_add(off), val, std.sync.Ordering.Relaxed)
+}
+
+/// Takes [[ROOT_TRAP_WIPE_LOCK]]. The holder runs a handful of loads and stores, or the trap
+/// path's walk, so a contender spins.
+@inline
+priv fn trap_wipe_lock() {
+    let lock_a = root_at(ROOT_TRAP_WIPE_LOCK)
+    loop {
+        let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(lock_a, 0u32, 1u32, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed)
+        if won { break }
+        spin_loop_hint()
+    }
+}
+
+@inline(always)
+priv fn trap_wipe_unlock() {
+    std.rt.atomic_store_at<u32>(root_at(ROOT_TRAP_WIPE_LOCK), 0u32, std.sync.Ordering.Release)
+}
+
+/// This thread's anchor, allocated and linked to itself on first use. `0` when the host refuses
+/// the block.
+@cold
+priv fn trap_wipe_anchor_new() -> u64 {
+    let anchor = rt_alloc_host(TRAP_WIPE_NODE_BYTES)
+    if anchor == 0u64 { return 0u64 }
+    trap_wipe_set_word(anchor, TRAP_WIPE_NODE_NEXT, anchor)
+    trap_wipe_set_word(anchor, TRAP_WIPE_NODE_PREV, anchor)
+    trap_wipe_set_word(anchor, TRAP_WIPE_NODE_ADDR, 0u64)
+    trap_wipe_set_word(anchor, TRAP_WIPE_NODE_LEN, 0u64)
+    trap_wipe_set_word(anchor, TRAP_WIPE_NODE_DEPTH, 0u64)
+    tls_set(TLS_TRAP_WIPE_ANCHOR, anchor)
+    anchor
+}
+
+/// Links the node at `node` as this thread's newest region: a trap that abandons the current
+/// `@export` frame (or ends the process) zeroes `len` bytes at `addr`. The bytes must stay
+/// allocated until [[trap_wipe_unlink]] returns. Links nothing when `node` is `0`, `len` is `0`,
+/// or the anchor cannot be allocated; the node then reads as unlinked.
+@overflow(wrap)
+priv fn trap_wipe_link(node: u64, addr: u64, len: u64) {
+    if node == 0u64 { return () }
+    trap_wipe_set_word(node, TRAP_WIPE_NODE_NEXT, 0u64)
+    if len == 0u64 || addr == 0u64 { return () }
+    let known = tls_get(TLS_TRAP_WIPE_ANCHOR)
+    let anchor = if known != 0u64 { known } else { trap_wipe_anchor_new() }
+    if anchor == 0u64 { return () }
+    let depth = tls_get(std.sync.TLS_EXPORT_DEPTH)
+    trap_wipe_set_word(node, TRAP_WIPE_NODE_ADDR, addr)
+    trap_wipe_set_word(node, TRAP_WIPE_NODE_LEN, len)
+    trap_wipe_set_word(node, TRAP_WIPE_NODE_DEPTH, depth)
+    trap_wipe_set_word(node, TRAP_WIPE_NODE_PREV, anchor)
+    trap_wipe_lock()
+    let newest = trap_wipe_word(anchor, TRAP_WIPE_NODE_NEXT)
+    trap_wipe_set_word(node, TRAP_WIPE_NODE_NEXT, newest)
+    trap_wipe_set_word(newest, TRAP_WIPE_NODE_PREV, node)
+    trap_wipe_set_word(anchor, TRAP_WIPE_NODE_NEXT, node)
+    trap_wipe_unlock()
+    if depth != 0u64 { tls_set(TLS_TRAP_WIPE_OPEN, 1u64) }
+}
+
+/// Takes the node at `node` off whichever thread's list it is on, from any thread. A node the
+/// trap path already zeroed and unlinked, or one that was never linked, is left as it is.
+@overflow(wrap)
+priv fn trap_wipe_unlink(node: u64) {
+    if node == 0u64 { return () }
+    trap_wipe_lock()
+    let next = trap_wipe_word(node, TRAP_WIPE_NODE_NEXT)
+    if next != 0u64 {
+        let prev = trap_wipe_word(node, TRAP_WIPE_NODE_PREV)
+        trap_wipe_set_word(prev, TRAP_WIPE_NODE_NEXT, next)
+        trap_wipe_set_word(next, TRAP_WIPE_NODE_PREV, prev)
+        trap_wipe_set_word(node, TRAP_WIPE_NODE_NEXT, 0u64)
+    }
+    trap_wipe_unlock()
+}
+
+/// Links `node`, a [[trap_wipe_blank]] in the caller's frame, over `bytes` and returns the token
+/// for [[trap_wipe_leave]]: `0` under the VM, where nothing is linked.
+@inline
+pub fn trap_wipe_enter(node: TrapWipeNode, bytes: [u8]) -> u64 {
+    if std.perf.steps() != 0u64 { return 0u64 }
+    let node_a = trap_wipe_node_addr(node)
+    trap_wipe_link(node_a, trap_wipe_slice_ptr(bytes), bytes.len())
+    node_a
+}
+
+/// Unlinks the node [[trap_wipe_enter]] linked: its bytes are the caller's to wipe again, so a
+/// later trap must leave them alone.
+@inline
+pub fn trap_wipe_leave(token: u64) {
+    if token != 0u64 && std.perf.steps() == 0u64 { trap_wipe_unlink(token) }
+}
+
+/// A heap node linked over `len` bytes at `addr`, for a secret whose owner moves between frames
+/// or threads while its bytes stay put (a heap slot). Returns the node's address for
+/// [[trap_wipe_node_free]]; `0` under the VM, for an empty region, or when the host refuses the
+/// block, in which case nothing is linked.
+pub fn trap_wipe_node_new(addr: u64, len: u64) -> u64 {
+    if std.perf.steps() != 0u64 || addr == 0u64 || len == 0u64 { return 0u64 }
+    let node = rt_alloc_host(TRAP_WIPE_NODE_BYTES)
+    if node == 0u64 { return 0u64 }
+    trap_wipe_link(node, addr, len)
+    node
+}
+
+/// [[trap_wipe_node_new]] over the first `len` bytes of the heap block a `buf<T>` owns, given the
+/// address of the buffer's `{ ptr, len, cap }` header. `0` under the VM.
+pub fn trap_wipe_node_for_slot(header: u64, len: u64) -> u64 {
+    if std.perf.steps() != 0u64 { return 0u64 }
+    trap_wipe_node_new(rt_load_u64(header, 0u64), len)
+}
+
+/// Unlinks and frees a node [[trap_wipe_node_new]] returned. Call it before the bytes it names
+/// are freed.
+pub fn trap_wipe_node_free(node: u64) {
+    if node == 0u64 || std.perf.steps() != 0u64 { return () }
+    trap_wipe_unlink(node)
+    rt_free_host(node)
+}
+
+/// How many regions this thread has linked (`0` under the VM). For tests: it walks the list under
+/// the lock.
+@overflow(wrap)
+pub fn trap_wipe_linked() -> u64 {
+    if std.perf.steps() != 0u64 { return 0u64 }
+    let anchor = tls_get(TLS_TRAP_WIPE_ANCHOR)
+    if anchor == 0u64 { return 0u64 }
+    let count: u64 = 0u64
+    trap_wipe_lock()
+    let cur = trap_wipe_word(anchor, TRAP_WIPE_NODE_NEXT)
+    while cur != anchor {
+        count = count + 1u64
+        cur = trap_wipe_word(cur, TRAP_WIPE_NODE_NEXT)
+    }
+    trap_wipe_unlock()
+    count
+}

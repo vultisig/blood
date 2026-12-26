@@ -10,6 +10,7 @@ pub fn export_frame_mode(mode: RtMode) -> ExportFrameMode {
 }
 
 pub fn write_export_frame_runtime(mut out: str, link: str, mode: ExportFrameMode, target: LlvmTarget) {
+    write_trap_wipe_runtime(mut out, link, target)
     if mode is ExportFrameMode.Program {
         out.push("define ${link}void @__blood_export_enter(ptr %f, ptr %owned, i64 %wm) #0 {\nentry:\n  ret void\n}\n\ndefine ${link}void @__blood_export_leave(ptr %f) #0 {\nentry:\n  ret void\n}\n\n")
         return
@@ -21,7 +22,9 @@ pub fn write_export_frame_runtime(mut out: str, link: str, mode: ExportFrameMode
     let depth = "${tls_ptr}${depth_gep}"
     let hot_abi_set = "  %haw = getelementptr inbounds [64 x i64], ptr %mdp, i64 0, i64 ${std.hot.TLS_HOT_LEASE_UNWIND_ABI / 8}\n  store i64 ${std.hot.HOT_LEASE_UNWIND_ABI}, ptr %haw, align 8\n"
     let depth_bump = "${tls_ptr}${hot_abi_set}${depth_gep}  %mdd = load i64, ptr %mdw, align 8\n  %mdn = add i64 %mdd, 1\n  store i64 %mdn, ptr %mdw, align 8\n"
-    let depth_drop = "${depth}  %mdd = load i64, ptr %mdw, align 8\n  %mdo = icmp ugt i64 %mdd, 0\n  %mds = sub i64 %mdd, 1\n  %mdv = select i1 %mdo, i64 %mds, i64 0\n  store i64 %mdv, ptr %mdw, align 8\n"
+    // A region linked inside this frame and still linked now belongs to the caller: see
+    // `write_trap_wipe_runtime`.
+    let depth_drop = "${depth}${trap_wipe_leave_ir()}  %mdd = load i64, ptr %mdw, align 8\n  %mdo = icmp ugt i64 %mdd, 0\n  %mds = sub i64 %mdd, 1\n  %mdv = select i1 %mdo, i64 %mds, i64 0\n  store i64 %mdv, ptr %mdw, align 8\n"
     let rt_mode = if mode is ExportFrameMode.Embedded { RtMode.Library } else { RtMode.HostExport }
     out.push("@__blood_export_frame = ${link}${rt_tls_model(rt_mode, target)} global ptr null, align 8\n\n")
     write_ctx_restore_unwind(mut out, link, rt_mode, target)
@@ -124,7 +127,7 @@ priv fn write_export_unwind_marked(mut out: str, fn_link: str, fn_name: str, ty:
 /// Shared `pop:`..`rewind:` frame-teardown block for `@__blood_export_unwind` and
 /// `@__blood_export_unwind_frame`; caller emits `done:` (and any intermediate label).
 priv fn export_frame_pop_ir(ty: str, pal: u64, mode: ExportFrameMode, next_lbl: str) -> str {
-    let out: str = "pop:\n  %r11s = getelementptr inbounds $ty, ptr %f, i64 0, i64 11\n  %rw11s = load i64, ptr %r11s, align 8\n  %stop_i = and i64 %rw11s, -2\n  %stop_p = inttoptr i64 %stop_i to ptr\n  %mdc_v = load i64, ptr %mdc, align 8\n  call void @__blood_hot_unwind(i64 %mdc_v)\n  call void @__blood_mutex_unwind(i64 %mdc_v)\n  %mdc_n = sub i64 %mdc_v, 1\n  store i64 %mdc_n, ptr %mdc, align 8\n  call void @__blood_scope_unwind(ptr %stop_p)\n  %prev = load ptr, ptr %f, align $pal\n  store ptr %prev, ptr %hp, align $pal\n"
+    let out: str = "pop:\n  %r11s = getelementptr inbounds $ty, ptr %f, i64 0, i64 11\n  %rw11s = load i64, ptr %r11s, align 8\n  %stop_i = and i64 %rw11s, -2\n  %stop_p = inttoptr i64 %stop_i to ptr\n  %mdc_v = load i64, ptr %mdc, align 8\n  call void @__blood_hot_unwind(i64 %mdc_v)\n  call void @__blood_mutex_unwind(i64 %mdc_v)\n  %mdc_n = sub i64 %mdc_v, 1\n  store i64 %mdc_n, ptr %mdc, align 8\n  call void @__blood_scope_unwind(ptr %stop_p)\n  call void @__blood_trap_wipe(i64 %mdc_v)\n  %prev = load ptr, ptr %f, align $pal\n  store ptr %prev, ptr %hp, align $pal\n"
     for cell in export_frame_cells() {
         let (k, sym, lty): (u64, str, str) = cell
         let al: u64 = if lty == "i1" { 1u64 } else if lty == "ptr" { pal } else { 8u64 }
