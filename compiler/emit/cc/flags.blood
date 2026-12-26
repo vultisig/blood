@@ -256,6 +256,12 @@ priv fn emit_cc_flags_for_resolved(purpose: blood.drive_core.EmitPurpose, target
         if (wasm || apple) && f == "-faddrsig" { continue }
         out.push(f.clone())
     }
+    if purpose is .Release && cc_target_resolved(target) is .Some(pt) {
+        for f in blood.drive_core.no_mask_branch_flags(pt) {
+            out.push("-mllvm")
+            out.push(f.clone())
+        }
+    }
     out
 }
 
