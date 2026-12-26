@@ -3,8 +3,9 @@
 /// Input arrives between refreshes. Presenting at once for each piece of it hands the display more
 /// frames than it can show: they queue, the renderer then waits for a free drawable on the UI
 /// thread, and frames sampled at the moment input came move unevenly among those sampled at the
-/// refresh. So while the display link runs, a window's work is kept until its next tick. A window
-/// at rest has no link running and presents its first frame at once.
+/// refresh. So while the display link runs, a window's work is kept until its next tick, except what
+/// a key, text or a button caused. A window at rest has no link running and presents its first
+/// frame at once.
 namespace ui
 
 /// Longest that work waits for a tick: the link stops for a window that cannot be seen, and work
@@ -24,7 +25,7 @@ pub struct FramePacer {
     /// The time that the last tick named: when a frame begun then is shown.
     priv tick_ns: u64 = 0u64
     priv refresh_ns: u64 = 0u64
-    /// A tick or a resize came since the last frame.
+    /// A tick came since the last frame, or something that must not wait for one.
     priv due: bool = false
     priv frame_ns: u64 = 0u64
     /// The last two frames came closely one after the other.
@@ -51,9 +52,9 @@ pub fn FramePacer.tick(mut p: ui.FramePacer, target_ns: u64, now_ns: u64) {
     p.due = true
 }
 
-/// The window changed its size: the next frame must not wait.
+/// The window changed its size, or a key or button came: the next frame must not wait.
 @budget(max_heap_allocs: 0)
-pub fn FramePacer.resized(mut p: ui.FramePacer) { p.due = true }
+pub fn FramePacer.hurry(mut p: ui.FramePacer) { p.due = true }
 
 /// Whether a window with work should wait for its next tick; `link_on` when the link runs.
 @budget(max_heap_allocs: 0)
