@@ -46,6 +46,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_PICTURE_FORGET 13u // key | token << 32, no data; token 0 for all
 #define UI_SYS_FIELD_TEXT    32u // UTF-8: the focused field's text, for the input method; never a secure field's
 #define UI_SYS_FIELD_TEXT_MAX 4096u
+#define UI_SYS_CARET_MOVED   33u // no data: caret or selection of the focused field moved, for a screen reader; never a secret field's
 
 // Keys of blood_ui_system_get: returns the full length, and copies only when `cap` holds it all.
 #define UI_SYS_NEXT_EVENT 16u // taken off the queue once copied
@@ -352,6 +353,7 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
     UiSysReader r = ui_sys_reader(data, len);
     if (r.bad) return false;
     if (key == UI_SYS_FIELD_TEXT) return len <= UI_SYS_FIELD_TEXT_MAX;
+    if (key == UI_SYS_CARET_MOVED) return len == 0u;
     if (len == 0u) return (key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE) || key == UI_SYS_FRAME_LOG;
     // A name for the user's settings: letters, digits, '.', '-' and '_'.
     if (key == UI_SYS_FRAME_NAME) {

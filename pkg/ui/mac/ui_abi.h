@@ -68,6 +68,8 @@ bool       ui_mac_a11y_update(
     const uint8_t *text_bytes, uint64_t text_len,
     uint64_t focus_id, bool focus_changed
 );
+// The caret or the selection of the focused plain field moved: VoiceOver then asks what is there.
+bool       ui_mac_a11y_caret_moved(UiMacA11y *a);
 bool       ui_mac_a11y_announce(UiMacA11y *a, const uint8_t *text, uint64_t text_len, bool polite);
 void       ui_mac_a11y_reset_cursor_rects(UiMacA11y *a);
 void       ui_mac_a11y_set_cursor_override(UiMacA11y *a, bool active);

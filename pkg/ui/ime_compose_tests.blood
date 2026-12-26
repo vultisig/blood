@@ -242,6 +242,15 @@ priv fn vault_draw(s: Vault, mut v: ui.View<Msg>) {
     }
 }
 
+test "a reader hears that the caret moved in a plain field, and nothing of a secret one's" {
+    let at: fn(u32, u32, u32) -> ui.ImeCursor = { active, a, b => ui.ImeCursor { sel_start: a, sel_end: b, active, ..ui.ImeCursor.inactive() } }
+    assert ui.engine.caret_moved(at(1u32, 3u32, 3u32), at(1u32, 4u32, 4u32)) && ui.engine.caret_moved(at(1u32, 3u32, 3u32), at(1u32, 3u32, 5u32))
+    assert !ui.engine.caret_moved(at(1u32, 3u32, 3u32), at(1u32, 3u32, 3u32)) && !ui.engine.caret_moved(at(0u32, 0u32, 0u32), at(1u32, 3u32, 3u32))
+    for x in [ui.IME_SECURE, 0u32] {
+        assert !ui.engine.caret_moved(at(x, 3u32, 3u32), at(x, 4u32, 4u32)) && !ui.engine.caret_moved(at(1u32, 3u32, 3u32), at(x, 4u32, 4u32)) && !ui.engine.caret_moved(at(x, 3u32, 3u32), at(1u32, 4u32, 4u32))
+    }
+}
+
 priv fn lines_draw(s: Vault, mut v: ui.View<Msg>) {
     v.col("root", ui.Box {}) { mut v =>
         v.secret_editor("f", "Private key", s.pw, ui.SecretEditorSpec { width: 200.0 }, |move c| Msg.Changed { change: move c })

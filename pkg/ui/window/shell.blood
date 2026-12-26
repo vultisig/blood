@@ -1369,6 +1369,8 @@ priv fn flush_ime(mut sh: ui.Window) needs { ui.WindowHost } {
     }
     if sh.core.ime_dirty && sh.set_ime_cursor(sh.ime_to_send()) {
         sh.core.ime_dirty = false
+        if ui.engine.caret_moved(sh.core.ime_sent, sh.core.ime_cursor) { let _ = ui.WindowHost.system_set(sh.core.host_handle(), ui.engine.SYS_CARET_MOVED, []) }
+        sh.core.ime_sent = sh.core.ime_cursor
     }
 }
 

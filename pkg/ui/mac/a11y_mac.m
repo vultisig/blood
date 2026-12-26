@@ -1064,6 +1064,15 @@ bool ui_mac_a11y_update(
     return true;
 }
 
+bool ui_mac_a11y_caret_moved(UiMacA11y *a) {
+    UiA11yStore *st = store_of(a);
+    if (!st || st.focusId == 0uLL || !st.hostView || !st.hostView.window) return false;
+    UiA11yElement *el = st.byId[@(st.focusId)];
+    if (!el || el.roleRaw != UI_A11Y_ROLE_TEXT_FIELD) return false;  // not where a secret's caret goes
+    NSAccessibilityPostNotification(el, NSAccessibilitySelectedTextChangedNotification);
+    return true;
+}
+
 bool ui_mac_a11y_announce(UiMacA11y *a, const uint8_t *text, uint64_t text_len, bool polite) {
     UiA11yStore *st = store_of(a);
     if (!st || !text || text_len == 0u) return false;
