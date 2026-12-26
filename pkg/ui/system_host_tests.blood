@@ -78,6 +78,17 @@ test "the hosts' C passes its own checks and a fuzz run, and accepts what Blood 
     }
 }
 
+test "the Mac host answers for no imported picture and leaves the chain behind its window alone" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        // An app puts a responder of its own there to take a photo from a nearby phone.
+        for file in ["shell_mac.m", "system_mac.inc", "a11y_mac.m"] {
+            let text = std.sys.Fs.read_text("pkg/ui/mac/${file}")?
+            assert text.len() > 1000u64
+            for word in ["validRequestorForSendType", "readSelectionFromPasteboard", "nextResponder", "setNextResponder"] { assert !text.contains(word) }
+        }
+    }
+}
+
 test "slots cross as the hosts read them: the first of two alike, unclipped or clipped, and at most 64" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         if std.os.target_os() == 2u8 { return }

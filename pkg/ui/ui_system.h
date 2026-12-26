@@ -30,16 +30,20 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_MENU_BAR      1u // u32 rev, items; every top-level item is a submenu
 #define UI_SYS_STATUS_ITEM   2u // u32 rev, str symbol, str title, str tooltip, items
 #define UI_SYS_POPUP_MENU    3u // u32 rev, f32 x, f32 y (window points), items
-#define UI_SYS_ACCEPT_FILES  4u // u8 1
+#define UI_SYS_ACCEPT_FILES  4u // u8 UI_SYS_TAKES_*
 #define UI_SYS_DROP_VERDICT  5u // u8 1 when the view under the drag takes it
 #define UI_SYS_SURFACES      6u // UI_SYS_SURFACE_BYTES for each slot
 #define UI_SYS_FOCUS_SURFACE 7u // u32 slot
 #define UI_SYS_DRAG_FILE     8u // u32 id, str file name, str uniform type identifier
 #define UI_SYS_FILE_DONE     9u // u32 token, u8 1 when the file was written
-#define UI_SYS_FRAME_LOG     12u // u8 1 starts noting when each frame of the window is shown
-#define UI_SYS_FRAME_REPORT  11u // frames of UI_SYS_FRAME_NUMBERS u64 each, added to the file named by BLOOD_UI_FRAMES
+#define UI_SYS_FRAME_LOG     64u // u8 1 starts noting when each frame of the window is shown
+#define UI_SYS_FRAME_REPORT  65u // frames of UI_SYS_FRAME_NUMBERS u64 each, added to the file named by BLOOD_UI_FRAMES
 #define UI_SYS_FRAME_NUMBERS 13u // ui.FrameLog.pack; an empty frame (number 0) begins a window
 #define UI_SYS_FRAME_NAME    10u // str; answers content width << 32 | height in points
+#define UI_SYS_DRAG_PICTURE  11u // u32 id, str file name, u32 picture, u32 picture shown at the pointer or 0
+// The two below are answered here, on every platform.
+#define UI_SYS_PICTURE        12u // the bytes of a PNG, JPEG, ...; answers token | UI_PICTURE_* << 32
+#define UI_SYS_PICTURE_FORGET 13u // key | token << 32, no data; token 0 for all
 #define UI_SYS_FIELD_TEXT    32u // UTF-8: the focused field's text, for the input method; never a secure field's
 #define UI_SYS_FIELD_TEXT_MAX 4096u
 
@@ -50,9 +54,21 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_DROP_PATHS 18u // key | token << 32: a str for each path; taken once copied
 // UI_SYS_FRAME_TIME_BYTES a frame, oldest first, taken once copied: as many whole ones as fit in
 // `cap`, and the bytes copied are returned.
-#define UI_SYS_FRAME_TIMES 21u
-#define UI_SYS_FRAME_WANTED 20u // 1 when BLOOD_UI_FRAMES names a file
+#define UI_SYS_FRAME_TIMES 66u
+#define UI_SYS_FRAME_WANTED 67u // 1 when BLOOD_UI_FRAMES names a file
 #define UI_SYS_FRAME_TIME_BYTES 24u // u64 frame number, u64 ns when shown (all ones: never), u64 ns on the GPU
+#define UI_SYS_PICTURE_BYTES 20u // key | token << 32: taken once copied
+
+#define UI_SYS_TAKES_FILES    1u
+#define UI_SYS_TAKES_PICTURES 2u // picture data that is not a file
+
+// What a picture is, told by its first bytes and nothing else.
+#define UI_PICTURE_PNG  1u
+#define UI_PICTURE_JPEG 2u
+#define UI_PICTURE_HEIC 3u
+#define UI_PICTURE_WEBP 4u
+#define UI_PICTURE_GIF  5u
+#define UI_PICTURE_TIFF 6u
 
 // Menu item stream.
 #define UI_SYS_OP_ITEM      1u // u32 id, u8 flags, u8 mods, u32 key, str symbol, str title
@@ -82,7 +98,8 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_ROLE_FULL_SCREEN   15u
 #define UI_SYS_ROLE_ALL_TO_FRONT  16u
 #define UI_SYS_ROLE_SERVICES      17u
-#define UI_SYS_ROLE_LAST          17u
+#define UI_SYS_ROLE_IMPORT        18u // the system fills it with the cameras of nearby devices
+#define UI_SYS_ROLE_LAST          18u
 
 // UI_SYS_NEXT_EVENT records: a u8 kind, then what the kind says.
 #define UI_SYS_EV_MENU         1u // u8 key of the menu, u32 rev, u32 id
@@ -110,10 +127,18 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_MAX_QUEUED  256u       // events not yet read
 #define UI_SYS_MAX_DROPS   16u        // drops not yet read
 
-// UI_EV_DROP phases (mods bits 0..1); mods >> 8 is the payload token of a UI_DROP_FILES event.
+// Pictures not yet read. One too many pushes out the oldest.
+#define UI_SYS_MAX_PICTURE       (64u << 20)
+#define UI_SYS_MAX_PICTURE_BYTES (256u << 20) // all together
+#define UI_SYS_MAX_PICTURES      32u
+#define UI_SYS_PICTURE_REF_BYTES 9u // u32 token, u8 UI_PICTURE_*, u32 length
+
+// UI_EV_DROP phases (mods bits 0..1); mods >> 8 is the payload token of a UI_DROP_FILES event. With
+// UI_DROP_PICTURES the drag holds pictures, and the payload is UI_SYS_PICTURE_REF_BYTES for each.
 #define UI_DROP_OVER  0u
 #define UI_DROP_LEAVE 1u
 #define UI_DROP_FILES 2u
+#define UI_DROP_PICTURES 4u
 
 typedef struct UiSysReader {
     const uint8_t *at;
@@ -169,12 +194,15 @@ typedef struct UiSysList {
 
 static UiSysList       g_sys_events;
 static UiSysList       g_sys_drops;
+static UiSysList       g_sys_pictures;
+static uint64_t        g_sys_picture_bytes;
+static uint32_t        g_sys_picture_token;
 static uint32_t        g_sys_token;
 static bool            g_sys_reader;
 
 static inline void sys_wipe(void *ptr, size_t len) {
-    volatile uint8_t *p = ptr;
-    while (len-- > 0u) *p++ = 0u;
+    memset(ptr, 0, len);
+    __asm__ volatile("" : : "r"(ptr) : "memory"); // read as far as the compiler knows
 }
 
 static inline void sys_rec_free(UiSysRec *rec) {
@@ -301,6 +329,12 @@ static inline bool ui_sys_surface(UiSysReader *r, UiSysSurface *out) {
     return !r->bad;
 }
 
+// The name becomes one component of a path the receiver chose.
+static inline bool sys_file_name_ok(UiSysStr name) {
+    return name.len > 0u && name.len <= 255u && !memchr(name.ptr, '/', name.len) &&
+           !memchr(name.ptr, ':', name.len) && name.ptr[0] != '.';
+}
+
 static inline bool sys_check_items(UiSysReader *r, bool bar) {
     uint32_t depth = 0u;
     UiSysItem it;
@@ -347,6 +381,7 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
             (void)ui_sys_f32(&r);
             return !r.bad && r.at != r.end && sys_check_items(&r, false);
         case UI_SYS_ACCEPT_FILES:
+            return ui_sys_u8(&r) <= 3u && !r.bad && r.at == r.end;
         case UI_SYS_DROP_VERDICT:
         case UI_SYS_FRAME_LOG:
             return ui_sys_u8(&r) <= 1u && !r.bad && r.at == r.end;
@@ -368,10 +403,14 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
             (void)ui_sys_u32(&r);
             UiSysStr name = ui_sys_str(&r);
             UiSysStr type = ui_sys_str(&r);
-            if (r.bad || r.at != r.end || name.len == 0u || name.len > 255u || type.len == 0u || type.len > 255u) return false;
-            // The name becomes one component of a path the receiver chose.
-            if (memchr(name.ptr, '/', name.len) || memchr(name.ptr, ':', name.len) || name.ptr[0] == '.') return false;
-            return true;
+            return !r.bad && r.at == r.end && sys_file_name_ok(name) && type.len > 0u && type.len <= 255u;
+        }
+        case UI_SYS_DRAG_PICTURE: {
+            (void)ui_sys_u32(&r);
+            UiSysStr name = ui_sys_str(&r);
+            uint32_t token = ui_sys_u32(&r);
+            (void)ui_sys_u32(&r);
+            return !r.bad && r.at == r.end && sys_file_name_ok(name) && token != 0u;
         }
         case UI_SYS_FILE_DONE:
             (void)ui_sys_u32(&r);
@@ -388,8 +427,9 @@ static inline uint8_t *sys_put_u32(uint8_t *at, uint32_t v) {
     return at + 4;
 }
 
+// Callers keep `len` within the limit of what they store.
 static inline UiSysRec *sys_rec_new(uint64_t host, uint64_t len) {
-    if (len > UI_SYS_MAX_BYTES) return NULL;
+    if (len > UI_SYS_MAX_PICTURE) return NULL;
     UiSysRec *rec = calloc(1u, sizeof(*rec) + (size_t)len);
     if (rec) {
         rec->host = host;
@@ -486,6 +526,129 @@ static inline bool ui_system_emit_drag_ended(uint32_t drag_id, bool taken) {
     return sys_emit(head, sizeof(head), NULL, 0u, false);
 }
 
+// UI_PICTURE_*, or 0 for what is no picture.
+static inline uint32_t ui_system_picture_kind(const uint8_t *p, uint64_t len) {
+    if (!p || len < 16u) return 0u;
+    if (memcmp(p, "\x89PNG\r\n\x1a\n", 8u) == 0) return UI_PICTURE_PNG;
+    if (memcmp(p, "\xff\xd8\xff", 3u) == 0) return UI_PICTURE_JPEG;
+    if (memcmp(p, "GIF87a", 6u) == 0 || memcmp(p, "GIF89a", 6u) == 0) return UI_PICTURE_GIF;
+    if (memcmp(p, "II*\0", 4u) == 0 || memcmp(p, "MM\0*", 4u) == 0) return UI_PICTURE_TIFF;
+    if (memcmp(p, "RIFF", 4u) == 0 && memcmp(p + 8, "WEBP", 4u) == 0) return UI_PICTURE_WEBP;
+    if (memcmp(p + 4, "ftyp", 4u) == 0) {
+        static const char brands[6][5] = { "heic", "heix", "heim", "heis", "mif1", "msf1" };
+        for (int i = 0; i < 6; i++) if (memcmp(p + 8, brands[i], 4u) == 0) return UI_PICTURE_HEIC;
+    }
+    return 0u;
+}
+
+// With the lock held.
+static inline UiSysRec *sys_picture_unlink(UiSysRec *prev, UiSysRec *rec) {
+    g_sys_picture_bytes -= rec->len;
+    return sys_list_unlink(&g_sys_pictures, prev, rec);
+}
+
+// Any thread. Copies a picture, in memory only, until it is read, forgotten, or the window `host`
+// closes (0 for no window). Returns its token, or 0 when it is none or too large.
+static inline uint32_t ui_system_put_picture(uint64_t host, const uint8_t *data, uint64_t len) {
+    if (ui_system_picture_kind(data, len) == 0u) return 0u;
+    UiSysRec *rec = sys_rec_new(host, len);
+    if (!rec) return 0u;
+    memcpy(rec->data, data, (size_t)len);
+    UiSysRec *out = NULL;
+    sys_lock();
+    while (g_sys_pictures.head && (g_sys_pictures.count >= UI_SYS_MAX_PICTURES || g_sys_picture_bytes + len > UI_SYS_MAX_PICTURE_BYTES)) {
+        UiSysRec *old = g_sys_pictures.head;
+        (void)sys_picture_unlink(NULL, old);
+        old->next = out;
+        out = old;
+    }
+    g_sys_picture_token = g_sys_picture_token == 0xFFFFFFFFu ? 1u : g_sys_picture_token + 1u;
+    uint32_t token = g_sys_picture_token;
+    rec->token = token;
+    sys_list_push(&g_sys_pictures, rec);
+    g_sys_picture_bytes += len;
+    sys_unlock();
+    while (out) {
+        UiSysRec *old = out;
+        out = old->next;
+        sys_rec_free(old);
+    }
+    return token;
+}
+
+// Any thread. The picture itself, now the caller's to end with sys_rec_free; NULL when it is gone.
+static inline UiSysRec *ui_system_take_picture(uint32_t token) {
+    if (token == 0u) return NULL;
+    sys_lock();
+    UiSysRec *prev = NULL, *at = g_sys_pictures.head;
+    while (at && at->token != token) { prev = at; at = at->next; }
+    if (at) (void)sys_picture_unlink(prev, at);
+    sys_unlock();
+    return at;
+}
+
+// Wipes one picture, or with token 0 all of `host`, or with host 0 as well every one.
+static inline void ui_system_forget_pictures(uint64_t host, uint32_t token) {
+    UiSysRec *gone = NULL;
+    sys_lock();
+    for (UiSysRec *prev = NULL, *at = g_sys_pictures.head; at;) {
+        if ((token != 0u && at->token != token) || (host != 0u && at->host != host)) { prev = at; at = at->next; continue; }
+        UiSysRec *rec = at;
+        at = sys_picture_unlink(prev, at);
+        rec->next = gone;
+        gone = rec;
+    }
+    sys_unlock();
+    while (gone) {
+        UiSysRec *rec = gone;
+        gone = rec->next;
+        sys_rec_free(rec);
+    }
+}
+
+static inline uint8_t *sys_put_picture_ref(uint8_t *at, uint32_t token, const uint8_t *data, uint64_t len) {
+    at = sys_put_u32(at, token);
+    *at++ = (uint8_t)ui_system_picture_kind(data, len);
+    return sys_put_u32(at, (uint32_t)len);
+}
+
+static inline uint32_t sys_keep_drop(UiSysRec *rec) {
+    UiSysRec *old = NULL;
+    sys_lock();
+    g_sys_token = g_sys_token == 0xFFFFFFu ? 1u : g_sys_token + 1u;
+    uint32_t token = g_sys_token;
+    rec->token = token;
+    if (g_sys_drops.count == UI_SYS_MAX_DROPS) {
+        old = g_sys_drops.head;
+        (void)sys_list_unlink(&g_sys_drops, NULL, old);
+    }
+    sys_list_push(&g_sys_drops, rec);
+    sys_unlock();
+    if (old) sys_rec_free(old);
+    return token;
+}
+
+// Keeps the pictures of one drop on `host` until Blood reads them, like ui_system_put_drop. What is
+// no picture, and what is beyond the limits, is left out; 0 when nothing remains.
+static inline uint32_t ui_system_put_picture_drop(uint64_t host, const UiSysStr *pictures, uint32_t count) {
+    if (host == 0u || !pictures) return 0u;
+    uint8_t refs[UI_SYS_MAX_PICTURES * UI_SYS_PICTURE_REF_BYTES];
+    uint8_t *at = refs;
+    uint64_t total = 0u;
+    for (uint32_t i = 0u; i < count && at < refs + sizeof(refs); i++) {
+        if (total + pictures[i].len > UI_SYS_MAX_PICTURE_BYTES) continue;
+        uint32_t token = ui_system_put_picture(host, pictures[i].ptr, pictures[i].len);
+        if (token == 0u) continue;
+        total += pictures[i].len;
+        at = sys_put_picture_ref(at, token, pictures[i].ptr, pictures[i].len);
+    }
+    if (at == refs) return 0u;
+    UiSysRec *rec = sys_rec_new(host, (uint64_t)(at - refs));
+    if (!rec) { ui_system_forget_pictures(host, 0u); return 0u; }
+    memcpy(rec->data, refs, rec->len);
+    return sys_keep_drop(rec);
+}
+
 // Keeps the paths of one drop on `host` until Blood reads them; the token goes into UI_EV_DROP.
 static inline uint32_t ui_system_put_drop(uint64_t host, const UiSysStr *paths, uint32_t count) {
     if (host == 0u || !paths || count == 0u) return 0u;
@@ -503,19 +666,7 @@ static inline uint32_t ui_system_put_drop(uint64_t host, const UiSysStr *paths, 
         memcpy(at, paths[i].ptr, paths[i].len);
         at += paths[i].len;
     }
-    UiSysRec *old = NULL;
-    sys_lock();
-    g_sys_token = g_sys_token == 0xFFFFFFu ? 1u : g_sys_token + 1u;
-    uint32_t token = g_sys_token;
-    rec->token = token;
-    if (g_sys_drops.count == UI_SYS_MAX_DROPS) {
-        old = g_sys_drops.head;
-        (void)sys_list_unlink(&g_sys_drops, NULL, old);
-    }
-    sys_list_push(&g_sys_drops, rec);
-    sys_unlock();
-    if (old) sys_rec_free(old);
-    return token;
+    return sys_keep_drop(rec);
 }
 
 static inline bool ui_system_pending(void) {
@@ -527,6 +678,8 @@ static inline bool ui_system_pending(void) {
 
 // Wipes and drops what is still queued for `host`.
 static inline void ui_system_forget_host(uint64_t host) {
+    if (host == 0u) return;
+    ui_system_forget_pictures(host, 0u);
     sys_lock();
     for (UiSysRec *prev = NULL, *at = g_sys_drops.head; at;) {
         if (at->host != host) { prev = at; at = at->next; continue; }
@@ -569,9 +722,26 @@ static uint64_t sys_frame_report(const uint8_t *data, uint64_t len) {
 }
 
 uint64_t blood_ui_system_set(uint64_t host, uint64_t key, const uint8_t *data, uint64_t len) {
+    if (key == UI_SYS_PICTURE) {
+        uint32_t token = ui_system_put_picture(0u, data, len);
+        return token == 0u ? 0u : ((uint64_t)ui_system_picture_kind(data, len) << 32 | token);
+    }
+    if ((key & 0xFFFFFFFFu) == UI_SYS_PICTURE_FORGET) {
+        ui_system_forget_pictures(0u, (uint32_t)(key >> 32));
+        return 1u;
+    }
     if (!ui_system_check(key, data, len)) return 0u;
     if (key == UI_SYS_FRAME_REPORT) return sys_frame_report(data, len);
-    return ui_system_platform_set(host, (uint32_t)key, data, len);
+    uint64_t done = ui_system_platform_set(host, (uint32_t)key, data, len);
+    if (key == UI_SYS_DRAG_PICTURE) {
+        // The platform took them out if it is dragging them; if not, nobody else will.
+        UiSysReader r = ui_sys_reader(data + len - 8u, 8u);
+        for (int i = 0; i < 2; i++) {
+            uint32_t token = ui_sys_u32(&r);
+            if (token != 0u) ui_system_forget_pictures(0u, token);
+        }
+    }
+    return done;
 }
 
 uint64_t blood_ui_system_get(uint64_t host, uint64_t key, uint8_t *out, uint64_t cap) {
@@ -588,6 +758,19 @@ uint64_t blood_ui_system_get(uint64_t host, uint64_t key, uint8_t *out, uint64_t
         if (!ui_system_platform_idle(&ms)) return 0u;
         if (out && cap >= 4u) sys_put_u32(out, ms);
         return 4u;
+    }
+    if ((key & 0xFFFFFFFFu) == UI_SYS_PICTURE_BYTES) {
+        uint32_t token = (uint32_t)(key >> 32);
+        uint64_t size = 0u;
+        sys_lock();
+        for (UiSysRec *at = g_sys_pictures.head; at && token != 0u; at = at->next) if (at->token == token) size = at->len;
+        sys_unlock();
+        if (size == 0u || !out || cap < size) return size;
+        UiSysRec *rec = ui_system_take_picture(token);
+        if (!rec) return 0u;
+        memcpy(out, rec->data, (size_t)size);
+        sys_rec_free(rec);
+        return size;
     }
     bool drop = (key & 0xFFFFFFFFu) == UI_SYS_DROP_PATHS;
     if (!drop && key != UI_SYS_NEXT_EVENT) return 0u;

@@ -148,6 +148,8 @@ pub struct Ephemera {
     files_left: Option<ui.engine.InputTarget> = .None
     /// Whether those are an item of the app's own rather than files.
     files_item: bool = false
+    /// Pictures of a drop no view took, for the host to overwrite.
+    pictures_lost: Vec<ui.Picture> = []
     files_left_item: bool = false
     input_focused: Option<ui.engine.InputTarget> = .None
     input_focused_rect: ui.Rect = ui.Rect.zero()
