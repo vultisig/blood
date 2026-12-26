@@ -26,6 +26,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CADisplayLink.h>
 #import <QuartzCore/CATransaction.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <crt_externs.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -43,6 +44,8 @@
 #include "../ui_shell_core.h"
 #include "../ui_ime.h"
 #include "../ui_inbox.h"
+#define UI_SYSTEM_HAS_PLATFORM 1
+#include "../ui_system.h"
 
 #define INBOX_CAP 256
 #define BENCH_MAX 512
@@ -138,6 +141,12 @@ typedef struct MacShell {
     NSView            *left_drag_sibling;
     NSView            *right_drag_sibling;
     NSView            *middle_drag_sibling;
+    // Main thread only (system_mac.inc): the verdict on files dragged over the window, the file
+    // being dragged out, and the native views in View.surface slots with where each slot is.
+    bool               drop_takes;
+    uint32_t           drag_id;
+    NSMutableDictionary<NSNumber *, NSView *> *surface_boxes;
+    NSMutableDictionary<NSNumber *, NSData *> *surface_places;
     // Native glass and frost behind the whole window, made the first time blood_ui_set_glass asks
     // for them; glass_native says glass_view is an NSGlassEffectView rather than its fallback.
     NSView            *glass_view;
@@ -225,6 +234,11 @@ static NSMenuItem     *g_close_menu_item = nil;
 static bool            g_close_menu_tabbed = false;
 static bool            g_close_menu_desired = false;
 static bool            g_close_menu_syncing = false;
+// The app named the Close item itself (blood_ui_system_set): change only its key, never its title.
+static bool            g_close_menu_app_title = false;
+static NSString       *g_app_title = nil;
+static void sys_start(void);
+static bool sys_perform_app_item(NSMenu *menu, NSEvent *e);
 static void sync_close_menu_item(bool tabbed);
 static void sync_close_menu_for_key_window(NSWindow *ignoring);
 static bool            g_app_inited = false;
@@ -2261,6 +2275,9 @@ static void detach_appkit(MacShell *s) {
     s->right_drag_sibling = nil;
     s->middle_drag_sibling = nil;
     s->pointer_on_sibling = false;
+    s->surface_boxes = nil;
+    s->surface_places = nil;
+    ui_system_forget_host(s->handle);
     s->metal_view = nil;
     s->vibrancy = nil;
     s->content_bg = nil;
@@ -2332,7 +2349,7 @@ static void sync_close_menu_item(bool tabbed) {
     while (g_close_menu_tabbed != g_close_menu_desired) {
         bool want = g_close_menu_desired;
         g_close_menu_tabbed = want;
-        g_close_menu_item.title = want ? @"Close Window" : @"Close";
+        if (!g_close_menu_app_title) g_close_menu_item.title = want ? @"Close Window" : @"Close";
         // Uppercase @"W" with Command|Shift matches both CGEvent-backed and synthetic
         // [NSEvent keyEventWithType:] events; lowercase @"w" + Command|Shift inverts synthetic matching.
         g_close_menu_item.keyEquivalent = want ? @"W" : @"w";
@@ -2384,6 +2401,7 @@ static bool menu_bar_perform_key(NSEvent *e, bool skip_close_key) {
         ? g_close_menu_item.menu : nil;
     for (NSMenuItem *top in bar.itemArray) {
         NSMenu *sub = top.submenu;
+        if (sub && sub == g_edit_menu && sys_perform_app_item(sub, e)) return true;
         if (!sub || sub == g_edit_menu || sub == skip_menu) continue;
         if ([sub performKeyEquivalent:e]) return true;
     }
@@ -2397,6 +2415,7 @@ static void ensure_app_initialized(NSString *title) {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     g_app_delegate = [[UiAppDelegate alloc] init];
     [NSApp setDelegate:g_app_delegate];
+    g_app_title = [title copy];
     build_native_menus(g_app_delegate, title);
     [NSApp finishLaunching];
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
@@ -2406,6 +2425,7 @@ static void ensure_app_initialized(NSString *title) {
         g_launch_prev_pid = (int32_t)front.processIdentifier;
     }
     g_app_inited = true;
+    sys_start();
 }
 
 static NSWindowLevel ns_window_level(uint64_t level) {
@@ -2646,6 +2666,8 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         s->vibrancy = vev;
         s->content_bg = cbg;
         s->metal_view = mv;
+        s->surface_boxes = [NSMutableDictionary dictionary];
+        s->surface_places = [NSMutableDictionary dictionary];
         s->scale = (float)win.backingScaleFactor;
         if (s->scale < 1.0f) s->scale = 2.0f;
         s->metal = ui_metal_create((__bridge void *)mv.layer, s->w_pt, s->h_pt, s->scale, false);
@@ -3482,6 +3504,7 @@ void blood_ui_wait(uint64_t wait_ms) {
         any_headless_inbox_pending()) {
         return;
     }
+    if (ui_system_pending()) return;
     uint64_t capped = wait_ms > 2000uLL ? 2000uLL : wait_ms;
     if ([NSThread isMainThread] && NSApp != nil && !tl_live_poll.in_appkit_send && !any_live_windowed_shell()) {
         @autoreleasepool {
@@ -3499,6 +3522,7 @@ void blood_ui_wait(uint64_t wait_ms) {
                     [NSApp sendEvent:e];
                     tl_live_poll.in_appkit_send = false;
                 }
+                if (ui_system_pending()) break;
                 if (tl_live_poll.in_callback || any_live_windowed_shell() || any_live_inbox_pending() || any_scripted_headless() ||
                     any_headless_inbox_pending()) {
                     break;
@@ -5197,6 +5221,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
     if (!s->headless) post_wakeup_event();
     return host;
 }
+
+#include "system_mac.inc"
 
 #ifdef UI_METAL_TEST
 void ui_shell_test_seed_flags(uint64_t host, uint8_t drag_owner, bool in_live_resize, bool sync_next, bool shadow_dirty);

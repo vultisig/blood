@@ -471,14 +471,15 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
 priv fn can_live_relayout<Msg>(sh: ui.Window, w: ui.Scene<Msg>) -> bool {
     w.auto_confirm && !(w.pending is .Rebuild(_)) && !springing(w) && !w.needs_routes_step() && w.slab.v.decl.len() > 0u64
         && !w.slab.v.reads_viewport && !w.measure_host_changed(sh.host_text())
-        && w.slab.v.decl.surfaces.len() == 0u64 && w.slab.shown.surfaces.len() == 0u64
+        && (sh.core.host_places || (w.slab.v.decl.surfaces.len() == 0u64 && w.slab.shown.surfaces.len() == 0u64))
         && w.input_pending_leave is .None
 }
 
 /// Polls pending `HostEvent`s for `sh` into `ev` while synchronously running phases 2–4
 /// (`place` -> `commit` -> `project` -> `flush`) on modal `EV_RESIZE` and `EV_TICK` callbacks
 /// during OS live resize (`presentsWithTransaction = YES`) whenever `w` has an initial frame
-/// and `draw` did not depend on viewport dimensions or host any `View.surface` slots.
+/// and `draw` did not depend on viewport dimensions or host a `View.surface` slot that the host
+/// does not place itself (`blood_mac_surface_attach`).
 /// Callers that manage `Cmds.after` through the poll timeout (such as `ui.app.Runner`) pass
 /// `wake_timers = false` so live resize does not re-arm the display link for future timers.
 /// For `SurfaceMode.Headless`, the `live_box` is allocated for the duration of the call and destroyed before returning so the window stays free of thread-pinned state when idle.
@@ -1283,6 +1284,16 @@ priv fn flush_ime(mut sh: ui.Window) needs { ui.WindowHost } {
     }
 }
 
+/// Tells the host where the slots of the frame about to be presented are, so that it moves the
+/// native views in the same transaction.
+priv fn flush_surfaces(mut sh: ui.Window) needs { ui.WindowHost } {
+    if !sh.core.surfaces_unsent { return }
+    sh.core.surfaces_unsent = false
+    ui.engine.sys_encode_surfaces(sh.core.last_surfaces.view_of(), mut sh.core.sys_buf)
+    sh.core.host_places = ui.WindowHost.system_set(sh.core.host_handle(), ui.engine.SYS_SURFACES, sh.core.sys_buf.view_of()) != 0u64
+        && !sh.core.last_surfaces.is_empty()
+}
+
 priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool, animating: bool, req_flags: u64) -> u64 needs { ui.WindowHost } {
     if sh.core.host_handle() == 0u64 { return 0u64 }
     if sh.core.fullscreen {
@@ -1294,6 +1305,7 @@ priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
     let .Some(fence) = sh.begin_gpu() else { return 0 }
     let onscreen = (req_flags & ui.PRESENT_OFFSCREEN) == 0u64
     if onscreen {
+        flush_surfaces(mut sh)
         flush_overlay_hits(mut sh)
         sh.core.sync_moving_run_loose(animating)
     }

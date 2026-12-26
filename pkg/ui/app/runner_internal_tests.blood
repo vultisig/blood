@@ -186,7 +186,7 @@ priv fn finish_pump_draws(
                 }
                 p = r.after_draw()
             }
-            .Done | .On { .. } | .ShellChange { .. } => return p
+            .Done | .On { .. } | .ShellChange { .. } | .ShellSystem => return p
         }
     }
 }

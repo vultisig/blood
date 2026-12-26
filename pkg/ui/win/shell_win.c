@@ -39,6 +39,7 @@
 #include "../ui_shell_core.h"
 #include "../ui_ime.h"
 #include "../ui_inbox.h"
+#include "../ui_system.h"
 #include "../ui_clips.h"
 #include "ui_win.h"
 

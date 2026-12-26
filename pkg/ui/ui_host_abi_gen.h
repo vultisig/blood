@@ -171,6 +171,8 @@ extern uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind
 extern uint64_t blood_ui_rearm_fd(uint64_t watch);
 extern uint64_t blood_ui_unwatch_fd(uint64_t watch);
 extern uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features_ptr, uint64_t features_len);
+extern uint64_t blood_ui_system_set(uint64_t host, uint64_t key, const uint8_t *data_ptr, uint64_t data_len);
+extern uint64_t blood_ui_system_get(uint64_t host, uint64_t key, uint8_t *out_ptr, uint64_t out_len);
 
 #ifdef __cplusplus
 }

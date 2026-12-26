@@ -142,6 +142,10 @@ pub struct Ephemera {
     input_grip: Option<ui.engine.InputGrip> = .None
     input_hover: Option<ui.engine.InputTarget> = .None
     input_ancestors: Vec<ui.engine.InputTarget> = []
+    /// The handler that takes the files now dragged over it.
+    files_over: Option<ui.engine.InputTarget> = .None
+    /// A handler the files left, not yet told.
+    files_left: Option<ui.engine.InputTarget> = .None
     input_focused: Option<ui.engine.InputTarget> = .None
     input_focused_rect: ui.Rect = ui.Rect.zero()
     input_clicks: ui.engine.InputClickTracker = ui.engine.InputClickTracker {}
@@ -278,6 +282,8 @@ pub fn Ephemera.clear_input_state(mut e: ui.engine.Ephemera) {
     e.input_grip = .None
     e.input_hover = .None
     e.input_ancestors.clear()
+    e.files_over = .None
+    e.files_left = .None
     e.input_focused = .None
     e.input_focused_rect = ui.Rect.zero()
     e.input_clicks.reset()

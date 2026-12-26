@@ -110,6 +110,8 @@ pub enum TurnPump<Msg> {
     Draw { pub slot: u64 }
     On { pub slot: Option<u64>, pub msg: Msg }
     ShellChange { pub slot: u64, pub info: ui.WindowInfo }
+    /// `Runner.sh` holds a `SystemEvent`: run `shell`, then `Runner.finish_shell_system`.
+    ShellSystem
 }
 
 priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
@@ -365,6 +367,7 @@ pub struct Runner<WinId, Msg> {
     priv carried_quit_seq: u64 = 0u64
     priv carried_changes: Vec<CarriedChange> = []
     priv shell_probe_change: Option<CarriedChange> = .None
+    system: ui.app.SystemState<Msg>
     priv windowless_later: Vec<WindowlessLater<Msg>> = []
     priv windowless_later_floor: u64 = 0u64
     priv next_later_id: u64 = 1u64
@@ -421,6 +424,7 @@ priv fn new_runner<WinId, Msg>(headless: bool, scale: ui.BackingScale) -> ui.app
         ev_buf: std.buf.filled<ui.engine.HostEvent>(PER_WINDOW_EVENT_CAP, z)
         ev_win: []
         carried_wakes: []
+        system: ui.app.SystemState<Msg> { popup_msgs: [] }
     }
 }
 
@@ -515,6 +519,7 @@ pub fn Runner.close<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.Win
     }
     prune_closed_live_slots(mut r)
     r.sh.clear()
+    retire_system(mut r)
     r.carried_wakes.clear()
     r.fired_fds.clear()
     r.everies.clear()
@@ -1868,6 +1873,10 @@ priv fn advance_shell<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>) ->
                     r.phase = .Idle
                     return .Done
                 }
+                if r.system.begin_probe(mut r.sh) {
+                    r.phase = .ShellProbe
+                    return .ShellSystem
+                }
                 if r.shell_then_step && !r.shell_dirty {
                     r.shell_then_step = false
                     return r.begin_step()
@@ -1962,6 +1971,12 @@ priv fn finish_routing<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.R
         let _ = queue_on_quit_once(mut r)
     }
     if !r.quit_flag {
+        poll_system(mut r)
+        let ix: u64 = 0u64
+        while ix < r.live.len() {
+            send_drop_verdict(mut r, ix)
+            ix += 1u64
+        }
         let _ = prune_carried_changes(mut r)
         queue_carried_changes(mut r)
         queue_window_changes(mut r)
@@ -1991,6 +2006,7 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
             carry_fd_wake(mut r, seq, ev.a)
             continue
         }
+        if ev.kind == ui.engine.EV_SYSTEM { continue }
         // Match polled event by monotonic window sequence id (safe across removals mid-batch).
         let .Some(ix) = find_live_seq(r, seq) else { continue }
         if ev.kind == ui.engine.EV_QUIT {
@@ -2167,6 +2183,7 @@ priv fn queue_due_timer_ticks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, host
 pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
     r.fired_fds.clear()
     r.quit_req = false
+    reconcile_system(mut r)
     let use_host_clock = has_open_host(r) || r.live.len() == 0u64
     if !(r.carried_quit_seq != 0u64 && r.live.len() == 1u64 && r.live[0u64].seq == r.carried_quit_seq && (r.quit_policy is .Ask) && (kind_close_policy(r.live[0u64].spec.kind) is .Ask) && (live_close_msg_idx(r, 0u64) is .None) && !(r.sh.quit_msg is .None)) {
         r.carried_quit_seq = 0u64
@@ -2310,6 +2327,7 @@ pub fn Runner.after_route_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: 
 /// delivery on `.Done`; stale entries whose `fd` no longer matches a live registration are
 /// pruned at the start of `poll_and_begin_route`.
 pub fn Runner.abort_turn<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    r.system.undo_probe(mut r.sh)
     let _ = r.sh.finish_probe()
     if r.shell_commit is .Close { seq } {
         carry_close_seq(mut r, seq)
@@ -2455,6 +2473,16 @@ pub fn Runner.finish_shell_change<WinId: std.Copy, Msg>(mut r: ui.app.Runner<Win
     }
     r.shell_on_window = false
     r.phase = .Shell
+    advance_shell(mut r)
+}
+
+/// Takes the message `Shell.on_system` gave for the event of `TurnPump.ShellSystem`, if any.
+pub fn Runner.finish_shell_system<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    r.phase = .Shell
+    let reply = r.sh.finish_probe()
+    if move reply is .Some(msg) {
+        r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .None, msg: move msg })
+    }
     advance_shell(mut r)
 }
 
@@ -2697,13 +2725,15 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
         if shell_mode != 0u8 {
             let mode = shell_mode
             shell_mode = 0u8
-            if mode == 3u8 { r.sh.begin_change_probe(r.slot_id(probe_slot), probe_info) } else { r.sh.clear() }
+            if mode == 3u8 { r.sh.begin_change_probe(r.slot_id(probe_slot), probe_info) } else if mode == 1u8 { r.sh.clear() }
             shell(state, mut r.sh)
             if mode == 1u8 {
                 r.reconcile_windows()
                 pump = r.begin_pre_shell()
             } else if mode == 3u8 {
                 pump = r.finish_shell_change(probe_slot, probe_info)
+            } else {
+                pump = r.finish_shell_system()
             }
         }
         match move pump {
@@ -2755,6 +2785,10 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
                 probe_slot = slot
                 probe_info = info
                 shell_mode = 3u8
+                pump = .Done
+            }
+            .ShellSystem => {
+                shell_mode = 4u8
                 pump = .Done
             }
         }
@@ -2819,7 +2853,7 @@ pub fn run<S, Msg: std.Clone + std.Storable>(
                     on(mut s, move msg, mut sink)
                     pump = r.end_on_any(slot, move sink)
                 }
-                .ShellChange { .. } => {
+                .ShellChange { .. } | .ShellSystem => {
                     pump = .Done
                 }
             }

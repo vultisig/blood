@@ -31,6 +31,9 @@ uint64_t blood_mac_set_external_texture(uint64_t host, uint64_t slot, uint64_t k
 // C-only native window handle & optional Metal post-pass hook.
 typedef void (*UiMetalPostPassFn)(void *ctx, void *mtl_device, void *mtl_cmd_buf, void *mtl_target_tex, uint32_t w_pt, uint32_t h_pt, float scale);
 void *blood_mac_nswindow(uint64_t host);
+// Native views the host keeps in View.surface slots (system_mac.inc). Main thread only.
+uint64_t blood_mac_surface_attach(uint64_t host, uint32_t slot, void *view);
+uint64_t blood_mac_surface_tab(uint64_t host, uint32_t backwards);
 void  blood_mac_set_post_pass(uint64_t host, UiMetalPostPassFn fn, void *ctx);
 
 // Default NSNotificationCenter names posted by UiWinDelegate when AppKit reports a failed

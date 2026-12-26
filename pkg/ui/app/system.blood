@@ -1,0 +1,410 @@
+/// Menus, the status item, files and links, and native views for `ui.app` programs: declared on
+/// the `Shell` each turn like windows, compared with what the desktop has, and sent when changed.
+namespace ui.app
+
+/// One menu declared this turn: its message for the host and the app message of each item id.
+priv struct MenuDecl {
+    bytes: Vec<u8> = []
+    msgs: Vec<u64> = []
+    on: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum OpenMenu { None, Bar, Status, Popup }
+
+/// What `shell` declared this turn beside windows and timers. Buffers keep their capacity.
+struct SystemDecls {
+    bar: MenuDecl = MenuDecl {}
+    status: MenuDecl = MenuDecl {}
+    popup: MenuDecl = MenuDecl {}
+    /// Index in `Shell.items` of the window the pop-up menu belongs to.
+    popup_win: u64 = 0u64
+    popup_closed: Option<u64> = .None
+    open: OpenMenu = .None
+    accepts: Vec<u64> = []
+    focus: Option<(u64, u32)> = .None
+    drag: Vec<u8> = []
+    drag_win: u64 = 0u64
+}
+
+/// What the desktop was last told.
+struct SystemState<Msg> {
+    bar: Vec<u8> = []
+    status: Vec<u8> = []
+    popup: Vec<u8> = []
+    popup_rev: u32 = 0u32
+    /// Messages of the open pop-up menu, kept as they were when it opened: what the user reads on
+    /// screen is what a choice does, whatever the state became since.
+    /// The last one is `closed`. Empty once that was sent.
+    popup_msgs: Vec<Msg>
+    popup_shown: bool = false
+    drag: Vec<u8> = []
+    rev: u32 = 0u32
+    bar_rev: u32 = 0u32
+    status_rev: u32 = 0u32
+    accepts: Vec<(u64, bool)> = []
+    focus: Option<(u64, u32)> = .None
+    buf: Vec<u8> = []
+    out: Vec<u8> = []
+    queue: Vec<ui.SystemEvent> = []
+}
+
+fn SystemDecls.clear(mut d: SystemDecls) {
+    clear_menu(mut d.bar)
+    clear_menu(mut d.status)
+    clear_menu(mut d.popup)
+    d.popup_closed = .None
+    d.open = .None
+    d.accepts.clear()
+    d.focus = .None
+    d.drag.clear()
+}
+
+priv fn clear_menu(mut m: MenuDecl) {
+    m.bytes.clear()
+    m.msgs.clear()
+    m.on = false
+}
+
+/// Appends to the menu being declared; nothing outside one.
+priv fn menu_bytes<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, op: u8, role: u8, title: Option<str>) {
+    match sh.system.open {
+        .None => ()
+        .Bar => put_op(mut sh.system.bar, op, role, title)
+        .Status => put_op(mut sh.system.status, op, role, title)
+        .Popup => put_op(mut sh.system.popup, op, role, title)
+    }
+}
+
+priv fn put_op(mut m: MenuDecl, op: u8, role: u8, title: Option<str>) {
+    m.bytes.push(op)
+    if role != 0u8 { m.bytes.push(role) }
+    if title is .Some(t) { ui.engine.sys_put_str(mut m.bytes, t) }
+}
+
+priv fn put_item(mut m: MenuDecl, title: str, how: ui.MenuItem, at: u64) {
+    let key: u32 = for c: u32 in how.key.chars() { break c } else { 0u32 }
+    let mods = (if how.mods.cmd { 1u8 } else { 0u8 }) | (if how.mods.shift { 2u8 } else { 0u8 })
+        | (if how.mods.opt { 4u8 } else { 0u8 }) | (if how.mods.ctrl { 8u8 } else { 0u8 })
+    m.bytes.push(ui.engine.SYS_OP_ITEM)
+    ui.engine.sys_put_u32(mut m.bytes, m.msgs.len().to_u32())
+    m.bytes.push((if how.enabled { 1u8 } else { 0u8 }) | (if how.checked { 2u8 } else { 0u8 }))
+    m.bytes.push(mods)
+    ui.engine.sys_put_u32(mut m.bytes, key)
+    ui.engine.sys_put_str(mut m.bytes, how.symbol)
+    ui.engine.sys_put_str(mut m.bytes, title)
+    m.msgs.push(at)
+}
+
+priv fn probing<WinId, Msg>(sh: ui.app.Shell<WinId, Msg>) -> bool {
+    !(sh.probe is .None)
+}
+
+/// Begins the app's own menu bar, in place of the standard one. Follow it with a `submenu` for
+/// each menu; on macOS the first is the application menu, shown under the program's name. Leave it out for
+/// one turn and the standard, English menus come back.
+///
+/// ```
+/// sh.menu_bar()
+/// sh.submenu("Notes")
+/// sh.role(.Quit, "Beenden")
+/// sh.end_menu()
+/// ```
+pub fn Shell.menu_bar<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
+    if probing(sh) { return }
+    clear_menu(mut sh.system.bar)
+    sh.system.bar.on = true
+    sh.system.open = .Bar
+}
+
+/// Begins an item in the system's status area (the right end of the macOS menu bar), drawn with
+/// the system symbol `symbol`, or with `title` where that is empty or unknown, and opening the
+/// items that follow.
+pub fn Shell.status_item<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, symbol: str, title: str, tooltip: str = "") {
+    if probing(sh) { return }
+    clear_menu(mut sh.system.status)
+    sh.system.status.on = true
+    ui.engine.sys_put_str(mut sh.system.status.bytes, symbol)
+    ui.engine.sys_put_str(mut sh.system.status.bytes, title)
+    ui.engine.sys_put_str(mut sh.system.status.bytes, tooltip)
+    sh.system.open = .Status
+}
+
+/// Begins a context menu at `(x, y)` points in the most recently declared window. It opens once
+/// when first declared and sends the chosen item's message, then `closed`, which must make the app
+/// stop declaring it. The window is not redrawn while the menu is open.
+pub fn Shell.popup_menu<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, x: f32, y: f32, move closed: Msg) {
+    if probing(sh) { return }
+    let .Some(ix) = sh.last_win else { return }
+    clear_menu(mut sh.system.popup)
+    sh.system.popup.on = true
+    sh.system.popup_win = ix
+    ui.engine.sys_put_f32(mut sh.system.popup.bytes, x)
+    ui.engine.sys_put_f32(mut sh.system.popup.bytes, y)
+    sh.system.popup_closed = .Some(push_msg(mut sh, move closed))
+    sh.system.open = .Popup
+}
+
+/// Begins a menu inside the one being declared; close it with `end_menu`.
+pub fn Shell.submenu<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, title: str) {
+    if probing(sh) { return }
+    menu_bytes(mut sh, ui.engine.SYS_OP_SUBMENU, 0u8, .Some(title.clone()))
+}
+
+pub fn Shell.end_menu<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
+    if probing(sh) { return }
+    menu_bytes(mut sh, ui.engine.SYS_OP_END, 0u8, .None)
+}
+
+pub fn Shell.separator<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
+    if probing(sh) { return }
+    menu_bytes(mut sh, ui.engine.SYS_OP_SEPARATOR, 0u8, .None)
+}
+
+/// A command the desktop carries out itself, under the app's title for it.
+pub fn Shell.role<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, role: ui.MenuRole, title: str) {
+    if probing(sh) { return }
+    menu_bytes(mut sh, ui.engine.SYS_OP_ROLE, role.raw(), .Some(title.clone()))
+}
+
+/// An item that sends `msg`.
+pub fn Shell.item<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, title: str, move msg: Msg) {
+    sh.item_with(title, ui.MenuItem {}, move msg)
+}
+
+/// Like `Shell.item`, with a key, a tick, a symbol or disabled.
+pub fn Shell.item_with<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, title: str, how: ui.MenuItem, move msg: Msg) {
+    if probing(sh) || sh.system.open is .None { return }
+    let at = push_msg(mut sh, move msg)
+    match sh.system.open {
+        .None => ()
+        .Bar => put_item(mut sh.system.bar, title, how, at)
+        .Status => put_item(mut sh.system.status, title, how, at)
+        .Popup => put_item(mut sh.system.popup, title, how, at)
+    }
+}
+
+/// Lets files be dropped on the most recently declared window. Its views then get
+/// `InputKind.FilesOver`, `FilesLeave` and `FilesDropped` in `View.on_input`.
+pub fn Shell.accept_files<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
+    if probing(sh) { return }
+    if sh.last_win is .Some(ix) { sh.system.accepts.push(ix) }
+}
+
+/// Gives the keyboard to the native view in slot `slot_id` of the most recently declared window
+/// for as long as it is declared; without it the keyboard belongs to Blood's own controls.
+pub fn Shell.focus_surface<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, slot_id: u32) {
+    if probing(sh) { return }
+    if sh.last_win is .Some(ix) { sh.system.focus = .Some((ix, slot_id)) }
+}
+
+/// Starts dragging a file out of the most recently declared window. Declare it once the pointer
+/// moved with the button held, and until `SystemEvent.DragEnded { id, .. }`. The file need not
+/// exist: `SystemEvent.FileWanted` asks for it where it was dropped. `name` is a plain file name,
+/// `type_id` a uniform type identifier such as `"public.plain-text"`.
+pub fn Shell.drag_file<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, id: u32, name: str, type_id: str) {
+    if probing(sh) { return }
+    let .Some(ix) = sh.last_win else { return }
+    sh.system.drag_win = ix
+    sh.system.drag.clear()
+    ui.engine.sys_put_u32(mut sh.system.drag, id)
+    ui.engine.sys_put_str(mut sh.system.drag, name)
+    ui.engine.sys_put_str(mut sh.system.drag, type_id)
+}
+
+/// Turns what the desktop tells the app into a message: a changed appearance, an opened link or
+/// file, a file wanted by a drop elsewhere.
+pub fn Shell.on_system<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, send: |ui.SystemEvent| -> Msg) {
+    if !(sh.probe is .System) { return }
+    if sh.system_ev is .Some(ev) { sh.probe_reply = .Some(send(ev)) }
+}
+
+/// Hands the oldest waiting event to `sh`; `false` when there is none.
+fn SystemState.begin_probe<WinId, Msg>(mut s: SystemState<Msg>, mut sh: ui.app.Shell<WinId, Msg>) -> bool {
+    if s.queue.is_empty() { return false }
+    let ev = try { s.queue.remove(0u64)? } catch { NotFound {} => return false }
+    sh.system_ev = .Some(move ev)
+    sh.probe_win = .None
+    sh.probe_reply = .None
+    sh.probe = .System
+    true
+}
+
+/// Puts back an event whose turn was abandoned: a drop may be waiting for its file.
+fn SystemState.undo_probe<WinId, Msg>(mut s: SystemState<Msg>, mut sh: ui.app.Shell<WinId, Msg>) {
+    if !(sh.probe is .System) { return }
+    let ev = std.mem.replace(mut sh.system_ev, .None)
+    if move ev is .Some(e) {
+        s.queue.push(move e)
+        let i = s.queue.len() - 1u64
+        while i > 0u64 { s.queue.swap(i, i - 1u64); i -= 1u64 }
+    }
+}
+
+/// Builds `rev` before `body` and sends it when `body` changed since `last`.
+priv fn send_menu(host: u64, key: u64, on: bool, body: Vec<u8>, mut last: Vec<u8>, mut out: Vec<u8>, mut rev: u32, mut mine: u32) -> bool needs { ui.WindowHost } {
+    if !on {
+        if last.is_empty() { return false }
+        last.clear()
+        out.clear()
+        let _ = ui.WindowHost.system_set(host, key, out.view_of())
+        return false
+    }
+    if !last.is_empty() && bytes_eq(last.view_of(), body.view_of()) { return false }
+    rev = if rev == 4294967295u32 { 1u32 } else { rev + 1u32 }
+    mine = rev
+    copy_bytes(body.view_of(), mut last)
+    out.clear()
+    ui.engine.sys_put_u32(mut out, rev)
+    for b in body { out.push(b) }
+    ui.WindowHost.system_set(host, key, out.view_of()) != 0u64
+}
+
+/// Brings the desktop in line with what `shell` declared. Runs after the windows are open.
+fn reconcile_system<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    if r.headless { return }
+    let _ = send_menu(0u64, ui.engine.SYS_MENU_BAR, r.sh.system.bar.on, r.sh.system.bar.bytes, mut r.system.bar, mut r.system.out, mut r.system.rev, mut r.system.bar_rev)
+    let _ = send_menu(0u64, ui.engine.SYS_STATUS_ITEM, r.sh.system.status.on, r.sh.system.status.bytes, mut r.system.status, mut r.system.out, mut r.system.rev, mut r.system.status_rev)
+    reconcile_popup(mut r)
+    reconcile_drag(mut r)
+    reconcile_accepts(mut r)
+    let focus: Option<(u64, u32)> = match r.sh.system.focus {
+        .Some((ix, slot)) => match find_live(r, r.sh.items[ix].id) {
+            .Some(li) => .Some((r.live[li].sh.host_handle(), slot))
+            .None => .None
+        }
+        .None => .None
+    }
+    if focus != r.system.focus {
+        let old = r.system.focus
+        r.system.focus = focus
+        r.system.out.clear()
+        if focus is .Some((host, slot)) {
+            ui.engine.sys_put_u32(mut r.system.out, slot)
+            let _ = ui.WindowHost.system_set(host, ui.engine.SYS_FOCUS_SURFACE, r.system.out.view_of())
+        } else if old is .Some((host, _)) {
+            let _ = ui.WindowHost.system_set(host, ui.engine.SYS_FOCUS_SURFACE, r.system.out.view_of())
+        }
+    }
+}
+
+/// Takes the menus down when the runner closes.
+fn retire_system<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    if r.headless { return }
+    let _ = send_menu(0u64, ui.engine.SYS_MENU_BAR, false, [], mut r.system.bar, mut r.system.out, mut r.system.rev, mut r.system.bar_rev)
+    let _ = send_menu(0u64, ui.engine.SYS_STATUS_ITEM, false, [], mut r.system.status, mut r.system.out, mut r.system.rev, mut r.system.status_rev)
+}
+
+priv fn reconcile_popup<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    if !r.sh.system.popup.on {
+        r.system.popup_shown = false
+        return
+    }
+    if r.system.popup_shown { return }
+    r.system.popup_shown = true
+    r.system.popup_msgs.clear()
+    for at in r.sh.system.popup.msgs { r.system.popup_msgs.push(r.sh.msgs[at].clone()) }
+    if r.sh.system.popup_closed is .Some(at) { r.system.popup_msgs.push(r.sh.msgs[at].clone()) }
+    let host = match find_live(r, r.sh.items[r.sh.system.popup_win].id) { .Some(ix) => r.live[ix].sh.host_handle(), .None => 0u64 }
+    r.system.popup.clear()
+    if !send_menu(host, ui.engine.SYS_POPUP_MENU, true, r.sh.system.popup.bytes, mut r.system.popup, mut r.system.out, mut r.system.rev, mut r.system.popup_rev) {
+        // No such menu here: say at once that it closed, or the app would wait for it.
+        queue_popup_closed(mut r)
+    }
+}
+
+priv fn queue_popup_closed<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    let closed = vec_pop_opt(mut r.system.popup_msgs)
+    r.system.popup_msgs.clear()
+    if move closed is .Some(msg) {
+        r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .None, msg: move msg })
+    }
+}
+
+priv fn reconcile_drag<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    if r.sh.system.drag.is_empty() { r.system.drag.clear(); return }
+    if bytes_eq(r.system.drag.view_of(), r.sh.system.drag.view_of()) { return }
+    copy_bytes(r.sh.system.drag.view_of(), mut r.system.drag)
+    let host = match find_live(r, r.sh.items[r.sh.system.drag_win].id) { .Some(ix) => r.live[ix].sh.host_handle(), .None => 0u64 }
+    if ui.WindowHost.system_set(host, ui.engine.SYS_DRAG_FILE, r.system.drag.view_of()) == 0u64 {
+        let id = r.system.drag[0u64].to_u32() | (r.system.drag[1u64].to_u32() << 8u32) | (r.system.drag[2u64].to_u32() << 16u32) | (r.system.drag[3u64].to_u32() << 24u32)
+        r.system.queue.push(.DragEnded { id, taken: false })
+        r.wake_now()
+    }
+}
+
+priv fn reconcile_accepts<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    let k: u64 = 0u64
+    while k < r.system.accepts.len() {
+        if find_live_seq(r, r.system.accepts[k].0) is .None {
+            let _ = vec_swap_remove_opt(mut r.system.accepts, k)
+        } else {
+            k += 1u64
+        }
+    }
+    let wi: u64 = 0u64
+    while wi < r.live.len() {
+        let want = false
+        for ix in r.sh.system.accepts { if r.sh.items[ix].id == r.live[wi].id { want = true } }
+        let seq = r.live[wi].seq
+        let at: Option<u64> = for j in 0u64..r.system.accepts.len() { if r.system.accepts[j].0 == seq { break .Some(j) } } else { .None }
+        if want != (at is .Some(_)) {
+            r.system.out.clear()
+            if want { r.system.out.push(1u8) }
+            let _ = ui.WindowHost.system_set(r.live[wi].sh.host_handle(), ui.engine.SYS_ACCEPT_FILES, r.system.out.view_of())
+            if at is .Some(j) { let _ = vec_swap_remove_opt(mut r.system.accepts, j) } else { r.system.accepts.push((seq, false)) }
+        }
+        wi += 1u64
+    }
+}
+
+/// Tells the desktop whether the view under the dragged files takes them.
+fn send_drop_verdict<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) needs { ui.WindowHost } {
+    if ix >= r.live.len() { return }
+    let takes = r.live[ix].session.scene.eph.files_over is .Some(_)
+    let seq = r.live[ix].seq
+    for j in 0u64..r.system.accepts.len() {
+        if r.system.accepts[j].0 == seq && r.system.accepts[j].1 != takes {
+            r.system.accepts[j] = (seq, takes)
+            r.system.out.clear()
+            r.system.out.push(if takes { 1u8 } else { 0u8 })
+            let _ = ui.WindowHost.system_set(r.live[ix].sh.host_handle(), ui.engine.SYS_DROP_VERDICT, r.system.out.view_of())
+        }
+    }
+}
+
+/// Reads everything the desktop has queued for the app.
+fn poll_system<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    if r.headless { return }
+    let left: u64 = 256u64
+    while left > 0u64 && ui.engine.sys_read(0u64, ui.engine.SYS_NEXT_EVENT, mut r.system.buf) {
+        let rec = ui.engine.sys_decode(r.system.buf.view_of())
+        ui.engine.sys_wipe(mut r.system.buf)
+        if move rec is .Some(got) { take_system(mut r, move got) }
+        left -= 1u64
+    }
+}
+
+/// Queues the message of one record. A choice from a menu the app has since changed is dropped:
+/// its ids name other items now.
+fn take_system<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, move got: ui.engine.SysRecord) {
+    match move got {
+        .Menu { menu, rev, id } => {
+            let at = id.to_u64()
+            let msg: Option<Msg> = if menu == ui.engine.SYS_POPUP_MENU && rev == r.system.popup_rev && at + 1u64 < r.system.popup_msgs.len() {
+                .Some(r.system.popup_msgs[at].clone())
+            } else if menu == ui.engine.SYS_MENU_BAR && rev == r.system.bar_rev && r.sh.system.bar.on && at < r.sh.system.bar.msgs.len() {
+                .Some(r.sh.msgs[r.sh.system.bar.msgs[at]].clone())
+            } else if menu == ui.engine.SYS_STATUS_ITEM && rev == r.system.status_rev && r.sh.system.status.on && at < r.sh.system.status.msgs.len() {
+                .Some(r.sh.msgs[r.sh.system.status.msgs[at]].clone())
+            } else {
+                .None
+            }
+            if move msg is .Some(m) {
+                r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .None, msg: move m })
+            }
+        }
+        .PopupClosed { rev } => { if rev == r.system.popup_rev { queue_popup_closed(mut r) } }
+        .App { ev } => r.system.queue.push(move ev)
+    }
+}

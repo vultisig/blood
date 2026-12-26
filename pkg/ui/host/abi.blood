@@ -512,6 +512,13 @@ pub extern service WindowHost {
     /// values in `0..=65535`. Returns `1` on success, or `0` on an invalid/closed host, rejected
     /// slot/syntax/limit, or when unsupported (e.g. Linux/Windows).
     fn font_features(host: u64, face: u64, features: [u8]) -> u64 = "blood_ui_font_features"
+
+    // --- Menus, status item, appearance, files, links and native views (`ui_system.h`; 0 when unsupported) ---
+    /// Hands the desktop one `SYS_*` message; empty `data` takes it back. Returns `0` when the
+    /// message is malformed or the host has no such thing.
+    fn system_set(host: u64, key: u64, data: [u8]) -> u64 = "blood_ui_system_set"
+    /// Reads one `SYS_*` value: returns its whole length and copies it only when `out` holds all of it.
+    fn system_get(host: u64, key: u64, mut out: [u8]) -> u64 = "blood_ui_system_get"
 }
 
 /// Raw native-pointer binding for `Window.bind_external`. Kept separate from `WindowHost`
@@ -519,6 +526,11 @@ pub extern service WindowHost {
 /// and library callers pay `Cap.Unsafe` unless explicitly handed `ui.MacUnsafeHost`.
 pub extern service MacUnsafeHost {
     fn set_external_texture(host: u64, slot: u64, kind: u64, object: u64, flags: u64) -> u64 = "blood_mac_set_external_texture"
+    /// Puts the `NSView` at address `view` into `View.surface` slot `slot` of `host`, which keeps it
+    /// placed, clipped and hidden with the frame; `0` takes it out. Main thread only.
+    fn surface_attach(host: u64, slot: u32, view: u64) -> u64 = "blood_mac_surface_attach"
+    /// Returns the keyboard from a native view to Blood, which then handles Tab or Shift+Tab.
+    fn surface_tab(host: u64, backwards: u32) -> u64 = "blood_mac_surface_tab"
 }
 
 /// Queries the linked platform host's capability bitmask without opening a window.
@@ -544,7 +556,7 @@ priv fn host_abi_c_protos() -> str {
 }
 
 /// `ui_host_abi_gen.h`: the C declarations for `DisplayMetrics`, `A11yNode`, `ImeCursor`, and
-/// the 59 `WindowHost` `blood_ui_*` prototypes, derived from Blood via `@derive(abi.C)`.
+/// the 61 `WindowHost` `blood_ui_*` prototypes, derived from Blood via `@derive(abi.C)`.
 /// `window_host_tests.blood` verifies the checked-in header matches this output byte-for-byte.
 pub fn host_abi_c_header() -> str {
     let dm: Option<ui.DisplayMetrics> = .None

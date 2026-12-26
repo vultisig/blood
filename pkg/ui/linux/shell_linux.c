@@ -7,6 +7,7 @@
 #include "ui_linux.h"
 #include "../ui_ime.h"
 #include "../ui_inbox.h"
+#include "../ui_system.h"
 
 #if UI_LINUX_HAS_SHELL
 UI_LINUX_DEP_LIB("wayland-client");

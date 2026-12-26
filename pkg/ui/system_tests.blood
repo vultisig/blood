@@ -1,0 +1,152 @@
+namespace ui.system_tests
+
+priv enum Msg { Over { at: u8 }, Left { at: u8 }, Got { at: u8, paths: Vec<str>, x: f32 } }
+
+priv struct App { log: Vec<Msg> = [], inner_takes: bool = true, outer_takes: bool = true, show_inner: bool = true }
+
+priv fn reply(takes: bool, at: u8, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    if !takes { return .Pass }
+    match e.kind {
+        .FilesOver => .Send(.Over { at })
+        .FilesLeave => .Send(.Left { at })
+        .FilesDropped { paths } => .Send(.Got { at, paths: paths.clone(), x: e.x })
+        _ => .Pass
+    }
+}
+
+// An outer box of 200 by 100 holding an inner one of 80 by 40 at its left and a second beside it.
+priv fn draw(s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        v.row("outer", ui.Box { w: .Fixed(200.0), h: .Fixed(100.0) }, |mut v| {
+            if s.show_inner {
+                v.rect("inner", ui.Box { w: .Fixed(80.0), h: .Fixed(40.0) })
+                v.on_input(|move e| reply(s.inner_takes, 1u8, move e))
+            }
+            v.rect("side", ui.Box { w: .Fixed(80.0), h: .Fixed(40.0) })
+            v.on_input(|move e| reply(true, 2u8, move e))
+        })
+        v.on_input(|move e| reply(s.outer_takes, 0u8, move e))
+    })
+}
+
+priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { s.log.push(move msg); cmds }
+
+priv fn log_of(s: App) -> str {
+    let out: str = ""
+    for m in s.log {
+        match m {
+            .Over { at } => out.push("o${at} ")
+            .Left { at } => out.push("l${at} ")
+            .Got { at, paths, .. } => out.push("g${at}:${paths.len()} ")
+        }
+    }
+    out
+}
+
+priv fn opened(app: App, mut sh: ui.Window) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(32u64, 300.0, 200.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    w
+}
+
+priv fn drag(mut w: ui.Scene<Msg>, mut app: App, x: f32, y: f32) {
+    w.input_with(mut app, .Files { phase: .Over, x, y }, draw, on)
+}
+
+test "dragged files go to the innermost view that takes them, and the one they left is told" {
+    let sh = ui.Window.headless(.Dark)
+    let app = App {}
+    let w = opened(app, mut sh)
+    drag(mut w, mut app, 10.0, 10.0)
+    assert log_of(app) == "o1 " && w.eph.files_over is .Some(_)
+    drag(mut w, mut app, 12.0, 10.0)
+    assert log_of(app) == "o1 o1 "
+    drag(mut w, mut app, 100.0, 10.0)
+    assert log_of(app) == "o1 o1 o2 l1 "
+    drag(mut w, mut app, 100.0, 80.0)
+    assert log_of(app) == "o1 o1 o2 l1 o0 l2 "
+    drag(mut w, mut app, 250.0, 150.0)
+    assert log_of(app) == "o1 o1 o2 l1 o0 l2 l0 " && w.eph.files_over is .None
+    w.input_with(mut app, .Files { phase: .Leave, x: 0.0, y: 0.0 }, draw, on)
+    assert log_of(app) == "o1 o1 o2 l1 o0 l2 l0 "
+}
+
+test "a view that passes leaves the files to the one around it, and with none the desktop is told no" {
+    let sh = ui.Window.headless(.Dark)
+    let app = App { inner_takes: false }
+    let w = opened(app, mut sh)
+    drag(mut w, mut app, 10.0, 10.0)
+    assert log_of(app) == "o0 " && w.eph.files_over is .Some(_)
+
+    let none = App { inner_takes: false, outer_takes: false }
+    let wn = opened(none, mut sh)
+    drag(mut wn, mut none, 10.0, 10.0)
+    wn.input_with(mut none, .Files { phase: .Dropped, x: 10.0, y: 10.0, paths: ["/a"] }, draw, on)
+    assert log_of(none) == "" && wn.eph.files_over is .None
+}
+
+test "a drop hands over every path at the point inside the view, ends the hover and sends no leave" {
+    let sh = ui.Window.headless(.Dark)
+    let app = App {}
+    let w = opened(app, mut sh)
+    drag(mut w, mut app, 90.0, 10.0)
+    w.input_with(mut app, .Files { phase: .Dropped, x: 90.0, y: 10.0, paths: ["/a b", "/ü.txt"] }, draw, on)
+    assert log_of(app) == "o2 g2:2 " && w.eph.files_over is .None
+    assert app.log[1u64] is .Got { paths, x, .. } && paths[1u64] == "/ü.txt" && x == 10.0
+}
+
+test "a view that disappears under the files is not told they left" {
+    let sh = ui.Window.headless(.Dark)
+    let app = App {}
+    let w = opened(app, mut sh)
+    drag(mut w, mut app, 10.0, 10.0)
+    app.show_inner = false
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut app, .Files { phase: .Leave, x: 0.0, y: 0.0 }, draw, on)
+    assert log_of(app) == "o1 "
+}
+
+test "EV_DROP decodes to files over and gone, and a drop whose paths were lost counts as gone" {
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_DROP, mods: ui.engine.DROP_OVER, a: 160i32, b: 32i32, t_ns: 1u64 }
+    assert ev.input(0.0, 0.0) is .Some(.Files { phase: .Over, x, y, .. }) && x == 10.0 && y == 2.0
+    let gone = ui.engine.HostEvent { mods: ui.engine.DROP_LEAVE, ..ev }
+    assert gone.input(0.0, 0.0) is .Some(.Files { phase: .Leave, .. })
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let lost = ui.engine.HostEvent { mods: ui.engine.DROP_FILES | (9u32 << 8u32), ..ev }
+        assert sh.event_input(lost, 0.0, 0.0) is .Some(.Files { phase: .Leave, .. })
+    }
+}
+
+priv fn bytes(v: [u32]) -> Vec<u8> {
+    let m: Vec<u8> = []
+    for i in 0u64..v.len { m.push(v[i].to_u8()) }
+    m
+}
+
+test "records from the host decode whole, and a short, long or unreadable one is refused" {
+    assert ui.engine.sys_decode(bytes([1, 3, 5, 0, 0, 0, 2, 0, 0, 0])) == .Some(.Menu { menu: 3u64, rev: 5u32, id: 2u32 })
+    assert ui.engine.sys_decode(bytes([2, 1, 1, 0, 0])) == .Some(.PopupClosed { rev: 257u32 })
+    let look = ui.Appearance { dark: true, increase_contrast: true }
+    assert ui.engine.sys_decode(bytes([3, 5, 0, 0, 0])) == .Some(.App { ev: .Appearance { look } })
+    assert look.theme() is .Dark && look.motion() is .Full && ui.Appearance.from_bits(2u32).motion() is .Reduced
+    assert ui.engine.sys_decode(bytes([4, 1, 2, 0, 0, 0, 47, 97])) == .Some(.App { ev: .OpenFile { path: "/a" } })
+    assert ui.engine.sys_decode(bytes([4, 0, 1, 0, 0, 0, 97])) == .Some(.App { ev: .OpenLink { link: "a" } })
+    assert ui.engine.sys_decode(bytes([5, 7, 0, 0, 0, 9, 0, 0, 0, 1, 0, 0, 0, 47])) == .Some(.App { ev: .FileWanted { id: 7u32, token: 9u32, path: "/" } })
+    assert ui.engine.sys_decode(bytes([6, 7, 0, 0, 0, 1])) == .Some(.App { ev: .DragEnded { id: 7u32, taken: true } })
+    assert ui.engine.sys_decode(bytes([])) is .None
+    assert ui.engine.sys_decode(bytes([9])) is .None
+    assert ui.engine.sys_decode(bytes([2, 1, 1, 0])) is .None
+    assert ui.engine.sys_decode(bytes([2, 1, 1, 0, 0, 0])) is .None
+    assert ui.engine.sys_decode(bytes([4, 1, 9, 0, 0, 0, 47])) is .None
+    assert ui.engine.sys_decode(bytes([4, 1, 1, 0, 0, 0, 255])) is .None
+    assert ui.engine.sys_decode_paths(bytes([1, 0, 0, 0, 47, 9, 0, 0, 0])).is_empty()
+}
+
+test "sys_wipe leaves no byte behind" {
+    let m = bytes([1, 2, 3])
+    ui.engine.sys_wipe(mut m)
+    assert m.is_empty()
+}

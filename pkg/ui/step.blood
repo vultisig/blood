@@ -79,6 +79,10 @@ pub enum ScrollPhase {
     Cancelled
 }
 
+/// Where files dragged from another program are.
+@derive(Copy, Eq, Show)
+pub enum FilePhase { Over, Leave, Dropped }
+
 /// One input from the shell, in the window's unit.
 pub enum Input {
     Move { x: f32, y: f32 }
@@ -105,6 +109,8 @@ pub enum Input {
     Preedit { text: str, cursor_start: u32 = 0u32, cursor_end: u32 = 0u32 }
     /// Committed text for the focused field (`composed` is true when IME preedit preceded it).
     Commit { text: str, composed: bool = false }
+    /// Files dragged from another program over `(x, y)`, dropped there, or gone again.
+    Files { phase: ui.FilePhase, x: f32, y: f32, paths: Vec<str> = [] }
     /// Drop pointer capture without committing a click (blur or pointer cancellation).
     Cancel
     /// Focus or activate an enabled control in the last presented frame by stable identity.
@@ -1755,6 +1761,7 @@ priv enum ProbeRole {
     UpCaptured { target: InputTarget, button: ui.Button, started_on_top: bool, x: f32, y: f32 }
     CancelCaptured
     Wheel { x: f32, y: f32 }
+    Files { target: InputTarget, below: u64 }
     Key
     Composing { key: u64, empty: bool }
     CommitText { key: u64 }
@@ -2058,6 +2065,7 @@ priv fn clone_input(ev: ui.Input) -> ui.Input {
         ui.Input.Key { key, mods } => ui.Input.Key { key, mods }
         ui.Input.Preedit { text, cursor_start, cursor_end } => ui.Input.Preedit { text: text.clone(), cursor_start, cursor_end }
         ui.Input.Commit { text, composed } => ui.Input.Commit { text: text.clone(), composed }
+        ui.Input.Files { phase, x, y, paths } => ui.Input.Files { phase, x, y, paths: paths.clone() }
         ui.Input.Cancel => ui.Input.Cancel
         ui.Input.Focus { id } => ui.Input.Focus { id }
         ui.Input.Activate { id } => ui.Input.Activate { id }
@@ -2106,6 +2114,39 @@ priv fn start_probe<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, key: u64, rol
     d.phase = .AfterInputProbe
     ui.begin_input_request(mut w, key, move event)
     .Draw
+}
+
+/// Offers files to the innermost handler at the point, then to each one below it that `.Pass`es.
+priv fn offer_files<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, ev: ui.Input, before: u64) -> Pump<Msg> {
+    let .Files { phase, x, y, paths } = ev else { return .Done }
+    if !(phase is .Leave) && w.pick_input_below(x, y, before) is .Some((p, rect, below)) {
+        w.input_stashed = .Some(clone_input(ev))
+        let target = InputTarget { owner: p.target.owner, window: p.target.window, epoch: p.target.epoch }
+        let kind: ui.InputKind = if phase is .Dropped { .FilesDropped { paths: paths.clone() } } else { .FilesOver }
+        let (mods, t) = (d.input_meta.mods, d.input_meta.time_ns)
+        return start_probe(mut d, mut w, target.owner.key, .Files { target, below }, make_pos_ev(move kind, x, y, rect, mods, t))
+    }
+    move_files(mut w, .None)
+    w.input_stashed = .None
+    if start_files_leave(mut d, mut w) is .Some(p) { return p }
+    d.phase = .Done
+    ui.input_finish(mut w, d.need)
+    .Done
+}
+
+/// Makes `to` the node that takes the files under the pointer; the one before it is told later.
+priv fn move_files<Msg>(mut w: ui.Scene<Msg>, to: Option<InputTarget>) {
+    if w.eph.files_over is .Some(old) && to != .Some(old) { w.eph.files_left = .Some(old) }
+    w.eph.files_over = to
+}
+
+priv fn start_files_leave<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Option<Pump<Msg>> {
+    let .Some(old) = w.eph.files_left else { return .None }
+    w.eph.files_left = .None
+    if !input_owner_live(w.authority, w.members, old) { return .None }
+    let rect = w.input_rect_for(old.owner.key) ?? ui.Rect.zero()
+    let (mods, t) = (d.input_meta.mods, d.input_meta.time_ns)
+    .Some(start_probe(mut d, mut w, old.owner.key, .NotifyOnly, make_focus_ev(.FilesLeave, rect, mods, t)))
 }
 
 priv fn try_sync_input_focus<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) -> Option<Pump<Msg>> from {} {
@@ -2358,6 +2399,9 @@ priv fn finish_or_continue_input<Msg: std.Clone>(mut d: InputDriver, mut w: ui.S
         return finish_focus_or_pending(mut d, mut w)
     }
     if start_next_leave_probe(mut d, mut w) is .Some(p) {
+        return .Some(move p)
+    }
+    if start_files_leave(mut d, mut w) is .Some(p) {
         return .Some(move p)
     }
     if (d.input_flags & INP_SYNC_BEFORE_RESUME) != 0u8 {
@@ -2954,6 +2998,11 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
             let p = apply_input_plan(mut d, mut w, move plan)
             return (move d, move p)
         }
+        ui.Input.Files { .. } => {
+            let below = w.pointer_routes_len()
+            let pr = offer_files(mut d, mut w, ev, below)
+            return (move d, move pr)
+        }
         ui.Input.Pan { x, y, dy } => {
             if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((p, rect, _)) {
                 w.input_stashed = .Some(clone_input(ev))
@@ -3317,6 +3366,20 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
                             let plan = ui.input_begin(mut w, ev, d.input_serial)
                             return apply_input_plan(mut d, mut w, move plan)
                         }
+                    }
+                }
+                .Files { target, below } => {
+                    let st = std.mem.replace(mut w.input_stashed, .None)
+                    if !handled {
+                        if st is .Some(ev) { return offer_files(mut d, mut w, ev, below) }
+                    } else {
+                        move_files(mut w, .Some(target))
+                        // A drop ends the hover; its receiver gets no leave.
+                        if st is .Some(ui.Input.Files { phase: .Dropped, .. }) { w.eph.files_over = .None }
+                    }
+                    if reply is .Some(msg) {
+                        d.phase = .AfterDraw
+                        return .On { msg: move msg }
                     }
                 }
                 .Key => {
@@ -4342,6 +4405,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
         }
         ui.Input.Wheel { x, y, dy, phase, momentum_phase, precise, .. } => (on_wheel(mut w, x, y, dy, phase, momentum_phase, precise), .Done)
         ui.Input.Pan { x, y, dy } => (on_pan(mut w, x, y, dy), .Done)
+        ui.Input.Files { .. } => (.Idle, .Done)
         ui.Input.Key { key, mods } => {
             let is_escape = w.escape_keeps_pointer_focus && key is ui.KeyIn.Escape
             let reveal = !is_escape && w.eph.pointer_focus

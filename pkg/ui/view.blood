@@ -1121,6 +1121,7 @@ priv fn clone_input_kind(k: ui.InputKind) -> ui.InputKind {
     match k {
         .Text { text } => .Text { text: text.clone() }
         .Composing { text, caret } => .Composing { text: text.clone(), caret }
+        .FilesDropped { paths } => .FilesDropped { paths: paths.clone() }
         _ => k
     }
 }
@@ -1713,6 +1714,14 @@ pub enum InputKind {
     Text { text: str }
     /// Active IME composition text while this node holds keyboard focus; empty `text` clears composition, and `caret` is the byte offset.
     Composing { text: str, caret: u64 }
+    /// Files from another program are held over the node; answer `.Take` or `.Send` to accept them
+    /// here, which the desktop shows at the pointer. `.Pass` offers them to the handler below.
+    FilesOver
+    /// The files this node accepted moved elsewhere or the drag was given up. Comes after the
+    /// `FilesOver` of the next node.
+    FilesLeave
+    /// Files dropped on the node, as absolute paths.
+    FilesDropped { paths: Vec<str> }
     /// This node gained keyboard focus.
     Focus
     /// This node lost keyboard focus.

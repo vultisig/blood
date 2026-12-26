@@ -1,0 +1,161 @@
+// Judges ui_system.h alone: with no arguments its own checks and a fuzz run; with KEY FILE, exits 0
+// when the message in FILE is accepted for KEY. Driven by system_host_tests.blood.
+#include <stdio.h>
+#define UI_SYSTEM_HAS_PLATFORM 1
+#include "ui_system.h"
+
+static uint32_t g_wakes, g_sets;
+static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_t *data, uint64_t len) {
+    (void)host; (void)key; (void)data; (void)len;
+    g_sets++;
+    return 1u;
+}
+static bool ui_system_platform_look(uint32_t *bits_out) { *bits_out = UI_LOOK_DARK; return true; }
+static void ui_system_platform_wake(void) { g_wakes++; }
+
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "system_host_test: line %d\n", __LINE__); return 1; } } while (0)
+
+static uint64_t next(uint8_t *out, uint64_t cap) { return blood_ui_system_get(0u, UI_SYS_NEXT_EVENT, out, cap); }
+
+static int queue_checks(void) {
+    uint8_t out[256];
+    CHECK(next(out, sizeof(out)) == 0u && !ui_system_pending());
+    CHECK(ui_system_emit_menu(UI_SYS_MENU_BAR, 0x01020304u, 7u) && g_wakes == 1u && ui_system_pending());
+    // Too small a buffer learns the length and leaves the record.
+    CHECK(next(NULL, 0u) == 10u && next(out, 9u) == 10u && next(out, 10u) == 10u);
+    const uint8_t want[10] = { 1, 1, 4, 3, 2, 1, 7, 0, 0, 0 };
+    CHECK(memcmp(out, want, 10u) == 0 && next(out, sizeof(out)) == 0u);
+
+    // Only the latest look is kept, behind what came before it.
+    CHECK(ui_system_emit_appearance(1u) && ui_system_emit_popup_closed(9u) && ui_system_emit_appearance(2u));
+    CHECK(next(out, sizeof(out)) == 5u && out[0] == UI_SYS_EV_POPUP_CLOSED && out[1] == 9u);
+    CHECK(next(out, sizeof(out)) == 5u && out[0] == UI_SYS_EV_APPEARANCE && out[1] == 2u);
+    CHECK(next(out, sizeof(out)) == 0u);
+
+    CHECK(!ui_system_emit_open(true, (const uint8_t *)"a\xff", 2u) && !ui_system_emit_open(true, (const uint8_t *)"a\0b", 3u));
+    CHECK(!ui_system_emit_open(true, (const uint8_t *)"", 0u) && !ui_system_emit_open(true, NULL, 4u) && !ui_system_pending());
+    CHECK(ui_system_emit_file_wanted(3u, 4u, (const uint8_t *)"/\xc3\xbc", 3u) && next(out, sizeof(out)) == 16u && out[9] == 3u);
+
+    for (uint32_t i = 0u; i < UI_SYS_MAX_QUEUED; i++) CHECK(ui_system_emit_popup_closed(i));
+    CHECK(!ui_system_emit_popup_closed(999u) && !ui_system_emit_appearance(1u));
+    for (uint32_t i = 0u; i < UI_SYS_MAX_QUEUED; i++) CHECK(next(out, sizeof(out)) == 5u && (out[1] | out[2] << 8) == (int)i);
+    CHECK(next(out, sizeof(out)) == 0u);
+
+    CHECK(blood_ui_system_get(0u, UI_SYS_APPEARANCE, out, 4u) == 4u && out[0] == UI_LOOK_DARK);
+    CHECK(blood_ui_system_get(0u, 99u, out, 4u) == 0u);
+    return 0;
+}
+
+static int drop_checks(void) {
+    uint8_t out[64];
+    const UiSysStr two[2] = { { (const uint8_t *)"/a", 2u }, { (const uint8_t *)"/bc", 3u } };
+    const UiSysStr bad[1] = { { (const uint8_t *)"\xc0\x80", 2u } };
+    uint32_t t = ui_system_put_drop(5u, two, 2u);
+    uint64_t key = UI_SYS_DROP_PATHS | (uint64_t)t << 32;
+    CHECK(t != 0u && t < 1u << 24 && ui_system_put_drop(5u, bad, 1u) == 0u && ui_system_put_drop(0u, two, 2u) == 0u);
+    // Another window, or another token, gets nothing.
+    CHECK(blood_ui_system_get(6u, key, out, 64u) == 0u && blood_ui_system_get(5u, UI_SYS_DROP_PATHS, out, 64u) == 0u);
+    CHECK(blood_ui_system_get(5u, key, out, 64u) == 13u && out[0] == 2u && out[10] == '/' && blood_ui_system_get(5u, key, out, 64u) == 0u);
+    t = ui_system_put_drop(5u, two, 1u);
+    uint32_t other = ui_system_put_drop(6u, two, 1u);
+    ui_system_forget_host(5u);
+    CHECK(blood_ui_system_get(5u, UI_SYS_DROP_PATHS | (uint64_t)t << 32, out, 64u) == 0u);
+    CHECK(blood_ui_system_get(6u, UI_SYS_DROP_PATHS | (uint64_t)other << 32, out, 64u) == 6u);
+    uint32_t first = ui_system_put_drop(7u, two, 1u);
+    for (uint32_t i = 0u; i < UI_SYS_MAX_DROPS; i++) t = ui_system_put_drop(7u, two, 1u);
+    CHECK(blood_ui_system_get(7u, UI_SYS_DROP_PATHS | (uint64_t)first << 32, out, 64u) == 0u);
+    CHECK(blood_ui_system_get(7u, UI_SYS_DROP_PATHS | (uint64_t)t << 32, out, 64u) == 6u);
+    ui_system_forget_host(7u);
+    CHECK(g_sys_drops.count == 0u && g_sys_drops.head == NULL && g_sys_drops.tail == NULL);
+    return 0;
+}
+
+static int wipe_checks(void) {
+    // rec_free cannot be read after free, so what it calls is judged on memory that stays.
+    uint8_t secret[32];
+    memset(secret, 0xA5, sizeof(secret));
+    sys_wipe(secret, sizeof(secret));
+    for (size_t i = 0u; i < sizeof(secret); i++) CHECK(secret[i] == 0u);
+    return 0;
+}
+
+static int refuse_checks(void) {
+    static const struct { uint32_t key; uint32_t len; uint8_t data[40]; } bad[] = {
+        { UI_SYS_MENU_BAR, 5, { 0, 0, 0, 0, UI_SYS_OP_SEPARATOR } },                             // not in a menu
+        { UI_SYS_MENU_BAR, 9, { 0, 0, 0, 0, UI_SYS_OP_SUBMENU, 0, 0, 0, 0 } },                   // never closed
+        { UI_SYS_MENU_BAR, 5, { 0, 0, 0, 0, UI_SYS_OP_END } },                                   // closed twice
+        { UI_SYS_MENU_BAR, 5, { 0, 0, 0, 0, 9 } },                                               // unknown item
+        { UI_SYS_POPUP_MENU, 13, { 0, 0, 0, 0, 0, 0, 0xC0, 0x7F, 0, 0, 0, 0, UI_SYS_OP_SEPARATOR } }, // x is not a number
+        { UI_SYS_STATUS_ITEM, 16, { 0 } },                                                       // neither symbol nor title
+        { UI_SYS_POPUP_MENU, 18, { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, UI_SYS_OP_ROLE, 17, 0, 0, 0, 0 } }, // unknown role
+        { UI_SYS_ACCEPT_FILES, 1, { 2 } },
+        { UI_SYS_FILE_DONE, 0, { 0 } },
+        { UI_SYS_DRAG_FILE, 15, { 0, 0, 0, 0, 2, 0, 0, 0, '/', 'a', 1, 0, 0, 0, 'b' } },          // a path, not a name
+        { UI_SYS_DRAG_FILE, 15, { 0, 0, 0, 0, 2, 0, 0, 0, '.', '.', 1, 0, 0, 0, 'b' } },
+        { UI_SYS_DRAG_FILE, 0, { 0 } },
+        { UI_SYS_NEXT_EVENT, 0, { 0 } },
+    };
+    g_sets = 0u;
+    for (size_t i = 0u; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        if (blood_ui_system_set(1u, bad[i].key, bad[i].data, bad[i].len) != 0u) {
+            fprintf(stderr, "system_host_test: accepted bad message %zu\n", i);
+            return 1;
+        }
+    }
+    CHECK(g_sets == 0u && blood_ui_system_set(1u, UI_SYS_MENU_BAR, NULL, 0u) == 1u && g_sets == 1u);
+    CHECK(blood_ui_system_set(1u, UI_SYS_MENU_BAR, NULL, 4u) == 0u && blood_ui_system_set(1u, 0u, NULL, 0u) == 0u);
+    uint8_t deep[4 + 5 * 9 + 9] = { 0 };
+    for (int i = 0; i < 9; i++) { deep[4 + 5 * i] = UI_SYS_OP_SUBMENU; deep[4 + 45 + i] = UI_SYS_OP_END; }
+    CHECK(!ui_system_check(UI_SYS_MENU_BAR, deep, sizeof(deep)));
+    // One level less fits.
+    uint8_t fits[4 + 5 * 8 + 8] = { 0 };
+    for (int i = 0; i < 8; i++) { fits[4 + 5 * i] = UI_SYS_OP_SUBMENU; fits[4 + 40 + i] = UI_SYS_OP_END; }
+    CHECK(ui_system_check(UI_SYS_MENU_BAR, fits, sizeof(fits)));
+    return 0;
+}
+
+// Random and randomly damaged messages, each in a block of exactly its size, so that ASan sees a
+// read past the end; walks what was accepted as a host would.
+static int fuzz(void) {
+    uint64_t x = 88172645463325252uLL;
+    uint32_t taken = 0u;
+    for (uint32_t round = 0u; round < 400000u; round++) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        uint32_t key = 1u + (uint32_t)(x % 9u);
+        uint32_t len = (uint32_t)(x >> 8) % 48u;
+        uint8_t *m = malloc(len ? len : 1u);
+        if (!m) return 1;
+        uint64_t y = x;
+        for (uint32_t i = 0u; i < len; i++) {
+            y ^= y << 13; y ^= y >> 7; y ^= y << 17;
+            m[i] = (y & 3u) ? (uint8_t)((y >> 8) % 6u) : (uint8_t)(y >> 8);
+        }
+        if (ui_system_check(key, m, len) && len > 0u) {
+            taken++;
+            if (key <= UI_SYS_POPUP_MENU) {
+                UiSysReader r = ui_sys_reader(m, len);
+                UiSysItem it;
+                (void)ui_sys_u32(&r);
+                if (key == UI_SYS_POPUP_MENU) { (void)ui_sys_f32(&r); (void)ui_sys_f32(&r); }
+                if (key == UI_SYS_STATUS_ITEM) { (void)ui_sys_str(&r); (void)ui_sys_str(&r); (void)ui_sys_str(&r); }
+                while (ui_sys_item(&r, &it)) {}
+                if (r.bad) return 1;
+            }
+        }
+        free(m);
+    }
+    CHECK(taken > 1000u);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3) {
+        static uint8_t data[1u << 16];
+        FILE *f = fopen(argv[2], "rb");
+        if (!f) return 2;
+        size_t n = fread(data, 1u, sizeof(data), f);
+        fclose(f);
+        return ui_system_check(strtoull(argv[1], NULL, 10), data, n) ? 0 : 3;
+    }
+    return queue_checks() || drop_checks() || wipe_checks() || refuse_checks() || fuzz();
+}

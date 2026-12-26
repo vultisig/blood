@@ -38,6 +38,8 @@ struct FdDecl {
 enum ShellProbe<WinId> {
     None
     Change { id: WinId, info: ui.WindowInfo }
+    /// `Shell.on_system` answers for `Shell.system_ev`.
+    System
 }
 
 /// Reusable per-turn declarative sink passed into `shell(state, mut sh)`.
@@ -53,6 +55,8 @@ pub struct Shell<WinId, Msg> {
     ats: Vec<AtDecl> = []
     fds: Vec<FdDecl> = []
     hint: ui.Wakeup = .Idle
+    system: ui.app.SystemDecls = ui.app.SystemDecls {}
+    priv system_ev: Option<ui.SystemEvent> = .None
     priv last_win: Option<u64> = .None
     priv probe: ShellProbe<WinId> = .None
     priv probe_win: Option<WinId> = .None
@@ -77,6 +81,7 @@ pub fn Shell.clear<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
     sh.probe = .None
     sh.probe_win = .None
     sh.probe_reply = .None
+    sh.system.clear()
 }
 
 /// Number of windows declared on the current turn.
@@ -103,6 +108,7 @@ pub fn Shell.begin_change_probe<WinId: std.Copy, Msg>(mut sh: ui.app.Shell<WinId
 pub fn Shell.finish_probe<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) -> Option<Msg> {
     sh.probe = .None
     sh.probe_win = .None
+    sh.system_ev = .None
     let out = move sh.probe_reply
     sh.probe_reply = .None
     out
@@ -141,6 +147,7 @@ priv fn push_msg<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, move msg: Msg) ->
 /// Declares a window keyed by `id` with `title` and `spec`. Declaring the same `id` twice in
 /// one turn overwrites the earlier entry (last write wins).
 pub fn Shell.window_with<WinId: std.Copy + std.Eq, Msg>(mut sh: ui.app.Shell<WinId, Msg>, id: WinId, title: str, spec: ui.app.WindowSpec) {
+    if sh.probe is .System { return }
     if sh.probe is .Change { id: pid, .. } {
         sh.probe_win = .Some(id)
         if id == pid { sh.probe_reply = .None }
