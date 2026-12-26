@@ -23,6 +23,10 @@ priv fn draw_form(_w: One, s: Form, mut v: ui.View<KMsg>) {
         if s.slides {
             v.rect("handle", ui.Box { w: .Fixed(400.0), h: .Fixed(30.0) })
             v.on_drag(|ev| .Some(KMsg.Slide { x: ev.x }))
+            v.on_input(|move e| match e.kind {
+                .Wheel { dy, .. } => .Send(KMsg.Slide { x: if s.x > 300.0 { 0.0 } else { s.x + 1.0 + dy * 0.0 } })
+                _ => .Pass
+            })
             v.rect("thumb", ui.Box { w: .Fixed(20.0 + s.x), h: .Fixed(4.0) })
         }
         if !s.secret { v.text_field("name", "Name", s.name, ui.FieldSpec {}, |move c| KMsg.Plain { change: move c }) }
@@ -309,5 +313,38 @@ test "typing: moves kept behind a press cost a drag nothing that the display cou
             assert g.stale_ns <= 3_000_000u64 && g.first_ns <= 3u64 * TURN_NS
         }
         assert free.frames == kept.frames && free.stale_ns == kept.stale_ns
+    }
+}
+
+test "typing: a scroll goes on evenly while letters are typed, and no letter waits for it" {
+    provide { ui.WindowHost } {
+        let d = desk(true, false, false)
+        defer { d.s.store.close(); d.r.close() }
+        d.begin()
+        d.s.slides = true
+        d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
+        for _ in 0u64..1_000u64 { d.turn(0u64) }
+        d.got = Typed {}
+        let began = d.now
+        let (scrolls, letters, waited) = (0u64, 0u64, 0u64)
+        while d.now < began + 500_000_000u64 {
+            let events: Vec<(u32, i32, u64)> = []
+            // A trackpad every 2 ms, and a letter every 30 ms that comes in the midst of it.
+            while scrolls * 2_000_000u64 <= d.now - began {
+                events.push((ui.engine.EV_MOVE, 160i32, d.now))
+                events.push((ui.engine.EV_SCROLL, 0i32, d.now))
+                scrolls += 1u64
+            }
+            let letter = letters * 30_000_000u64 <= d.now - began
+            if letter { letters += 1u64 }
+            d.turn_with(if letter { 1u64 } else { 0u64 }, 0i32, events)
+            if d.s.name.value.len() != letters { waited += 1u64 }
+            // The next key may come at once: no focus is still to be told when it is asked for.
+            if letter { assert compute_wait_ms(d.r) == 0u64 }
+        }
+        assert letters == 17u64 && waited == 0u64
+        // Every scroll arrived, and each refresh got one frame though letters came between ticks.
+        assert scrolls == 250u64 && d.s.x == 250.0
+        assert d.got.frames >= 59u64 && d.got.frames <= 62u64 && d.got.blocked_ns == 0u64
     }
 }
