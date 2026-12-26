@@ -264,6 +264,8 @@ static bool is_key(uint64_t key) {
         case UI_SYS_DRAG_PICTURE:
         case UI_SYS_PICTURE:
         case UI_SYS_PICTURE_FORGET:
+        case UI_SYS_DATE_FIELD:
+        case UI_SYS_DATE_SIZE:
         case UI_SYS_FIELD_TEXT:
         case UI_SYS_NEXT_EVENT:
         case UI_SYS_APPEARANCE:
@@ -316,6 +318,12 @@ static int frame_checks(void) {
     return 0;
 }
 
+static int key_checks(void) {
+    uint8_t one[1] = { 1 };
+    for (uint64_t key = 0u; key < 256u; key++) if (ui_system_check(key, one, 1u)) CHECK(is_key(key));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3) {
         static uint8_t data[1u << 16];
@@ -325,5 +333,5 @@ int main(int argc, char **argv) {
         fclose(f);
         return ui_system_check(strtoull(argv[1], NULL, 10), data, n) ? 0 : 3;
     }
-    return frame_checks() || queue_checks() || drop_checks() || picture_checks() || wipe_checks() || refuse_checks() || fuzz();
+    return frame_checks() || queue_checks() || drop_checks() || picture_checks() || wipe_checks() || key_checks() || refuse_checks() || fuzz();
 }

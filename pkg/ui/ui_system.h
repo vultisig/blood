@@ -26,6 +26,15 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #endif
 #include "ui_host_abi.h"
 
+// Taken numbers. Add a new one here first, in the range of its topic; `set` and `get` share them.
+//   Keys    1..31  system: 1..14 set, 16..21 get; 15 and 22..31 are free
+//           32..63 accessibility and input: 32
+//           64..95 frame recorder: 64..67
+//   Records (UI_SYS_EV_*) 1..10
+//   Events of the inbox (ui_host_abi.h, ui_inbox.h, window/core.blood) 1..21 and 256; 22 is set
+//           aside for accessibility, 23 for secure text; the runner's own 0x4002
+// system_host_test.c does not compile when two keys are the same.
+
 // Keys of blood_ui_system_set. Empty data takes the thing away again.
 #define UI_SYS_MENU_BAR      1u // u32 rev, items; every top-level item is a submenu
 #define UI_SYS_STATUS_ITEM   2u // u32 rev, str symbol, str title, str tooltip, items
@@ -59,7 +68,6 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_FRAME_WANTED 67u // 1 when BLOOD_UI_FRAMES names a file
 #define UI_SYS_FRAME_TIME_BYTES 24u // u64 frame number, u64 ns when shown (all ones: never), u64 ns on the GPU
 #define UI_SYS_PICTURE_BYTES 20u // key | token << 32: taken once copied
-
 #define UI_SYS_DATE_SIZE     21u // u32 u32 width and height in points of a date field; nothing where there is none
 
 #define UI_SYS_TAKES_FILES    1u
