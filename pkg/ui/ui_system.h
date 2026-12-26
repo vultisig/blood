@@ -706,9 +706,11 @@ static inline uint32_t ui_system_put_drop(uint64_t host, const UiSysStr *paths, 
     return sys_keep_drop(rec);
 }
 
+// Whether a program that reads events has some to read. What nobody reads must not end every wait:
+// the run loop would get no turn, and a quit that is to happen in it would never come.
 static inline bool ui_system_pending(void) {
     sys_lock();
-    bool any = g_sys_events.count > 0u;
+    bool any = g_sys_reader && g_sys_events.count > 0u;
     sys_unlock();
     return any;
 }
