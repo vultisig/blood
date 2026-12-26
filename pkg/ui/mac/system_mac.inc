@@ -940,6 +940,15 @@ uint64_t blood_mac_surface_tab(uint64_t host, uint32_t backwards) {
 - (BOOL)becomeFirstResponder {
     uint64_t host = self.host;
     bool backwards = self.backwards;
+    {
+        // The keys behind this one are Blood's. Without a hold they would come here and be lost.
+        BORROW_SHELL(s, host);
+        if (s) {
+            pthread_mutex_lock(&s->mu);
+            ui_key_hold_begin(&s->key_hold);
+            pthread_mutex_unlock(&s->mu);
+        }
+    }
     // Not from inside AppKit's own change of the first responder.
     dispatch_async(dispatch_get_main_queue(), ^{ (void)blood_mac_surface_tab(host, backwards ? 1u : 0u); });
     return YES;
