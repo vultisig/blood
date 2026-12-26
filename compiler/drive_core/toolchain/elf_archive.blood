@@ -3,6 +3,58 @@
 /// and `--rt-prefix` need a tool here (`ld.lld -r`, `llvm-objcopy`), and they are ELF only.
 namespace blood.drive_core;
 
+/// `passkey.entry.put_hex` for `blood$passkey_passkey.entry.put_hex$fdd0..`: a Blood linker symbol without
+/// its package and hash. `""` for any other symbol.
+priv fn blood_symbol_name(sym: str) -> str {
+    if !sym.starts_with("blood$") { return "" }
+    let parts = sym.split("$")
+    let last = if parts.len() > 2 { parts.len() - 1 } else { parts.len() }
+    let mid: Vec<str> = [parts[i].clone() for i in 1..last]
+    let name = std.text.join(mid, "$")
+    // `std` has no package word; any other name starts `<package>_`, which holds no dot.
+    for i in 0..name.len {
+        if name.byte(i) == '.' { break }
+        if name.byte(i) == '_' { return name[i + 1..name.len].clone() }
+    }
+    name
+}
+
+/// What a `@scrub` body (`*.scrub`) in these objects still calls that no `@scrub` covers: a warning
+/// that names each function of the program, or `""`. A copy of a secret in such a function's
+/// frame stays there. It is read from the finished code, so it names no function that was inlined, and
+/// one that was not whether or not a secret reaches it. Calls through a pointer are not seen, nor is
+/// what a named function calls in turn. `std` functions cannot carry the mark yet; they are counted.
+priv fn scrub_note(members: Vec<binfmt.ArInput>) -> str {
+    let calls: Vec<binfmt.ElfCall> = []
+    for m in members {
+        if binfmt.elf64_calls_from(m.data.view_of(), ".scrub") is .Some(found) { for c in found { calls.push(c.clone()) } }
+    }
+    let covered = Set.new<str>()
+    for c in calls { if c.to.ends_with(".scrub") { covered.insert(c.to.clone()); () } }
+    for m in members {
+        for s in binfmt.elf64_functions_with(m.data.view_of(), ".scrub") ?? [] { covered.insert(s.clone()); () }
+    }
+    let by: Map<str, Vec<str>> = Map.new()
+    let order: Vec<str> = []
+    let in_std = Set.new<str>()
+    for c in calls {
+        if c.to.ends_with(".scrub") || covered.contains("${c.to}.scrub") { continue }
+        let name = blood_symbol_name(c.to)
+        if name == "" { continue }
+        if name.starts_with("std.") { in_std.insert(name); continue }
+        let from = blood_symbol_name(c.from[0..c.from.len - ".scrub".len].clone())
+        if by.get_cloned(name) is .Some(froms) {
+            if !froms.contains(from) { froms.push(from); by.insert(name, froms); () }
+        } else { order.push(name.clone()); by.insert(name, [from]); () }
+    }
+    if order.len() == 0 { return "" }
+    order.sort()
+    let out = "warning: @scrub code calls ${order.len()} function(s) that are not @scrub and were not inlined; a secret they are given may stay in their frames:\n"
+    for name in order { out.push("  $name, called by ${std.text.join(by.get_cloned(name) ?? [], ", ")}\n") }
+    if in_std.len() != 0 { out.push("  and ${in_std.len()} std function(s), which cannot be marked\n") }
+    out
+}
+
 /// Resolved ELF `objcopy` tool for `--rt-prefix` symbol localization and hook renaming.
 /// `is_gnu` marks GNU binutils `objcopy`, which leaves `GRP_COMDAT` set on localized section-group
 /// signature symbols and therefore requires GNU `ld -r --force-group-allocation` before running;
@@ -328,6 +380,10 @@ priv fn link_object_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: 
     let at = "archive ${plan.out_path}"
     let format = if plan.target.is_elf() { binfmt.ArFormat.Gnu } else { binfmt.ArFormat.Coff }
     let members = archive_members(at, member_paths)?
+    if format == binfmt.ArFormat.Gnu {
+        let note = scrub_note(members)
+        if note != "" { std.os.eprint(note) ?? () }
+    }
     let archive = try { binfmt.write_ar(members, format)? } catch {
         e => fail LinkFault.Cc { at, exit: 1u32, stderr: archive_refusal(e) }
     }

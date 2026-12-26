@@ -370,3 +370,24 @@ test "staticlib: a Windows archive refuses --lto and --rt-prefix, and bitcode is
         e => fail e
     }
 }
+
+/// The warning is read from finished code: `outer`'s body calls a covered function, one that is not,
+/// one of `std` and one of C, by symbol and, for the local ones, by section. Only the second is named.
+test "scrub_note names what a @scrub body still calls without the mark" {
+    provide { std.os.Libc } {
+        assert blood_symbol_name("blood$$app_app.k.sign$$0123") == "app.k.sign" && blood_symbol_name("blood$$std.bytes.load_u64$$0123") == "std.bytes.load_u64" && blood_symbol_name("memcpy") == ""
+        let cc = cc_program()
+        if !std.os.linux() || !link_cc_is_clang(cc) || !elf_test_ok([cc.clone(), "--version"]) { return }
+        let dir = std.os.temp_dir("/tmp", "blood-scrub-note")?
+        defer { std.os.remove_all(dir) ?? () }
+        let c = "#define F(n) __attribute__((noinline)) n\nvoid F(plain)(int*) __asm__(\"blood$$app_app.k.plain$$02\");\nvoid F(lib)(int*) __asm__(\"blood$$std.x.lib$$03\");\nvoid F(kept)(int*) __asm__(\"blood$$app_app.k.kept$$04\");\nstatic void F(kept_body)(int*) __asm__(\"blood$$app_app.k.kept$$04.scrub\");\nvoid F(outer)(int*) __asm__(\"blood$$app_app.k.outer$$01.scrub\");\nvoid other(int*);\nvoid F(plain)(int*p) { other(p); }\nstatic void F(kept_body)(int*p) { other(p); }\nvoid F(kept)(int*p) { kept_body(p); }\nvoid F(outer)(int*p) { plain(p); plain(p); lib(p); kept(p); other(p); *p = 0; }\n"
+        write_file_bytes("$dir/a.c", std.bytes.of_str(c).view_of())?
+        elf_run_tool("compile", cc, ["-O1", "-c", "-ffunction-sections", "$dir/a.c", "-o", "$dir/a.o"])?
+        let note = scrub_note(archive_members("test", ["$dir/a.o"])?)
+        std.r#test.assert_msg(note.contains("calls 1 function(s)") && note.contains("  app.k.plain, called by app.k.outer\n") && note.contains("and 1 std function(s)"), note)
+        assert !note.contains("kept") && !note.contains("other")
+        write_file_bytes("$dir/b.c", std.bytes.of_str("int f(int x) { return x; }\n").view_of())?
+        elf_run_tool("compile", cc, ["-c", "-ffunction-sections", "$dir/b.c", "-o", "$dir/b.o"])?
+        assert scrub_note(archive_members("test", ["$dir/b.o"])?) == ""
+    }
+}
