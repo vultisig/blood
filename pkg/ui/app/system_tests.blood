@@ -336,3 +336,38 @@ test "a native view that takes the keyboard clears Blood's focus, but not a cont
         assert r.system.queue.len() == 2u64 && r.system.queue[0u64] == .NativeFocus { slot: 7u32, focused: true }
     }
 }
+
+priv struct KApp { store: ui.Secrets, pw: ui.SecretText }
+
+priv fn k_shell(_s: KApp, mut sh: ui.app.Shell<SWin, SMsg>) { sh.window(.Main, "Main", 200.0, 100.0) }
+
+priv fn k_draw(_w: SWin, s: KApp, mut v: ui.View<SMsg>) {
+    v.secret_field("pw", "Password", s.pw, true, ui.FieldSpec {}, |move _c| SMsg.Tick)
+}
+
+priv fn k_update(mut _s: KApp, move _m: SMsg, mut _c: ui.Cmds<SMsg>) {}
+
+test "a click into a native view ends a secret field's hold on the keyboard, and nothing of it is left to read" {
+    provide { ui.WindowHost } {
+        let r = c_open()
+        defer r.close()
+        let store = ui.Secrets.new()
+        let s = KApp { store, pw: store.text() }
+        assert s.pw.set(std.bytes.of_str("correct horse").view_of())
+        let _ = r.next(mut s, k_shell, k_draw, k_update)
+        r.live[0u64].session.scene.eph.focus = ui.key("pw")
+        r.live[0u64].session.scene.eph.caret = .Some(ui.engine.Caret { field: ui.key("pw"), at: 0u32 })
+        r.live[0u64].session.invalidate()
+        let _ = r.next(mut s, k_shell, k_draw, k_update)
+        assert r.live[0u64].sh.core.ime_cursor.active == ui.IME_SECURE
+        // Even while the app says the slot should have the keyboard.
+        r.system.focus = .Some((0u64, 7u32))
+        take_system(mut r, .Surface { host: 0u64, slot: 7u32, focused: true })
+        r.system.queue.clear()
+        let _ = r.next(mut s, k_shell, k_draw, k_update)
+        assert r.live[0u64].sh.core.ime_cursor.active == 0u32
+        assert r.live[0u64].session.scene.eph.focus.is_none()
+        let tree = r.live[0u64].session.scene.slab.v.decl.bytes
+        assert !std.text.from_utf8_lossy(tree.view_of()).contains("horse")
+    }
+}

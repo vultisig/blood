@@ -196,8 +196,8 @@ A `str` leaves copies behind when it is moved, so secrets have a type of their o
 ```blood
 struct S { secrets: ui.Secrets, pw: ui.SecretText, shown: bool }
 // draw
-v.secret_field("pw", "Password", s.pw, ui.FieldSpec {}, |move c| Msg.Pw { change: move c })
-if s.shown { v.secret_text("show", "Your password", s.pw, ui.SecretTextSpec { per_row: 16u64 }) }
+v.secret_field("pw", "Password", s.pw, s.shown, ui.FieldSpec {}, |move c| Msg.Pw { change: move c })
+v.secret_text("show", "Your password", s.pw, ui.SecretTextSpec { per_row: 16u64 })   // to read, not to edit
 // update
 .Pw { change } => { let _ = s.pw.apply_change(change) }
 .Copy => c.copy_secret(s.pw, 60_000u64)   // concealed, gone after a minute
@@ -205,10 +205,26 @@ if s.shown { v.secret_text("show", "Your password", s.pw, ui.SecretTextSpec { pe
 ```
 
 - Read the bytes with `pw.with_bytes(|b| ..)`, load them with `pw.set(bytes)`. A text holds up to 1,024 bytes.
-- The field shows dots and refuses copy, cut, undo and composition. On macOS it turns on secure keyboard input while it has the focus in the key window.
+- The field shows dots, or the characters when its fourth argument is true, and refuses copy, cut, undo and composition. On macOS it turns on secure keyboard input while it has the focus in the key window.
 - A shown secret is read to a screen reader as its label. `spoken: true` hands over the text.
 - `Window.copy_secret` and `Cmds.copy_secret` copy nothing where a copy cannot be concealed (Linux and Windows so far).
 - Memory is wiped, not locked: the system may still write it to its swap file.
+## Screen readers
+
+Text, buttons, fields, switches, lists and the `ui.kit` controls tell a screen reader what they are. Say the rest right after the node:
+
+| Call | Effect |
+|---|---|
+| `v.describe_role(.Link)` | the node is a link, tab, tab list, menu, menu item, pop-up button and so on |
+| `v.describe_checkbox(on, mixed)`, `v.describe_radio(on)` | its state |
+| `v.describe_range(now, min, max, true, true)` | a slider; leave out the last two for a progress bar |
+| `v.describe_heading_level(2)` | the preceding text is a heading |
+| `v.describe_name("Reveal")`, `v.describe_help("Shows the password")` | a name for an icon, and what pressing does |
+| `v.describe_combined()` | a container reads as one element, named by its texts |
+| `v.describe_secure_field("Password")` | the field's value is never told; keep the secret out of every other call |
+| `v.on_action(ui.ACT_SHOW_MENU, msg)` | an action besides pressing; also `ACT_INCREMENT` and `ACT_DECREMENT` |
+
+A virtual list has to scroll when a reader asks for a row that is not built. Answer `InputKind.RevealRow { row }` in the `v.on_input` at or around the list with a message that calls `list.reveal(row)`.
 
 ## Commands
 

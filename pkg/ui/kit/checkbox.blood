@@ -27,8 +27,7 @@ pub fn checkbox<Msg>(mut v: ui.View<Msg>, key: str, label: str, state: CheckStat
             bg: .Some(ui.Color.clear())
         })
         v.button_box("action", label, .Fill, .Fill, action_st, move msg)
-        v.describe_switch(checked)
-        if mixed { v.describe(0, "mixed") }
+        v.describe_checkbox(checked, mixed)
         v.row("overlay", ui.Box { h: .Fill, align: .Center }, |mut v| {
             v.decorative()
             let box_st = v.style(ui.Style {

@@ -45,6 +45,7 @@ pub fn select<Msg>(
             } else {
                 v.button_box("action", placeholder, .Fill, .Fill, action_st, move on_toggle)
             }
+            v.describe_role(.PopUpButton)
             v.describe(if open && options.len() > 0u64 { ui.EXPANDED } else { 0u8 }, "")
             let ornament_st = v.style(ui.Style {
                 pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 0.0 }
@@ -102,6 +103,7 @@ priv fn option_menu<Msg>(
         blocks_input: false
     })
     v.col(key, ui.Box { h: .Hug, gap: 2.0, style: menu_st }, |mut v| {
+        v.describe_role(.Menu)
         for i in 0..labels.len() {
             let is_sel = selected is .Some(ix) && ix == i
             let face = if is_sel { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
@@ -116,6 +118,7 @@ priv fn option_menu<Msg>(
                     focus_for: id
                 })
                 v.button_box("item", labels[i], .Fill, .Fill, item_st, pick(i))
+                v.describe_role(.MenuItem)
                 v.describe(if is_sel { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
             })
         }

@@ -159,7 +159,7 @@ fn field_line_width(decl: ui.engine.Decl, laid: Laid, f: ui.engine.FieldBinding,
 }
 
 @budget(max_heap_allocs: 0)
-priv fn field_align_offset(align: ui.TextAlign, box_w: f32, line_w: f32, wide_field: bool) -> f32 {
+fn field_align_offset(align: ui.TextAlign, box_w: f32, line_w: f32, wide_field: bool) -> f32 {
     if wide_field || !(line_w < box_w) { return 0.0 }
     match align {
         .Left => 0.0
@@ -211,6 +211,12 @@ fn refresh_field_chrome_host_text(decl: ui.engine.Decl, fields: [ui.engine.Field
     provide { LiveHostText(text) } { refresh_field_chrome_with(decl, fields, stops, laid, NoText {}, mut shown, eph) }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn is_secure_node(decl: ui.engine.Decl, node: u32) -> bool {
+    for mk in decl.marks { if mk.node == node && mk.extra == MARK_SECURE { return true } }
+    false
+}
+
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
 @budget(max_heap_allocs: 0)
 fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fields: [ui.engine.FieldBinding], stops: [ui.authority.GlyphStop], laid: Laid, text: T, mut shown: ui.engine.Shown, eph: ui.engine.Ephemera) needs { HostTextOps } {
@@ -219,6 +225,8 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
     shown.field_text.clear()
     shown.field_preedit_node = ui.NO_NODE
     shown.ime_cursor = ui.ImeCursor.inactive()
+    shown.ime_text_at = 0u32
+    shown.ime_text_len = 0u32
     if fields.len == 0 { return }
     let selection_color = ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
     for f in fields {
@@ -336,6 +344,10 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
             let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), lo.to_u64(), lo.to_u64())
             let u16_hi = if lo == hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), hi.to_u64(), hi.to_u64()) }
             shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + oy, 1.5, h), u16_lo, u16_hi)
+            if !is_secure_node(decl, f.node) {
+                shown.ime_text_at = text_at
+                shown.ime_text_len = field_span_avail(bytes, text_at, value_len)
+            }
             continue
         }
         let line_w = field_line_width(decl, laid, f, stops)
@@ -375,6 +387,11 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         let u16_hi = if sel_lo == sel_hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), sel_hi.to_u64(), sel_hi.to_u64()) }
         shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + oy, 1.5, h), u16_lo, u16_hi)
         if f.secret is .Some(_) { shown.ime_cursor.active = ui.IME_SECURE }
+        // A secret field never lends its text, whether or not its node says that it is secure.
+        if f.secret is .None && !is_secure_node(decl, f.node) {
+            shown.ime_text_at = text_at
+            shown.ime_text_len = field_span_avail(bytes, text_at, value_len)
+        }
     }
 }
 
@@ -388,7 +405,7 @@ fn field_text_span(decl: ui.engine.Decl, field: ui.Id) -> Option<(u32, u32)> {
     for mk in decl.marks {
         if mk.node != node { continue }
         if mk.field_label is .Some(_) { has_field = true; mat = mk.value_at; mlen = mk.value_len }
-        else if mk.value_len > 0u32 { has_mark = true; mat = mk.value_at; mlen = mk.value_len }
+        else if mk.extra == 0u8 && mk.value_len > 0u32 { has_mark = true; mat = mk.value_at; mlen = mk.value_len }
     }
     if has_field || has_mark {
         .Some((mat, mlen))
@@ -726,6 +743,19 @@ fn field_select_all<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField>
     let .Some(f) = current_field(w, field) else { return .None }
     let all = ui.FieldSelection { anchor: 0u64, caret: f.value_len.to_u64() }
     .Some(field_change_at(w, field, ui.FieldOperation.Select, "", all, f.text_rev))
+}
+
+fn field_select_utf16<Msg>(w: ui.Scene<Msg>, start: u32, end: u32) -> Option<PendingField> {
+    let f = focused_single_field(w)?
+    let span = current_span(w, f.id)?
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let at = span.0.to_u64()
+    let avail = field_span_avail(bytes, span.0, span.1).to_u64()
+    let sel = ui.FieldSelection {
+        anchor: ui.edit_byte_at(bytes, at, avail, start.to_u64())
+        caret: ui.edit_byte_at(bytes, at, avail, (if end < start { start } else { end }).to_u64())
+    }
+    .Some(field_change_at(w, f.id, ui.FieldOperation.Select, "", clamp_field_selection(w, f.id, sel), f.text_rev))
 }
 
 fn field_undo<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, redo: bool) -> Option<PendingField> {

@@ -678,6 +678,8 @@ uint64_t blood_mac_surface_attach(uint64_t host, uint32_t slot, void *view) {
         box.content = content;
         [box addSubview:content];
         [s->window.contentView addSubview:box positioned:NSWindowAbove relativeTo:s->metal_view];
+        // The page's own element for the slot has the view as its child; not a second time here.
+        [s->window.contentView setAccessibilityChildren:@[ s->metal_view ]];
         s->surface_boxes[@(slot)] = box;
         sys_watch_surfaces(s);
         UiSysSurface sf;
@@ -688,6 +690,14 @@ uint64_t blood_mac_surface_attach(uint64_t host, uint32_t slot, void *view) {
         }
         return 1u;
     }
+}
+
+// For a11y_mac.m: the view in a slot, while it shows.
+static void *sys_a11y_embed(void *ctx, uint32_t slot) {
+    MacShell *s = (MacShell *)ctx;
+    if (!s || ![NSThread isMainThread]) return NULL;
+    UiSurfaceBox *box = (UiSurfaceBox *)s->surface_boxes[@(slot)];
+    return box && !box.isHidden ? (__bridge void *)box : NULL;
 }
 
 static NSView *sys_first_taker(NSView *view) {
@@ -770,6 +780,14 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
         UiSysReader r = ui_sys_reader(data, len);
         uint32_t token = ui_sys_u32(&r);
         return sys_file_done(token, ui_sys_u8(&r) == 1u) ? 1u : 0u;
+    }
+    if (key == UI_SYS_FIELD_TEXT) {
+        BORROW_SHELL(s, host);
+        if (!s) return 0u;
+        pthread_mutex_lock(&s->mu);
+        ui_ime_doc_set(&s->ime_doc, data, (size_t)len);
+        pthread_mutex_unlock(&s->mu);
+        return 1u;
     }
     if (![NSThread isMainThread]) return 0u;
     @autoreleasepool {

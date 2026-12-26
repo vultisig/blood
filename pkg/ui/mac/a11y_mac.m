@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ui_abi.h"
+#include "a11y_map.h"
 
 typedef struct {
     int32_t x;
@@ -23,25 +24,9 @@ _Static_assert(sizeof(UiCursorRect) == 16, "UiCursorRect must have no padding");
 
 #define A11Y_MAX_PARENT_DEPTH 128u
 
-@class UiA11yStore;
+static NSAccessibilityActionName const kScrollToVisible = @"AXScrollToVisible";
 
-static NSAccessibilityRole ns_role_for(uint8_t role) {
-    switch (role) {
-        case UI_A11Y_ROLE_GROUP:       return NSAccessibilityGroupRole;
-        case UI_A11Y_ROLE_GRID:        return NSAccessibilityGridRole;
-        case UI_A11Y_ROLE_SCROLL_VIEW: return NSAccessibilityScrollAreaRole;
-        case UI_A11Y_ROLE_LIST:        return NSAccessibilityListRole;
-        case UI_A11Y_ROLE_LIST_ITEM:   return NSAccessibilityRowRole;
-        case UI_A11Y_ROLE_HEADING:     return NSAccessibilityStaticTextRole;
-        case UI_A11Y_ROLE_LABEL:       return NSAccessibilityStaticTextRole;
-        case UI_A11Y_ROLE_BUTTON:      return NSAccessibilityButtonRole;
-        case UI_A11Y_ROLE_TEXT_FIELD:  return NSAccessibilityTextFieldRole;
-        case UI_A11Y_ROLE_SWITCH:      return NSAccessibilityCheckBoxRole;
-        case UI_A11Y_ROLE_DIALOG:      return NSAccessibilityGroupRole;
-        case UI_A11Y_ROLE_EMBED:       return NSAccessibilityGroupRole;
-        default:                       return NSAccessibilityGroupRole;
-    }
-}
+@class UiA11yStore;
 
 static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, uint32_t len) {
     if (!bytes || len == 0u) return @"";
@@ -80,20 +65,38 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, copy)   NSString    *valueText;
 // A shown secret that the app lets a screen reader read: bytes of ours, wiped when they change or
 // go. A string is made from them only when it is asked for.
-@property (nonatomic, strong) NSMutableData *secretValue;
+@property (nonatomic, assign) uint8_t     *secretBytes;
+@property (nonatomic, assign) size_t       secretLen;
+@property (nonatomic, copy)   NSString    *helpText;
+@property (nonatomic, copy)   NSString    *tagText;
+@property (nonatomic, assign) uint16_t     actionBits;
+@property (nonatomic, assign) uint32_t     level;
+@property (nonatomic, assign) float        rangeNow;
+@property (nonatomic, assign) float        rangeMin;
+@property (nonatomic, assign) float        rangeMax;
+// A row nobody has built: `listId` is its list and `posInSet` its place, and `nodeId` is 0.
+// The object stays the same when the row is built and when it goes again, so a reader that
+// stands on it keeps its place.
+@property (nonatomic, assign) uint64_t     listId;
 @property (nonatomic, assign) NSUInteger   orderIndex;
 @property (nonatomic, assign) uint64_t     seenSeq;
 @property (nonatomic, assign) uint64_t     addedSeq;
 @property (nonatomic, assign) uint8_t      visitState;
 @property (nonatomic, strong) NSMutableArray<UiA11yElement *> *childList;
+// A list only: rows asked for while they were not built, by position from 1.
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, UiA11yElement *> *standIns;
+- (UiA11yNode)record;
 - (void)invalidateElement;
 - (void)wipeSecret;
+- (BOOL)takeSecret:(const uint8_t *)bytes length:(size_t)len;
 @end
 
 @interface UiA11yStore : NSObject
 @property (nonatomic, weak)   NSView *hostView;
 @property (nonatomic, assign) UiA11yActionCb actionCb;
 @property (nonatomic, assign) void *actionCtx;
+@property (nonatomic, assign) UiA11yEmbedFn embedFn;
+@property (nonatomic, assign) void *embedCtx;
 @property (nonatomic, assign) float uiScale;
 @property (nonatomic, assign) uint64_t focusId;
 @property (nonatomic, assign) uint64_t updateSeq;
@@ -105,6 +108,10 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 - (NSRect)screenFrameForElement:(UiA11yElement *)el;
 - (void)emitAction:(uint32_t)action nodeId:(uint64_t)nodeId;
 - (void)rebuildLinks;
+- (NSArray<UiA11yElement *> *)shown:(NSArray<UiA11yElement *> *)kids in:(UiA11yElement *)owner;
+- (NSArray<UiA11yElement *> *)rowsOf:(UiA11yElement *)list;
+- (UiA11yElement *)takeStandInFor:(const UiA11yNode *)n;
+- (void)keepStandIn:(UiA11yElement *)el;
 @end
 
 @implementation UiA11yElement
@@ -116,93 +123,120 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
         _store = store;
         _labelText = @"";
         _valueText = @"";
+        _helpText = @"";
+        _tagText = @"";
         _childList = [NSMutableArray array];
     }
     return self;
 }
 
 - (void)wipeSecret {
-    if (_secretValue) {
-        void *p = _secretValue.mutableBytes;
-        memset(p, 0, _secretValue.length);
-        __asm__ __volatile__("" : : "r"(p) : "memory"); // Keeps the store.
+    if (_secretBytes) {
+        memset(_secretBytes, 0, _secretLen);
+        __asm__ __volatile__("" : : "r"(_secretBytes) : "memory"); // Keeps the store.
+        free(_secretBytes);
     }
-    _secretValue = nil;
+    _secretBytes = NULL;
+    _secretLen = 0u;
 }
 
-- (void)dealloc { [self wipeSecret]; }
-
-- (BOOL)isAccessibilityElement {
+// Returns whether the bytes are other ones than before.
+- (BOOL)takeSecret:(const uint8_t *)bytes length:(size_t)len {
+    if (len == _secretLen && (len == 0u || memcmp(bytes, _secretBytes, len) == 0)) return NO;
+    [self wipeSecret];
+    if (len > 0u) _secretBytes = (uint8_t *)malloc(len);
+    if (_secretBytes) {
+        memcpy(_secretBytes, bytes, len);
+        _secretLen = len;
+    }
     return YES;
 }
 
+- (void)dealloc { [self wipeSecret]; }
+// Enough of the wire record for a11y_map.h to answer from.
+- (UiA11yNode)record {
+    return (UiA11yNode){
+        .id = self.nodeId, .role = self.roleRaw, .flags = self.flagsRaw, .actions = self.actionBits, .level = self.level,
+        .label_len = self.labelText.length > 0 ? 1u : 0u, .value_len = self.hasValue ? 1u : 0u,
+        .help_len = self.helpText.length > 0 ? 1u : 0u, .tag_len = self.tagText.length > 0 ? 1u : 0u,
+        .range_now = self.rangeNow, .range_min = self.rangeMin, .range_max = self.rangeMax,
+    };
+}
+
+- (BOOL)hasValue { return self.valueText.length > 0 || self.secretLen > 0u; }
+
+- (BOOL)valueRepeatsLabel {
+    return self.valueText.length > 0 && [self.labelText isEqualToString:self.valueText];
+}
+
+- (UiAxName)nameKind {
+    return ui_ax_name(self.roleRaw, self.labelText.length > 0, self.hasValue && !self.valueRepeatsLabel);
+}
+
+- (UiAxValue)valueKind {
+    UiA11yNode n = [self record];
+    return ui_ax_value(&n, self.labelText.length > 0, self.hasValue, self.valueRepeatsLabel);
+}
+
+- (BOOL)isAccessibilityElement {
+    UiA11yNode n = [self record];
+    return ui_ax_is_layout(&n) ? NO : YES;
+}
+
 - (NSAccessibilityRole)accessibilityRole {
-    return ns_role_for(self.roleRaw);
+    return @(ui_ax_role(self.roleRaw));
 }
 
 - (NSAccessibilitySubrole)accessibilitySubrole {
-    if (self.roleRaw == UI_A11Y_ROLE_LIST_ITEM) return NSAccessibilityTableRowSubrole;
-    if (self.roleRaw == UI_A11Y_ROLE_DIALOG) return NSAccessibilityDialogSubrole;
-    if (self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD && (self.flagsRaw & UI_A11Y_FLAG_SECURE) != 0u) {
-        return NSAccessibilitySecureTextFieldSubrole;
-    }
-    return nil;
+    const char *sub = ui_ax_subrole(self.roleRaw);
+    return sub ? @(sub) : nil;
 }
 
+// macOS says the role in the reader's own language. The place in a list is in the index and the
+// row count, not in the words for the role.
 - (NSString *)accessibilityRoleDescription {
-    if (self.roleRaw == UI_A11Y_ROLE_HEADING) return @"heading";
-    if (self.roleRaw == UI_A11Y_ROLE_DIALOG) return @"dialog";
-    if (self.setSize > 0u && self.posInSet > 0u) {
-        return [NSString stringWithFormat:@"%u of %u", self.posInSet, self.setSize];
-    }
     return NSAccessibilityRoleDescription(self.accessibilityRole, self.accessibilitySubrole);
 }
 
-// Avoid duplicate VoiceOver speech: buttons speak via accessibilityTitle, static text
-// (label/heading) speaks via accessibilityValue when valueText is empty, and matching
-// labelText/valueText pairs are exposed only once.
 - (NSString *)accessibilityLabel {
-    if (self.labelText.length == 0) return nil;
-    if (self.roleRaw == UI_A11Y_ROLE_BUTTON) return nil;
-    // A switch speaks its label through accessibilityTitle and its state through the @0/@1 value.
-    if (self.roleRaw == UI_A11Y_ROLE_SWITCH) return nil;
-    if ((self.roleRaw == UI_A11Y_ROLE_LABEL || self.roleRaw == UI_A11Y_ROLE_HEADING) &&
-        self.valueText.length == 0 && self.secretValue.length == 0) {
-        return nil;
-    }
-    if (self.valueText.length > 0 && [self.labelText isEqualToString:self.valueText]) return nil;
-    return self.labelText;
+    return self.nameKind == UI_AX_NAME_LABEL ? self.labelText : nil;
 }
 
 - (NSString *)accessibilityTitle {
-    if ((self.roleRaw == UI_A11Y_ROLE_BUTTON || self.roleRaw == UI_A11Y_ROLE_SWITCH) &&
-        self.labelText.length > 0) {
-        return self.labelText;
+    return self.nameKind == UI_AX_NAME_TITLE ? self.labelText : nil;
+}
+
+- (NSString *)accessibilityHelp {
+    return self.helpText.length > 0 ? self.helpText : nil;
+}
+
+- (NSString *)accessibilityIdentifier {
+    return self.tagText.length > 0 ? self.tagText : nil;
+}
+
+- (id)accessibilityValue {
+    UiA11yNode n = [self record];
+    switch (self.valueKind) {
+        case UI_AX_VALUE_TEXT:
+            if (self.secretLen == 0u) return self.valueText;
+            return [[NSString alloc] initWithBytes:self.secretBytes length:self.secretLen encoding:NSUTF8StringEncoding];
+        case UI_AX_VALUE_NAME:  return self.labelText;
+        case UI_AX_VALUE_STATE: return @(ui_ax_state(&n, [self.valueText isEqualToString:@"mixed"]));
+        case UI_AX_VALUE_RANGE: return @(self.rangeNow);
+        case UI_AX_VALUE_LEVEL: return @(self.level);
+        case UI_AX_VALUE_NONE:  return nil;
     }
     return nil;
 }
 
-- (id)accessibilityValue {
-    // A check box value is always an explicit NSNumber: 0 = off, 1 = on, 2 = mixed.
-    if (self.roleRaw == UI_A11Y_ROLE_SWITCH) {
-        if ((self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u) return @1;
-        if ([self.valueText isEqualToString:@"mixed"]) return @2;
-        return @0;
-    }
-    if (self.secretValue.length > 0) {
-        return [[NSString alloc] initWithData:self.secretValue encoding:NSUTF8StringEncoding];
-    }
-    if (self.valueText.length > 0) {
-        if (self.roleRaw == UI_A11Y_ROLE_BUTTON && [self.valueText isEqualToString:self.labelText]) {
-            return (self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u ? @1 : nil;
-        }
-        return self.valueText;
-    }
-    if (self.roleRaw == UI_A11Y_ROLE_LABEL || self.roleRaw == UI_A11Y_ROLE_HEADING) {
-        return self.labelText.length > 0 ? self.labelText : nil;
-    }
-    if ((self.flagsRaw & UI_A11Y_FLAG_CHECKED) != 0u) return @1;
-    return nil;
+- (id)accessibilityMinValue {
+    UiA11yNode n = [self record];
+    return ui_ax_has_range(&n) ? @(self.rangeMin) : nil;
+}
+
+- (id)accessibilityMaxValue {
+    UiA11yNode n = [self record];
+    return ui_ax_has_range(&n) ? @(self.rangeMax) : nil;
 }
 
 // The OS may retain a removed object across a later reuse of the same id.
@@ -211,6 +245,8 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     self.store = nil;
     self.flagsRaw = UI_A11Y_FLAG_DISABLED;
     [self.childList removeAllObjects];
+    for (UiA11yElement *el in self.standIns.allValues) [el invalidateElement];
+    self.standIns = nil;
 }
 
 - (BOOL)isAccessibilityEnabled {
@@ -231,6 +267,8 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (NSInteger)accessibilityNumberOfCharacters {
+    // Not even how long a secret is.
+    if (self.roleRaw == UI_A11Y_ROLE_SECURE_FIELD) return 0;
     return (NSInteger)self.valueText.length;
 }
 
@@ -251,6 +289,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 
 - (void)setAccessibilityFocused:(BOOL)focused {
     if (!focused) return;
+    if (self.nodeId == 0uLL) { [self scrollToVisible]; return; }
     UiA11yStore *st = self.store;
     if (st) [st emitAction:UI_A11Y_ACT_FOCUS nodeId:self.nodeId];
 }
@@ -269,18 +308,57 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     return 0;
 }
 
+- (NSArray *)accessibilityRows {
+    UiA11yStore *st = self.store;
+    return st && self.roleRaw == UI_A11Y_ROLE_LIST ? [st rowsOf:self] : nil;
+}
+
+- (NSArray *)accessibilityVisibleRows {
+    if (self.roleRaw != UI_A11Y_ROLE_LIST) return nil;
+    NSMutableArray *rows = [NSMutableArray array];
+    for (UiA11yElement *child in self.childList) if (child.setSize > 0u) [rows addObject:child];
+    return rows;
+}
+
+- (NSArray *)accessibilitySelectedRows {
+    if (self.roleRaw != UI_A11Y_ROLE_LIST) return nil;
+    NSMutableArray *rows = [NSMutableArray array];
+    for (UiA11yElement *child in self.childList) if (child.isAccessibilitySelected) [rows addObject:child];
+    return rows;
+}
+
+- (NSArray *)accessibilityTabs {
+    if (self.roleRaw != UI_A11Y_ROLE_TAB_LIST) return nil;
+    return [self accessibilityChildren];
+}
+
 - (id)accessibilityParent {
     UiA11yStore *st = self.store;
     if (!st) return nil;
-    if (self.parentId != 0uLL) {
-        UiA11yElement *p = st.byId[@(self.parentId)];
-        if (p && p != self) return p;
+    // Boxes that only lay things out are left out of the tree, upwards as well as downwards.
+    uint64_t up = self.nodeId != 0uLL ? self.parentId : self.listId;
+    for (uint32_t depth = 0u; up != 0uLL && depth < A11Y_MAX_PARENT_DEPTH; depth++) {
+        UiA11yElement *p = st.byId[@(up)];
+        if (!p || p == self) break;
+        if ([p isAccessibilityElement]) return p;
+        up = p.parentId;
     }
     return st.hostView;
 }
 
 - (NSArray *)accessibilityChildren {
-    return [self.childList copy];
+    UiA11yStore *st = self.store;
+    if (!st) return @[];
+    if (self.roleRaw == UI_A11Y_ROLE_LIST) return [st rowsOf:self];
+    if (self.roleRaw == UI_A11Y_ROLE_EMBED && self.level > 0u && st.embedFn) {
+        // A native view is read where the page has it, not after the page.
+        NSView *view = (__bridge NSView *)st.embedFn(st.embedCtx, self.level - 1u);
+        if (view) {
+            [view setAccessibilityParent:self];
+            return NSAccessibilityUnignoredChildren(@[ view ]);
+        }
+    }
+    return [st shown:self.childList in:self];
 }
 
 - (NSRect)accessibilityFrame {
@@ -288,13 +366,65 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     return st ? [st screenFrameForElement:self] : NSZeroRect;
 }
 
-- (BOOL)accessibilityPerformPress {
-    if ((self.flagsRaw & UI_A11Y_FLAG_DISABLED) != 0u) return NO;
+- (BOOL)ask:(uint32_t)action if:(BOOL)allowed {
     UiA11yStore *st = self.store;
-    if (!st) return NO;
-    [st emitAction:UI_A11Y_ACT_PRESS nodeId:self.nodeId];
+    if (!allowed || !st || self.nodeId == 0uLL || (self.flagsRaw & UI_A11Y_FLAG_DISABLED) != 0u) return NO;
+    [st emitAction:action nodeId:self.nodeId];
     return YES;
 }
+
+- (BOOL)accessibilityPerformPress {
+    return [self ask:UI_A11Y_ACT_PRESS if:ui_ax_can_press(self.roleRaw)];
+}
+
+- (BOOL)accessibilityPerformIncrement {
+    return [self ask:UI_A11Y_ACT_INCREMENT if:(self.actionBits & UI_A11Y_CAN_INCREMENT) != 0u];
+}
+
+- (BOOL)accessibilityPerformDecrement {
+    return [self ask:UI_A11Y_ACT_DECREMENT if:(self.actionBits & UI_A11Y_CAN_DECREMENT) != 0u];
+}
+
+- (BOOL)accessibilityPerformShowMenu {
+    return [self ask:UI_A11Y_ACT_SHOW_MENU if:(self.actionBits & UI_A11Y_CAN_SHOW_MENU) != 0u];
+}
+
+// Only what a node can do is offered: without this every element would claim every action whose
+// method exists above.
+- (BOOL)isAccessibilitySelectorAllowed:(SEL)selector {
+    if (selector == @selector(accessibilityPerformPress)) return ui_ax_can_press(self.roleRaw);
+    if (selector == @selector(accessibilityPerformIncrement)) return (self.actionBits & UI_A11Y_CAN_INCREMENT) != 0u;
+    if (selector == @selector(accessibilityPerformDecrement)) return (self.actionBits & UI_A11Y_CAN_DECREMENT) != 0u;
+    if (selector == @selector(accessibilityPerformShowMenu)) return (self.actionBits & UI_A11Y_CAN_SHOW_MENU) != 0u;
+    return [super isAccessibilitySelectorAllowed:selector];
+}
+
+- (void)scrollToVisible {
+    UiA11yStore *st = self.store;
+    if (!st) return;
+    if (self.nodeId != 0uLL) [st emitAction:UI_A11Y_ACT_REVEAL nodeId:self.nodeId];
+    else [st emitAction:ui_ax_row_event(self.posInSet) nodeId:self.listId];
+}
+
+// Scrolling to an element has no method in the NSAccessibility protocol, only this action name,
+// which VoiceOver sends as its cursor moves. The two methods are the older interface to actions.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#pragma clang diagnostic ignored "-Wdeprecated-implementations"
+- (NSArray<NSAccessibilityActionName> *)accessibilityActionNames {
+    NSArray<NSAccessibilityActionName> *names = [super accessibilityActionNames] ?: @[];
+    return [names containsObject:kScrollToVisible] ? names : [names arrayByAddingObject:kScrollToVisible];
+}
+
+- (NSString *)accessibilityActionDescription:(NSAccessibilityActionName)action {
+    return NSAccessibilityActionDescription(action);
+}
+
+- (void)accessibilityPerformAction:(NSAccessibilityActionName)action {
+    if ([action isEqualToString:kScrollToVisible]) [self scrollToVisible];
+    else [super accessibilityPerformAction:action];
+}
+#pragma clang diagnostic pop
 
 - (id)accessibilityHitTest:(NSPoint)point {
     NSArray<UiA11yElement *> *kids = self.childList;
@@ -303,10 +433,15 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
         id hit = [child accessibilityHitTest:point];
         if (hit) return hit;
     }
-    return NSPointInRect(point, [self accessibilityFrame]) ? self : nil;
+    if (!NSPointInRect(point, [self accessibilityFrame])) return nil;
+    return [self isAccessibilityElement] ? self : [self accessibilityParent];
 }
 
 @end
+
+static bool is_field_role(uint8_t role) {
+    return role == UI_A11Y_ROLE_TEXT_FIELD || role == UI_A11Y_ROLE_SECURE_FIELD;
+}
 
 static uint64_t next_update_seq(UiA11yStore *st) {
     st.updateSeq += 1uLL;
@@ -366,8 +501,95 @@ static uint64_t next_update_seq(UiA11yStore *st) {
     return [view.window convertRectToScreen:wr];
 }
 
+// `kids` with each layout box replaced by what is in it, and without what the name of `owner`
+// says already.
+- (NSArray<UiA11yElement *> *)shown:(NSArray<UiA11yElement *> *)kids in:(UiA11yElement *)owner {
+    NSMutableArray<UiA11yElement *> *out = [NSMutableArray arrayWithCapacity:kids.count];
+    BOOL named = owner.labelText.length > 0;
+    for (UiA11yElement *el in kids) {
+        if (![el isAccessibilityElement]) [out addObjectsFromArray:[self shown:el.childList in:owner]];
+        else if (!owner || !ui_ax_hides(owner.roleRaw, named, el.roleRaw)) [out addObject:el];
+    }
+    return out;
+}
+
+// All the rows a list says it has, in order. Ones that are not built are stand-ins, made when
+// first asked for: an app nobody inspects never pays for them.
+- (NSArray<UiA11yElement *> *)rowsOf:(UiA11yElement *)list {
+    UiA11yElement *near = nil;
+    uint32_t first = 0u, last = 0u;
+    NSMutableArray<UiA11yElement *> *rest = [NSMutableArray array];
+    NSMutableDictionary<NSNumber *, UiA11yElement *> *built = [NSMutableDictionary dictionary];
+    for (UiA11yElement *el in list.childList) {
+        if (el.setSize == 0u || el.posInSet == 0u) { [rest addObject:el]; continue; }
+        built[@(el.posInSet)] = el;
+        if (first == 0u || el.posInSet < first) first = el.posInSet;
+        if (el.posInSet > last) { last = el.posInSet; near = el; }
+    }
+    if (!near) return [self shown:list.childList in:list];
+    uint32_t from = 0u, to = 0u;
+    ui_ax_row_span(near.setSize, first, last, &from, &to);
+    NSMutableArray<UiA11yElement *> *out = [NSMutableArray arrayWithCapacity:(NSUInteger)(to - from + 1u) + rest.count];
+    [out addObjectsFromArray:[self shown:rest in:list]];
+    for (uint32_t pos = from; pos <= to; pos++) {
+        NSNumber *key = @(pos);
+        UiA11yElement *el = built[key];
+        if (!el) {
+            if (!list.standIns) list.standIns = [NSMutableDictionary dictionary];
+            el = list.standIns[key];
+            if (!el) {
+                el = [[UiA11yElement alloc] initWithNodeId:0uLL store:self];
+                el.roleRaw = UI_A11Y_ROLE_LIST_ITEM;
+                el.listId = list.nodeId;
+                el.posInSet = pos;
+                list.standIns[key] = el;
+            }
+            el.setSize = near.setSize;
+            // Relative to the list, as a built row's bounds are.
+            el.parentId = list.nodeId;
+            el.relX = near.relX;
+            el.relW = near.relW;
+            el.relH = near.relH;
+            el.relY = ui_ax_row_y(pos, near.posInSet, near.relY, near.relH);
+        }
+        [out addObject:el];
+        if (pos == UINT32_MAX) break;
+    }
+    return out;
+}
+
+// The stand-in for the row that `n` now builds, or nil: it becomes that row.
+- (UiA11yElement *)takeStandInFor:(const UiA11yNode *)n {
+    if (n->pos_in_set == 0u || n->parent == 0uLL) return nil;
+    UiA11yElement *list = self.byId[@(n->parent)];
+    NSNumber *key = @(n->pos_in_set);
+    UiA11yElement *el = list.standIns[key];
+    if (!el) return nil;
+    [list.standIns removeObjectForKey:key];
+    el.nodeId = n->id;
+    el.listId = 0uLL;
+    return el;
+}
+
+// A row went out of being while someone reads its list: the same object stands in for it, without
+// its name, which may belong to another row by now.
+- (void)keepStandIn:(UiA11yElement *)el {
+    UiA11yElement *list = el.posInSet > 0u ? self.byId[@(el.parentId)] : nil;
+    if (!list.standIns || list.standIns[@(el.posInSet)]) { [el invalidateElement]; return; }
+    el.listId = list.nodeId;
+    el.nodeId = 0uLL;
+    el.flagsRaw = 0u;
+    el.actionBits = 0u;
+    el.labelText = @"";
+    el.valueText = @"";
+    el.helpText = @"";
+    el.tagText = @"";
+    [el.childList removeAllObjects];
+    list.standIns[@(el.posInSet)] = el;
+}
+
 - (void)emitAction:(uint32_t)action nodeId:(uint64_t)nodeId {
-    if (self.actionCb && nodeId != 0uLL) {
+    if (self.actionCb && action != 0u && nodeId != 0uLL) {
         self.actionCb(self.actionCtx, action, nodeId);
     }
 }
@@ -505,7 +727,7 @@ static bool store_cursor_rects(UiMacA11y *a, UiA11yStore *st, NSView *view, bool
     NSRect visible = view.visibleRect;
     if (max_n > 0u && !NSIsEmptyRect(visible)) {
         for (UiA11yElement *el in st.textFields) {
-            if (el.roleRaw != UI_A11Y_ROLE_TEXT_FIELD || !el.isAccessibilityEnabled) continue;
+            if (!is_field_role(el.roleRaw) || !el.isAccessibilityEnabled) continue;
             UiCursorRect q;
             if (quantize_cursor_rect([st viewFrameForElement:el], visible, &q)) {
                 buf[count++] = q;
@@ -561,6 +783,12 @@ UiMacA11y *ui_mac_a11y_create(void *ns_view_or_null, UiA11yActionCb cb, void *ct
     return a;
 }
 
+void ui_mac_a11y_set_embed(UiMacA11y *a, UiA11yEmbedFn fn, void *ctx) {
+    UiA11yStore *st = store_of(a);
+    st.embedFn = fn;
+    st.embedCtx = ctx;
+}
+
 void ui_mac_a11y_set_ui_scale(UiMacA11y *a, float ui_scale) {
     UiA11yStore *st = store_of(a);
     if (!st || !isfinite(ui_scale) || !(ui_scale > 0.0f)) return;
@@ -589,11 +817,12 @@ bool ui_mac_a11y_update(
         bool field_bounds_changed = false;
         bool ancestor_geometry_changed = false;
         NSMutableIndexSet *deleted = nil;
+        NSMutableArray<UiA11yElement *> *gone = nil;
         for (uint64_t i = 0; i < removed_count; i++) {
             NSNumber *key = @(removed[i]);
             UiA11yElement *el = st.byId[key];
             if (el) {
-                if (el.roleRaw == UI_A11Y_ROLE_TEXT_FIELD) {
+                if (is_field_role(el.roleRaw)) {
                     field_bounds_changed = true;
                     [st.textFields removeObject:el];
                 } else {
@@ -601,7 +830,9 @@ bool ui_mac_a11y_update(
                 }
                 if (!deleted) deleted = [NSMutableIndexSet indexSet];
                 [deleted addIndex:el.orderIndex];
-                [el invalidateElement];
+                // Its list may go in this same update, so what becomes of it waits for the end.
+                if (!gone) gone = [NSMutableArray array];
+                [gone addObject:el];
                 [st.byId removeObjectForKey:key];
                 structure_changed = true;
             }
@@ -612,6 +843,7 @@ bool ui_mac_a11y_update(
             [order removeObjectsAtIndexes:deleted];
             for (NSUInteger i = deleted.firstIndex; i < order.count; i++) order[i].orderIndex = i;
         }
+        for (UiA11yElement *el in gone) [st keepStandIn:el];
 
         NSView *view = st.hostView;
         NSMutableArray<UiA11yElement *> *title_changed_els = nil;
@@ -634,7 +866,7 @@ bool ui_mac_a11y_update(
             bool is_new = (el == nil);
             if (is_new) {
                 has_new = true;
-                el = [[UiA11yElement alloc] initWithNodeId:n->id store:st];
+                el = [st takeStandInFor:n] ?: [[UiA11yElement alloc] initWithNodeId:n->id store:st];
                 el.orderIndex = st.order.count;
                 el.addedSeq = seq;
                 st.byId[key] = el;
@@ -657,17 +889,15 @@ bool ui_mac_a11y_update(
                 have_prev_any = true;
             }
             NSString *next_label = utf8_slice(text_bytes, text_len, n->label_at, n->label_len);
-            // The value of a shown secret goes to bytes of ours and never into `valueText`.
-            bool secret = n->role != UI_A11Y_ROLE_TEXT_FIELD && (n->flags & UI_A11Y_FLAG_SECURE) != 0u;
+            // The tree sends no value for a secure field; should it ever, none is kept here. The value
+            // of a shown secret goes to bytes of ours and never into `valueText`.
+            bool secret = n->role != UI_A11Y_ROLE_SECURE_FIELD && (n->flags & UI_A11Y_FLAG_SECURE) != 0u;
             bool has_secret = secret && text_bytes && n->value_len > 0u && n->value_at <= text_len &&
                 n->value_len <= text_len - n->value_at;
-            bool secret_diff = el.secretValue.length != (has_secret ? n->value_len : 0u) ||
-                (has_secret && memcmp(el.secretValue.bytes, text_bytes + n->value_at, n->value_len) != 0);
-            if (secret_diff) {
-                [el wipeSecret];
-                if (has_secret) el.secretValue = [NSMutableData dataWithBytes:text_bytes + n->value_at length:n->value_len];
-            }
-            NSString *next_value = secret ? @"" : utf8_slice(text_bytes, text_len, n->value_at, n->value_len);
+            bool secret_diff = [el takeSecret:has_secret ? text_bytes + n->value_at : NULL length:has_secret ? n->value_len : 0u];
+            NSString *next_value = n->role == UI_A11Y_ROLE_SECURE_FIELD ? @""
+                : secret ? @"" : utf8_slice(text_bytes, text_len, n->value_at, n->value_len);
+            NSString *next_help = utf8_slice(text_bytes, text_len, n->help_at, n->help_len);
             if (!is_new) {
                 if (el.relX != n->x || el.relY != n->y || el.relW != n->w || el.relH != n->h ||
                     el.roleRaw != n->role) {
@@ -676,12 +906,13 @@ bool ui_mac_a11y_update(
                 if (view) {
                     bool label_diff = ![el.labelText isEqualToString:next_label];
                     bool value_diff = secret_diff || ![el.valueText isEqualToString:next_value];
-                    bool checked_diff = ((el.flagsRaw ^ n->flags) & UI_A11Y_FLAG_CHECKED) != 0u;
-                    if ((n->role == UI_A11Y_ROLE_BUTTON || n->role == UI_A11Y_ROLE_SWITCH) && label_diff) {
+                    uint8_t state_bit = n->role == UI_A11Y_ROLE_TAB ? UI_A11Y_FLAG_SELECTED : UI_A11Y_FLAG_CHECKED;
+                    bool checked_diff = ((el.flagsRaw ^ n->flags) & state_bit) != 0u || el.rangeNow != n->range_now;
+                    if (label_diff && ui_ax_name(n->role, true, next_value.length > 0) == UI_AX_NAME_TITLE) {
                         if (!title_changed_els) title_changed_els = [NSMutableArray array];
                         [title_changed_els addObject:el];
                     }
-                    bool static_text_diff = (n->role == UI_A11Y_ROLE_LABEL || n->role == UI_A11Y_ROLE_HEADING) &&
+                    bool static_text_diff = n->role == UI_A11Y_ROLE_LABEL &&
                                             label_diff && next_value.length == 0;
                     if (value_diff || checked_diff || static_text_diff) {
                         if (!value_changed_els) value_changed_els = [NSMutableArray array];
@@ -689,8 +920,8 @@ bool ui_mac_a11y_update(
                     }
                 }
             }
-            bool was_field = !is_new && (el.roleRaw == UI_A11Y_ROLE_TEXT_FIELD);
-            bool is_field = (n->role == UI_A11Y_ROLE_TEXT_FIELD);
+            bool was_field = !is_new && is_field_role(el.roleRaw);
+            bool is_field = is_field_role(n->role);
             if (was_field || is_field) {
                 bool disabled_diff = !is_new && (((el.flagsRaw ^ n->flags) & UI_A11Y_FLAG_DISABLED) != 0u);
                 bool geom_diff = is_new || el.parentId != n->parent ||
@@ -714,6 +945,13 @@ bool ui_mac_a11y_update(
             el.setSize = n->set_size;
             el.labelText = next_label;
             el.valueText = next_value;
+            el.helpText = next_help;
+            el.tagText = utf8_slice(text_bytes, text_len, n->tag_at, n->tag_len);
+            el.actionBits = n->actions;
+            el.level = n->level;
+            el.rangeNow = n->range_now;
+            el.rangeMin = n->range_min;
+            el.rangeMax = n->range_max;
         }
 
         if (distinct_count == st.order.count && full_reordered) {
@@ -885,6 +1123,12 @@ void *ui_mac_a11y_root_children(UiMacA11y *a) {
     return (__bridge void *)st.roots;
 }
 
+void *ui_mac_a11y_shown_roots(UiMacA11y *a) {
+    UiA11yStore *st = store_of(a);
+    if (!st) return NULL;
+    return (void *)CFAutorelease(CFBridgingRetain([st shown:st.roots in:nil]));
+}
+
 void *ui_mac_a11y_focused_element(UiMacA11y *a) {
     UiA11yStore *st = store_of(a);
     if (!st || st.focusId == 0uLL) return NULL;
@@ -900,6 +1144,13 @@ void *ui_mac_a11y_hit_test(UiMacA11y *a, float screen_x, float screen_y) {
     for (NSInteger i = (NSInteger)roots.count - 1; i >= 0; i--) {
         UiA11yElement *r = roots[(NSUInteger)i];
         id hit = [r accessibilityHitTest:pt];
+        if ([hit isKindOfClass:[UiA11yElement class]]) {
+            // The text of a control is part of the control.
+            UiA11yElement *el = hit;
+            id up = [el accessibilityParent];
+            UiA11yElement *owner = [up isKindOfClass:[UiA11yElement class]] ? up : nil;
+            if (owner && ui_ax_hides(owner.roleRaw, owner.labelText.length > 0, el.roleRaw)) hit = owner;
+        }
         if (hit) return (__bridge void *)hit;
     }
     return NULL;
@@ -916,6 +1167,7 @@ void ui_mac_a11y_detach(UiMacA11y *a) {
     st.hostView = nil;
     st.actionCb = NULL;
     st.actionCtx = NULL;
+    st.embedFn = NULL;
     a->cursor_rect_count = 0u;
 }
 
@@ -928,6 +1180,7 @@ void ui_mac_a11y_destroy(UiMacA11y *a) {
             st.hostView = nil;
             st.actionCb = NULL;
             st.actionCtx = NULL;
+    st.embedFn = NULL;
             for (UiA11yElement *el in st.order) {
                 [el invalidateElement];
             }

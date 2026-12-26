@@ -400,10 +400,12 @@ fn restore_frames<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg
 /// A native view took the keyboard: Blood's control that had it gives it up, unless it stands for
 /// that very slot.
 priv fn native_focus<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, host: u64, slot: u32, focused: bool) {
-    if focused && r.system.focus != .Some((host, slot)) {
+    if focused {
         let i: u64 = 0u64
         while i < r.live.len() {
-            if r.live[i].sh.host_handle() == host {
+            // A text field, least of all a secret one, never stands for a slot.
+            let stands = r.system.focus == .Some((host, slot)) && r.live[i].sh.core.ime_cursor.active == 0u32
+            if r.live[i].sh.host_handle() == host && !stands {
                 r.live[i].session.scene.eph.caret = .None
                 r.live[i].session.scene.eph.selection = .None
                 let _ = r.live[i].session.scene.eph.focus_to(ui.Id.none())
