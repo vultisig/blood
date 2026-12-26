@@ -96,6 +96,7 @@ pub enum Code {
     PrivacyViolation
     SealedFieldRead
     DbgInExternal
+    SecretFlow
 }
 
 /// Stable oracle spelling, from the same registry as Code.

@@ -172,6 +172,27 @@ test "item fn prints @inline(never) and @target_feature and they parse back" {
     assert try { let _ = print(d, blood.Presentation { name: "t.bad", docs: "", locals: [], slots: [] })?; false } catch { blood.Unsupported { feature, .. } => feature is blood.Feature.Construct { what: blood.Construct.Malformed } }
 }
 
+/// `@constant_time` prints bare, and with the names of its public parameters as the list spells them.
+test "item fn prints @constant_time and its public parameters, and they parse back" {
+    let d = blood.codec.empty_def()
+    d.refs = []
+    d.types = [std.meta.TyNode.Scalar { kind: std.meta.Scalar.U64 }, std.meta.TyNode.Str]
+    d.exprs = [std.meta.ExprNode.Lit { lit: std.meta.Literal.Str { value: "x" } }]
+    let word = blood.Param { binder: std.meta.Binder.View { ty: std.meta.Ty { id: 0 } }, attrs: [] }
+    let bare = blood.DefFn { type_params: [], budget: Option.None, todo: Option.None, params: [word.clone(), word.clone(), word], ret: std.meta.Ty { id: 1 }, from_clause: std.meta.FromClause { rows: [] }, errors: [], services: [], pre: [], post: [], body: std.meta.Expr { id: 0 }, overflow: std.meta.OverflowMode.Default, always_inline: false, constant_time: .Some(blood.DefConstantTime { public: [] }) }
+    let names = blood.Presentation { name: "t.ct", docs: "", locals: ["a", "b", "c"], slots: [] }
+    d.kind = blood.DefKind.Fn { func: bare.clone() }
+    let p_bare = print(d, names)?
+    assert p_bare.text.contains("@constant_time\n")
+    let b_bare = blood.parse(p_bare.text)?
+    assert b_bare.items[0].attrs.len() == 1 && b_bare.items[0].attrs[0].path == "constant_time" && b_bare.items[0].attrs[0].args.len() == 0
+    d.kind = blood.DefKind.Fn { func: blood.DefFn { constant_time: .Some(blood.DefConstantTime { public: [0u32, 2u32] }), ..bare } }
+    let p_listed = print(d, names)?
+    assert p_listed.text.contains("@constant_time(public: [a, c])\n")
+    let b_listed = blood.parse(p_listed.text)?
+    assert b_listed.items[0].attrs.len() == 1 && b_listed.items[0].attrs[0].args.len() == 1 && b_listed.items[0].attrs[0].args[0].key == "public"
+}
+
 test "service ops print every short from form and reparses" {
     let d = blood.codec.empty_def()
     d.refs = []

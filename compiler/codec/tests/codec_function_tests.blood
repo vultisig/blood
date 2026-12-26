@@ -871,6 +871,26 @@ test "@inline(never) and @target_feature round-trip on item and member functions
     assert fn_impl_ok(true, 3u16, true)
 }
 
+/// `@constant_time` is interface: a caller's check reads the public positions, so both the stem and
+/// the interface stem move with them; positions out of range or order are refused both ways.
+test "@constant_time round-trips with its public positions and changes the interface" {
+    let plain_bytes = encode(fn_unit_def())?
+    let bare = encode(fn_def_of(blood.DefFn { constant_time: .Some(blood.DefConstantTime { public: [] }), ..fn_ext_func(false, 0u16, std.meta.OverflowMode.Default) }))?
+    assert bare.len() == plain_bytes.len() + 3
+    assert bare[bare.len() - 3] == EXT_CONSTANT_TIME
+    let back = decode(bare.view_of())?
+    assert match back.kind { blood.DefKind.Fn { func } => func.constant_time is .Some(ct) && ct.public.len() == 0, _ => false }
+    assert encode(back)? == bare
+    let plain_back = decode(plain_bytes.view_of())?
+    assert match plain_back.kind { blood.DefKind.Fn { func } => func.constant_time is .None, _ => false }
+    assert back.stem != plain_back.stem && back.iface_stem != plain_back.iface_stem
+    let both = encode(fn_def_of(blood.DefFn { constant_time: .Some(blood.DefConstantTime { public: [] }), ..fn_ext_func(true, 3u16, std.meta.OverflowMode.Wrap) }))?
+    assert match decode(both.view_of())?.kind { blood.DefKind.Fn { func } => func.constant_time is .Some && func.inline_never && func.target_features == 3u16 && func.overflow is std.meta.OverflowMode.Wrap, _ => false }
+    // The unit fixture has no parameters: any public position is out of range on both sides.
+    assert fn_read_rejects(fn_with_byte(bare.view_of(), bare.len() - 2, 1u8))
+    assert try { let _ = encode(fn_def_of(blood.DefFn { constant_time: .Some(blood.DefConstantTime { public: [0u32] }), ..fn_ext_func(false, 0u16, std.meta.OverflowMode.Default) }))?; false } catch { Malformed { .. } => true, Unsupported { .. } => false }
+}
+
 /// Malformed extension bytes and contradictory flag pairs are refused on both `put_fn_at` and `read_fn_at`.
 test "@inline(never) and @target_feature extension malformed forms are rejected" {
     let plain_bytes = encode(fn_unit_def())?
