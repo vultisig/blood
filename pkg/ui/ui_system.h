@@ -10,6 +10,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
@@ -35,6 +36,9 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_FOCUS_SURFACE 7u // u32 slot
 #define UI_SYS_DRAG_FILE     8u // u32 id, str file name, str uniform type identifier
 #define UI_SYS_FILE_DONE     9u // u32 token, u8 1 when the file was written
+#define UI_SYS_FRAME_LOG     64u // u8 1 starts noting when each frame of the window is shown
+#define UI_SYS_FRAME_REPORT  65u // frames of UI_SYS_FRAME_NUMBERS u64 each, added to the file named by BLOOD_UI_FRAMES
+#define UI_SYS_FRAME_NUMBERS 13u // ui.FrameLog.pack; an empty frame (number 0) begins a window
 #define UI_SYS_FRAME_NAME    10u // str; answers content width << 32 | height in points
 #define UI_SYS_DRAG_PICTURE  11u // u32 id, str file name, u32 picture, u32 picture shown at the pointer or 0
 // The two below are answered here, on every platform.
@@ -49,6 +53,11 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_APPEARANCE 17u // u32 UI_LOOK_*
 #define UI_SYS_IDLE_MS    19u // u32 since the last key, click, wheel or pointer motion in the app
 #define UI_SYS_DROP_PATHS 18u // key | token << 32: a str for each path; taken once copied
+// UI_SYS_FRAME_TIME_BYTES a frame, oldest first, taken once copied: as many whole ones as fit in
+// `cap`, and the bytes copied are returned.
+#define UI_SYS_FRAME_TIMES 66u
+#define UI_SYS_FRAME_WANTED 67u // 1 when BLOOD_UI_FRAMES names a file
+#define UI_SYS_FRAME_TIME_BYTES 24u // u64 frame number, u64 ns when shown (all ones: never), u64 ns on the GPU
 #define UI_SYS_PICTURE_BYTES 20u // key | token << 32: taken once copied
 
 #define UI_SYS_DATE_SIZE     21u // u32 u32 width and height in points of a date field; nothing where there is none
@@ -169,6 +178,7 @@ typedef struct UiSysSurface {
 // app's event wait return, after an event was queued.
 static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_t *data, uint64_t len);
 static bool     ui_system_platform_look(uint32_t *bits_out);
+static uint64_t ui_system_platform_frame_times(uint64_t host, uint8_t *out, uint64_t cap);
 static void     ui_system_platform_wake(void);
 static bool     ui_system_platform_idle(uint32_t *ms_out);
 static bool     ui_system_platform_date_size(uint32_t size_out[2]);
@@ -355,7 +365,7 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
     UiSysReader r = ui_sys_reader(data, len);
     if (r.bad) return false;
     if (key == UI_SYS_FIELD_TEXT) return len <= UI_SYS_FIELD_TEXT_MAX;
-    if (len == 0u) return key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE;
+    if (len == 0u) return (key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE) || key == UI_SYS_FRAME_LOG;
     // A name for the user's settings: letters, digits, '.', '-' and '_'.
     if (key == UI_SYS_FRAME_NAME) {
         UiSysStr name = ui_sys_str(&r);
@@ -386,6 +396,7 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
         case UI_SYS_ACCEPT_FILES:
             return ui_sys_u8(&r) <= 3u && !r.bad && r.at == r.end;
         case UI_SYS_DROP_VERDICT:
+        case UI_SYS_FRAME_LOG:
             return ui_sys_u8(&r) <= 1u && !r.bad && r.at == r.end;
         case UI_SYS_SURFACES: {
             UiSysSurface sf;
@@ -424,6 +435,8 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
         case UI_SYS_FILE_DONE:
             (void)ui_sys_u32(&r);
             return ui_sys_u8(&r) <= 1u && !r.bad && r.at == r.end;
+        case UI_SYS_FRAME_REPORT:
+            return len % (UI_SYS_FRAME_NUMBERS * 8u) == 0u;
         default:
             return false;
     }
@@ -706,6 +719,37 @@ static inline void ui_system_forget_host(uint64_t host) {
     sys_unlock();
 }
 
+// The frame recorder's file. Only the environment names it, so a program cannot be made to write
+// elsewhere through this key. The first report of the process replaces what the file held.
+static const char *sys_frame_file(void) {
+    const char *path = getenv("BLOOD_UI_FRAMES");
+    return path && path[0] ? path : NULL;
+}
+
+static uint64_t sys_frame_report(const uint8_t *data, uint64_t len) {
+    static bool begun = false; // under g_sys_mu
+    const char *path = sys_frame_file();
+    if (!path) return 0u;
+    sys_lock();
+    FILE *f = fopen(path, begun ? "ab" : "wb");
+    bool ok = f != NULL;
+    for (uint64_t at = 0u; ok && at + UI_SYS_FRAME_NUMBERS * 8u <= len; at += UI_SYS_FRAME_NUMBERS * 8u) {
+        uint64_t n[UI_SYS_FRAME_NUMBERS] = { 0 };
+        for (uint32_t i = 0u; i < UI_SYS_FRAME_NUMBERS * 8u; i++) n[i / 8u] |= (uint64_t)data[at + i] << (8u * (i % 8u));
+        if (n[0] == 0u) {
+            ok = fputs("window,kind,after,clock_ns,submit_ns,shown_ns,gpu_ns,update_ns,draw_ns,layout_ns,encode_ns,submit_work_ns,allocs\n", f) >= 0;
+            continue;
+        }
+        for (uint32_t i = 0u; ok && i < UI_SYS_FRAME_NUMBERS; i++) {
+            ok = fprintf(f, "%llu%c", (unsigned long long)n[i], i + 1u < UI_SYS_FRAME_NUMBERS ? ',' : '\n') > 0;
+        }
+    }
+    if (f && fclose(f) != 0) ok = false;
+    if (ok) begun = true;
+    sys_unlock();
+    return ok ? 1u : 0u;
+}
+
 uint64_t blood_ui_system_set(uint64_t host, uint64_t key, const uint8_t *data, uint64_t len) {
     if (key == UI_SYS_PICTURE) {
         uint32_t token = ui_system_put_picture(0u, data, len);
@@ -716,6 +760,7 @@ uint64_t blood_ui_system_set(uint64_t host, uint64_t key, const uint8_t *data, u
         return 1u;
     }
     if (!ui_system_check(key, data, len)) return 0u;
+    if (key == UI_SYS_FRAME_REPORT) return sys_frame_report(data, len);
     uint64_t done = ui_system_platform_set(host, (uint32_t)key, data, len);
     if (key == UI_SYS_DRAG_PICTURE) {
         // The platform took them out if it is dragging them; if not, nobody else will.
@@ -735,6 +780,8 @@ uint64_t blood_ui_system_get(uint64_t host, uint64_t key, uint8_t *out, uint64_t
         if (out && cap >= 4u) sys_put_u32(out, bits);
         return 4u;
     }
+    if (key == UI_SYS_FRAME_WANTED) return sys_frame_file() ? 1u : 0u;
+    if (key == UI_SYS_FRAME_TIMES) return out ? ui_system_platform_frame_times(host, out, cap) : 0u;
     if (key == UI_SYS_IDLE_MS) {
         uint32_t ms = 0u;
         if (!ui_system_platform_idle(&ms)) return 0u;
@@ -789,6 +836,10 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
     return 0u;
 }
 static bool ui_system_platform_look(uint32_t *bits_out) { (void)bits_out; return false; }
+static uint64_t ui_system_platform_frame_times(uint64_t host, uint8_t *out, uint64_t cap) {
+    (void)host; (void)out; (void)cap;
+    return 0u;
+}
 static void ui_system_platform_wake(void) {}
 static bool ui_system_platform_idle(uint32_t *ms_out) { (void)ms_out; return false; }
 static bool ui_system_platform_date_size(uint32_t size_out[2]) { (void)size_out; return false; }

@@ -183,6 +183,7 @@ priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, kind: ui
             || (lw.sh.core.pending_onscreen.pending && lw.sh.core.pending_onscreen.sync_surfaces)
         let flags = if sync { ui.PRESENT_SYNC_TX } else { 0u64 }
         // `Cmds.after` timers wake via poll timeout + synthetic `EV_TICK`, not the display link.
+        lw.sh.frames.clock(lw.session.scene.now_ns)
         let _ = lw.sh.flush_with_anim(bytes, kind, active, active, flags)
     }
     if lw.pending_reveal && kind_visible(lw.spec.kind) && !lw.sh.has_pending_submit() {
@@ -190,6 +191,7 @@ priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, kind: ui
         lw.pending_reveal = false
         lw.host_vis = .Visible
     }
+    lw.sh.frames.leave()
 }
 
 priv fn apply_panel_origin<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, pt: ui.app.Point) needs { ui.WindowHost } {
@@ -795,6 +797,7 @@ pub fn Runner.find_slot<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: Wi
 /// pass `mut lw.sh` or `mut lw.session.scene.draft` without indexing; pair with `restore_slot`.
 @budget(max_heap_allocs: 0)
 pub fn Runner.take_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) -> Option<ui.app.WindowSlot<WinId, Msg>> {
+    if ix < r.live.len() { r.live[ix].sh.frames.enter(.Draw) }
     vec_swap_remove_opt(mut r.live, ix)
 }
 
@@ -802,6 +805,7 @@ pub fn Runner.take_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) -
 /// preserving the original slot ordering.
 pub fn Runner.restore_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64, move lw: ui.app.WindowSlot<WinId, Msg>) {
     let tail = r.live.len()
+    lw.sh.frames.leave()
     r.live.push(move lw)
     if ix < tail { r.live.swap(ix, tail) }
 }
@@ -979,6 +983,7 @@ priv fn advance_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.Tur
             r.cur_slot += 1u64
             continue
         }
+        r.live[ix].sh.frames.enter(.Layout)
         ui.engine.sync_field_clipboard_out(mut r.live[ix].session.scene, r.live[ix].sh.host_handle())
         let ht = r.live[ix].session.scene.slab.laid.begin_host(r.live[ix].sh)
         ui.prepare_host_measure_window(mut r.live[ix].session.scene, ht)
@@ -1023,6 +1028,7 @@ pub fn Runner.after_step_draw<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> u
         return .Draw { slot: ix }
     }
     r.measure_passes = 0u8
+    r.live[ix].sh.frames.enter(.Layout)
     ui.swap_draw_target(mut r.live[ix].session.scene)
     ui.step_end_draw(mut r.live[ix].session.scene, r.step_ctx.kind)
     let kind = ui.engine.step_finish_host(mut r.live[ix].session.scene, mut r.live[ix].sh, r.step_text, r.step_ctx)
@@ -2105,7 +2111,9 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
             r.live[ix].focused = false
             queue_window_change_for(mut r, ix)
         }
+        r.live[ix].sh.frames.enter(.Update)
         let (rd, pump) = ui.engine.RouteDriver.begin_step(mut r.live[ix].sh, ev, mut r.live[ix].session.scene)
+        r.live[ix].sh.frames.leave()
         if !(pump is .Done) {
             r.route = move rd
             r.cur_slot = ix
@@ -2334,7 +2342,9 @@ pub fn Runner.after_route_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: 
     let ix = r.cur_slot
     let rd0 = move r.route
     r.route = ui.engine.RouteDriver.idle()
+    r.live[ix].sh.frames.enter(.Update)
     let (rd, pump) = ui.engine.RouteDriver.after_step_draw(move rd0, mut r.live[ix].sh, mut r.live[ix].session.scene)
+    r.live[ix].sh.frames.leave()
     if !(pump is .Done) {
         r.route = move rd
         return pump_to_turn(ix, move pump)
@@ -2659,12 +2669,14 @@ pub fn Runner.after_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app
 
 /// Takes the reusable `Cmds<Msg>` sink for `slot` right before invoking `on`.
 pub fn Runner.begin_on<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64) -> ui.Cmds<Msg> {
+    r.live[slot].sh.frames.enter(.Update)
     ui.dispatch_prepare(mut r.live[slot].session.scene)
 }
 
 /// Commits `sink` for `slot` right after invoking `on` (preparing `draft` for the follow-up draw).
 pub fn Runner.end_on<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64, move sink: ui.Cmds<Msg>) {
     ui.dispatch_commit(mut r.live[slot].session.scene, move sink)
+    r.live[slot].sh.frames.leave()
 }
 
 /// Internal to `@inline` `Runner.send`: returns `(slot, cmd_floor)` or `None` if closed.
