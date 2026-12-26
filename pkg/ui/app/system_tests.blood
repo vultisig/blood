@@ -236,6 +236,41 @@ test "pictures nobody took or read are overwritten: at the drop, and at the end"
     }
 }
 
+priv const DATE: str = "03000000ef070000070000000800000006000000c39c62657221"
+
+/// What was last sent about date fields, after `shell` declared these days in slot 3.
+priv fn dates_sent(mut r: ui.app.Runner<SWin, SMsg>, days: [ui.Day]) -> str needs { ui.WindowHost } {
+    r.sh.clear()
+    r.sh.window(.Main, "Main", 200.0, 100.0)
+    for i in 0u64..days.len { r.sh.date_field(3u32, "Über!", days[i]) }
+    r.system.out.clear()
+    reconcile_dates(mut r)
+    hex(r.system.out)
+}
+
+test "a date field is sent when it changes, taken away when it goes, and put back when the app refuses a day" {
+    provide { ui.WindowHost } {
+        let r = c_open()
+        defer r.close()
+        let (day, other) = (ui.Day { year: 2031u32, month: 7u32, day: 8u32 }, ui.Day { year: 1999u32, month: 7u32, day: 8u32 })
+        assert dates_sent(mut r, [day]) == DATE
+        assert dates_sent(mut r, [day]) == ""
+        // The user picks one. The app takes it over: nothing to send, the field has it already.
+        take_system(mut r, .Date { host: 0u64, slot: 3u32, day: other })
+        assert r.system.queue.len() == 1u64 && r.system.queue[0u64] == .DatePicked { slot: 3u32, day: other }
+        assert dates_sent(mut r, [other]) == ""
+        // The app refuses this one and goes on declaring its own.
+        take_system(mut r, .Date { host: 0u64, slot: 3u32, day })
+        assert dates_sent(mut r, [other]).starts_with("03000000cf07")
+        // A day that is not real is as good as none.
+        assert dates_sent(mut r, [ui.Day { year: 2031u32, month: 2u32, day: 30u32 }]) == "03000000"
+        assert r.system.dates.is_empty()
+        r.system.queue.clear()
+        take_system(mut r, .Date { host: 0u64, slot: 3u32, day })
+        assert r.system.queue.is_empty()
+    }
+}
+
 test "a window is told what it may take when that changes, files and pictures together" {
     provide { ui.WindowHost } {
         let r = c_open()
