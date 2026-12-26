@@ -209,6 +209,7 @@ typedef struct MacShell {
     uint32_t           ime_preedit_sel_start;
     uint32_t           ime_preedit_sel_end;
     UiImeCommitQueue   ime_commits;
+    UiImeDoc           ime_doc;
     bool               ime_handled_key;
     bool               ime_in_key;
     bool               ime_had_preedit;
@@ -1038,6 +1039,7 @@ static OSStatus on_hotkey(EventHandlerCallRef next, EventRef ev, void *user_data
 
 static uint32_t first_scalar(NSString *str);
 
+static void *sys_a11y_embed(void *ctx, uint32_t slot);
 static void on_a11y_action(void *ctx, uint32_t action, uint64_t node_id) {
     MacShell *s = (MacShell *)ctx;
     if (!s || node_id == 0uLL) return;
@@ -1174,6 +1176,20 @@ static void snapshot_ime_preedit(MacShell *s, ImePreeditSnap *out) {
     out->sel_end = s->ime_preedit_sel_end <= len ? s->ime_preedit_sel_end : len;
     if (out->sel_end < out->sel_start) out->sel_end = out->sel_start;
     pthread_mutex_unlock(&s->mu);
+}
+
+// Selects what the text now arriving replaces. When the queue cannot take the selection the text
+// still goes in, at the caret, as it always did.
+static bool ime_push_replacement_locked(MacShell *s, NSRange range, uint64_t ts) {
+    int32_t from = 0, to = 0;
+    if (range.location == NSNotFound) return false;
+    if (!ui_ime_replaces((uint64_t)range.location, (uint64_t)range.length, s->ime_cursor.active != 0u, s->ime_preedit_len,
+                         s->ime_cursor.sel_start, s->ime_cursor.sel_end, &from, &to)) return false;
+    // Leave room for the text itself and for the end of a composition before it.
+    while (inbox_free_locked(s) < 3u) {
+        if (!ui_inbox_evict_one(s->inbox, INBOX_CAP, s->inbox_head, &s->inbox_tail)) return false;
+    }
+    return inbox_push_locked(s, (HostEvent){ .kind = UI_EV_SELECT, .mods = 0u, .a = from, .b = to, .t_ns = ts });
 }
 
 static NSString *plain_string_from_ime(id string) {
@@ -1688,8 +1704,8 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
 - (NSArray *)accessibilityChildren {
     BORROW_SHELL(s, self.shellHandle);
     if (!s || !s->a11y) return @[];
-    NSArray *kids = (__bridge NSArray *)ui_mac_a11y_root_children(s->a11y);
-    return kids ? [kids copy] : @[];
+    NSArray *kids = (__bridge NSArray *)ui_mac_a11y_shown_roots(s->a11y);
+    return kids ?: @[];
 }
 
 - (id)accessibilityFocusedUIElement {
@@ -1716,7 +1732,6 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
 
 // --- NSTextInputClient (CJK / dead-key IME; queries read committed s->ime_cursor snapshot) ---
 - (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
-    (void)replacementRange;
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
     NSString *str = plain_string_from_ime(string);
@@ -1725,7 +1740,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     uint64_t ts = shell_now_ns(s);
     uint32_t scalar = first_scalar(str);
     pthread_mutex_lock(&s->mu);
-    bool pushed = false;
+    bool pushed = raw_len > 0u && ime_push_replacement_locked(s, replacementRange, ts);
     bool composed = s->ime_preedit_len > 0u || s->ime_had_preedit;
     bool repeat = s->ime_in_key && s->ime_key_repeat && !composed;
     s->ime_had_preedit = false;
@@ -1793,7 +1808,6 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
 }
 
 - (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
-    (void)replacementRange;
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
     NSString *str = plain_string_from_ime(string);
@@ -1811,6 +1825,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     }
     uint64_t ts = shell_now_ns(s);
     pthread_mutex_lock(&s->mu);
+    if (copy_len > 0u) (void)ime_push_replacement_locked(s, replacementRange, ts);
     if (copy_len > 0u) memcpy(s->ime_preedit, utf8, copy_len);
     s->ime_preedit[copy_len] = '\0';
     s->ime_preedit_len = copy_len;
@@ -1898,22 +1913,19 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     if (actualRange) *actualRange = NSMakeRange(NSNotFound, 0);
     BORROW_SHELL(s, self.shellHandle);
     if (!s || range.location == NSNotFound) return nil;
-    ImePreeditSnap snap;
-    snapshot_ime_preedit(s, &snap);
-    if (snap.len == 0u) return nil;
-    NSUInteger anchor = snap.cursor.active ? (NSUInteger)snap.cursor.sel_start : 0u;
-    NSRange inter = NSIntersectionRange(range, NSMakeRange(anchor, utf8_byte_offset_to_utf16(snap.bytes, snap.len, snap.len)));
-    if (inter.length == 0u) return nil;
-    uint32_t b0 = utf16_offset_to_utf8(snap.bytes, snap.len, inter.location - anchor);
-    uint32_t b1 = utf16_offset_to_utf8(snap.bytes, snap.len, (inter.location - anchor) + inter.length);
-    if (b1 <= b0) return nil;
-    NSString *sub = [[NSString alloc] initWithBytes:snap.bytes + b0 length:(NSUInteger)(b1 - b0) encoding:NSUTF8StringEncoding];
+    uint8_t out[UI_IME_DOC_CAP + UI_IME_BUF_CAP];
+    uint64_t loc = 0u, len = 0u;
+    pthread_mutex_lock(&s->mu);
+    const UiImeCursor *c = &s->ime_cursor;
+    size_t n = c->active == 0u && s->ime_preedit_len == 0u ? 0u
+        : ui_ime_substring(&s->ime_doc, c->active ? c->sel_start : 0u, c->active ? c->sel_end : 0u,
+                           (const uint8_t *)s->ime_preedit, s->ime_preedit_len,
+                           (uint64_t)range.location, (uint64_t)range.length, out, sizeof(out), &loc, &len);
+    pthread_mutex_unlock(&s->mu);
+    NSString *sub = n > 0u ? [[NSString alloc] initWithBytes:out length:(NSUInteger)n encoding:NSUTF8StringEncoding] : nil;
+    ui_ime_wipe(out, n);
     if (!sub) return nil;
-    if (actualRange) {
-        NSUInteger a0 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, b0);
-        NSUInteger a1 = utf8_byte_offset_to_utf16(snap.bytes, snap.len, b1);
-        *actualRange = NSMakeRange(anchor + a0, a1 >= a0 ? (a1 - a0) : 0u);
-    }
+    if (actualRange) *actualRange = NSMakeRange((NSUInteger)loc, (NSUInteger)len);
     return [[NSAttributedString alloc] initWithString:sub];
 }
 
@@ -2729,6 +2741,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
 
         s->metal_trace = ui_metal_trace_enabled(s->metal);
         s->a11y = ui_mac_a11y_create((__bridge void *)mv, on_a11y_action, s);
+        ui_mac_a11y_set_embed(s->a11y, sys_a11y_embed, s);
         ui_metal_set_icon_ready_cb(s->metal, on_icon_ready, s);
         ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
 
@@ -5166,6 +5179,7 @@ static void finish_close_shell(MacShell *s) {
     free(s->overlay_hits_heap);
     s->overlay_hits_heap = NULL;
     s->overlay_hits_len = 0u;
+    ui_ime_doc_set(&s->ime_doc, NULL, 0u);
     pthread_cond_destroy(&s->cv);
     pthread_mutex_destroy(&s->mu);
     pthread_mutex_destroy(&s->a11y_mu);
@@ -5223,6 +5237,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     UiMacA11y *old_a11y = NULL;
     pthread_mutex_lock(&s->a11y_mu);
     UiMacA11y *fresh_a11y = ui_mac_a11y_create(s->headless ? NULL : (__bridge void *)s->metal_view, on_a11y_action, s);
+    ui_mac_a11y_set_embed(fresh_a11y, sys_a11y_embed, s);
     if (fresh_a11y) ui_mac_a11y_set_ui_scale(fresh_a11y, s->ui_scale);
     pthread_mutex_lock(&s->mu);
     if (ui_shell_core_is_closing(&s->core) || ui_shell_core_live_active(&s->core)) {
@@ -5248,6 +5263,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->middle_drag_owner = 0u;
     s->pointer_on_sibling = false;
     s->ime_cursor = (UiImeCursor){ 0 };
+    ui_ime_doc_set(&s->ime_doc, NULL, 0u);
     s->ime_preedit_len = 0u;
     s->ime_preedit_sel_start = 0u;
     s->ime_preedit_sel_end = 0u;

@@ -35,6 +35,8 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_FOCUS_SURFACE 7u // u32 slot
 #define UI_SYS_DRAG_FILE     8u // u32 id, str file name, str uniform type identifier
 #define UI_SYS_FILE_DONE     9u // u32 token, u8 1 when the file was written
+#define UI_SYS_FIELD_TEXT    32u // UTF-8: the focused field's text, for the input method; never a secure field's
+#define UI_SYS_FIELD_TEXT_MAX 4096u
 
 // Keys of blood_ui_system_get: returns the full length, and copies only when `cap` holds it all.
 #define UI_SYS_NEXT_EVENT 16u // taken off the queue once copied
@@ -294,6 +296,7 @@ static inline bool sys_check_items(UiSysReader *r, bool bar) {
 static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t len) {
     UiSysReader r = ui_sys_reader(data, len);
     if (r.bad) return false;
+    if (key == UI_SYS_FIELD_TEXT) return len <= UI_SYS_FIELD_TEXT_MAX;
     if (len == 0u) return key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE;
     switch (key) {
         case UI_SYS_MENU_BAR:

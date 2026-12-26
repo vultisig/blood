@@ -1339,6 +1339,10 @@ pub struct Shown {
     field_text: Vec<u8> = []
     field_preedit_node: u32 = ui.NO_NODE
     ime_cursor: ui.ImeCursor = ui.ImeCursor.inactive()
+    /// Where the focused field's value is in `Decl.bytes`, for the input method. No bytes for a
+    /// secure field.
+    ime_text_at: u32 = 0u32
+    ime_text_len: u32 = 0u32
     /// Lazy snapshots of `fade_exit` text/button payloads: `0..ghost_texts_from` for live rows,
     /// `ghost_texts_from..` for exiting ghosts (evicted ghost slots set `node = ui.NO_NODE`).
     fade_texts: Vec<ui.engine.FadeText> = []
@@ -1442,6 +1446,8 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.ghost_bytes_from = 0u32
     s.field_preedit_node = ui.NO_NODE
     s.ime_cursor = ui.ImeCursor.inactive()
+    s.ime_text_at = 0u32
+    s.ime_text_len = 0u32
     s.focus_anchor = ui.NO_NODE
     s.focus_visible = false
     s.has_hover_effects = false
