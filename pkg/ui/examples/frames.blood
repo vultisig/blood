@@ -32,6 +32,8 @@ pub enum Play {
     Type
     /// The window grows and shrinks each refresh.
     Resize
+    /// A spinner, as while the app waits for something; macOS turns it without a frame.
+    Spin
     /// The ring turns while `update` is busy for 50 ms once a second.
     Busy
     /// The list scrolled under a bar and a capsule, solid or of glass: what the material costs.
@@ -47,12 +49,13 @@ pub fn Play.name(p: ui.frames.Play) -> str {
         .Type => "type"
         .Resize => "resize"
         .Busy => "busy"
+        .Spin => "spin"
         .Bars { glass } => if glass { "glass" } else { "solid" }
     }
 }
 
 pub fn plays() -> Vec<ui.frames.Play> {
-    [.List { rows: 1_000u64 }, .List { rows: 10_000u64 }, .Wheel { rows: 1_000u64 }, .Push, .Ring, .Type, .Resize, .Busy, .Bars { glass: false }, .Bars { glass: true }]
+    [.List { rows: 1_000u64 }, .List { rows: 10_000u64 }, .Wheel { rows: 1_000u64 }, .Push, .Ring, .Type, .Resize, .Busy, .Spin, .Bars { glass: false }, .Bars { glass: true }]
 }
 
 @derive(Eq, Show, Copy)
@@ -85,7 +88,7 @@ pub fn Bench.new(play: ui.frames.Play) -> ui.frames.Bench {
     let n = match play {
         .List { rows } => rows
         .Wheel { rows } => rows
-        .Ring | .Busy => 0u64
+        .Ring | .Busy | .Spin => 0u64
         _ => 1_000u64
     }
     let rows = Vec.with_capacity<Row>(n)
@@ -209,6 +212,7 @@ pub fn bench_draw(s: ui.frames.Bench, mut v: ui.View<ui.frames.Msg>) {
                 }
             }
             if (s.play is .Ring) || (s.play is .Busy) || (s.play is .Wheel { .. }) { draw_ring(s, mut v) }
+            if s.play is .Spin { ui.kit.spinner(mut v, "busy", 32.0, accent()) }
             if s.has_list() { draw_list(s, mut v) }
         }
         if s.play is .Bars { glass } {
@@ -260,7 +264,7 @@ pub fn windowless(play: ui.frames.Play, frames: u64, hz: u64) -> ui.FrameLog nee
         sh.frames.enter(.Update)
         w.input_with(mut s, .Tick { now_ns: now }, bench_draw, windowless_on)
         // The scene moves on by itself; `invalidate` stands for the message that says so.
-        if !(play is .Ring) && !(play is .Busy) && !(play is .Wheel { .. }) {
+        if !(play is .Ring) && !(play is .Busy) && !(play is .Spin) && !(play is .Wheel { .. }) {
             let was_w = s.w
             s.step(now)
             if !(play is .Push) && !(play is .Type) || s.last_ns == s.flip_ns { w.invalidate() }
@@ -291,7 +295,7 @@ priv fn windowless_on(mut s: ui.frames.Bench, move msg: ui.frames.Msg, move cmds
 priv fn shell_of(s: ui.frames.Bench, mut sh: ui.app.Shell<ui.app.Main, ui.frames.Msg>) {
     sh.window(ui.app.MAIN, "ui frames", W, H)
     match s.play {
-        .Ring | .Busy => sh.every("second", std.time.seconds(1i64), .Second)
+        .Ring | .Busy | .Spin => sh.every("second", std.time.seconds(1i64), .Second)
         .Wheel { .. } => ()
         _ => sh.each_frame(.Frame)
     }
