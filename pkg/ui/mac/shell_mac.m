@@ -1167,6 +1167,12 @@ typedef struct ImePreeditSnap {
 
 static void snapshot_ime_preedit(MacShell *s, ImePreeditSnap *out) {
     pthread_mutex_lock(&s->mu);
+    // While a secret field has the focus the input method learns nothing, not even where the caret is.
+    if (s->ime_cursor.active == UI_IME_SECURE) {
+        *out = (ImePreeditSnap){ 0 };
+        pthread_mutex_unlock(&s->mu);
+        return;
+    }
     out->cursor = s->ime_cursor;
     uint32_t len = s->ime_preedit_len;
     if (len >= UI_IME_BUF_CAP) len = UI_IME_BUF_CAP - 1u;
@@ -1183,7 +1189,7 @@ static void snapshot_ime_preedit(MacShell *s, ImePreeditSnap *out) {
 static bool ime_push_replacement_locked(MacShell *s, NSRange range, uint64_t ts) {
     int32_t from = 0, to = 0;
     if (range.location == NSNotFound) return false;
-    if (!ui_ime_replaces((uint64_t)range.location, (uint64_t)range.length, s->ime_cursor.active != 0u, s->ime_preedit_len,
+    if (!ui_ime_replaces((uint64_t)range.location, (uint64_t)range.length, s->ime_cursor.active == 1u, s->ime_preedit_len,
                          s->ime_cursor.sel_start, s->ime_cursor.sel_end, &from, &to)) return false;
     // Leave room for the text itself and for the end of a composition before it.
     while (inbox_free_locked(s) < 3u) {
@@ -1917,7 +1923,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     uint64_t loc = 0u, len = 0u;
     pthread_mutex_lock(&s->mu);
     const UiImeCursor *c = &s->ime_cursor;
-    size_t n = c->active == 0u && s->ime_preedit_len == 0u ? 0u
+    size_t n = c->active == UI_IME_SECURE || (c->active == 0u && s->ime_preedit_len == 0u) ? 0u
         : ui_ime_substring(&s->ime_doc, c->active ? c->sel_start : 0u, c->active ? c->sel_end : 0u,
                            (const uint8_t *)s->ime_preedit, s->ime_preedit_len,
                            (uint64_t)range.location, (uint64_t)range.length, out, sizeof(out), &loc, &len);
@@ -1939,6 +1945,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     if (!s) return NSZeroRect;
     pthread_mutex_lock(&s->mu);
     UiImeCursor c = s->ime_cursor;
+    if (c.active == UI_IME_SECURE) c = (UiImeCursor){ 0 };
     float ui_sc = s->ui_scale > 0.0f ? s->ui_scale : 1.0f;
     pthread_mutex_unlock(&s->mu);
     double x = isfinite(c.x) ? (double)c.x : 0.0;
