@@ -1005,7 +1005,17 @@ pub struct Decl {
 /// `len` bytes of `Decl.bytes` from `at` are dots that stand for the bytes of `text` from `from`.
 /// The window puts those in for the length of one `WindowHost.present_frame` and wipes them.
 @derive(Eq, Copy)
-pub struct SecretRun { at: u32, len: u32, from: u32, text: ui.SecretText }
+pub struct SecretRun {
+    at: u32
+    len: u32
+    from: u32
+    text: ui.SecretText
+    /// The revealed `View.secret_field` this character stands in, in place of the field's dots, and
+    /// where on its line, in points.
+    field: u32 = ui.NO_NODE
+    x: f32 = 0.0
+    w: f32 = 0.0
+}
 
 /// Node `node` shows uploaded image `image`, stretched over its rect.
 @derive(Eq, Copy)

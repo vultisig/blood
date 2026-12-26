@@ -2487,26 +2487,104 @@ pub fn View.text_field<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.TextFi
     if emitted is .Some(change) { v.reply = .Some(send(move change)) }
 }
 
-priv fn secret_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.FieldSpec) -> Option<ui.FieldChange> {
+priv fn secret_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, reveal: bool, spec: ui.FieldSpec) -> Option<ui.FieldChange> {
     let f = t.dots()
     f.read_only = !t.is_live()
     let emitted = text_field_declare(mut v, key, label, f, spec)
-    v.fields[v.fields.len() - 1].secret = .Some(t)
+    let last = v.fields.len() - 1
+    v.fields[last].secret = .Some(t)
     v.describe_secure_field(label)
+    if reveal && !t.is_empty() { reveal_field(mut v, last, t, resolve_field_slot_font(v.decl, spec).1) }
     emitted
 }
 
+/// Lays the characters of `t` out along the line of field `ix`, each at its own width.
+priv fn reveal_field<Msg>(mut v: View<Msg>, ix: u64, t: ui.SecretText, font: ui.Font) {
+    let widths = measure_secret(mut v, t, font)
+    let node = v.fields[ix].node
+    let first = v.field_stops.len()
+    let x: f32 = 0.0
+    let from = 0u32
+    v.field_stops.push(ui.authority.GlyphStop { byte: 0u64, x: 0.0 })
+    for (len, w) in widths {
+        let at = v.decl.bytes.len().to_u32()
+        std.buf.push_str(mut v.decl.bytes.items, secret_filler(len))
+        v.decl.secrets.push(ui.engine.SecretRun { at, len, from, text: t, field: node, x, w })
+        from += len
+        x += w
+        let k = v.field_stops.len() - first
+        v.field_stops.push(ui.authority.GlyphStop { byte: k * ui.SECRET_DOT_LEN, x })
+    }
+    v.fields[ix].first_stop = first.to_u32()
+    v.fields[ix].stop_count = (v.field_stops.len() - first).to_u32()
+}
+
+/// Length and width of each character of `t`. The measuring cache keeps what it is asked for, one
+/// after the other, so it is asked for every printable ASCII character in order first, and for
+/// the others sorted: what it holds then says nothing about the order they stand in.
+fn measure_secret<Msg>(mut v: View<Msg>, t: ui.SecretText, font: ui.Font) -> Vec<(u32, f32)> {
+    let one: [u8; 1] = [32u8]
+    for c in 32u8..127u8 { one[0] = c; let _ = v.measure_bytes(one, font) }
+    // Where each character is, and the longer ones once more, sorted.
+    let spans: Vec<(u64, u64)> = []
+    let others: Vec<(u64, u64)> = []
+    let _ = t.with_bytes(|b: [u8]| {
+        let at = 0u64
+        while at < b.len {
+            let next = ui.next_utf8_cluster(b, at, b.len)
+            spans.push((at, next))
+            if next - at > 1u64 {
+                let k = others.len()
+                others.push((at, next))
+                while k > 0u64 && secret_before(b, (at, next), others[k - 1u64]) {
+                    others[k] = others[k - 1u64]
+                    k -= 1u64
+                }
+                others[k] = (at, next)
+            }
+            at = next
+        }
+    })
+    for o in others { let _ = measure_secret_span(mut v, t, o, font) }
+    let out: Vec<(u32, f32)> = []
+    for p in spans { out.push(((p.1 - p.0).to_u32(), measure_secret_span(mut v, t, p, font))) }
+    out
+}
+
+/// The width of one character of `t`, by way of an array that is wiped.
+priv fn measure_secret_span<Msg>(mut v: View<Msg>, t: ui.SecretText, p: (u64, u64), font: ui.Font) -> f32 {
+    let n = p.1 - p.0
+    // Longer than any emoji: whatever it is, give it an emoji's place.
+    if n > 64u64 { return font.effective_pt() * 1.3 }
+    let buf: [u8; 64] = [0u8; 64]
+    let _ = t.with_bytes(|b: [u8]| { if p.1 <= b.len { for k in 0u64..n { buf[k] = b[p.0 + k] } } })
+    let all: [u8] = buf
+    let w = v.measure_bytes(all[0u64..n], font)
+    std.mem.volatile_zero(mut buf)
+    w
+}
+
+/// Whether the bytes of span `x` sort before those of `y`.
+priv fn secret_before(b: [u8], x: (u64, u64), y: (u64, u64)) -> bool {
+    let i = 0u64
+    while x.0 + i < x.1 && y.0 + i < y.1 {
+        if b[x.0 + i] != b[y.0 + i] { return b[x.0 + i] < b[y.0 + i] }
+        i += 1u64
+    }
+    x.1 - x.0 < y.1 - y.0
+}
+
 /// A single-line field for a password or another secret, bound to `t`. It shows a dot for each
-/// character; `send`'s change carries dots too, so a message never holds the text. Pass it to
-/// [[SecretText.apply_change]].
+/// character, or with `reveal` the characters; `send`'s change carries dots in either case, so a
+/// message never holds the text. Pass it to [[SecretText.apply_change]].
 ///
 /// While it has the focus and the window is key, the Mac host turns on secure keyboard input and
 /// keeps the input method, autocorrection and composition out. Paste works; copy, cut and undo do
-/// not. A screen reader is told that it is a secure field, and gets no value and no
-/// length.
+/// not. A screen reader is told that it is a secure field, and gets no value and no length. All
+/// of this holds while it is revealed too.
 @inline
-pub fn View.secret_field<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.FieldSpec, send: |move ui.FieldChange| -> Msg) {
-    let emitted = secret_field_declare(mut v, key, label, t, spec)
+pub fn View.secret_field<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, reveal: bool, spec: ui.FieldSpec, send: |move ui.FieldChange| -> Msg) {
+    let emitted = secret_field_declare(mut v, key, label, t, reveal, spec)
     if emitted is .Some(change) { v.reply = .Some(send(move change)) }
 }
 

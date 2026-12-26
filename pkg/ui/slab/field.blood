@@ -159,7 +159,7 @@ fn field_line_width(decl: ui.engine.Decl, laid: Laid, f: ui.engine.FieldBinding,
 }
 
 @budget(max_heap_allocs: 0)
-priv fn field_align_offset(align: ui.TextAlign, box_w: f32, line_w: f32, wide_field: bool) -> f32 {
+fn field_align_offset(align: ui.TextAlign, box_w: f32, line_w: f32, wide_field: bool) -> f32 {
     if wide_field || !(line_w < box_w) { return 0.0 }
     match align {
         .Left => 0.0
