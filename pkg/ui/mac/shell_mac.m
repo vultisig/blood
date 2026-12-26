@@ -997,6 +997,7 @@ static OSStatus on_hotkey(EventHandlerCallRef next, EventRef ev, void *user_data
 
 static uint32_t first_scalar(NSString *str);
 
+static void *sys_a11y_embed(void *ctx, uint32_t slot);
 static void on_a11y_action(void *ctx, uint32_t action, uint64_t node_id) {
     MacShell *s = (MacShell *)ctx;
     if (!s || node_id == 0uLL) return;
@@ -2698,6 +2699,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
 
         s->metal_trace = ui_metal_trace_enabled(s->metal);
         s->a11y = ui_mac_a11y_create((__bridge void *)mv, on_a11y_action, s);
+        ui_mac_a11y_set_embed(s->a11y, sys_a11y_embed, s);
         ui_metal_set_icon_ready_cb(s->metal, on_icon_ready, s);
         ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
 
@@ -5163,6 +5165,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     UiMacA11y *old_a11y = NULL;
     pthread_mutex_lock(&s->a11y_mu);
     UiMacA11y *fresh_a11y = ui_mac_a11y_create(s->headless ? NULL : (__bridge void *)s->metal_view, on_a11y_action, s);
+    ui_mac_a11y_set_embed(fresh_a11y, sys_a11y_embed, s);
     if (fresh_a11y) ui_mac_a11y_set_ui_scale(fresh_a11y, s->ui_scale);
     pthread_mutex_lock(&s->mu);
     if (ui_shell_core_is_closing(&s->core) || ui_shell_core_live_active(&s->core)) {

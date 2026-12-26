@@ -56,7 +56,10 @@ uint32_t blood_mac_register_material(uint64_t host, uint32_t slot, const char *m
 // Native macOS accessibility adapter internal C interface (a11y_mac.m -> shell_mac.m).
 typedef struct UiMacA11y UiMacA11y;
 typedef void (*UiA11yActionCb)(void *ctx, uint32_t action, uint64_t node_id);
+// The NSView shown in surface slot `slot`, not retained, or NULL. Asked on the main thread.
+typedef void *(*UiA11yEmbedFn)(void *ctx, uint32_t slot);
 UiMacA11y *ui_mac_a11y_create(void *ns_view_or_null, UiA11yActionCb cb, void *ctx);
+void       ui_mac_a11y_set_embed(UiMacA11y *a, UiA11yEmbedFn fn, void *ctx);
 void       ui_mac_a11y_set_ui_scale(UiMacA11y *a, float ui_scale);
 bool       ui_mac_a11y_update(
     UiMacA11y *a,

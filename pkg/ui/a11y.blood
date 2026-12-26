@@ -122,7 +122,8 @@ priv fn declared_role(raw: u32) -> Option<ui.engine.Role> {
 
 /// C ABI semantic node matching `UiA11yNode` in `ui_host_abi.h`:
 /// 88 bytes, align 8, zero implicit padding. `label_at`/`value_at`/`help_at` index the sibling
-/// UTF-8 slice. `actions` holds `ui.ACT_*` bits, `level` a heading's level or 0, and
+/// UTF-8 slice. `actions` holds `ui.ACT_*` bits, `level` a heading's level or an embedded
+/// surface's slot plus 1, else 0, and
 /// `range_max > range_min` says that `range_now` is a position between them.
 @repr(C, nopad) @derive(Eq, Show, abi.C, Copy)
 pub struct A11yNode {
@@ -1228,7 +1229,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 help: text_hash(a.curr.bytes, hat, hlen)
                 range
                 actions
-                level: if final_role is .Heading { level } else { 0u32 }
+                level: if final_role is .Heading { level } else if final_role is .Embed && k is .Surface { slot } { slot + 1u32 } else { 0u32 }
             })
             let sem_ix = a.curr.nodes.len() - 1u64
             let has_children = decl.end[i].to_u64() > i + 1u64
@@ -1597,7 +1598,7 @@ pub fn Access.speak(a: ui.engine.Access, id: ui.Id) -> str {
             out.push(" of ")
             out.push_u64(value.set_size)
         }
-        if value.level > 0u32 { out.push(", level "); out.push_u64(value.level.to_u64()) }
+        if value.level > 0u32 && value.role is .Heading { out.push(", level "); out.push_u64(value.level.to_u64()) }
         if value.range.max > value.range.min {
             out.push(", ")
             out.push_f32_shortest(value.range.now)

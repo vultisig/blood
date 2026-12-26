@@ -88,6 +88,8 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, weak)   NSView *hostView;
 @property (nonatomic, assign) UiA11yActionCb actionCb;
 @property (nonatomic, assign) void *actionCtx;
+@property (nonatomic, assign) UiA11yEmbedFn embedFn;
+@property (nonatomic, assign) void *embedCtx;
 @property (nonatomic, assign) float uiScale;
 @property (nonatomic, assign) uint64_t focusId;
 @property (nonatomic, assign) uint64_t updateSeq;
@@ -308,6 +310,14 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     UiA11yStore *st = self.store;
     if (!st) return @[];
     if (self.roleRaw == UI_A11Y_ROLE_LIST) return [st rowsOf:self];
+    if (self.roleRaw == UI_A11Y_ROLE_EMBED && self.level > 0u && st.embedFn) {
+        // A native view is read where the page has it, not after the page.
+        NSView *view = (__bridge NSView *)st.embedFn(st.embedCtx, self.level - 1u);
+        if (view) {
+            [view setAccessibilityParent:self];
+            return NSAccessibilityUnignoredChildren(@[ view ]);
+        }
+    }
     return [st shown:self.childList in:self];
 }
 
@@ -732,6 +742,12 @@ UiMacA11y *ui_mac_a11y_create(void *ns_view_or_null, UiA11yActionCb cb, void *ct
     return a;
 }
 
+void ui_mac_a11y_set_embed(UiMacA11y *a, UiA11yEmbedFn fn, void *ctx) {
+    UiA11yStore *st = store_of(a);
+    st.embedFn = fn;
+    st.embedCtx = ctx;
+}
+
 void ui_mac_a11y_set_ui_scale(UiMacA11y *a, float ui_scale) {
     UiA11yStore *st = store_of(a);
     if (!st || !isfinite(ui_scale) || !(ui_scale > 0.0f)) return;
@@ -1104,6 +1120,7 @@ void ui_mac_a11y_detach(UiMacA11y *a) {
     st.hostView = nil;
     st.actionCb = NULL;
     st.actionCtx = NULL;
+    st.embedFn = NULL;
     a->cursor_rect_count = 0u;
 }
 
@@ -1116,6 +1133,7 @@ void ui_mac_a11y_destroy(UiMacA11y *a) {
             st.hostView = nil;
             st.actionCb = NULL;
             st.actionCtx = NULL;
+    st.embedFn = NULL;
             for (UiA11yElement *el in st.order) {
                 [el invalidateElement];
             }

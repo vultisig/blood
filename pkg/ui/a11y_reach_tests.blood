@@ -442,3 +442,21 @@ test "each later role has a wire number of its own and falls back to one of the 
     assert ui.engine.Role.SecureField.basic() is .TextField
     assert ui.engine.Role.Heading.basic() is .Heading
 }
+
+priv fn native_draw(_s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        v.text("before", "Before", ui.StyleId.none())
+        v.surface("map", 3u32, .Fixed(50.0), .Fixed(50.0))
+        v.text("after", "After", ui.StyleId.none())
+    }
+}
+
+test "a native view's place in the page tells its slot, so that a host can read it there" {
+    let app = app_of(1)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 200.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, native_draw)
+    let .Some(n) = w.a11y.node(root().child("map")) else { assert false; return }
+    assert n.role is .Embed && n.level == 4u32
+    assert w.a11y.speak(root().child("map")) == "embed"
+}
