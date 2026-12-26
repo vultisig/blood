@@ -66,6 +66,7 @@ struct RunDriver {
 priv fn run_present<Msg>(mut sh: ui.Window, mut w: ui.Scene<Msg>, kind: FrameKind) needs { ui.WindowHost } {
     let active = w.wants_frame()
     if !(kind is FrameKind.Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
+        sh.frames.clock(w.now_ns)
         let _ = ui.present_with_anim(mut sh, mut w, kind, active, w.wants_frame_now())
     }
 }
@@ -81,6 +82,7 @@ priv fn run_advance<Msg: std.Clone>(
     let do_step = need_step
     loop {
         if do_step {
+            sh.frames.enter(.Layout)
             sync_field_clipboard_out(mut w, sh.host_handle())
             let ht = w.slab.laid.begin_host(sh)
             ui.prepare_host_measure(mut w, ht)
@@ -91,11 +93,13 @@ priv fn run_advance<Msg: std.Clone>(
                 d.step_ctx = ctx
                 d.stage = .StepDraw
                 d.measure_passes = 0u8
+                sh.frames.enter(.Draw)
                 return (move d, .Draw)
             }
             let kind = step_finish_host(mut w, mut sh, ht, ctx)
             w.slab.laid.end_host()
             run_present(mut sh, mut w, kind)
+            sh.frames.leave()
             do_step = false
         }
         if w.quit {
@@ -112,6 +116,7 @@ priv fn run_advance<Msg: std.Clone>(
         while d.poll_i < d.poll_n {
             let cur_ev = d.ev.get(d.poll_i)
             d.poll_i = d.poll_i + 1u64
+            sh.frames.enter(.Update)
             let (rd, pump) = RouteDriver.begin_step_measured(mut sh, cur_ev, mut w)
             if !(pump is .Done) {
                 d.route = move rd
@@ -123,6 +128,7 @@ priv fn run_advance<Msg: std.Clone>(
                 return (move d, .Done)
             }
         }
+        sh.frames.leave()
         do_step = true
     }
 }
@@ -146,14 +152,17 @@ fn RunDriver.after_draw_measured<Msg: std.Clone>(move d: RunDriver, mut sh: ui.W
                 return (move d, .Draw)
             }
             d.measure_passes = 0u8
+            sh.frames.enter(.Layout)
             ui.swap_draw_target(mut w)
             ui.step_end_draw(mut w, d.step_ctx.kind)
             let kind = step_finish_host(mut w, mut sh, d.step_text, d.step_ctx)
             w.slab.laid.end_host()
             run_present(mut sh, mut w, kind)
+            sh.frames.leave()
             run_advance(move d, mut sh, mut w, wait_ms, false)
         }
         .RouteEvent => {
+            sh.frames.enter(.Update)
             let (rd, pump) = RouteDriver.after_step_draw_measured(move d.route, mut sh, mut w)
             d.route = move rd
             if !(pump is .Done) { return (move d, move pump) }
@@ -209,6 +218,7 @@ pub fn Window.run_with<S, Msg: std.Clone + std.Storable>(
         match move pump {
             .Done => break
             .Draw => {
+                sh.frames.enter(.Draw)
                 draw(state, mut w.draft)
                 let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut w, wait_ms)
                 drv = move next_d
@@ -240,6 +250,7 @@ pub fn Window.run_app<A: ui.App<Msg>, Msg: std.Clone>(
         match move pump {
             .Done => break
             .Draw => {
+                sh.frames.enter(.Draw)
                 ui.App.draw(app, mut w.draft)
                 let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut w, wait_ms)
                 drv = move next_d
@@ -280,6 +291,7 @@ pub fn run<S, Msg: std.Clone + std.Storable>(
         match move pump {
             .Done => break
             .Draw => {
+                sh.frames.enter(.Draw)
                 draw(state, mut scene.draft)
                 let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16u64)
                 drv = move next_d

@@ -56,6 +56,11 @@ pub struct Window {
     priv defer_encode: bool = false
     /// True when the latest onscreen `present_frame` carried bit 0 (`active`); unaffected by offscreen submits.
     priv last_onscreen_active: bool = false
+    /// Frame times and where they went; off unless `Window.record_frames` or the environment asks.
+    pub frames: ui.FrameLog = ui.FrameLog.new()
+    priv frame_no: u64 = 0u64
+    /// The host's reports of when frames were shown, read in batches.
+    priv frame_buf: Vec<u8> = []
     /// The shown secrets of the encoded frame and of the staged accessibility update.
     secret_runs: Vec<ui.engine.SecretRun> = []
     a11y_secrets: Vec<(u64, ui.SecretText)> = []
@@ -126,6 +131,7 @@ pub fn Window.open(w: f32, h: f32, title: str, theme: ui.tokens.Theme, mode: ui.
     if handle != 0u64 && defer_show {
         sh.set_visible(true)
     }
+    if handle != 0u64 && !(mode is ui.SurfaceMode.Headless) && frames_wanted() { sh.record_frames() }
     sh
 }
 
@@ -429,6 +435,8 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
         let _ = st.sh.flush(st.decl.bytes.view_of(), ui.engine.FrameKind.Idle, false)
         return 1u64
     }
+    st.sh.frames.clock(st.now_ns)
+    st.sh.frames.enter(.Layout)
     st.ran.clear()
     st.a11y.begin()
     if st.fullscreen {
@@ -1366,6 +1374,7 @@ priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
     flush_ime(mut sh)
     if sh.a11y_dirty && sh.caps.has(ui.CAP_A11Y) { let _ = sh.flush_a11y() }
     let .Some(fence) = sh.begin_gpu() else { return 0 }
+    sh.frames.enter(.Submit)
     let onscreen = (req_flags & ui.PRESENT_OFFSCREEN) == 0u64
     if onscreen {
         flush_surfaces(mut sh)
@@ -1405,7 +1414,94 @@ priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
     sh.last_icons = if sh.caps.has(ui.CAP_ICONS) { icons } else { 0u64 }
     sh.last_strokes = sh.core.fb.strokes.len()
     sh.last_gpu_us = us
+    if sh.frames.is_on() {
+        if onscreen { finish_frame(mut sh, args.flags, active, animating) } else { sh.frames.leave() }
+    }
     us
+}
+
+namespace ui
+
+priv const FRAME_TIME_BYTES: u64 = 24u64
+/// Frames between two readings of the host's reports; the Mac host holds 1,024.
+priv const FRAME_READ_EVERY: u64 = 128u64
+
+priv fn frames_wanted() -> bool needs { ui.WindowHost } {
+    let none: [u8; 0] = []
+    ui.WindowHost.system_get(0u64, ui.engine.SYS_FRAME_WANTED, mut none) != 0u64
+}
+
+/// Records the time of each frame from now on, in room for the last `cap` of them, and drops what
+/// was recorded before. Read `sh.frames` after `Window.read_frame_times`.
+pub fn Window.record_frames(mut sh: ui.Window, cap: u64 = ui.FRAME_LOG_DEFAULT) needs { ui.WindowHost } {
+    sh.frames.start(cap)
+    sh.frame_no = 0u64
+    let want = FRAME_READ_EVERY * 2u64 * FRAME_TIME_BYTES
+    sh.frame_buf.reserve(want)
+    while sh.frame_buf.len() < want { sh.frame_buf.push(0u8) }
+    let on: [u8; 1] = [1u8]
+    let _ = ui.WindowHost.system_set(sh.core.host_handle(), ui.engine.SYS_FRAME_LOG, on)
+}
+
+/// Stops recording and keeps what was recorded.
+pub fn Window.stop_frames(mut sh: ui.Window) needs { ui.WindowHost } {
+    if !sh.frames.is_on() { return }
+    sh.read_frame_times()
+    sh.frames.stop()
+    let off: [u8; 0] = []
+    let _ = ui.WindowHost.system_set(sh.core.host_handle(), ui.engine.SYS_FRAME_LOG, off)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn le64(b: Vec<u8>, at: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..8u64 { v = v | (b[at + i].to_u64() << (i * 8u64)) }
+    v
+}
+
+/// Takes the host's reports of frames shown since the last call into `sh.frames`. The newest few
+/// frames are still under way and stay without a time. Hosts other than macOS report none.
+@budget(max_heap_allocs: 0)
+pub fn Window.read_frame_times(mut sh: ui.Window) needs { ui.WindowHost } {
+    if !sh.frames.is_on() || sh.core.host_handle() == 0u64 { return }
+    loop {
+        let n = ui.WindowHost.system_get(sh.core.host_handle(), ui.engine.SYS_FRAME_TIMES, mut sh.frame_buf)
+        let at: u64 = 0u64
+        while at + FRAME_TIME_BYTES <= n {
+            let _ = sh.frames.shown(le64(sh.frame_buf, at), le64(sh.frame_buf, at + 8u64), le64(sh.frame_buf, at + 16u64))
+            at += FRAME_TIME_BYTES
+        }
+        if n < sh.frame_buf.len() { break }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn finish_frame(mut sh: ui.Window, flags: u64, active: bool, moving: bool) needs { ui.WindowHost } {
+    sh.frame_no += 1u64
+    // Frames that follow one another closely with nothing moving by itself answer a scroll or a drag.
+    let held = sh.frames.len()
+    let streams = held > 0u64 && std.perf.now_ns().wrapping_sub(sh.frames.at(held - 1u64).submit_ns) <= ui.FRAME_INPUT_PAUSE
+    let next: ui.FrameNext = if moving { .Motion } else if active || streams { .Input } else { .Rest }
+    sh.frames.finish(sh.frame_no, ((flags >> 1u64) & 3u64).to_u8(), next)
+    if sh.frame_no % FRAME_READ_EVERY == 0u64 { sh.read_frame_times() }
+}
+
+/// Adds every held frame to the file that `BLOOD_UI_FRAMES` names; `false` when it names none or the
+/// file could not be written. Called by itself when a window closes; `ui-frames --read` sums it up.
+pub fn Window.report_frames(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if sh.frames.total() == 0u64 || !frames_wanted() { return false }
+    sh.read_frame_times()
+    // An empty frame says that a window's own begin.
+    let part: Vec<u8> = Vec.filled<u8>(ui.FRAME_PACKED * 8u64, 0u8)
+    let at: u64 = 0u64
+    let ok = true
+    while ok && at < sh.frames.len() {
+        sh.frames.pack(at, at + 1_024u64, mut part)
+        ok = ui.WindowHost.system_set(0u64, ui.engine.SYS_FRAME_REPORT, part.view_of()) != 0u64
+        part.clear()
+        at += 1_024u64
+    }
+    ok
 }
 
 /// Submits `sh.core.fb` and `text_bytes` to the active native host after any deferred full-screen toggle.
@@ -1465,8 +1561,11 @@ fn Window.needs_active_disarm(sh: ui.Window, active: bool) -> bool {
 /// `ui.engine.CLOSE_WRONG_THREAD`), `is_open()` remains `true` and live frame state,
 /// `live_box`, staged accessibility updates, overlay hits, and cursor stay intact for retry.
 /// `SurfaceMode.Headless` windows retain no `live_box` outside `Window.poll_window` and close safely after external serialization.
-@budget(max_heap_allocs: 0)
 pub fn Window.close(mut sh: ui.Window) needs { ui.WindowHost } {
+    if sh.frames.is_on() && sh.core.is_open() {
+        let _ = sh.report_frames()
+        sh.stop_frames()
+    }
     if sh.core.close_host() || !sh.core.is_open() {
         retire_live_state(mut sh)
         sh.last_onscreen_active = false
@@ -1482,9 +1581,11 @@ pub fn Window.close(mut sh: ui.Window) needs { ui.WindowHost } {
 impl ui.engine.Backend for ui.Window {
     fn present(mut sh: ui.Window, decl: ui.engine.Decl, shown: ui.engine.Shown, out: ui.engine.Projected, kind: ui.engine.FrameKind) {
         if !sh.defer_encode {
+            sh.frames.enter(.Encode)
             sh.core.encode(decl, shown, kind)
             keep_secret_runs(mut sh, decl)
             stage_overlay_hits(mut sh, decl.has_overlay, out.hits.view_of())
+            sh.frames.enter(.Layout)
         }
     }
     fn access(mut sh: ui.Window, a: ui.engine.Access) {
