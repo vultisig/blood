@@ -5,7 +5,7 @@
 
 // Target of the app's items in one built menu. Every such item holds it as representedObject,
 // since NSMenuItem.target is weak.
-@interface UiSysMenuTarget : NSObject
+@interface UiSysMenuTarget : NSObject <NSMenuItemValidation>
 @property(nonatomic) uint32_t key;
 @property(nonatomic) uint32_t rev;
 @property(nonatomic, strong) NSMutableIndexSet *disabled;
@@ -423,7 +423,7 @@ static void sys_push_drop(uint64_t host, NSView *view, NSPoint win_pt, uint32_t 
 @property(nonatomic, copy) NSString *name;
 @end
 
-typedef void (^UiSysWritten)(NSError *_Nullable);
+typedef void (^UiSysWritten)(NSError *);
 static NSMutableDictionary<NSNumber *, UiSysWritten> *g_sys_writes = nil; // guarded by its class
 static uint32_t g_sys_write_token = 0u;
 
@@ -457,7 +457,7 @@ static bool sys_file_done(uint32_t token, bool ok) {
 // Not on the main thread. The receiver waits for `written`, which finish_file calls.
 - (void)filePromiseProvider:(NSFilePromiseProvider *)provider
           writePromiseToURL:(NSURL *)url
-          completionHandler:(void (^)(NSError *_Nullable))written {
+          completionHandler:(void (^)(NSError *))written {
     (void)provider;
     uint32_t token = 0u;
     @synchronized([UiSysPromise class]) {
