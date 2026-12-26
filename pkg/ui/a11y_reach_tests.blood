@@ -508,3 +508,46 @@ test "a box that reads as one does not tell how long a secret in it is" {
         app.store.close()
     }
 }
+
+// ---- boxes that take input but are no stop ----
+
+priv fn stops_draw(_s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        for i in 0u64..2u64 {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 30.0 } }) { mut v => v.button("b", "Row", .Row { row: i }) }
+            v.on_input { move e => match e.kind { .Wheel { dy: _, .. } => ui.Reply.Send(Msg.Menu), _ => ui.Reply.Pass } }
+            if i == 0u64 { v.no_tab_stop() }
+        }
+    }
+}
+
+test "Tab passes over a box that says so, both ways, and it still takes the wheel and the focus" {
+    let app = app_of(1)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 100.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, stops_draw)
+    let r = root()
+    let order: [ui.Id; 3] = [r.index(0u64).child("b"), r.index(1u64), r.index(1u64).child("b")]
+    for turn in 0u64..7u64 {
+        w.input_with(mut app, .Key { key: .Tab }, stops_draw, on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, stops_draw)
+        assert w.focused() == order[turn % 3u64]
+    }
+    for turn in 0u64..5u64 {
+        w.input_with(mut app, .Key { key: .Tab, mods: ui.Mods { shift: true } }, stops_draw, on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, stops_draw)
+        assert w.focused() == order[(5u64 - turn) % 3u64]
+    }
+    w.input_with(mut app, .Focus { id: r.index(0u64) }, stops_draw, on)
+    assert w.focused() == r.index(0u64)
+    // From there Tab goes on, into the box.
+    w.input_with(mut app, .Key { key: .Tab }, stops_draw, on)
+    assert w.focused() == order[0]
+    w.input_with(mut app, .Wheel { x: 5.0, y: 5.0, dy: 3.0 }, stops_draw, on)
+    assert app.menus == 1u64
+}
+
+test "no two kinds of mark have one number" {
+    let all: [u8; 15] = [ui.engine.MARK_RADIO, ui.engine.MARK_IMAGE, ui.engine.MARK_RANGE, ui.engine.MARK_RANGE_ADJ, ui.engine.MARK_SLIDER, ui.engine.MARK_ROLE, ui.engine.MARK_SECURE, ui.engine.MARK_NAME, ui.engine.MARK_HELP, ui.engine.MARK_LEVEL, ui.engine.MARK_COMBINE, ui.engine.MARK_ACTIONS, ui.engine.MARK_TAG, ui.engine.MARK_IN_VIEW, ui.engine.MARK_NO_TAB]
+    for i in 0u64..all.len() { for j in 0u64..i { assert all[i] != all[j] } }
+}

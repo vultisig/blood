@@ -205,7 +205,7 @@ v.secret_text("show", "Your password", s.pw, ui.SecretTextSpec { per_row: 16u64 
 ```
 
 - Read the bytes with `pw.with_bytes(|b| ..)`, load them with `pw.set(bytes)`. **`set` keeps every byte, line breaks too, or refuses and changes nothing**: it fails with `ui.SecretRefused` (`TooLong` over 1 MiB, `NotText`, `Closed`), which the caller has to handle.
-- `v.secret_editor("key", "Private key", s.key, ui.SecretEditorSpec { width: 440.0 }, send)` edits one of several lines, in a monospaced face. It always shows the text.
+- `v.secret_editor("key", "Private key", s.key, ui.SecretEditorSpec { width: 440.0 }, send)` edits one of several lines, in a monospaced face. It always shows the text. `v.secret_lines("key", "Private key", s.key, spec, spoken)` shows the same to read only; with `spoken` true a screen reader gets the text. Put either in a `v.scroll` of its own: other programs are told the height of the part in view, but what stands below it in the same scroll would tell the rest.
 - In every text field the mouse selects by dragging, with Shift up to the press, a word with the second click and all with the third (in the editor, the line). A secret behind dots has no words: a double click takes all of it.
 - The field shows dots, or the characters when its fourth argument is true, and refuses copy, cut, undo and composition. On macOS it turns on secure keyboard input while it has the focus in the key window.
 - A shown secret is read to a screen reader as its label. `spoken: true` hands over the text.
@@ -227,6 +227,7 @@ Text, buttons, fields, switches, lists and the `ui.kit` controls tell a screen r
 | `v.describe_combined()` | a container reads as one element, named by its texts |
 | `v.describe_secure_field("Password")` | the field's value is never told; keep the secret out of every other call |
 | `v.on_action(ui.ACT_SHOW_MENU, msg)` | an action besides pressing; also `ACT_INCREMENT` and `ACT_DECREMENT` |
+| `v.no_tab_stop()` | Tab passes over it: for a box that has `on_input` only for the wheel, or for the keys of a field inside it |
 
 A virtual list has to scroll when a reader asks for a row that is not built. Answer `InputKind.RevealRow { row }` in the `v.on_input` at or around the list with a message that calls `list.reveal(row)`.
 

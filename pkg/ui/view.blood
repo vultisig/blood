@@ -1933,6 +1933,18 @@ fn is_input_handler_node(d: ui.engine.Decl, node: u64) -> bool {
     has_node_mark(d, node, .InputHandler)
 }
 
+/// Whether `View.no_tab_stop` was said of `id`.
+@budget(max_heap_allocs: 0)
+fn is_no_tab_stop(d: ui.engine.Decl, id: ui.Id) -> bool {
+    let .Some(node) = d.find(id) else { return false }
+    let at = mark_lower_bound(d, node)
+    while at < d.marks.len() && d.marks[at].node == node {
+        if d.marks[at].extra == MARK_NO_TAB { return true }
+        at += 1u64
+    }
+    false
+}
+
 /// Inserts `m` into `d.marks` preserving non-decreasing `node` preorder (O(1) fast path when
 /// appending at the back, keeping declaration order among marks on the same `node`).
 pub fn insert_mark_sorted(mut d: ui.engine.Decl, m: ui.engine.Mark) {
@@ -2659,13 +2671,44 @@ pub struct SecretEditorSpec {
 /// text: keep it off the screen until the person asks to see it. Everything else is as in
 /// [[View.secret_field]], but Enter and paste put in line breaks. Lines wrap at a space where there
 /// is one. It grows with its text; put it in a `v.scroll` for a limit, and the caret stays in view.
+/// Without a scroll of a fixed height its own height tells how many lines there are, also to
+/// programs that read the window as a screen reader does.
 @inline
 pub fn View.secret_editor<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.SecretEditorSpec, send: |move ui.FieldChange| -> Msg) {
     let emitted = secret_editor_declare(mut v, key, label, t, spec, std.os.macos())
     if emitted is .Some(change) { v.reply = .Some(send(move change)) }
 }
 
+/// Shows a secret of several lines as [[View.secret_editor]] sets it, to read and not to edit: it takes
+/// no focus and no keys. A screen reader is told `label`, and with `spoken` the text itself. Only the
+/// rows in view are drawn, from the store. Not recorded in an enclosing memo.
+pub fn View.secret_lines<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.SecretEditorSpec, spoken: bool = false) {
+    secret_lines_declare(mut v, key, label, t, spec, spoken, std.os.macos())
+}
+
+fn secret_lines_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.SecretEditorSpec, spoken: bool, whole: bool) {
+    v.memo.recording = .None
+    v.memo_poisoned = true
+    let _ = secret_rows_declare(mut v, key, label, t, spec, whole, true)
+    let f = v.fields[v.fields.len() - 1u64]
+    // Not a field to a screen reader: a text with a name.
+    let last = v.decl.marks.len() - 1u64
+    while last > 0u64 && v.decl.marks[last].field_label is .None { last -= 1u64 }
+    let name = v.decl.marks[last].field_label
+    v.decl.marks[last] = ui.engine.Mark {
+        node: f.node, secret_label: name, secret: .Some(t), secret_rev: t.rev()
+        flags: ui.SECURE, value_at: f.secret_at, value_len: if spoken { t.len().to_u32() } else { 0u32 }
+    }
+    v.no_tab_stop()
+}
+
 fn secret_editor_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.SecretEditorSpec, whole: bool) -> Option<ui.FieldChange> {
+    let emitted = secret_rows_declare(mut v, key, label, t, spec, whole, false)
+    v.describe_secure_field(label)
+    emitted
+}
+
+priv fn secret_rows_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.SecretEditorSpec, whole: bool, read_only: bool) -> Option<ui.FieldChange> {
     let slot = resolve_style_slot(v.decl, spec.style)
     // What the layout takes off for the padding, which is not none where the style has none.
     let inside = ui.engine.button_text_rect(ui.Rect.new(0.0, 0.0, 1000.0, 1000.0), v.decl.styles[slot.to_u64()].pad)
@@ -2676,7 +2719,7 @@ fn secret_editor_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.Secr
     let room = ui.nonneg_f32(spec.width - (1000.0 - inside.w) - 1.5)
     let rows = std.num.max<u64>(t.set_rows(std.num.max<f32>(room / cell, 1.0).to_u32()), spec.min_rows)
     let f = t.dots()
-    f.read_only = !t.is_live()
+    f.read_only = read_only || !t.is_live()
     let field = ui.FieldSpec { w: .Fixed { pt: spec.width }, h: .Fixed { pt: rows.to_f32() * row_h + (1000.0 - inside.h) }, font: .Some(spec.font), style: spec.style }
     let emitted = text_field_declare(mut v, key, label, f, field)
     let last = v.fields.len() - 1u64
@@ -2693,7 +2736,8 @@ fn secret_editor_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.Secr
     v.fields[last].row_h = row_h
     v.fields[last].cell = cell
     v.fields[last].whole = whole
-    v.describe_secure_field(label)
+    // The whole height would tell other programs how many rows there are.
+    push_extra_mark(mut v, ui.engine.MARK_IN_VIEW, 0u8, std.f32.to_bits(row_h), std.f32.to_bits(v.vh), 0u32)
     emitted
 }
 
@@ -3323,6 +3367,10 @@ pub const MARK_COMBINE: u8 = 69u8
 pub const MARK_ACTIONS: u8 = 70u8
 /// A name for test programs, never spoken.
 pub const MARK_TAG: u8 = 71u8
+/// Only the part of the node in view is told of: a row's height in `aux0`, the window's in `aux1`.
+pub const MARK_IN_VIEW: u8 = 72u8
+/// Tab passes over the node (`View.no_tab_stop`).
+pub const MARK_NO_TAB: u8 = 73u8
 
 /// What `View.describe` said about node `node`: its flags, and a value of `value_len` bytes
 /// of `Decl.bytes` from `value_at`.
@@ -3443,6 +3491,11 @@ pub fn View.describe_identifier<Msg>(mut v: ui.View<Msg>, tag: str) {
     if tag.len() == 0u64 { return }
     push_extra_text(mut v, ui.engine.MARK_TAG, tag)
 }
+
+/// Keep Tab from stopping at the target node. For a box whose `on_input` only passes the wheel on or
+/// watches the keys of a field inside it: the control in it is the stop. The box can still take the
+/// focus by a click or a command, so never say it of the only way to something.
+pub fn View.no_tab_stop<Msg>(mut v: ui.View<Msg>) { push_extra_mark(mut v, ui.engine.MARK_NO_TAB, 0u8, 0u32, 0u32, 0u32) }
 
 /// Make the preceding text a heading of `level` (1 to 6; anything else is clamped).
 pub fn View.describe_heading_level<Msg>(mut v: ui.View<Msg>, level: u32) {
