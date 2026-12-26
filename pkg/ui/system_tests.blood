@@ -1,6 +1,6 @@
 namespace ui.system_tests
 
-priv enum Msg { Over { at: u8 }, Left { at: u8 }, Got { at: u8, paths: Vec<str>, x: f32 }, Item { at: u8, item: str, dropped: bool }, ItemLeft { at: u8 } }
+priv enum Msg { Over { at: u8 }, Left { at: u8 }, Got { at: u8, paths: Vec<str>, x: f32 }, Item { at: u8, item: str, dropped: bool }, ItemLeft { at: u8 }, Pic { at: u8, count: Option<u64> } }
 
 priv struct App { log: Vec<Msg> = [], inner_takes: bool = true, outer_takes: bool = true, show_inner: bool = true }
 
@@ -10,6 +10,8 @@ priv fn reply(takes: bool, at: u8, move e: ui.InputEvent) -> ui.Reply<Msg> {
         .FilesOver => .Send(.Over { at })
         .FilesLeave => .Send(.Left { at })
         .FilesDropped { paths } => .Send(.Got { at, paths: paths.clone(), x: e.x })
+        .PicturesOver => .Send(.Pic { at, count: .None })
+        .PicturesDropped { pictures } => .Send(.Pic { at, count: .Some(pictures.len()) })
         .ItemOver { item } => .Send(.Item { at, item: item.clone(), dropped: false })
         .ItemDropped { item } => .Send(.Item { at, item: item.clone(), dropped: true })
         .ItemLeave => .Send(.ItemLeft { at })
@@ -42,6 +44,7 @@ priv fn log_of(s: App) -> str {
             .Left { at } => out.push("l${at} ")
             .Item { at, item, dropped } => out.push("${if dropped { "D" } else { "O" }}${at}${item} ")
             .ItemLeft { at } => out.push("L${at} ")
+            .Pic { at, count } => out.push(match count { .Some(n) => "P${at}:${n} ", .None => "p${at} " })
             .Got { at, paths, .. } => out.push("g${at}:${paths.len()} ")
         }
     }
@@ -126,6 +129,65 @@ test "an item of the app's own goes the way of files, under its own names, and l
     w.input_with(mut app, .Files { phase: .Over, x: 10.0, y: 10.0, item: "f1" }, draw, on)
     drag(mut w, mut app, 100.0, 10.0)
     assert log_of(app) == "O1f1 o2 L1 "
+}
+
+priv fn png(size: u64) -> Vec<u8> {
+    let m = bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    while m.len() < size { m.push((m.len() & 255u64).to_u8()) }
+    m
+}
+
+test "pictures go the way of files under their own names, and those nobody took are listed to be overwritten" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let app = App {}
+        let w = opened(app, mut sh)
+        let .Some(p) = ui.Picture.from_bytes(png(40u64)) else { return assert false }
+        w.input_with(mut app, .Files { phase: .Over, x: 10.0, y: 10.0, picture: true }, draw, on)
+        w.input_with(mut app, .Files { phase: .Over, x: 100.0, y: 10.0, picture: true }, draw, on)
+        w.input_with(mut app, .Files { phase: .Dropped, x: 100.0, y: 10.0, picture: true, pictures: [p] }, draw, on)
+        assert log_of(app) == "p1 p2 l1 P2:1 "
+        assert w.eph.pictures_lost.is_empty()
+        w.input_with(mut app, .Files { phase: .Dropped, x: 250.0, y: 150.0, picture: true, pictures: [p] }, draw, on)
+        assert log_of(app) == "p1 p2 l1 P2:1 " && w.eph.pictures_lost.len() == 1u64
+        p.forget()
+    }
+}
+
+test "a picture is told by its bytes, read once, and gone after that or after it was forgotten" {
+    provide { ui.WindowHost } {
+        let want = png(3000u64)
+        let .Some(p) = ui.Picture.from_bytes(want) else { return assert false }
+        assert p.kind is .Png && p.len == 3000u64 && p.kind.extension() == "png"
+        assert p.with_bytes(|b| b.len == 3000u64 && b[2999u64] == 183u8 && b[0u64] == 137u8) == .Some(true)
+        assert p.with_bytes(|b| b.len) is .None
+        let .Some(jpeg) = ui.Picture.from_bytes(bytes([255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1])) else { return assert false }
+        assert jpeg.kind is .Jpeg
+        let .Some(other) = ui.Picture.from_bytes(want) else { return assert false }
+        jpeg.forget()
+        assert jpeg.with_bytes(|b| b.len) is .None
+        assert other.with_bytes(|b| b.len) == .Some(3000u64)
+        // Text, a cut signature and nothing at all are no pictures.
+        assert ui.Picture.from_bytes(std.bytes.of_str("GIF is what this says").view_of()) is .None
+        assert ui.Picture.from_bytes(png(8u64)) is .None && ui.Picture.from_bytes([]) is .None
+        let .Some(a) = ui.Picture.from_bytes(want) else { return assert false }
+        let .Some(b) = ui.Picture.from_bytes(want) else { return assert false }
+        ui.forget_pictures()
+        assert a.with_bytes(|m| m.len) is .None && b.with_bytes(|m| m.len) is .None
+    }
+}
+
+test "EV_DROP says when the drag holds pictures, and a list of them decodes whole or not at all" {
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_DROP, mods: ui.engine.DROP_OVER | ui.engine.DROP_PICTURES, a: 160i32, b: 32i32, t_ns: 1u64 }
+    assert ev.input(0.0, 0.0) is .Some(.Files { phase: .Over, picture: true, .. })
+    let one: [u32; 9] = [7, 0, 0, 0, 2, 0, 1, 0, 0]
+    let got = ui.engine.sys_decode_pictures(bytes(one))
+    assert got.len() == 1u64 && got[0u64].kind is .Jpeg && got[0u64].len == 256u64
+    assert ui.engine.sys_decode_pictures(bytes([7, 0, 0, 0, 2, 0, 1, 0])).is_empty()
+    assert ui.engine.sys_decode_pictures(bytes([7, 0, 0, 0, 9, 0, 1, 0, 0])).is_empty()
+    // A good one does not save the list when the next is cut short.
+    assert ui.engine.sys_decode_pictures(bytes([7, 0, 0, 0, 2, 0, 1, 0, 0, 8, 0, 0, 0, 2, 0, 1])).is_empty()
+    assert ui.engine.sys_decode_pictures(bytes([0, 0, 0, 0, 2, 0, 1, 0, 0])).is_empty()
 }
 
 test "EV_DROP decodes to files over and gone, and a drop whose paths were lost counts as gone" {

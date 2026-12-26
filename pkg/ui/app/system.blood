@@ -21,9 +21,10 @@ struct SystemDecls {
     popup_win: u64 = 0u64
     popup_closed: Option<u64> = .None
     open: OpenMenu = .None
-    accepts: Vec<u64> = []
+    accepts: Vec<(u64, u8)> = []
     focus: Option<(u64, u32)> = .None
     drag: Vec<u8> = []
+    drag_key: u64 = 0u64
     drag_win: u64 = 0u64
     carry_win: u64 = 0u64
     carry: str = ""
@@ -45,7 +46,8 @@ struct SystemState<Msg> {
     rev: u32 = 0u32
     bar_rev: u32 = 0u32
     status_rev: u32 = 0u32
-    accepts: Vec<(u64, bool)> = []
+    /// Window, `SYS_TAKES_*`, and whether the view under the drag takes it.
+    accepts: Vec<(u64, u8, bool)> = []
     /// Set once the carried item was let go or given up, until the app stops declaring it.
     carry_over: bool = false
     /// An event of the runner's own to route next, with its window's sequence id.
@@ -203,7 +205,17 @@ pub fn Shell.item_with<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, title: str,
 /// `InputKind.FilesOver`, `FilesLeave` and `FilesDropped` in `View.on_input`.
 pub fn Shell.accept_files<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
     if probing(sh) { return }
-    if sh.last_win is .Some(ix) { sh.system.accepts.push(ix) }
+    if sh.last_win is .Some(ix) { sh.system.accepts.push((ix, ui.engine.SYS_TAKES_FILES)) }
+}
+
+/// Lets pictures that are no files, such as one in a web page, be dropped on the most recently
+/// declared window. Its views then get `InputKind.PicturesOver`, `FilesLeave` and
+/// `PicturesDropped`. A picture file dragged from a folder is a file: declare `accept_files` too.
+/// The bytes stay in memory, see [[ui.Picture]]; a program that only promises to write a file
+/// later is turned away.
+pub fn Shell.accept_pictures<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
+    if probing(sh) { return }
+    if sh.last_win is .Some(ix) { sh.system.accepts.push((ix, ui.engine.SYS_TAKES_PICTURES)) }
 }
 
 /// Gives the keyboard to the native view in slot `slot_id` of the most recently declared window
@@ -240,10 +252,29 @@ pub fn Shell.drag_file<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, id: u32, na
     if probing(sh) { return }
     let .Some(ix) = sh.last_win else { return }
     sh.system.drag_win = ix
+    sh.system.drag_key = ui.engine.SYS_DRAG_FILE
     sh.system.drag.clear()
     ui.engine.sys_put_u32(mut sh.system.drag, id)
     ui.engine.sys_put_str(mut sh.system.drag, name)
     ui.engine.sys_put_str(mut sh.system.drag, type_id)
+}
+
+/// Starts dragging `picture` out of the most recently declared window, from memory; declared like
+/// `drag_file` until `SystemEvent.DragEnded { id, .. }`. Make the picture with
+/// `Picture.from_bytes` in the message that starts the drag. A folder gets it as a file called
+/// `name` and the ending of its format, written straight to that place; other programs can take
+/// the bytes. The app is not asked again. `shown`, a small picture, is drawn at the pointer with
+/// round corners; without it the pointer carries the format's icon.
+pub fn Shell.drag_picture<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, id: u32, name: str, picture: ui.Picture, shown: Option<ui.Picture> = .None) {
+    if probing(sh) { return }
+    let .Some(ix) = sh.last_win else { return }
+    sh.system.drag_win = ix
+    sh.system.drag_key = ui.engine.SYS_DRAG_PICTURE
+    sh.system.drag.clear()
+    ui.engine.sys_put_u32(mut sh.system.drag, id)
+    ui.engine.sys_put_str(mut sh.system.drag, "${name}.${picture.kind.extension()}")
+    ui.engine.sys_put_u32(mut sh.system.drag, picture.raw_token())
+    ui.engine.sys_put_u32(mut sh.system.drag, match shown { .Some(p) => p.raw_token(), .None => 0u32 })
 }
 
 /// Turns what the desktop tells the app into a message: a changed appearance, an opened link or
@@ -323,9 +354,10 @@ fn reconcile_system<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runn
     }
 }
 
-/// Takes the menus down when the runner closes.
+/// Takes the menus down when the runner closes, and overwrites pictures nobody read.
 fn retire_system<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     if r.headless { return }
+    ui.forget_pictures()
     let _ = send_menu(0u64, ui.engine.SYS_MENU_BAR, false, [], mut r.system.bar, mut r.system.out, mut r.system.rev, mut r.system.bar_rev)
     let _ = send_menu(0u64, ui.engine.SYS_STATUS_ITEM, false, [], mut r.system.status, mut r.system.out, mut r.system.rev, mut r.system.status_rev)
 }
@@ -448,7 +480,7 @@ priv fn reconcile_drag<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<WinId
     if bytes_eq(r.system.drag.view_of(), r.sh.system.drag.view_of()) { return }
     copy_bytes(r.sh.system.drag.view_of(), mut r.system.drag)
     let host = match find_live(r, r.sh.items[r.sh.system.drag_win].id) { .Some(ix) => r.live[ix].sh.host_handle(), .None => 0u64 }
-    if ui.WindowHost.system_set(host, ui.engine.SYS_DRAG_FILE, r.system.drag.view_of()) == 0u64 {
+    if ui.WindowHost.system_set(host, r.sh.system.drag_key, r.system.drag.view_of()) == 0u64 {
         let id = r.system.drag[0u64].to_u32() | (r.system.drag[1u64].to_u32() << 8u32) | (r.system.drag[2u64].to_u32() << 16u32) | (r.system.drag[3u64].to_u32() << 24u32)
         r.system.queue.push(.DragEnded { id, taken: false })
         r.wake_now()
@@ -466,28 +498,33 @@ priv fn reconcile_accepts<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<Wi
     }
     let wi: u64 = 0u64
     while wi < r.live.len() {
-        let want = false
-        for ix in r.sh.system.accepts { if r.sh.items[ix].id == r.live[wi].id { want = true } }
+        let want = 0u8
+        for (ix, takes) in r.sh.system.accepts { if r.sh.items[ix].id == r.live[wi].id { want = want | takes } }
         let seq = r.live[wi].seq
         let at: Option<u64> = for j in 0u64..r.system.accepts.len() { if r.system.accepts[j].0 == seq { break .Some(j) } } else { .None }
-        if want != (at is .Some(_)) {
+        let had = if at is .Some(j) { r.system.accepts[j].1 } else { 0u8 }
+        if want != had {
             r.system.out.clear()
-            if want { r.system.out.push(1u8) }
+            if want != 0u8 { r.system.out.push(want) }
             let _ = ui.WindowHost.system_set(r.live[wi].sh.host_handle(), ui.engine.SYS_ACCEPT_FILES, r.system.out.view_of())
-            if at is .Some(j) { let _ = vec_swap_remove_opt(mut r.system.accepts, j) } else { r.system.accepts.push((seq, false)) }
+            if at is .Some(j) { let _ = vec_swap_remove_opt(mut r.system.accepts, j) }
+            if want != 0u8 { r.system.accepts.push((seq, want, false)) }
         }
         wi += 1u64
     }
 }
 
-/// Tells the desktop whether the view under the dragged files takes them.
+/// Tells the desktop whether the view under the dragged files takes them, and overwrites pictures
+/// that were dropped where none did.
 fn send_drop_verdict<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) needs { ui.WindowHost } {
     if ix >= r.live.len() { return }
+    for p in r.live[ix].session.scene.eph.pictures_lost { p.forget() }
+    r.live[ix].session.scene.eph.pictures_lost.clear()
     let takes = r.live[ix].session.scene.eph.files_over is .Some(_) && !r.live[ix].session.scene.eph.files_item
     let seq = r.live[ix].seq
     for j in 0u64..r.system.accepts.len() {
-        if r.system.accepts[j].0 == seq && r.system.accepts[j].1 != takes {
-            r.system.accepts[j] = (seq, takes)
+        if r.system.accepts[j].0 == seq && r.system.accepts[j].2 != takes {
+            r.system.accepts[j] = (seq, r.system.accepts[j].1, takes)
             r.system.out.clear()
             r.system.out.push(if takes { 1u8 } else { 0u8 })
             let _ = ui.WindowHost.system_set(r.live[ix].sh.host_handle(), ui.engine.SYS_DROP_VERDICT, r.system.out.view_of())
