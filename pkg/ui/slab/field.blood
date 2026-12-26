@@ -823,8 +823,7 @@ priv fn secret_from_clipboard(t: ui.SecretText, host: u64) -> bool needs { ui.Wi
     provide { SecretReadHost.Live } { secret_read_clipboard(t, host) }
 }
 
-/// A zeroed block for characters on their way into an inlet. On the heap and not in an array: an
-/// array is copied to other places of the stack on its way through calls. The caller wipes it.
+/// A zeroed block for characters on their way from the host into an inlet. The caller wipes it.
 priv fn secret_passage() -> Vec<u8> {
     let buf: Vec<u8> = Vec.with_capacity_u8(ui.SECRET_CAP)
     for _i in 0u64..ui.SECRET_CAP { buf.push(0u8) }

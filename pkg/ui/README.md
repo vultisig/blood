@@ -189,6 +189,27 @@ ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary }, .Dar
 
 It also has accordions, avatars, badges, cards, checkboxes, dialogs, dividers, drawers, menus, popovers, progress bars and meters, radio groups, segmented controls, selects, skeletons, sliders, spinners, tabs, toasts and tooltips.
 
+## Passwords and other secrets
+
+A `str` leaves copies behind when it is moved, so secrets have a type of their own. Keep a store in the state and take texts from it; a `ui.SecretText` is a handle and may go into messages.
+
+```blood
+struct S { secrets: ui.Secrets, pw: ui.SecretText, shown: bool }
+// draw
+v.secret_field("pw", "Password", s.pw, ui.FieldSpec {}, |move c| Msg.Pw { change: move c })
+if s.shown { v.secret_text("show", "Your password", s.pw, ui.SecretTextSpec { per_row: 16u64 }) }
+// update
+.Pw { change } => { let _ = s.pw.apply_change(change) }
+.Copy => c.copy_secret(s.pw, 60_000u64)   // concealed, gone after a minute
+.Lock => { s.secrets.wipe_all(); c.forget_copied() }
+```
+
+- Read the bytes with `pw.with_bytes(|b| ..)`, load them with `pw.set(bytes)`. A text holds up to 1,024 bytes.
+- The field shows dots and refuses copy, cut, undo and composition. On macOS it turns on secure keyboard input while it has the focus in the key window.
+- A shown secret is read to a screen reader as its label. `spoken: true` hands over the text.
+- `Window.copy_secret` and `Cmds.copy_secret` copy nothing where a copy cannot be concealed (Linux and Windows so far).
+- Memory is wiped, not locked: the system may still write it to its swap file.
+
 ## Commands
 
 `on` gets a `ui.Cmds` to ask for things after the update. Some commands take an id, which names a node by its path of keys, such as `ui.key("root").child("buttons")`.
