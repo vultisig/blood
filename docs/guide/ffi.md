@@ -45,7 +45,8 @@ pub struct Quad {
 
 `blood build`:
 - `PKG --emit cdylib --emit-header out.h -o libfoo.so`: shared lib, hidden runtime.
-- `PKG --emit staticlib --target ios-arm64 -o libfoo.a`: Apple arm64 per slice, Linux x86-64/arm64 (glibc/musl; not Android).
+- On ELF link a static library with `-z now`: with lazy binding the dynamic linker saves registers, and any secret in them, on the stack at the first call of each libc function.
+- `PKG --emit staticlib --target ios-arm64 -o libfoo.a`: Apple arm64 per slice, Linux, Android and Windows; not Intel Mac or wasm32. Windows takes no `--lto` or `--rt-prefix`. Android and Windows archives are not run in CI.
 - `PKG --emit staticlib,ir --opt 3 -o DIR`: links nothing; writes each unit's IR, assembly (`.s`) and optimized IR (`.opt.ll`). `MANIFEST.txt` `listed:` lines name the archive member (`ar t`) of each. On Linux build the archive with `BLOOD_RELEASE_CC=clang`, or it holds libLLVM's code, not the listed code (a `listed-note:` line says so).
 - `app.tick --dev --emit dylib --state-type app.State -o tick.dylib`: hot-reload for `--export-rt` host.
 - Apple: `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`; `tvos`/`visionos`/`watchos` + `-arm64`/`-sim-arm64`. SDKs: `BLOOD_IOS_SDK`, `BLOOD_XROS_SIMULATOR_SDK`, etc.

@@ -1,0 +1,180 @@
+/// Archive writing over in-memory objects: which symbols an archive lists, where its tables point,
+/// how names and odd sizes are stored, and what is refused. The byte-for-byte comparison with
+/// `llvm-ar` and `llvm-lib` lives beside the linker that calls this
+/// (`compiler/drive_core/toolchain/elf_archive_tests.blood`).
+namespace binfmt
+
+/// One symbol of a fixture object: its name, ELF `st_info` or COFF class, and section (0: undefined).
+priv struct ArSym { name: str, class: u8, section: u16 }
+
+/// A relocatable ELF64 object holding only a symbol table and its strings.
+priv fn ar_elf(symbols: Vec<ArSym>) -> Vec<u8> {
+    let names = ByteSink.new()
+    names.push_u8(0)
+    let table = ByteSink.new()
+    table.zeros(24)
+    for sym in symbols {
+        table.push_u32_le(names.len().to_u32())
+        table.push_u8(sym.class)
+        table.push_u8(2) // hidden, which an archive still lists
+        table.push_u16_le(sym.section)
+        table.zeros(16)
+        push_text(mut names, sym.name)
+        names.push_u8(0)
+    }
+    let s = ByteSink.new()
+    push_text(mut s, "\x7fELF\x02\x01\x01")
+    s.zeros(9)
+    s.push_u16_le(ET_REL)
+    s.push_u16_le(EM_X86_64)
+    s.push_u32_le(1)
+    s.zeros(16)
+    let table_at: u64 = 64
+    let names_at = table_at + table.len()
+    s.push_u64_le(names_at + names.len())
+    s.push_u32_le(0)
+    s.push_u16_le(64)
+    s.zeros(4)
+    s.push_u16_le(64)
+    s.push_u16_le(3)
+    s.push_u16_le(2)
+    s.push_bytes(table.view())
+    s.push_bytes(names.view())
+    s.zeros(64)
+    for (kind, at, size, link) in [(SHT_SYMTAB, table_at, table.len(), 2u32), (3u32, names_at, names.len(), 0u32)] {
+        s.push_u32_le(0)
+        s.push_u32_le(kind)
+        s.zeros(16)
+        s.push_u64_le(at)
+        s.push_u64_le(size)
+        s.push_u32_le(link)
+        s.zeros(20)
+    }
+    s.into_vec()
+}
+
+/// An x64 COFF object holding only a symbol table and its strings. A class-105 symbol gets the
+/// record that makes it an alias.
+priv fn ar_coff(symbols: Vec<ArSym>) -> Vec<u8> {
+    let names = ByteSink.new()
+    let table = ByteSink.new()
+    let count: u32 = 0
+    for sym in symbols {
+        if sym.name.len() <= 8 {
+            push_text(mut table, sym.name)
+            table.zeros(8 - sym.name.len())
+        } else {
+            table.push_u32_le(0)
+            table.push_u32_le((names.len() + 4).to_u32())
+            push_text(mut names, sym.name)
+            names.push_u8(0)
+        }
+        table.push_u32_le(0)
+        table.push_u16_le(sym.section)
+        table.push_u16_le(0)
+        table.push_u8(sym.class)
+        count += 1
+        if sym.class == 105 {
+            table.push_u8(1)
+            table.push_u32_le(0)
+            table.push_u32_le(3)
+            table.zeros(10)
+            count += 1
+        } else {
+            table.push_u8(0)
+        }
+    }
+    let s = ByteSink.new()
+    s.push_u16_le(0x8664)
+    s.zeros(6)
+    s.push_u32_le(20)
+    s.push_u32_le(count)
+    s.zeros(4)
+    s.push_bytes(table.view())
+    s.push_u32_le((names.len() + 4).to_u32())
+    s.push_bytes(names.view())
+    s.into_vec()
+}
+
+/// The refusal `members` earn, or `None` when they make an archive.
+priv fn ar_refusal(members: Vec<ArInput>, format: ArFormat) -> Option<ArWriteError> {
+    try { let _ = write_ar(members, format)?; .None } catch { e => .Some(e) }
+}
+
+test "an ELF object lists its defined globals, weak and hidden ones included" {
+    let object = ar_elf([
+        ArSym { name: "local", class: 0x02, section: 1 }, ArSym { name: "global", class: 0x12, section: 1 },
+        ArSym { name: "weak", class: 0x22, section: 1 }, ArSym { name: "needed", class: 0x10, section: 0 },
+        ArSym { name: "common", class: 0x11, section: 0xFFF2 },
+    ])
+    let names = elf64_archive_symbols(object.view_of()) ?? fail TestError.Bad
+    assert names == ["global", "weak", "common"]
+    assert elf64_archive_symbols(b"BC\xc0\xde") is .None
+    assert elf64_archive_symbols(object.view_of()[0..object.len() - 1]) is .None
+}
+
+test "a COFF object lists its external definitions and weak aliases" {
+    let object = ar_coff([
+        ArSym { name: "static", class: 3, section: 1 }, ArSym { name: "exactly8", class: 2, section: 1 },
+        ArSym { name: "a_name_past_eight", class: 2, section: 2 }, ArSym { name: "needed", class: 2, section: 0 },
+        ArSym { name: "alias", class: 105, section: 0 }, ArSym { name: "last", class: 2, section: 1 },
+    ])
+    let names = coff_archive_symbols(object.view_of()) ?? fail TestError.Bad
+    assert names == ["exactly8", "a_name_past_eight", "alias", "last"]
+    assert coff_archive_symbols(object.view_of()[0..object.len() - 1]) is .None
+    assert coff_archive_symbols(b"\x64\x86") is .None
+}
+
+test "a GNU archive's symbol table points at the headers of the members that define each name" {
+    let one = ar_elf([ArSym { name: "f", class: 0x12, section: 1 }])
+    let two = ar_elf([ArSym { name: "gg", class: 0x12, section: 1 }, ArSym { name: "h", class: 0x12, section: 1 }])
+    let long = "a_member_name_past_the_header_field.o"
+    let archive = write_ar([ArInput { name: "one.o", data: one.clone() }, ArInput { name: long.clone(), data: two.clone() }], .Gnu)?
+    let bytes = archive.view_of()
+    let walked = parse_ar(bytes) ?? fail TestError.Bad
+    assert walked.members.len() == 4
+    assert walked.members[0].is_symbol_table && walked.members[1].is_string_table
+    assert walked.members[2].name == "one.o" && walked.members[3].name == long
+    for (k, data) in [(2u64, one), (3u64, two)] {
+        let member = walked.members[k]
+        assert member.header_offset % 2 == 0 && member.size == data.len()
+        assert std.bytes.eq(bytes[member.data_offset..member.data_offset + member.size], data.view_of())
+    }
+    let table = walked.members[0].data_offset
+    assert u32_be(bytes, table) == .Some(3)
+    for (slot, member) in [(0u64, 2u64), (1u64, 3u64), (2u64, 3u64)] {
+        assert u32_be(bytes, table + 4 + 4 * slot) == .Some(walked.members[member].header_offset.to_u32())
+    }
+    assert std.bytes.eq(bytes[table + 16..table + 23], b"f\0gg\0h\0")
+}
+
+test "a COFF archive's second table is sorted, and a name two members define belongs to the first" {
+    let one = ar_coff([ArSym { name: "zed", class: 2, section: 1 }, ArSym { name: "shared", class: 2, section: 1 }])
+    let two = ar_coff([ArSym { name: "shared", class: 2, section: 1 }, ArSym { name: "apple", class: 2, section: 1 }])
+    let archive = write_ar([ArInput { name: "one.obj", data: one }, ArInput { name: "two.obj", data: two }], .Coff)?
+    let bytes = archive.view_of()
+    let walked = parse_ar(bytes) ?? fail TestError.Bad
+    assert walked.members.len() == 4 && walked.members[0].is_symbol_table && walked.members[1].is_symbol_table
+    assert u32_be(bytes, walked.members[0].data_offset) == .Some(3)
+    let second = walked.members[1].data_offset
+    assert u32_le(bytes, second) == .Some(2)
+    assert u32_le(bytes, second + 4) == .Some(walked.members[2].header_offset.to_u32())
+    assert u32_le(bytes, second + 8) == .Some(walked.members[3].header_offset.to_u32())
+    assert u32_le(bytes, second + 12) == .Some(3)
+    // apple is in the second member; shared and zed in the first.
+    assert u16_le(bytes, second + 16) == .Some(2) && u16_le(bytes, second + 18) == .Some(1) && u16_le(bytes, second + 20) == .Some(1)
+    assert std.bytes.eq(bytes[second + 22..second + 39], b"apple\0shared\0zed\0")
+}
+
+test "an archive refuses a bad member name, a foreign object and bitcode" {
+    let elf = ar_elf([])
+    let coff = ar_coff([ArSym { name: "f", class: 2, section: 1 }])
+    for name in ["", "a/b.o", "a\nb.o"] {
+        assert ar_refusal([ArInput { name: name.clone(), data: elf.clone() }], .Gnu) == .Some(ArWriteError.Name { name: name.clone() })
+    }
+    assert ar_refusal([ArInput { name: "a.obj", data: coff.clone() }], .Gnu) == .Some(ArWriteError.Object { name: "a.obj" })
+    assert ar_refusal([ArInput { name: "a.o", data: elf.clone() }], .Coff) == .Some(ArWriteError.Object { name: "a.o" })
+    assert ar_refusal([ArInput { name: "a.o", data: [66, 67, 192, 222] }], .Gnu) == .Some(ArWriteError.Object { name: "a.o" })
+    assert ar_refusal([ArInput { name: "a.o", data: elf }], .Gnu) is .None
+    assert ar_refusal([], .Coff) is .None
+}
