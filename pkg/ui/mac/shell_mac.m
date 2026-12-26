@@ -1744,6 +1744,14 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     uint8_t utf8[UI_IME_BUF_CAP];
     size_t raw_len = nsstring_to_utf8(str, utf8, UI_IME_BUF_CAP - 1u);
     uint64_t ts = shell_now_ns(s);
+    if (shell_takes_secret(s)) {
+        // Not a key press, which never comes here for a secret field, but the character panel or
+        // dictation. The event must not carry the character, nor the stack keep it.
+        if (raw_len > 0u) inbox_push_secret(s, utf8, raw_len, false, ts);
+        ui_ime_wipe(utf8, sizeof utf8);
+        if (raw_len > 0u && !s->headless && !tl_live_poll.in_appkit_send) post_wakeup_event();
+        return;
+    }
     uint32_t scalar = first_scalar(str);
     pthread_mutex_lock(&s->mu);
     bool pushed = raw_len > 0u && ime_push_replacement_locked(s, replacementRange, ts);
@@ -1815,7 +1823,8 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
 
 - (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
     BORROW_SHELL(s, self.shellHandle);
-    if (!s) return;
+    // A secret field takes no composition, so that none of it is kept or answered for.
+    if (!s || shell_takes_secret(s)) return;
     NSString *str = plain_string_from_ime(string);
     uint8_t utf8[UI_IME_BUF_CAP];
     uint32_t copy_len = (uint32_t)nsstring_to_utf8(str, utf8, UI_IME_BUF_CAP - 1u);
