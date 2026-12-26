@@ -203,6 +203,8 @@ pub struct ImeCursor {
     sel_start: u32
     sel_end: u32
     active: u32
+    /// Not 0 while a change of focus is still under way: macOS then keeps the keys back, so that none is
+    /// taken for the field before.
     pad: u32
 }
 
