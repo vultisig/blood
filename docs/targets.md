@@ -14,8 +14,8 @@ The compiler reads every target from `TARGET_PROFILES` in
 | `linux-arm64` | `aarch64-unknown-linux-gnu` | `exe`, `cdylib`, `staticlib`, `dylib`, `ir` | Release CI (cross-built and QEMU-smoked) |
 | *(triple only)* | `x86_64-unknown-linux-musl` | `exe`, `staticlib`, `ir` | Cross-compile (needs `musl-dev` or `BLOOD_MUSL_SYSROOT`) |
 | *(triple only)* | `aarch64-unknown-linux-musl` | `exe`, `staticlib`, `ir` | Cross-compile (needs `musl-dev` or `BLOOD_MUSL_SYSROOT`) |
-| `windows-x64` | `x86_64-pc-windows-msvc` | `exe`, `cdylib`, `dylib`, `ir` | Experimental; tested in CI (`windows.yml`) |
-| `windows-arm64` | `aarch64-pc-windows-msvc` | `exe`, `cdylib`, `dylib`, `ir` | Experimental, cross-compile only (ABI checks only) |
+| `windows-x64` | `x86_64-pc-windows-msvc` | `exe`, `cdylib`, `staticlib`, `dylib`, `ir` | Experimental; tested in CI (`windows.yml`) |
+| `windows-arm64` | `aarch64-pc-windows-msvc` | `exe`, `cdylib`, `staticlib`, `dylib`, `ir` | Experimental, cross-compile only (ABI checks only) |
 | `wasm32-unknown` | `wasm32-unknown-unknown` | `exe`, `cdylib`, `ir` | Tested in CI (`ui-preview`); needs `wasm-ld` |
 | `wasm32-wasi` | `wasm32-wasip1` | `exe`, `cdylib`, `ir` | Cross-compile (no syscalls linked); needs `wasm-ld` |
 | `ios-arm64` | `arm64-apple-ios17.4` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
@@ -27,7 +27,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 | `visionos-sim-arm64` | `arm64-apple-xros1.1-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `watchos-arm64` | `arm64-apple-watchos26.0` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK; 26.0+ only) |
 | `watchos-sim-arm64` | `arm64-apple-watchos10.4-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
-| `android-arm64` | `aarch64-unknown-linux-android28` | `exe`, `cdylib`, `dylib`, `ir` | Cross-compile (Android NDK API 28+, no `staticlib`) |
+| `android-arm64` | `aarch64-unknown-linux-android28` | `exe`, `cdylib`, `staticlib`, `dylib`, `ir` | Cross-compile (Android NDK API 28+) |
 
 ## Other accepted spellings
 
@@ -38,7 +38,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 
 ## Notes
 
-- `staticlib` works only for arm64 Apple and Linux ELF (glibc/musl) targets.
+- `staticlib` works for arm64 Apple, Linux, Android and Windows targets, not Intel Mac or WebAssembly. Blood writes the ELF and COFF archives itself (no `llvm-ar`); Apple ones need `libtool`. On Windows it takes no `--lto` or `--rt-prefix`.
 - Linux musl builds isolate `c_sources` via `-nostdlibinc -isystem` (`musl-dev`, native musl, or `BLOOD_MUSL_SYSROOT`); `--emit ir` stays host-free.
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS, watchOS) link only `--emit staticlib` (`--emit ir` also works).
 - `dylib` (`--emit dylib`) is a hot-reload image paired with a native `--export-rt` host built by the same Blood version.
