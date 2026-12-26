@@ -48,6 +48,16 @@ Tests: `ui.FakeShell {}`, `ui.Window.headless(.Dark)`, `ui.OutlineText {}`; warm
 
 Never write `Window.core.fb`/`sh.a11y_*`; measure via `v.measure_text`/`measure_bytes`; `Style.overlay: true` defaults `blocks_input: true`.
 
+## Menus, files and the desktop
+
+Declared on `ui.app.Shell` each turn; carried out on macOS only for now (elsewhere calls answer `false` or `.None`, and a pop-up menu says at once that it closed).
+
+- Menus: `sh.menu_bar()`, `sh.status_item(symbol, title)` or `sh.popup_menu(x, y, closed)`, then `submenu(title)`/`end_menu()`, `item(title, msg)`, `item_with(title, ui.MenuItem { key: "l" }, msg)`, `separator()`, `role(.Copy, title)`. The app gives every title; its menu bar replaces the standard one.
+- Look: `ui.system_appearance()` before the first window, then `SystemEvent.Appearance` through `sh.on_system { ev => .. }`; pass `look.theme()` and `look.motion()` to `WindowSpec`.
+- Files in: `sh.accept_files()` after `sh.window`, then `.FilesOver` (answer `.Take` or `.Send` to accept), `.FilesLeave` and `.FilesDropped { paths }` in `v.on_input`. Files out: `sh.drag_file(id, name, type_id)`; write the file on `SystemEvent.FileWanted`, then `ui.finish_file(token, ok)`.
+- Links and files opened with the app: `SystemEvent.OpenLink` (untrusted) and `OpenFile`.
+- Native views: `v.surface(key, slot, w, h)` leaves room; from Objective-C, `blood_mac_surface_attach(host, slot, view)` fills it (`r.window_handle(id)` is the host). The host keeps the view placed, clipped and hidden with the frame. `sh.focus_surface(slot)` gives it the keyboard, `blood_mac_surface_tab` returns it.
+
 ## Terminal UIs
 
 `pkg/tui` gives retained-frame terminal UIs (whole-cell integer layout, focus, widgets, `View<Msg>`, `TestApp`), zero C, no `pkg/ui` desktop/GPU dependency.

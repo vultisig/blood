@@ -88,6 +88,7 @@ static int refuse_checks(void) {
         { UI_SYS_POPUP_MENU, 13, { 0, 0, 0, 0, 0, 0, 0xC0, 0x7F, 0, 0, 0, 0, UI_SYS_OP_SEPARATOR } }, // x is not a number
         { UI_SYS_STATUS_ITEM, 16, { 0 } },                                                       // neither symbol nor title
         { UI_SYS_POPUP_MENU, 18, { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, UI_SYS_OP_ROLE, 17, 0, 0, 0, 0 } }, // unknown role
+        { UI_SYS_POPUP_MENU, 19, { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, UI_SYS_OP_ROLE, 1, 1, 0, 0, 0, 0xFF } }, // title is not UTF-8
         { UI_SYS_ACCEPT_FILES, 1, { 2 } },
         { UI_SYS_FILE_DONE, 0, { 0 } },
         { UI_SYS_DRAG_FILE, 15, { 0, 0, 0, 0, 2, 0, 0, 0, '/', 'a', 1, 0, 0, 0, 'b' } },          // a path, not a name
