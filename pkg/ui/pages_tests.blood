@@ -735,3 +735,71 @@ test "a text with a padding in a sheet that grows is told once, as large as it w
     }
     assert !w.slab.shown.moving && first.w > 0.0
 }
+
+test "a page with a ground of its own goes out at the edge as solid as it was, and leaves no gap" {
+    let r = trip(Way { depth: 1, solid: true })
+    r.move_by(20.0, 0.0, .Began)
+    for _ in 0u64..5u64 { r.move_by(40.0, 0.0, .Changed) }
+    r.move_by(0.0, 0.0, .Ended)
+    let n: u64 = 0
+    while r.w.slab.shown.leaves.len() == 1 && n < 90 {
+        let l = r.w.slab.shown.leaves[0]
+        assert l.alpha == 1.0
+        // What comes reaches at least to where the other one begins.
+        assert r.x("d0") + 400.0 >= l.at.x - 0.5
+        r.step()
+        n += 1
+    }
+    assert n > 10 && n < 90
+    r.settle()
+    assert r.x("d0") == 0.0 && r.x("d1") == -9999.0 && r.w.motion.items.len() == 0
+}
+
+fn draw_listed(page: u64, mut v: ui.View<Msg>) {
+    v.pages("main", "p${page}", ui.Page { depth: page.to_i32() }, |mut v| {
+        if page == 0 { v.scroll("all", ui.Box { h: .Fixed(100.0) }, |mut v| { tile(mut v, 1, 24.0) }) } else { tile(mut v, 1, 60.0) }
+    })
+}
+
+test "a tile on its way back into a list is not cut off by the list, which moves too" {
+    let w = ui.Scene.open<Msg>(64, 400.0, 300.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(1u64, mut sh, ui.OutlineText {}, draw_listed)
+    w.now_ns = FRAME
+    w.invalidate()
+    let _ = w.step_with(0u64, mut sh, ui.OutlineText {}, draw_listed)
+    let place = ui.key("main")
+    let list = place.child("p0").child("all")
+    let s = w.slab.shown
+    let (Option.Some(t), Option.Some(l), Option.Some(p)) = (s.find(list.child("tile")), s.find(list), s.find(place)) else { assert false; return }
+    assert s.presented[l].x == -100.0 && s.clip[t] == s.presented[p]
+    for _ in 0u64..90u64 { w.now_ns += FRAME; w.pending = .Paint; let _ = w.step_with(0u64, mut sh, ui.OutlineText {}, draw_listed) }
+    let s = w.slab.shown
+    let .Some(t) = s.find(list.child("tile")) else { assert false; return }
+    // At rest the list cuts it off again.
+    assert s.clip[t].h == 100.0
+}
+
+fn draw_edge(page: u64, mut v: ui.View<Msg>) {
+    v.pages("main", "p${page}", ui.Page { depth: page.to_i32() }, |mut v| {
+        v.row("in", ui.Box { pad: ui.Insets.xy(12.0, 0.0) }, |mut v| { tile(mut v, 1, if page == 0 { 32.0 } else { 64.0 }) })
+    })
+}
+
+test "a tile goes straight from one page to the other, in and back, and never over the edge" {
+    let w = ui.Scene.open<Msg>(64, 400.0, 300.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(0u64, mut sh, ui.OutlineText {}, draw_edge)
+    for page in [1u64, 0u64] {
+        let id = ui.key("main").child("p${page}").child("in").child("tile")
+        for i in 0u64..90u64 {
+            w.now_ns += FRAME
+            if i == 0 { w.invalidate() } else { w.pending = .Paint }
+            let _ = w.step_with(page, mut sh, ui.OutlineText {}, draw_edge)
+            let .Some(t) = w.slab.shown.find(id) else { assert false; return }
+            assert (w.slab.shown.presented[t].x - 12.0).abs() < 0.2
+        }
+        let .Some(t) = w.slab.shown.find(id) else { assert false; return }
+        assert w.slab.shown.presented[t].x == 12.0 && w.motion.items.len() == 0
+    }
+}
