@@ -568,6 +568,16 @@ test "a page follows the fingers with the one before it, and goes when it is let
     assert r.app.depth == 1 && r.app.beats == 1
     assert r.w.slab.shown.leaves.len() == 1 && r.w.slab.shown.leaves[0].at.x >= 205.0
     assert r.x("d1") > -60.0
+    // Out it goes, never back towards its old place.
+    let far = r.w.slab.shown.leaves[0].at.x
+    let n: u64 = 0
+    while r.w.slab.shown.leaves.len() == 1 && n < 60 {
+        assert r.w.slab.shown.leaves[0].at.x >= far
+        far = r.w.slab.shown.leaves[0].at.x
+        r.step()
+        n += 1
+    }
+    assert far > 260.0
     r.settle()
     assert r.x("d1") == 0.0 && r.alpha("d1") == 1.0 && r.x("d2") == -9999.0
     assert r.w.motion.items.len() == 0 && r.w.swipe is .None && !r.w.wants_frame()
