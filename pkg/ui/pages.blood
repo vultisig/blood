@@ -61,6 +61,39 @@ pub fn View.pages<Msg>(mut v: ui.View<Msg>, name: str, key: str, p: ui.Page, bod
     })
 }
 
+/// [[View.pages]] for a page that two fingers going sideways take back. `under` is the key of the page
+/// that comes then, and `back` what is sent when the page is let go past half or thrown there: the app
+/// answers by showing that page, or does not, and the page returns. `body` is called with `true` for the
+/// page beneath, which is declared only while the fingers hold this one or it returns.
+///
+/// Give both a ground of their own (`Page.style`) if one is to cover the other; without it they fade into
+/// each other. Not inside [[View.scope]]: there nothing can be taken back.
+pub fn View.pages_back<Msg>(mut v: ui.View<Msg>, name: str, key: str, p: ui.Page, under: str, move back: Msg, body: |mut ui.View<Msg>, bool| -> ()) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack(name, ui.Box { style: clip, w: .Fill, h: .Fill }, |mut v| {
+        let place = v.scope_id()
+        let page = place.child(key)
+        let turn = ui.engine.Turn {
+            node: 0u32, place, depth: p.depth, dx: p.travel, scale: p.scale, sided: true, private: p.private
+            enter: .Curve(p.enter), leave: .Curve(p.leave)
+        }
+        // A memo would not see that a swipe begins.
+        v.memo.recording = .None
+        v.memo_poisoned = true
+        if v.springs.swiping == page && under != key {
+            v.col(under, ui.Box { style: p.style, w: .Fill, h: .Fill }, |mut v| {
+                v.turn(ui.engine.Turn { under: true, depth: p.depth - 1i32, ..turn })
+                body(mut v, true)
+            })
+        }
+        v.col(key, ui.Box { style: p.style, w: .Fill, h: .Fill }, |mut v| {
+            v.turn(turn)
+            body(mut v, false)
+        })
+        v.backs.push(ui.engine.Back { page, under: place.child(under), msg: move back })
+    })
+}
+
 /// The sheet `key` over all else, or none when `key` is empty: call it every frame, last in its parent.
 /// It rises and grows as the window dims; closing it, or opening another, turns that round. `on_dismiss`
 /// is sent by a click beside it.

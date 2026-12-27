@@ -30,6 +30,8 @@ struct SpringRollback {
 }
 
 pub struct SpringBook {
+    /// The page that a swipe holds: [[ui.View.pages_back]] declares the one before it too.
+    swiping: ui.Id = ui.Id { bits: 0u64 }
     items: Vec<ui.engine.NamedSpring> = []
     pref: ui.MotionPref = ui.MotionPref.Full
     /// This draw only looks for who answers an input: it retargets nothing, and nothing it adds stays.

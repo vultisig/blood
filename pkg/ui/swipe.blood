@@ -1,0 +1,178 @@
+/// Two fingers that go sideways take a page back: it follows them, the page before it comes along, and
+/// letting go decides. The finger sets the pose of the two pages (`Tracks`, pinned) and nothing is drawn
+/// anew for it but once, as the page beneath comes in; what is left of the way is a spring's.
+namespace ui.engine
+
+/// The page that the fingers hold, or that goes back to its place after they let go.
+@derive(Copy)
+pub struct Swipe {
+    page: ui.Id
+    under: ui.Id
+    width: f32
+    travel: f32
+    /// The window's sense of "in", for a layout from right to left.
+    dir: f32
+    /// It hides what is beneath; if not, the two fade into each other.
+    solid: bool
+    enter: ui.Transition
+    x: f32 = 0.0
+    v: f32 = 0.0
+    from: f32 = 0.0
+    at_ns: u64 = 0u64
+    held: bool = true
+}
+
+/// Taking `page` back shows `under`, and sends `msg`.
+pub struct Back<Msg> { page: ui.Id, under: ui.Id, msg: Msg }
+
+/// Points before a scroll is one sideways or one up and down, for all of it.
+pub const SWIPE_SLOP: f32 = 6.0
+/// Seconds that the speed counts for when the fingers let go.
+pub const SWIPE_THROW: f32 = 0.15
+/// Fingers that rested this long before they let go throw nothing.
+pub const SWIPE_REST_NS: u64 = 80_000_000
+
+@derive(Copy, Eq)
+pub enum SwipeAxis { Open, Sideways, Other }
+
+@budget(max_heap_allocs: 0)
+priv fn hold(mut t: Tracks, id: ui.Id, prop: ui.Prop, x: f32, t_ns: u64) {
+    t.animate(id, prop, ui.motion.Pose { x, v: 0.0 }, x, t_ns, .Snap)
+}
+
+/// Both pages where `s.x` has them.
+@budget(max_heap_allocs: 0)
+priv fn Swipe.pose(s: Swipe, mut t: Tracks, t_ns: u64) {
+    let p = ui.clamp01(s.x / s.width)
+    hold(mut t, s.page, .X, s.x, t_ns)
+    hold(mut t, s.under, .X, (p - 1.0) * s.travel, t_ns)
+    if !s.solid {
+        hold(mut t, s.page, .Alpha, 1.0 - p, t_ns)
+        hold(mut t, s.under, .Alpha, p, t_ns)
+    }
+}
+
+/// Sends both back to where they were. The one beneath keeps its pinned end until it is no longer declared.
+@budget(max_heap_allocs: 0)
+priv fn Swipe.back(s: Swipe, mut t: Tracks, t_ns: u64) {
+    let p = ui.clamp01(s.x / s.width)
+    t.transition(s.page, .X, ui.motion.Pose { x: s.x, v: s.v }, 0.0, t_ns, s.enter)
+    t.animate(s.under, .X, ui.motion.Pose { x: (p - 1.0) * s.travel, v: s.v * s.travel / s.width }, 0.0 - s.travel, t_ns, s.enter)
+    if !s.solid {
+        t.transition(s.page, .Alpha, ui.motion.Pose { x: 1.0 - p, v: 0.0 }, 1.0, t_ns, s.enter)
+        t.animate(s.under, .Alpha, ui.motion.Pose { x: p, v: 0.0 }, 0.0, t_ns, s.enter)
+    }
+}
+
+/// Tells both views which page has the one beneath it declared too.
+priv fn note_swipe<Msg>(mut w: ui.Scene<Msg>) {
+    let id = match w.swipe { .Some(s) => s.page, .None => ui.Id.none() }
+    w.slab.v.springs.swiping = id
+    w.draft.springs.swiping = id
+    w.staged = false
+    w.paint_moved()
+}
+
+/// The innermost page under the pointer that can be taken back, unless something lies over it.
+@budget(max_heap_allocs: 0)
+priv fn swipe_target<Msg>(w: ui.Scene<Msg>, x: f32, y: f32) -> Option<Swipe> {
+    let d = w.slab.v.decl
+    let n = d.len()
+    if n != w.slab.shown.exiting_from.to_u64() { return .None }
+    let found = Option<Swipe>.None
+    for t in d.turns {
+        let i = t.node.to_u64()
+        let id = d.id[i]
+        if t.under || !w.slab.shown.presented[i].contains(x, y) { continue }
+        for b in w.slab.v.backs {
+            if b.page != id { continue }
+            let covered = false
+            for j in d.end[i].to_u64()..n {
+                let st = d.style_of(j)
+                if st.overlay && st.blocks_input && w.slab.shown.presented[j].contains(x, y) { covered = true }
+            }
+            let width = w.slab.laid.target[i].w
+            if covered || !(width > 1.0) { continue }
+            let st = d.style_of(i)
+            found = .Some(Swipe {
+                page: id, under: b.under, width, travel: t.dx * width, dir: st.direction.horizontal(1.0)
+                solid: match st.bg { .Some(c) => c.a >= 1.0, .None => false }, enter: t.enter
+            })
+        }
+    }
+    found
+}
+
+/// What a scroll does to the pages: none of it when it goes up and down. Else what the window has to do,
+/// and whether the page is to be left.
+fn swipe_wheel<Msg>(mut w: ui.Scene<Msg>, x: f32, y: f32, dx: f32, dy: f32, phase: ui.ScrollPhase, momentum: ui.ScrollPhase) -> Option<(FrameKind, bool)> {
+    if phase is .Began | .MayBegin { w.swipe_axis = .Open; w.swipe_dx = 0.0; w.swipe_dy = 0.0 }
+    // What rolls on after the fingers let go belongs to the way it went.
+    if !(momentum is .None) || phase is .None { return if w.swipe_axis is .Sideways { .Some((.Idle, false)) } else { .None } }
+    if phase is .Ended | .Cancelled {
+        if !(w.swipe_axis is .Sideways) { return .None }
+        return .Some(let_go(mut w, phase is .Ended))
+    }
+    let (ddx, ddy): (f32, f32) = (if std.f32.is_finite(dx) { dx } else { 0.0 }, if std.f32.is_finite(dy) { dy } else { 0.0 })
+    if w.swipe_axis is .Open {
+        w.swipe_dx += ddx
+        w.swipe_dy += ddy
+        let (sx, sy) = (w.swipe_dx, w.swipe_dy)
+        if sx.abs() + sy.abs() < SWIPE_SLOP { return .None }
+        w.swipe_axis = .Other
+        if sx.abs() < 1.5 * sy.abs() || w.motion.pref is .Instant { return .None }
+        let .Some(s) = swipe_target(w, x, y) else { return .None }
+        // `dx` moves the view: fingers to the right are less of it. Only towards the edge it came from.
+        let by = 0.0 - sx * s.dir
+        if by <= 0.0 { return .None }
+        w.swipe_axis = .Sideways
+        // A page still on its way is caught where it is.
+        let at = ui.nonneg_f32(w.motion.at(s.page, .X, w.now_ns).x)
+        s.x = std.f32.min(at + by, s.width)
+        s.from = at
+        s.at_ns = w.now_ns
+        w.swipe = .Some(s)
+        note_swipe(mut w)
+        s.pose(mut w.motion, w.now_ns)
+        return .Some((.Rebuild { cause: .Motion }, false))
+    }
+    if !(w.swipe_axis is .Sideways) { return .None }
+    let .Some(s) = w.swipe else { return .Some((.Idle, false)) }
+    if !s.held || ddx == 0.0 { return .Some((.Idle, false)) }
+    if w.now_ns > s.at_ns {
+        // The speed over the last refresh that had an event.
+        s.v = (s.x - s.from) / ((w.now_ns - s.at_ns).to_f32() / NS_PER_S)
+        s.from = s.x
+        s.at_ns = w.now_ns
+    }
+    s.x = std.f32.min(ui.nonneg_f32(s.x - ddx * s.dir), s.width)
+    w.swipe = .Some(s)
+    s.pose(mut w.motion, w.now_ns)
+    .Some((.Paint, false))
+}
+
+/// Past half of the way, or thrown there, the page is left; else it goes back. It is sent back in any case:
+/// whether it goes is for the app to say, and then it leaves from where it is.
+fn let_go<Msg>(mut w: ui.Scene<Msg>, may_leave: bool) -> (FrameKind, bool) {
+    let .Some(s) = w.swipe else { return (.Idle, false) }
+    if !s.held { return (.Idle, false) }
+    if w.now_ns > s.at_ns + SWIPE_REST_NS { s.v = 0.0 }
+    s.v = std.f32.max(std.f32.min(s.v, 8000.0), -8000.0)
+    s.held = false
+    w.swipe = .Some(s)
+    s.back(mut w.motion, w.now_ns)
+    let leaves = may_leave && s.x + s.v * SWIPE_THROW > s.width * 0.5
+    if leaves { w.motion.swiped = s.page }
+    (.Paint, leaves)
+}
+
+/// After a frame: a page that is back in its place no longer needs the one beneath it.
+fn end_swipe<Msg>(mut w: ui.Scene<Msg>) {
+    let .Some(s) = w.swipe else { return }
+    let gone = w.slab.v.decl.find(s.page) is .None
+    if !gone && (s.held || w.motion.has_track(s.page, .X) || w.motion.has_track(s.page, .Alpha)) { return }
+    w.swipe = .None
+    w.motion.swiped = ui.Id.none()
+    note_swipe(mut w)
+    if !gone { w.pending = w.pending.join(FrameKind.Rebuild { cause: Cause.Motion }) }
+}

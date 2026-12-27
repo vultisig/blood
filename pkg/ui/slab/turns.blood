@@ -23,6 +23,8 @@ pub struct Turn {
     sided: bool = false
     /// A page goes on in the direction it came, as the digits of a counter do.
     through: bool = false
+    /// Shown beneath the page of its place while a swipe takes that one away. It is not the place's page.
+    under: bool = false
     /// What was in it may not stay on the screen: only its own empty box leaves.
     private: bool = false
     enter: ui.Transition = ui.Transition.Inherit
@@ -65,7 +67,7 @@ priv const FAR: f32 = 100000.0
 
 @budget(max_heap_allocs: 0)
 fn turn_at(turns: Vec<Turn>, place: ui.Id) -> Option<Turn> {
-    for t in turns { if t.place == place { return .Some(t) } }
+    for t in turns { if t.place == place && !t.under { return .Some(t) } }
     .None
 }
 
@@ -83,7 +85,7 @@ fn turn_end(turns: Vec<Turn>, mut at: u64, i: u64, end: u64, d: Decl) -> u64 {
     while at < turns.len() && turns[at].node.to_u64() <= i {
         let t = turns[at]
         let e = d.end[t.node.to_u64()].to_u64()
-        if !t.private && e > far { far = e }
+        if !t.private && !t.under && e > far { far = e }
         at += 1u64
     }
     far
@@ -137,14 +139,17 @@ pub fn start_turns(decl: Decl, laid: Laid, prev: Shown, mut t: Tracks, t_ns: u64
     for n in decl.turns {
         let i = n.node.to_u64()
         let id = decl.id[i]
-        if t.was.find(prev.id, n.place) is .None { continue }
+        if n.under || t.was.find(prev.id, n.place) is .None { continue }
         let old = turn_at(prev.turns, n.place)
         if old is .Some(o) && prev.id[o.node.to_u64()] == id { continue }
         let box = laid.target[i]
         let opacity = ui.clamp01(decl.style_of(i).opacity)
         let (x, y, s, a) = match leave_of(prev, id) {
             .Some(l) => (leave_pose(l, t, .X, t_ns), leave_pose(l, t, .Y, t_ns), leave_pose(l, t, .Scale, t_ns), leave_pose(l, t, .Alpha, t_ns))
-            .None => {
+            // A swipe has shown it already.
+            .None => if t.was.find(prev.id, id) is .Some(j) {
+                (t.at(id, .X, t_ns), t.at(id, .Y, t_ns), t.at(id, .Scale, t_ns), t.opacity(id, prev.style[j].opacity, t_ns))
+            } else {
                 let way = match old { .Some(o) => side(n, o.depth, true), .None => 1.0 }
                 let (dx, dy) = (n.dx * box.w * way, n.dy * box.h * way)
                 (ui.motion.Pose { x: dx, v: 0.0 }, ui.motion.Pose { x: dy, v: 0.0 }
@@ -271,6 +276,13 @@ priv fn off_clip(r: ui.Rect, clip: ui.Rect) -> bool {
     !is_no_clip(clip) && (r.y >= clip.y + clip.h || r.y + r.h <= clip.y || r.x >= clip.x + clip.w || r.x + r.w <= clip.x)
 }
 
+/// Whether a node that was not there before has `tag` now, so that it grows out of the old one.
+@budget(max_heap_allocs: 0)
+priv fn takes_tag(decl: Decl, prev: Shown, t: Tracks, tag: ui.Id) -> bool {
+    for s in decl.shares { if s.tag == tag && t.was.find(prev.id, decl.id[s.node.to_u64()]) is .None { return true } }
+    false
+}
+
 /// Sends off the pages that this message's layout no longer has. `bare`: as empty boxes.
 @budget(max_heap_allocs: 0)
 fn leave_turns(decl: Decl, prev: Shown, mut t: Tracks, bare: bool, payload: bool, t_ns: u64, limit: u64, mut shown: Shown) {
@@ -279,7 +291,7 @@ fn leave_turns(decl: Decl, prev: Shown, mut t: Tracks, bare: bool, payload: bool
     for o in prev.turns {
         let r = o.node.to_u64()
         let id = prev.id[r]
-        if t.now.find(decl.id, o.place) is .None || t.now.find(decl.id, id) is .Some(_) { continue }
+        if o.under || t.now.find(decl.id, o.place) is .None || t.now.find(decl.id, id) is .Some(_) { continue }
         let .Some(pp) = t.was.find(prev.id, o.place) else { continue }
         let (st, shown_at, laid, place) = (prev.style[r], prev.presented[r], prev.laid[r], prev.presented[pp])
         // No page to follow, and nothing that could be seen: it is just gone.
@@ -290,7 +302,7 @@ fn leave_turns(decl: Decl, prev: Shown, mut t: Tracks, bare: bool, payload: bool
         let base = ui.Rect { x: place.x + laid.x - prev.laid[pp].x, y: place.y + laid.y - prev.laid[pp].y, w: laid.w, h: laid.h }
         let l = Leave {
             id, base, anchor_x: st.anchor_x, anchor_y: st.anchor_y, dir: st.direction.horizontal(1.0), clip: prev.clip[r]
-            x: o.dx * laid.w * way, y: o.dy * laid.h * way, scale: o.scale
+            x: if id == t.swiped { laid.w } else { o.dx * laid.w * way }, y: o.dy * laid.h * way, scale: o.scale
         }
         let a = t.opacity(id, st.opacity, t_ns)
         send(mut t, id, .X, t.at(id, .X, t_ns), l.x, t_ns, o.enter)
@@ -310,7 +322,7 @@ fn leave_turns(decl: Decl, prev: Shown, mut t: Tracks, bare: bool, payload: bool
             // It lives on in the page that came.
             let shared = false
             for s in prev.tags {
-                if s.node.to_u64() == row && has_tag(decl.shares, s.tag) { shared = true; j = std.num.max<u64>(s.end.to_u64(), row + 1u64) }
+                if s.node.to_u64() == row && takes_tag(decl, prev, t, s.tag) { shared = true; j = std.num.max<u64>(s.end.to_u64(), row + 1u64) }
             }
             if shared || !(prev.alpha[row] > 0.0) || off_clip(prev.presented[row], prev.clip[row]) { continue }
             let k = prev.kind[row]
