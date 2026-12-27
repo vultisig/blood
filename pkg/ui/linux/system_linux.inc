@@ -13,6 +13,8 @@ UI_LINUX_INTERNAL bool ui_linux_drop_wanted(const LinuxShell *s);
 UI_LINUX_INTERNAL void x11_accept_drops(LinuxShell *s);
 UI_LINUX_INTERNAL void x11_drop_verdict(LinuxShell *s);
 UI_LINUX_INTERNAL void wayland_drop_verdict(LinuxShell *s);
+UI_LINUX_INTERNAL void x11_raise(LinuxShell *s);
+UI_LINUX_INTERNAL void wayland_raise(LinuxShell *s, const char *token);
 
 // The clock that runs in sleep too: a copy whose time is up while the computer slept is overdue.
 static uint64_t linux_boot_ns(void) {
@@ -117,6 +119,26 @@ uint64_t blood_linux_open_with_desktop(const uint8_t *what, uint64_t len) {
     }
     if (slot < 16u) started[slot] = pid;
     pthread_mutex_unlock(&mu);
+    return 1uLL;
+}
+
+// Another start of this program found this one: its link (or none) is told as the system's, and the windows
+// come to the front. `token`: what the desktop gave that start for it (XDG_ACTIVATION_TOKEN); a Wayland
+// desktop raises nothing without one. Any thread.
+static bool linux_raise(void *shell, void *ctx) {
+    LinuxShell *s = shell;
+    if (!s || s->dead) return false;
+    if (s->kind == UI_SURFACE_XCB) x11_raise(s);
+    if (s->kind == UI_SURFACE_WAYLAND) wayland_raise(s, ctx);
+    return false;
+}
+uint64_t blood_linux_started_again(const uint8_t *link, uint64_t len, const uint8_t *token, uint64_t token_len) {
+    if (len >= 65536uLL || token_len >= 4096uLL || (len && (!link || memchr(link, 0, (size_t)len)))) return 0uLL;
+    char asked[4096] = { 0 };
+    if (token_len && token && !memchr(token, 0, (size_t)token_len)) memcpy(asked, token, (size_t)token_len);
+    if (len) (void)ui_system_emit_open(false, link, len);
+    (void)ui_system_emit_reopen(true);
+    (void)ui_host_table_for_each(&g_shells, linux_raise, asked);
     return 1uLL;
 }
 

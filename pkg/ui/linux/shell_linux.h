@@ -11,6 +11,7 @@
 #include "third_party/xdg-shell-client-protocol.h"
 #include "third_party/xdg-decoration-unstable-v1-client-protocol.h"
 #include "third_party/cursor-shape-v1-client-protocol.h"
+#include "third_party/xdg-activation-v1-client-protocol.h"
 #if UI_LINUX_HAS_TEXT_INPUT
 #include "third_party/text-input-unstable-v3-client-protocol.h"
 #endif
@@ -161,6 +162,7 @@ typedef struct LinuxShell {
     uint32_t              wl_seat_ver;
     struct wl_keyboard   *wl_kbd;
     struct wl_pointer    *wl_ptr;
+    struct xdg_activation_v1 *activation;
     struct wp_cursor_shape_manager_v1 *cur_mgr;
     struct wp_cursor_shape_device_v1 *cur_dev;
     uint32_t              cur_kind;

@@ -369,6 +369,21 @@ static xcb_atom_t intern(xcb_connection_t *c, const char *name) {
     return a;
 }
 
+// Shown, over the others and with the keyboard, as far as the window manager lets it (EWMH). Any thread.
+UI_LINUX_INTERNAL void x11_raise(LinuxShell *s) {
+    if (!s->xcb || !s->xwin) return;
+    xcb_client_message_event_t e = {
+        .response_type = XCB_CLIENT_MESSAGE, .format = 32, .window = s->xwin, .type = intern(s->xcb, "_NET_ACTIVE_WINDOW"),
+        .data.data32 = { 2u, XCB_CURRENT_TIME }, // 2: the person asked for it
+    };
+    xcb_map_window(s->xcb, s->xwin);
+    const uint32_t above = XCB_STACK_MODE_ABOVE;
+    xcb_configure_window(s->xcb, s->xwin, XCB_CONFIG_WINDOW_STACK_MODE, &above);
+    if (e.type != XCB_ATOM_NONE)
+        xcb_send_event(s->xcb, 0, s->xroot, XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY, (const char *)&e);
+    xcb_flush(s->xcb);
+}
+
 // ---- Files dragged over the window (XDND 5) ----
 
 UI_LINUX_INTERNAL void x11_accept_drops(LinuxShell *s) {

@@ -255,6 +255,13 @@ static void wl_clip_dd_offer(void *d, struct wl_data_device *dev, struct wl_data
 
 static LinuxShell *wl_clip_shell(const WlClipState *cs) { return cs ? (LinuxShell *)(uintptr_t)cs->owner : NULL; }
 
+// The desktop raises a window for a token that it gave to the start that asks; without one it does nothing.
+UI_LINUX_INTERNAL void wayland_raise(LinuxShell *s, const char *token) {
+    if (!s->activation || !s->wl_surf || !token || !token[0]) return;
+    xdg_activation_v1_activate(s->activation, token, s->wl_surf);
+    (void)wl_display_flush(s->wl_dpy);
+}
+
 UI_LINUX_INTERNAL void wayland_drop_verdict(LinuxShell *s) {
     WlClipState *cs = wl_clip_find(s);
     if (!cs || !cs->dnd_offer) return;
@@ -1003,6 +1010,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
         if (s->xdg_base) xdg_wm_base_add_listener(s->xdg_base, &wm_l, s);
     } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0 && !s->deco_mgr) {
         s->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
+    } else if (strcmp(iface, xdg_activation_v1_interface.name) == 0 && !s->activation) {
+        s->activation = wl_registry_bind(reg, name, &xdg_activation_v1_interface, 1);
     } else if (strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0 && !s->cur_mgr) {
         s->cur_mgr = wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1);
 #if UI_LINUX_HAS_TEXT_INPUT
@@ -1134,6 +1143,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     if (s->wl_surf) { wl_surface_destroy(s->wl_surf); s->wl_surf = NULL; }
     release_wl_keyboard(s);
     release_wl_pointer(s);
+    if (s->activation) { xdg_activation_v1_destroy(s->activation); s->activation = NULL; }
     if (s->cur_mgr) { wp_cursor_shape_manager_v1_destroy(s->cur_mgr); s->cur_mgr = NULL; }
     s->cur_kind = UI_CURSOR_DEFAULT;
     s->ptr_serial = 0u;
