@@ -822,7 +822,13 @@ static UiSpinView *sys_spin_view(MacShell *s, const UiSysSpin *sp) {
     // Blood's angles run clockwise, as y does downwards; in a layer that counts upwards they are mirrored.
     const CGFloat way = [v.layer contentsAreFlipped] ? 1.0 : -1.0;
     CGMutablePathRef path = CGPathCreateMutable();
-    CGPathAddArc(path, NULL, half, half, (CGFloat)sp->radius * k, (CGFloat)sp->a0 * way, (CGFloat)sp->a1 * way, way < 0.0);
+    if (sp->fill_ns == 0u) {
+        CGPathAddArc(path, NULL, half, half, (CGFloat)sp->radius * k, (CGFloat)sp->a0 * way, (CGFloat)sp->a1 * way, way < 0.0);
+    } else {
+        // From where it starts, by an angle that may be all round: two angles would not tell that from none.
+        const CGFloat sweep = fmin((CGFloat)sp->a1 - (CGFloat)sp->a0, 2.0 * M_PI);
+        CGPathAddRelativeArc(path, NULL, half, half, (CGFloat)sp->radius * k, (CGFloat)sp->a0 * way, sweep * way);
+    }
     arc.path = path;
     CGPathRelease(path);
     arc.fillColor = NULL;
@@ -835,10 +841,11 @@ static UiSpinView *sys_spin_view(MacShell *s, const UiSysSpin *sp) {
     CGColorRelease(ink);
     CGColorSpaceRelease(linear);
     // At the angle Blood drew it: whole turns are counted from time 0 of the same clock.
-    CABasicAnimation *turn = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
-    const double speed = fabs((double)sp->rad_per_s), whole = 2.0 * M_PI / speed;
+    const bool fills = sp->fill_ns != 0u;
+    CABasicAnimation *turn = [CABasicAnimation animationWithKeyPath:fills ? @"strokeEnd" : @"transform.rotation.z"];
+    const double whole = fills ? (double)sp->fill_ns / 1e9 : 2.0 * M_PI / fabs((double)sp->rad_per_s);
     turn.fromValue = @0.0;
-    turn.toValue = @((sp->rad_per_s < 0.0f ? -2.0 : 2.0) * M_PI * (double)way);
+    turn.toValue = fills ? @1.0 : @((sp->rad_per_s < 0.0f ? -2.0 : 2.0) * M_PI * (double)way);
     turn.duration = whole;
     turn.repeatCount = HUGE_VALF;
     turn.removedOnCompletion = NO;
@@ -863,7 +870,8 @@ static void sys_make_spins(MacShell *s) {
     [CATransaction commit];
 }
 
-// Runs just before the frame that no longer has them, or has them again, in one transaction with it.
+// Without data it runs just before the frame that has them again, in one transaction with it. New ones
+// reach the display when the run loop next does; Blood draws them beside for a tenth of a second.
 static uint64_t sys_set_spins(uint64_t host, const uint8_t *data, uint64_t len) {
     BORROW_SHELL(s, host);
     if (!s || s->headless || !s->window || !s->metal_view) return 0u;

@@ -26,7 +26,7 @@ pub enum Play {
     Wheel { rows: u64 }
     /// A detail page slides over the list and back, turned round half way every third time.
     Push
-    /// A one-time code's ring runs down, and its digits change each second.
+    /// A one-time code's ring runs, and its digits change each second; macOS moves the ring without a frame.
     Ring
     /// A character typed every 60 ms into a field above the list.
     Type

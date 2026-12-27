@@ -544,6 +544,7 @@ struct UiMetal {
     // ui_frame_sig of the frame on the display, 0 when not known, and whether nothing it names changed since.
     uint64_t                   shown_sig;
     atomic_bool                shown_fresh;
+    UiFrameHold                hold;
     // The last tick of the display link: when the refresh before it was, and the time between two, in seconds.
     double                     tick_s, period_s;
     UiQueueDrain               drain;
@@ -6191,7 +6192,8 @@ uint64_t ui_metal_render_frame(
         if (!use_offscreen && !sync_transaction) {
             sig = ui_frame_sig(quads, quad_count, tris, tri_count, icons, icon_count, runs, run_count, text_bytes, text_len,
                                strokes, stroke_count, images, image_count, clips, clip_count, sidebar_w_pt);
-            if (sig != 0u && sig == m->shown_sig && shown_still_right(m)) {
+            const bool same = sig != 0u && sig == m->shown_sig && shown_still_right(m);
+            if (ui_frame_hold(&m->hold, same, (double)now_ns(m) / 1e9)) {
                 if (m->frame_seq) {
                     [m->frame_times frame:m->frame_seq shown:UI_FRAME_UNCHANGED];
                     [m->frame_times frame:m->frame_seq gpu:0u];

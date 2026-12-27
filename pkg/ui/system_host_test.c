@@ -290,17 +290,28 @@ static bool is_key(uint64_t key) {
 
 static int frame_checks(void) {
     CHECK(is_key(UI_SYS_FRAME_LOG) && !is_key(0u));
-    float spin[11 * 17];
-    for (int i = 0; i < 17; i++) memcpy(spin + 11 * i, (float[]){ 20, 20, 8, 1, 0, 4.7f, 3, 0.1f, 0.2f, 0.3f, 1 }, 44u);
+    float spin[13 * 17];
+    for (int i = 0; i < 17; i++) memcpy(spin + 13 * i, (float[]){ 20, 20, 8, 1, 0, 4.7f, 3, 0.1f, 0.2f, 0.3f, 1, 0, 0 }, 52u);
     const uint8_t *raw = (const uint8_t *)spin;
-    CHECK(ui_system_check(UI_SYS_SPINS, NULL, 0u) && ui_system_check(UI_SYS_SPINS, raw, 16u * 44u));
-    CHECK(!ui_system_check(UI_SYS_SPINS, raw, 17u * 44u) && !ui_system_check(UI_SYS_SPINS, raw, 45u));
+    CHECK(ui_system_check(UI_SYS_SPINS, NULL, 0u) && ui_system_check(UI_SYS_SPINS, raw, 16u * 52u));
+    CHECK(!ui_system_check(UI_SYS_SPINS, raw, 17u * 52u) && !ui_system_check(UI_SYS_SPINS, raw, 53u));
     static const struct { int at; float to; } wrong[] = { { 2, 0 }, { 2, NAN }, { 3, -1 }, { 5, 0 }, { 6, 0 }, { 6, 101 }, { 7, 2 }, { 10, -1 } };
     for (size_t i = 0; i < sizeof wrong / sizeof wrong[0]; i++) {
         float was = spin[wrong[i].at];
         spin[wrong[i].at] = wrong[i].to;
-        CHECK(!ui_system_check(UI_SYS_SPINS, raw, 44u));
+        CHECK(!ui_system_check(UI_SYS_SPINS, raw, 52u));
         spin[wrong[i].at] = was;
+    }
+    // One that fills does not turn as well, and takes a time that can be told.
+    static const struct { uint64_t ns; float turns; bool ok; } fills[] = { { 30000000000uLL, 0, true }, { 30000000000uLL, 3, false }, { 1u, 0, false }, { UINT64_MAX, 0, false } };
+    for (size_t i = 0; i < sizeof fills / sizeof fills[0]; i++) {
+        spin[6] = fills[i].turns;
+        memcpy(spin + 11, &fills[i].ns, 8u);
+        CHECK(ui_system_check(UI_SYS_SPINS, raw, 52u) == fills[i].ok);
+        if (!fills[i].ok) continue;
+        UiSysReader r = ui_sys_reader(raw, 52u);
+        UiSysSpin sp;
+        CHECK(ui_sys_spin(&r, &sp) && sp.fill_ns == fills[i].ns && sp.ink[3] == 1.0f);
     }
     const uint8_t one = 1u, two = 2u;
     const char *head = "window,kind,after,clock_ns,submit_ns,shown_ns,gpu_ns,update_ns,draw_ns,layout_ns,encode_ns,submit_work_ns,allocs\n";

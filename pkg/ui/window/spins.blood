@@ -1,16 +1,28 @@
-/// Spinners that the host turns by itself. A spinner that Blood draws asks for a whole new window at
-/// every refresh, for as long as the app waits for something. macOS can turn a small layer without
-/// the app: then no frame is drawn at all. Where the host cannot, or a spinner is not alone and at
-/// rest, it is drawn as before, at the same angle, so that nobody sees the change.
+/// Spinners and running rings that the host moves by itself. One that Blood draws asks for a whole new
+/// window at every refresh, for as long as it is there. macOS can move a small layer without the app:
+/// then no frame is drawn at all. Where the host cannot, or one is not alone and at rest, it is drawn
+/// as before, at the same angle, so that nobody sees the change.
+///
+/// Who draws it changes in two steps. A frame that goes to the display with the window's transaction
+/// can overtake the frames before it, and the last of those would then stay, with an arc that stands
+/// still under the one that turns. So the host is told first, Blood draws on for `SPINS_BESIDE` frames
+/// at the same angle, and the frame without the arc follows in the same queue as all the others.
 namespace ui.engine
 
-/// An arc that turns about its centre, in window points and radians: `a0` to `a1` at time 0 of the
-/// host's clock. `ink` is linear, premultiplied.
+/// An arc that moves by itself, in window points and radians, `a0` to `a1`. It turns about its centre
+/// from there at time 0 of the host's clock, or fills up once every `fill_ns` if that is not 0. `ink`
+/// is linear, premultiplied.
 @derive(Eq, Copy)
-pub struct Spin { x: f32, y: f32, radius: f32, half_w: f32, a0: f32, a1: f32, rad_per_s: f32, ink: [f32; 4] }
+pub struct Spin { x: f32, y: f32, radius: f32, half_w: f32, a0: f32, a1: f32, rad_per_s: f32, ink: [f32; 4], fill_ns: u64 = 0u64 }
 
 /// `UI_SYS_MAX_SPINS`.
 pub const SYS_MAX_SPINS: u64 = 16u64
+/// Frames that show an arc beside the host's own: a tenth of a second at 120 Hz. It has long been on
+/// the display then, and no frame from before is still on its way.
+pub const SPINS_BESIDE: u32 = 12u32
+/// `UI_SYS_FILL_MIN_NS`, `UI_SYS_FILL_MAX_NS`: an hour at most.
+priv const FILL_MIN_NS: u64 = 50_000_000u64
+priv const FILL_MAX_NS: u64 = 3_600_000_000_000u64
 
 /// Whether `st` could show anything. Asked the safe way round: what is named here is known to show
 /// nothing by itself, and all else counts as seen, a field added to `Style` later too.
@@ -53,7 +65,15 @@ priv fn overlaps(r: ui.Rect, box: ui.Rect) -> bool {
     r.w > 0.0 && r.h > 0.0 && r.x < box.x + box.w && r.x + r.w > box.x && r.y < box.y + box.h && r.y + r.h > box.y
 }
 
-/// The turning arcs of the frame into `out`; false when one stroke that moves is anything
+/// Whether `r` lies in the hole of a ring, as the seconds left do: the arc is nowhere near it.
+@budget(max_heap_allocs: 0)
+priv fn in_hole(r: ui.Rect, x: f32, y: f32, hole: f32) -> bool {
+    let dx = std.f32.max((r.x - x).abs(), (r.x + r.w - x).abs())
+    let dy = std.f32.max((r.y - y).abs(), (r.y + r.h - y).abs())
+    hole > 0.0 && dx * dx + dy * dy <= hole * hole
+}
+
+/// The moving arcs of the frame into `out`; false when one stroke that moves is anything
 /// else, or something is drawn over it or cuts it off.
 @budget(max_heap_allocs: 0)
 priv fn spins_of(decl: ui.engine.Decl, shown: ui.engine.Shown, mut out: Vec<ui.engine.Spin>) -> bool {
@@ -70,8 +90,15 @@ priv fn spins_of(decl: ui.engine.Decl, shown: ui.engine.Shown, mut out: Vec<ui.e
         let live = shown.lives[l]
         if live.to - live.from != rec.to - rec.from || live.overlay { return false }
         let at = shown.presented[node]
+        let begun = out.len()
         for i in 0u64..(rec.to - rec.from).to_u64() {
-            let .Spin { rad_per_s } = decl.drift[rec.from.to_u64() + i] else { return false }
+            let (rad_per_s, fill_ns) = match decl.drift[rec.from.to_u64() + i] {
+                .Spin { rad_per_s } => (rad_per_s, 0u64)
+                .Fill { period_ns } => (0.0f32, period_ns)
+                // A track under the ring stays Blood's; what is drawn after it would lie over it.
+                .Still => { if out.len() > begun { return false }; continue }
+                _ => return false
+            }
             let was = decl.strokes[rec.from.to_u64() + i]
             let now = shown.live[live.from.to_u64() + i]
             let arc = std.simd.f16x4.to_array(now.arc)
@@ -79,28 +106,44 @@ priv fn spins_of(decl: ui.engine.Decl, shown: ui.engine.Shown, mut out: Vec<ui.e
             let whole = arc[0u64].to_f32() == 0.0 && arc[1u64].to_f32() == 1.0 && arc[2u64].to_f32() == 0.0
             if meta[3u64] & 0xFFu32 != ui.engine.STROKE_ARC || meta[2u64] != ui.CAP_ROUND || !whole { return false }
             let speed = rad_per_s.abs()
-            if !(speed >= 0.1 && speed <= 100.0) || out.len() == SYS_MAX_SPINS || out.len() == out.cap() { return false }
+            if !(if fill_ns == 0u64 { speed >= 0.1 && speed <= 100.0 } else { fill_ns >= FILL_MIN_NS && fill_ns <= FILL_MAX_NS }) || out.len() == SYS_MAX_SPINS || out.len() == out.cap() { return false }
             let c = std.simd.f32x4.to_array(ui.canvas.shifted(now, at.x, at.y).ctrl)
             let rest = std.simd.f32x4.to_array(was.ctrl)
             let e = std.simd.f32x4.to_array(now.end_w)
+            let level: f32 = if fill_ns == 0u64 { 1.0 } else { std.simd.f16x4.to_array(was.arc)[1u64].to_f32() }
+            let a1 = rest[2u64] + (rest[3u64] - rest[2u64]) * level
+            if !(e[0u64] > 0.0 && e[2u64] > 0.0 && a1 > rest[2u64]) { return false }
+            // The same arc standing still under it would be taken for it (`hide_spins`).
+            for j in 0u64..i { if same_arc(shown.live[live.from.to_u64() + j], now) { return false } }
             let half = e[0u64] + e[2u64]
             let box = ui.Rect.new(c[0u64] - half, c[1u64] - half, half * 2.0, half * 2.0)
             let k = live.clip
             if !ui.engine.is_no_clip(k) && !(box.x >= k.x && box.y >= k.y && box.x + box.w <= k.x + k.w && box.y + box.h <= k.y + k.h) { return false }
             // The host's layers lie over all that Blood draws, menus included.
             for j in 0u64..decl.len() {
-                if (j > node || shown.style[j].overlay) && overlaps(shown.presented[j], box) && paints(decl, shown, j) { return false }
+                if (j > node || shown.style[j].overlay) && overlaps(shown.presented[j], box) && !in_hole(shown.presented[j], c[0u64], c[1u64], e[0u64] - e[2u64] - 1.0) && paints(decl, shown, j) { return false }
             }
             // Triangles may lie outside the box they belong to.
             for a in decl.tris { if a.node.to_u64() >= node { return false } }
             let ink = std.simd.f16x4.to_array(now.ink)
             out.push(Spin {
-                x: c[0u64], y: c[1u64], radius: e[0u64], half_w: e[2u64], a0: rest[2u64], a1: rest[3u64], rad_per_s
+                x: c[0u64], y: c[1u64], radius: e[0u64], half_w: e[2u64], a0: rest[2u64], a1, rad_per_s, fill_ns
                 ink: [ink[0u64].to_f32(), ink[1u64].to_f32(), ink[2u64].to_f32(), ink[3u64].to_f32()]
             })
         }
     }
     out.len() > 0u64
+}
+
+/// Whether two arcs have the same centre, radius, width and ink.
+@budget(max_heap_allocs: 0)
+priv fn same_arc(a: ui.engine.StrokeInst, b: ui.engine.StrokeInst) -> bool {
+    let (p, q) = (std.simd.f32x4.to_array(a.ctrl), std.simd.f32x4.to_array(b.ctrl))
+    let (e, f) = (std.simd.f32x4.to_array(a.end_w), std.simd.f32x4.to_array(b.end_w))
+    let (i, j) = (std.simd.f16x4.to_array(a.ink), std.simd.f16x4.to_array(b.ink))
+    std.simd.u32x4.to_array(a.meta)[3u64] & 0xFFu32 == std.simd.u32x4.to_array(b.meta)[3u64] & 0xFFu32
+        && p[0u64] == q[0u64] && p[1u64] == q[1u64] && e[0u64] == f[0u64] && e[2u64] == f[2u64]
+        && i[0u64] == j[0u64] && i[1u64] == j[1u64] && i[2u64] == j[2u64] && i[3u64] == j[3u64]
 }
 
 @budget(max_heap_allocs: 0)
@@ -110,27 +153,35 @@ priv fn same_spins(a: Vec<ui.engine.Spin>, b: Vec<ui.engine.Spin>) -> bool {
     true
 }
 
-/// Decides for the frame just encoded into `c.fb` who turns its spinners, and takes those that the host
-/// turns out of it. True when what the host was told no longer holds: then both change together.
+/// Decides for the frame just encoded into `c.fb` who moves its arcs, and takes those that the host
+/// moves out of it. True when Blood takes them back: then both change in one transaction, as no frame
+/// was drawn for the arcs meanwhile.
 fn ShellCore.hand_spins(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown: ui.engine.Shown) -> bool {
-    let had = c.spins_out
+    let had = c.spins_told
     if !c.takes_spins || !decl.drifting() {
         c.spins.clear()
         c.spins_before.clear()
+        c.spins_told = false
         c.spins_out = false
+        c.spins_unsent = c.spins_unsent || had
         return had
     }
     ui.engine.grow_vec(mut c.spins, SYS_MAX_SPINS)
     ui.engine.grow_vec(mut c.spins_before, SYS_MAX_SPINS)
-    let told = if had { same_spins_as(mut c, decl, shown) } else { false }
-    if told { hide_spins(mut c); return false }
+    if had && same_spins_as(mut c, decl, shown) {
+        c.spins_out = c.spins_out || c.spins_beside >= SPINS_BESIDE
+        if c.spins_out { hide_spins(mut c) }
+        return false
+    }
     // One that slides or fades is elsewhere in each frame: it is handed over once it stood still.
     let fit = spins_of(decl, shown, mut c.spins)
-    c.spins_out = fit && same_spins(c.spins, c.spins_before)
+    c.spins_told = fit && same_spins(c.spins, c.spins_before)
+    c.spins_out = false
+    c.spins_beside = 0u32
     c.spins_before.clear()
     if fit { for s in c.spins { c.spins_before.push(s) } }
-    if c.spins_out { hide_spins(mut c) }
-    had || c.spins_out
+    c.spins_unsent = c.spins_unsent || had || c.spins_told
+    had
 }
 
 priv fn same_spins_as(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown: ui.engine.Shown) -> bool {
@@ -156,10 +207,12 @@ priv fn hide_spins(mut c: ui.engine.ShellCore) {
     }
 }
 
-/// `SYS_SPINS`: eleven numbers each.
+/// `SYS_SPINS`: eleven numbers each, then the 64 bits of `fill_ns`, the low half first.
 pub fn sys_encode_spins(spins: Vec<ui.engine.Spin>, mut m: Vec<u8>) {
     m.clear()
     for s in spins {
         for v in [s.x, s.y, s.radius, s.half_w, s.a0, s.a1, s.rad_per_s, s.ink[0u64], s.ink[1u64], s.ink[2u64], s.ink[3u64]] { sys_put_f32(mut m, v) }
+        sys_put_u32(mut m, (s.fill_ns & 0xFFFF_FFFFu64).to_u32())
+        sys_put_u32(mut m, (s.fill_ns >> 32u64).to_u32())
     }
 }

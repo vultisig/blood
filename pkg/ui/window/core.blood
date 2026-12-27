@@ -210,13 +210,17 @@ pub struct ShellCore {
     surfaces_unsent: bool = false
     /// True when the host itself keeps a native view in every visible slot in step with the frame.
     host_places: bool = false
-    /// The host turns spinners by itself (`SYS_SPINS`); those of the last frame, the same if they may be
-    /// handed over, whether they are, and whether the host has yet to hear of it.
+    /// The host moves spinners and rings by itself (`SYS_SPINS`); those of the last frame, and the same if
+    /// they may be handed over.
     takes_spins: bool = false
     spins: Vec<ui.engine.Spin> = []
     spins_before: Vec<ui.engine.Spin> = []
-    spins_out: bool = false
+    /// The host shows them, or will once it has heard of it; frames since that Blood drew them in too; and
+    /// whether Blood no longer does.
+    spins_told: bool = false
     spins_unsent: bool = false
+    spins_beside: u32 = 0u32
+    spins_out: bool = false
     /// The item the app carries over this window; empty for none.
     carry: str = ""
     /// Reused bytes of the `SYS_SURFACES` message.
@@ -347,12 +351,8 @@ pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown:
     c.plan_frame()
     c.presented = c.presented + 1u64
     c.last_kind = kind
-    let sync = false
     let surf_changed = ui.engine.surfaces_differ(c.last_surfaces.view_of(), shown.surfaces.view_of())
-    if c.hand_spins(decl, shown) {
-        c.spins_unsent = true
-        sync = true
-    }
+    let sync = c.hand_spins(decl, shown)
     if surf_changed {
         c.last_surfaces.clear()
         for sp in shown.surfaces { c.last_surfaces.push(sp) }

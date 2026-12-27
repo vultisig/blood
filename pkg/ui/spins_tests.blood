@@ -6,7 +6,7 @@ enum Msg { None }
 @derive(Copy, Eq)
 enum Over { Nothing, Empty, Fill, Picture, Text, Glass, Gradient, Button, Mark, Triangle, Ring }
 
-struct App { x: f32 = 0.0, over: Over = .Nothing, menu: bool = false, fade: f32 = 1.0, ring: bool = false, clip: f32 = 100.0, on: bool = true, second: bool = false }
+struct App { x: f32 = 0.0, over: Over = .Nothing, menu: bool = false, fade: f32 = 1.0, code: bool = false, hole: f32 = 20.0, twin: bool = false, ring: bool = false, clip: f32 = 100.0, on: bool = true, second: bool = false }
 
 priv const INK: ui.Color = ui.Color.srgb(232u8, 184u8, 64u8, 1.0)
 
@@ -24,6 +24,20 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                     v.canvas("ring", ui.Size { w: 20.0, h: 20.0 }) { mut c, _ =>
                         c.ring(ui.canvas.Pt.new(10.0, 10.0), 8.0, 0.0, 6.28, 1.0, ui.canvas.StrokeStyle { width: 2.0, ink: INK, drift: ui.canvas.Drift.Fill { period_ns: 1_000_000_000u64 } })
                     }
+                }
+            }
+        }
+        if s.code {
+            // A one-time code: a track, the ring that runs on it, and the seconds left in its hole.
+            v.stack("code", ui.Box { w: .Fixed { pt: 60.0 }, h: .Fixed { pt: 60.0 } }) { mut v =>
+                v.canvas("ring", ui.Size { w: 60.0, h: 60.0 }) { mut c, _ =>
+                    let at = ui.canvas.Pt.new(30.0, 30.0)
+                    let run = ui.canvas.StrokeStyle { width: 4.0, ink: INK, caps: ui.CAP_ROUND, drift: .Fill { period_ns: 30_000_000_000u64 } }
+                    c.ring(at, 24.0, -1.0, 5.0, 1.0, ui.canvas.StrokeStyle { width: 4.0, ink: if s.twin { INK } else { INK.with_alpha(0.25) }, caps: ui.CAP_ROUND })
+                    c.ring(at, 24.0, -1.0, 5.0, 0.5, run)
+                }
+                v.row("mid", ui.Box { pad: ui.Insets.xy((60.0 - s.hole) * 0.5, 24.0) }) { mut v =>
+                    v.rect("left", ui.Box { w: .Fixed { pt: s.hole }, h: .Fixed { pt: 12.0 }, style: solid })
                 }
             }
         }
@@ -65,38 +79,54 @@ priv fn Rig.frame(mut r: Rig) -> f32 {
     ink
 }
 
-/// As the host does once it was told.
+/// As the window does when it hands a frame over; whether it told the host something new.
 priv fn Rig.told(mut r: Rig) -> bool {
     let was = r.sh.core.spins_unsent
+    if !was && r.sh.core.spins_told && !r.sh.core.spins_out { r.sh.core.spins_beside += 1u32 }
     r.sh.core.spins_unsent = false
     r.sh.core.pending_onscreen.sync_surfaces = false
     was
 }
 
-test "a spinner at rest is handed to the host with its second frame, and then no frame is due" {
+/// Frames until Blood no longer draws what the host moves; 0 if that does not come.
+priv fn Rig.over(mut r: Rig, ink: f32 = 1.0) -> u64 {
+    for n in 1u64..40u64 {
+        let shown = r.frame()
+        if r.sh.core.spins_out { let _ = r.told(); return if shown < ink { n } else { 0u64 } }
+        // Until then each frame has it, and more follow.
+        if shown != ink || !r.w.wants_frame_now() || r.sh.core.pending_onscreen.sync_surfaces { return 0u64 }
+        let _ = r.told()
+    }
+    0u64
+}
+
+test "a spinner at rest is told to the host with its second frame, drawn beside it, and then no frame is due" {
     let r = rig(true, App {})
-    assert r.frame() == 1.0 && !r.sh.core.spins_out && r.w.wants_frame_now()
+    assert r.frame() == 1.0 && !r.sh.core.spins_told && r.w.wants_frame_now() && !r.told()
+    // The host's own appears while Blood's still turns. No frame goes with the window's transaction: it
+    // could overtake one with the arc, which would then stay under the host's.
+    for i in 0u32..ui.engine.SPINS_BESIDE + 1u32 {
+        assert r.frame() == 1.0 && r.sh.core.spins_told && !r.sh.core.spins_out && r.w.wants_frame_now()
+        assert !r.sh.core.pending_onscreen.sync_surfaces && r.told() == (i == 0u32)
+    }
     assert r.frame() == 0.0 && r.sh.core.spins_out && !r.w.wants_frame_now()
-    // The frame without it and the host's own go to the display together, once.
-    assert r.sh.core.pending_onscreen.sync_surfaces && r.told()
+    assert !r.sh.core.pending_onscreen.sync_surfaces && !r.told()
     let s = r.sh.core.spins[0u64]
     assert s.x == 12.0 && s.y == 12.0 && s.radius == 10.5 && s.half_w == 1.5 && s.a0 == 0.0 && (s.a1 - 4.712389).abs() < 0.0001
     let m: Vec<u8> = []
     ui.engine.sys_encode_spins(r.sh.core.spins, mut m)
-    assert m.len() == 44u64
+    assert m.len() == 52u64
     // Another frame, for whatever reason, leaves it with the host and says nothing new.
     assert r.frame() == 0.0 && r.sh.core.spins_out && !r.told() && !r.sh.core.pending_onscreen.sync_surfaces
     // It is over.
     r.s.on = false
-    assert r.frame() == 0.0 && !r.sh.core.spins_out && r.told()
+    assert r.frame() == 0.0 && !r.sh.core.spins_out && r.sh.core.pending_onscreen.sync_surfaces && r.told()
     assert !r.frame().is_nan() && !r.told()
 }
 
 test "a spinner that moves, fades, changes or gets company is drawn until all is still again" {
     let r = rig(true, App {})
-    let _ = r.frame()
-    let _ = r.frame()
-    assert r.sh.core.spins_out && r.told()
+    assert r.over() == 15u64
     for step in 0u64..3u64 {
         match step {
             0u64 => { r.s.x = 7.0 }
@@ -104,11 +134,19 @@ test "a spinner that moves, fades, changes or gets company is drawn until all is
             _ => { r.s.second = true }
         }
         let ink = r.frame()
-        // In one frame Blood draws it again and the host takes its own away.
-        assert ink > 0.4 && !r.sh.core.spins_out && r.w.wants_frame_now() && r.told()
-        assert r.frame() == 0.0 && r.sh.core.spins_out && r.told()
+        // In one transaction Blood draws it again and the host takes its own away.
+        assert ink > 0.4 && !r.sh.core.spins_out && r.w.wants_frame_now() && r.sh.core.pending_onscreen.sync_surfaces && r.told()
+        assert r.over(ink) == 14u64
     }
     assert r.sh.core.spins.len() == 2u64
+    // The same when it moves while both draw it.
+    r.s.x = 9.0
+    let _ = r.frame()
+    let _ = r.told()
+    let _ = r.frame()
+    assert r.sh.core.spins_told && r.told()
+    r.s.x = 11.0
+    assert r.frame() == 1.0 && !r.sh.core.spins_told && r.sh.core.pending_onscreen.sync_surfaces && r.told()
 }
 
 test "a spinner that the host cannot turn, or could not turn unseen, stays Blood's" {
@@ -129,13 +167,35 @@ test "a spinner that the host cannot turn, or could not turn unseen, stays Blood
     ]
     for (name, takes, s) in cases {
         let r = rig(takes, App { ..s })
-        for _ in 0u64..4u64 { assert r.frame() >= 1.0 && !r.sh.core.spins_out && r.w.wants_frame_now() && name.len() > 0u64 }
+        for _ in 0u64..20u64 { assert r.frame() >= 1.0 && !r.sh.core.spins_told && r.w.wants_frame_now() && name.len() > 0u64 }
         assert !r.told()
     }
     // An empty box over it does not count.
     let r = rig(true, App { over: .Empty })
-    let _ = r.frame()
-    assert r.frame() == 0.0 && r.sh.core.spins_out
+    assert r.over() == 15u64
+}
+
+test "a ring that runs down is the host's too, over its track and round the seconds in its hole" {
+    let r = rig(true, App { on: false, code: true })
+    let faint = r.frame()
+    // The track stays Blood's.
+    assert faint > 1.2 && faint < 1.3 && !r.told()
+    assert r.over(faint) == 14u64
+    let ink = r.frame()
+    assert ink > 0.2 && ink < 0.3 && !r.w.wants_frame_now() && !r.told()
+    let s = r.sh.core.spins[0u64]
+    assert r.sh.core.spins.len() == 1u64 && s.radius == 24.0 && s.fill_ns == 30_000_000_000u64 && s.rad_per_s == 0.0
+    // Half of the way from -1 to 5, which is what it fills.
+    assert s.a0 == -1.0 && (s.a1 - 2.0).abs() < 0.0001
+    let m: Vec<u8> = []
+    ui.engine.sys_encode_spins(r.sh.core.spins, mut m)
+    let low = m[44u64].to_u64() + m[45u64].to_u64() * 256u64 + m[46u64].to_u64() * 65_536u64 + m[47u64].to_u64() * 16_777_216u64
+    assert m.len() == 52u64 && low == 30_000_000_000u64 % 4_294_967_296u64 && m[48u64] == 6u8
+    // What reaches the ring lies over it, and a track of the very same ink could not be told from it.
+    for s in [App { on: false, code: true, hole: 44.0 }, App { on: false, code: true, twin: true }] {
+        let b = rig(true, App { ..s })
+        for _ in 0u64..20u64 { assert b.frame() > 1.0 && !b.sh.core.spins_told && b.w.wants_frame_now() }
+    }
 }
 
 test "the Mac makes a handed-over spinner again when the zoom or the display changes" {

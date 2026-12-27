@@ -1428,14 +1428,18 @@ priv fn flush_surfaces(mut sh: ui.Window) needs { ui.WindowHost } {
         && !sh.core.last_surfaces.is_empty()
 }
 
-/// Tells the host which spinners it turns, in the transaction of the frame that no longer has them, or
-/// has them again. A host that refuses gets no more: the next frame draws them.
+/// Tells the host which arcs it moves, or that it has none any more, in the transaction of the frame
+/// that has them again. A host that refuses gets no more: Blood still draws them then.
 priv fn flush_spins(mut sh: ui.Window) needs { ui.WindowHost } {
-    if !sh.core.spins_unsent { return }
+    if !sh.core.spins_unsent {
+        if sh.core.spins_told && !sh.core.spins_out { sh.core.spins_beside += 1u32 }
+        return
+    }
     sh.core.spins_unsent = false
-    if sh.core.spins_out { ui.engine.sys_encode_spins(sh.core.spins, mut sh.core.sys_buf) } else { sh.core.sys_buf.clear() }
+    if sh.core.spins_told { ui.engine.sys_encode_spins(sh.core.spins, mut sh.core.sys_buf) } else { sh.core.sys_buf.clear() }
     if ui.WindowHost.system_set(sh.core.host_handle(), ui.engine.SYS_SPINS, sh.core.sys_buf.view_of()) == 0u64 {
         sh.core.takes_spins = false
+        sh.core.spins_told = false
         sh.core.spins_out = false
     }
 }
@@ -1443,7 +1447,10 @@ priv fn flush_spins(mut sh: ui.Window) needs { ui.WindowHost } {
 priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool, animating: bool, req_flags: u64) -> u64 needs { ui.WindowHost } {
     if sh.core.host_handle() == 0u64 {
         // No display, but a runner without a host still learns what it asked for.
-        if (req_flags & ui.PRESENT_OFFSCREEN) == 0u64 { sh.last_onscreen_active = active }
+        if (req_flags & ui.PRESENT_OFFSCREEN) == 0u64 {
+            sh.last_onscreen_active = active
+            sh.core.pending_onscreen.sync_surfaces = false
+        }
         return 0u64
     }
     if sh.core.fullscreen {

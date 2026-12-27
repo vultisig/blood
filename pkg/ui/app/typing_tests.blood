@@ -138,6 +138,9 @@ priv fn Desk.pump(mut d: Desk, move p0: ui.app.TurnPump<KMsg>) needs { ui.Window
 
 /// The renderer takes a drawable, waiting for one if all three are out.
 priv fn Desk.hand_over(mut d: Desk) {
+    // What `flush_spins` does where there is a host.
+    if !d.r.live[0u64].sh.core.spins_unsent && d.r.live[0u64].sh.core.spins_told { d.r.live[0u64].sh.core.spins_beside += 1u32 }
+    d.r.live[0u64].sh.core.spins_unsent = false
     d.r.live[0u64].sh.core.clear_submit(0u64)
     d.got.frames += 1u64
     let vsync = (d.now / HZ120 + 1u64) * HZ120
@@ -385,6 +388,15 @@ test "a spinner that the host turns costs no frame, and one that Blood draws cos
             d.turn(1u64)
             let _ = d.settle()
             assert d.typed() == 1u64 && d.r.live[0u64].sh.core.spins_out == takes
+            if !takes { continue }
+            // It is over. The frame that takes it away goes with the window's transaction and may overtake the
+            // letter's; one more comes behind them both, and then all rests.
+            for _ in 0u64..1_000u64 { d.turn(0u64) }
+            d.got = Typed {}
+            d.s.waits = false
+            d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
+            for _ in 0u64..1_000u64 { d.turn(0u64) }
+            assert d.got.frames == 2u64 && !d.r.live[0u64].sh.core.spins_told && !slot_link(d.r.live[0u64], 0u64, pace_of(d.r))
         }
     }
 }

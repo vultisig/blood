@@ -86,4 +86,37 @@ static int drain_checks(void) {
     return 0;
 }
 
-int main(void) { return same_checks() || drain_checks(); }
+// Ten seconds at 120 Hz, of which the first `move` refreshes in every `cycle` change the picture. How
+// many frames are not handed over in the last five, and the longest time without one, in refreshes.
+static uint32_t held_back(uint32_t cycle, uint32_t move, uint32_t *longest) {
+    UiFrameHold h = { 0 };
+    uint32_t n = 0, row = 0;
+    *longest = 0;
+    for (uint32_t k = 0; k < 1200u; k++) {
+        bool held = ui_frame_hold(&h, k % cycle >= move, 100.0 + k / 120.0);
+        row = held ? row + 1u : 0u;
+        if (k < 600u) continue;
+        n += held;
+        if (row > *longest) *longest = row;
+    }
+    return n;
+}
+
+static int hold_checks(void) {
+    uint32_t longest;
+    // A page that slides for half a second and rests for a tenth, a fifth, half a second.
+    for (uint32_t rest = 12u; rest <= 60u; rest += 12u) CHECK(held_back(60u + rest, 60u, &longest) == 0u);
+    // A long rest costs nothing but its first 0.8 s.
+    CHECK(held_back(600u, 60u, &longest) == 600u - 60u - 95u);
+    // A letter every 60 ms, a digit every second: all but the frames that change are held back.
+    CHECK(held_back(7u, 1u, &longest) >= 600u * 6u / 7u - 1u && longest == 6u);
+    CHECK(held_back(120u, 1u, &longest) == 595u && longest == 119u);
+    // The frames begin again after a rest without any: the display is kept awake at once.
+    UiFrameHold h = { 0 };
+    for (uint32_t k = 0; k < 200u; k++) (void)ui_frame_hold(&h, k > 0u, 1.0 + k / 120.0);
+    CHECK(ui_frame_hold(&h, true, 1.0 + 200.0 / 120.0));
+    CHECK(!ui_frame_hold(&h, true, 5.0) && !ui_frame_hold(&h, true, 5.05) && !ui_frame_hold(&h, false, 5.06));
+    return 0;
+}
+
+int main(void) { return same_checks() || drain_checks() || hold_checks(); }
