@@ -2234,7 +2234,7 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
         if ev.kind == ui.engine.EV_FOCUS {
             r.live[ix].focused = true
             queue_window_change_for(mut r, ix)
-        } else if ev.kind == ui.engine.EV_BLUR {
+        } else if ev.kind == ui.engine.EV_BLUR && ev.mods != ui.engine.BLUR_POINTER {
             r.live[ix].focused = false
             queue_window_change_for(mut r, ix)
         }
