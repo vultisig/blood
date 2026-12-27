@@ -390,6 +390,8 @@ pub struct Style {
     pressed_color: Option<ui.Color> = Option.None
     /// Optional direct caret / IME underline ink override; wins over `color` and backdrop contrast.
     caret_ink: Option<ui.Color> = Option.None
+    /// Ground of the selected text in a field, seen under it; blue unless set. Give it some transparency.
+    selection_ink: Option<ui.Color> = Option.None
     /// Typography for `View.text`, `View.text_box`, `View.button_styled`, `View.button_box`,
     /// `View.label_styled`, and `View.text_field_in_styled`. Defaults to `ui.Font.body()`.
     font: ui.Font = ui.Font {}
@@ -1297,12 +1299,12 @@ pub const FADE_TEXT_MULTILINE: u8 = 2u8
 pub const FADE_TEXT_BACKDROP: u8 = 4u8
 
 /// True when a `fade_exit` node of kind `k` may spawn an exit ghost.
-/// `Spacer` renders nothing; `Surface` is a native subview slot whose `SurfacePlacement` carries
-/// no alpha channel and must not stay pinned after unmount or slot reuse.
+/// `Spacer` renders nothing. A `Surface` does: its native view goes on in `Shown.surfaces`, marked as
+/// leaving, until the fade ends or the slot is declared anew.
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn is_ghostable_kind(k: ui.engine.Kind) -> bool {
-    !(k is ui.engine.Kind.Spacer | ui.engine.Kind.Surface { slot: _ })
+    !(k is ui.engine.Kind.Spacer)
 }
 
 /// Snapshotted text run payload carried by a live `fade_exit` row or exiting ghost row.

@@ -113,6 +113,7 @@ typedef struct MacShell {
     bool               tabbed;
     bool               unified_toolbar;
     bool               entering_fullscreen;
+    bool               changing_fullscreen; // into or out of it: AppKit sets the size between events
     int32_t            launch_prev_pid;
     bool               changing_policy;
     bool               screen_share_private;
@@ -162,6 +163,14 @@ typedef struct MacShell {
     // The same of UI_SYS_COUNTDOWNS.
     NSMutableArray<NSView *> *countdowns;
     NSData *countdowns_told;
+    // The system's caret where Blood's stands still (UI_SYS_CARET), in a view that takes no clicks.
+    NSView *caret_view;
+    NSTextInsertionIndicator *caret;
+    NSData *caret_told;
+    // The app's question (UI_SYS_ALERT) while it is a sheet on the window.
+    NSAlert *alert;
+    uint32_t alert_rev;
+    uint32_t alert_order[UI_SYS_MAX_ALERT_BUTTONS]; // which of the app's buttons each of the alert's is
     // Native glass and frost behind the whole window, made the first time blood_ui_set_glass asks
     // for them; glass_native says glass_view is an NSGlassEffectView rather than its fallback.
     NSView            *glass_view;
@@ -256,6 +265,8 @@ static NSString       *g_app_title = nil;
 static void sys_start(void);
 static void sys_make_spins(MacShell *s);
 static void sys_make_countdowns(MacShell *s);
+static void sys_make_caret(MacShell *s);
+static void sys_caret_key(MacShell *s, bool key);
 static void sys_note_input(NSEvent *e);
 static void sys_unwatch_surfaces(MacShell *s);
 static void sys_rescaled(MacShell *s);
@@ -817,7 +828,7 @@ static bool dispatch_live_modal_event(MacShell **sp, HostEvent ev) {
     MacShell *s = sp ? *sp : NULL;
     if (!s) return false;
     if (tl_live_poll.active && tl_live_poll.fn && !tl_live_poll.in_callback &&
-        (s->in_live_resize || tl_live_poll.in_appkit_send)) {
+        (s->in_live_resize || tl_live_poll.in_appkit_send || (s->changing_fullscreen && ev.kind == 2u))) {
         uint64_t target_handle = s->handle;
         UiLiveEventFn cb = tl_live_poll.fn;
         uint64_t cb_ctx = tl_live_poll.ctx;
@@ -1709,6 +1720,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     if (fabsf(scale - prev_scale) > 0.001f) {
         sys_make_spins(s);
         sys_make_countdowns(s);
+        sys_make_caret(s);
         s->sync_next_present = true;
         float ui_sc = (s->ui_scale > 0.0f) ? s->ui_scale : 1.0f;
         NSSize sz = self.bounds.size;
@@ -2261,6 +2273,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
         }
         s->sync_next_present = true;
         s->entering_fullscreen = false;
+        s->changing_fullscreen = false;
         if ((target.styleMask & NSWindowStyleMaskFullScreen) == 0) {
             s->shadow_dirty = true;
             (void)shell_restore_fullscreen_toolbar(s, target);
@@ -2289,6 +2302,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
         BORROW_SHELL(s, self.shellHandle);
         if (s && s->window == target) {
             s->entering_fullscreen = true;
+            s->changing_fullscreen = true;
             wake = shell_stash_fullscreen_toolbar(s, target) && !s->headless;
         }
     }
@@ -2302,10 +2316,15 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
         BORROW_SHELL(s, self.shellHandle);
         if (s && s->window == target) {
             s->entering_fullscreen = false;
+            s->changing_fullscreen = false;
             wake = shell_sync_fullscreen_toolbar(s, target) && !s->headless;
         }
     }
     if (wake) post_wakeup_event();
+}
+- (void)windowWillExitFullScreen:(NSNotification *)n {
+    BORROW_SHELL(s, self.shellHandle);
+    if (s && n && s->window == n.object) s->changing_fullscreen = true;
 }
 - (void)windowDidExitFullScreen:(NSNotification *)n {
     NSWindow *target = n ? (NSWindow *)n.object : nil;
@@ -2315,6 +2334,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
         BORROW_SHELL(s, self.shellHandle);
         if (s && s->window == target) {
             s->entering_fullscreen = false;
+            s->changing_fullscreen = false;
             wake = shell_sync_fullscreen_toolbar(s, target) && !s->headless;
         }
     }
@@ -2340,6 +2360,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
             shell_clear_pointer_latch(s);
             win = s->window;
             resync = s->tabbed || g_close_menu_tabbed || g_close_menu_desired;
+            sys_caret_key(s, false);
             inbox_push(s, (HostEvent){ .kind = UI_EV_BLUR, .t_ns = shell_now_ns(s) });
             post_wakeup_event();
         }
@@ -2356,6 +2377,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
             have = true;
             tabbed = s->tabbed;
             (void)shell_sync_fullscreen_toolbar(s, s->window);
+            sys_caret_key(s, true);
             inbox_push(s, (HostEvent){ .kind = UI_EV_FOCUS, .t_ns = shell_now_ns(s) });
             post_wakeup_event();
         }
@@ -2450,6 +2472,7 @@ static void detach_appkit(MacShell *s) {
     if ([s->overlay_metal_view isKindOfClass:[UiOverlayMetalView class]]) ((UiOverlayMetalView *)s->overlay_metal_view).shellHandle = 0uLL;
     s->fullscreen_toolbar = nil;
     s->entering_fullscreen = false;
+    s->changing_fullscreen = false;
     if (s->window) {
         if (s->tabbed || g_close_menu_tabbed || g_close_menu_desired) sync_close_menu_for_key_window(s->window);
         s->window.delegate = nil;
@@ -2472,6 +2495,10 @@ static void detach_appkit(MacShell *s) {
     s->spins_told = nil;
     s->countdowns = nil;
     s->countdowns_told = nil;
+    s->caret_view = nil;
+    s->caret = nil;
+    s->caret_told = nil;
+    s->alert = nil;
     ui_system_forget_host(s->handle);
     s->metal_view = nil;
     s->vibrancy = nil;
@@ -3337,6 +3364,14 @@ static uint64_t blood_ui_poll_impl(
                     dst = borrow_shell_for_nswindow([NSApp keyWindow], &dst_handle);
                 }
                 if (!dst) {
+                    tl_live_poll.in_appkit_send = true;
+                    [NSApp sendEvent:e];
+                    tl_live_poll.in_appkit_send = false;
+                } else if (dst->window.attachedSheet && t != NSEventTypeFlagsChanged) {
+                    // A sheet is over it: AppKit knows what the window behind may still get, and Blood
+                    // must not take it first.
+                    end_shell_borrow(dst);
+                    dst = NULL;
                     tl_live_poll.in_appkit_send = true;
                     [NSApp sendEvent:e];
                     tl_live_poll.in_appkit_send = false;
@@ -4639,6 +4674,7 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     @autoreleasepool {
         sys_make_spins(s);
         sys_make_countdowns(s);
+        sys_make_caret(s);
         sys_rescaled(s);
         if (!s->is_panel && s->metal_view) {
             // Reuse the live resize path for logical bounds, hit testing and

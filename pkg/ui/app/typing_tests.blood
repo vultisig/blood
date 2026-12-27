@@ -152,6 +152,7 @@ priv fn Desk.hand_over(mut d: Desk) {
     // And `flush_countdowns`.
     if d.r.live[0u64].sh.core.counts.beside_still() { d.r.live[0u64].sh.core.counts.beside += 1u32 }
     d.r.live[0u64].sh.core.counts.unsent = false
+    d.r.live[0u64].sh.core.caret.unsent = false
     if !d.alone { d.r.live[0u64].sh.core.clear_submit(0u64) }
     d.got.frames += 1u64
     let vsync = (d.now / HZ120 + 1u64) * HZ120
@@ -465,6 +466,34 @@ test "a countdown that the host runs costs no refresh, and goes over in a covere
             d.covered = true
             for _ in 0u64..600u64 { d.turn(0u64) }
             assert d.r.live[0u64].sh.core.counts.out && !slot_link(d.r.live[0u64], 0u64, pace_of(d.r)) && !d.r.live[0u64].session.has_work()
+        }
+    }
+}
+
+test "typing: the system's caret costs one frame once the letters pause, none after it, and no letter waits" {
+    provide { ui.WindowHost } {
+        for secret in [false, true] {
+            let d = desk(true, secret, false)
+            defer { d.s.store.close(); d.r.close() }
+            d.r.live[0u64].sh.core.caret.takes = true
+            d.begin()
+            d.turn(3u64)
+            let _ = d.settle()
+            for _ in 0u64..1_700u64 { d.turn(0u64) }
+            let rev = d.r.live[0u64].sh.core.caret.rev
+            d.got = Typed {}
+            // Half a second on, the host says so; an old word changes nothing.
+            take_system(mut d.r, .Caret { host: 0u64, rev: rev - 1u32 })
+            take_system(mut d.r, .Caret { host: 9u64, rev })
+            for _ in 0u64..100u64 { d.turn(0u64) }
+            assert d.got.frames == 0u64
+            take_system(mut d.r, .Caret { host: 0u64, rev })
+            for _ in 0u64..1_000u64 { d.turn(0u64) }
+            assert d.got.frames == 1u64 && d.r.live[0u64].sh.core.caret.out && !slot_link(d.r.live[0u64], 0u64, pace_of(d.r))
+            d.got = Typed {}
+            d.turn(1u64)
+            let _ = d.settle()
+            assert d.typed() == 4u64 && d.got.frames == 1u64 && !d.r.live[0u64].sh.core.caret.out && d.r.live[0u64].sh.core.caret.rev != rev
         }
     }
 }

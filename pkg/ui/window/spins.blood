@@ -38,7 +38,7 @@ fn style_shows(st: ui.Style) -> bool {
     let d = ui.Style {}
     ui.Style {
         direction: d.direction, pad: d.pad, radius: d.radius, radii: d.radii, squircle: d.squircle, corners: d.corners
-        color: d.color, hover_color: d.hover_color, pressed_color: d.pressed_color, caret_ink: d.caret_ink, font: d.font
+        color: d.color, hover_color: d.hover_color, pressed_color: d.pressed_color, caret_ink: d.caret_ink, selection_ink: d.selection_ink, font: d.font
         text_align: d.text_align, text_trim: d.text_trim, skip_text_measure: d.skip_text_measure
         scale: d.scale, anchor_x: d.anchor_x, anchor_y: d.anchor_y
         opacity: d.opacity, hover_opacity: d.hover_opacity, pressed_opacity: d.pressed_opacity, inherit_hover: d.inherit_hover
@@ -82,13 +82,15 @@ priv fn in_hole(r: ui.Rect, x: f32, y: f32, hole: f32) -> bool {
 }
 
 /// Whether nothing that can be seen lies over `box` of node `node`, but for what is in the hole `hole`
-/// about `x`, `y`: the host's layers lie over all that Blood draws, menus included.
+/// about `x`, `y`: the host's layers lie over all that Blood draws, menus included. Over a node in an
+/// overlay lie only the overlays after it.
 @budget(max_heap_allocs: 0)
 fn stands_free(decl: ui.engine.Decl, shown: ui.engine.Shown, node: u64, box: ui.Rect, x: f32, y: f32, hole: f32) -> bool {
     // A page on its way out lies over all of the next one, and that one still moves.
     if shown.leaves.len() > 0u64 { return false }
+    let over = shown.style[node].overlay
     for j in 0u64..decl.len() {
-        if (j > node || shown.style[j].overlay) && overlaps(shown.presented[j], box) && !in_hole(shown.presented[j], x, y, hole) && paints(decl, shown, j) { return false }
+        if (if over { j > node && shown.style[j].overlay } else { j > node || shown.style[j].overlay }) && overlaps(shown.presented[j], box) && !in_hole(shown.presented[j], x, y, hole) && paints(decl, shown, j) { return false }
     }
     // Triangles may lie outside the box they belong to.
     for a in decl.tris { if a.node.to_u64() >= node { return false } }

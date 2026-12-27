@@ -134,15 +134,14 @@ test "fade_exit container keeps text, button label, and icon ghosts with fading 
     let gi_badge = w.slab.shown.find(badge) ?? 0u64
     assert gi_card >= live && gi_title >= live && gi_confirm >= live && gi_badge >= live
 
-    // Non-visual leaves and native Surface slots do not spawn ghosts or keep stale placements.
+    // Non-visual leaves do not spawn ghosts. A native view's slot does, and fades with its box.
     assert w.slab.shown.find(card.child("sp")) is .None
-    assert w.slab.shown.find(card.child("web")) is .None
     assert w.slab.shown.find(card.child("empty")) is .None
     assert w.slab.shown.find(card.child("warm")) is .None
-    assert w.surface(7u32) is .None
 
     // Ghost children fade in lockstep with their exited container without double-multiplying alpha.
     let a_card = w.slab.shown.alpha[gi_card]
+    assert w.surface(7u32) is .Some(web) && web.leaving && web.visible && (web.alpha - a_card).abs() < 0.001
     assert a_card > 0.05 && a_card < 0.99
     assert (w.slab.shown.alpha[gi_title] - a_card).abs() < 0.001
     assert (w.slab.shown.alpha[gi_confirm] - a_card).abs() < 0.001

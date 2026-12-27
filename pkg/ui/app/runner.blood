@@ -222,6 +222,9 @@ priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, ix: u64,
     lw.pace.stepped()
     lw.session.scene.eph.spins_out = lw.sh.core.spins_out
     lw.session.scene.eph.counts_due = lw.sh.core.counts.due()
+    // Both, as each turn draws into the other one.
+    lw.session.scene.slab.v.host_alerts = lw.sh.core.takes_alerts
+    lw.session.scene.draft.host_alerts = lw.sh.core.takes_alerts
     // The encoded frame stays pending; the next one joins it. The poll tells the host the focus.
     if slot_holds(lw, pace) { return }
     let real = !(kind is ui.engine.FrameKind.Idle) || lw.sh.has_pending_submit()
@@ -256,8 +259,13 @@ priv fn apply_panel_origin<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, pt
     lw.applied_origin = if lw.sh.set_panel_origin(pt.x, pt.y) { .Some(pt) } else { .None }
 }
 
+/// How much the window moves: what the app wants, and no more than the system does.
+fn move_as_asked<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, want: ui.MotionPref) {
+    lw.session.set_motion(if lw.sh.core.still && want is .Full { ui.MotionPref.Reduced } else { want })
+}
+
 priv fn apply_initial_props<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, fonts: ui.app.FontSet) needs { ui.WindowHost } {
-    lw.session.set_motion(lw.spec.motion)
+    move_as_asked(mut lw, lw.spec.motion)
     lw.sh.core.sidebar_w = kind_sidebar_w(lw.spec.kind)
     if lw.spec.screen_share_private {
         let _ = lw.sh.set_screen_share_private(true)
@@ -312,7 +320,7 @@ priv fn diff_window_props<WinId, Msg>(
         lw.session.invalidate()
     }
     if !(lw.spec.motion == spec.motion) {
-        lw.session.set_motion(spec.motion)
+        move_as_asked(mut lw, spec.motion)
     }
     let old_sb = kind_sidebar_w(lw.spec.kind)
     let new_sb = kind_sidebar_w(spec.kind)
@@ -493,7 +501,7 @@ priv fn new_runner<WinId, Msg>(headless: bool, scale: ui.BackingScale) -> ui.app
         ev_buf: std.buf.filled<ui.engine.HostEvent>(PER_WINDOW_EVENT_CAP, z)
         ev_win: []
         carried_wakes: []
-        system: ui.app.SystemState<Msg> { popup_msgs: [] }
+        system: ui.app.SystemState<Msg> { popup_msgs: [], alert_msgs: [], alert_answer: [] }
     }
 }
 
@@ -1028,6 +1036,8 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
                         has_change: decl_has_change
                         last_info: .None
                     }
+                    lw.session.scene.slab.v.host_alerts = lw.sh.core.takes_alerts
+                    lw.session.scene.draft.host_alerts = lw.sh.core.takes_alerts
                     copy_bytes(shell_title_slice(r.sh, di), mut lw.title_bytes)
                     apply_initial_props(mut lw, r.fonts)
                     if position_first {
@@ -2015,6 +2025,11 @@ priv fn advance_shell<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>) ->
                 if r.system.begin_probe(mut r.sh) {
                     r.phase = .ShellProbe
                     return .ShellSystem
+                }
+                let answer = r.system.take_answer()
+                if move answer is .Some(msg) {
+                    r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .None, msg: move msg })
+                    continue
                 }
                 if r.shell_then_step && !r.shell_dirty {
                     r.shell_then_step = false

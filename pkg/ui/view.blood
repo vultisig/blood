@@ -85,6 +85,8 @@ pub struct View<Msg> {
     priv memo_uncached: bool = false
     /// Process-unique nonzero token stamped on `ui.Group` handles for this view and draw/scope.
     priv group_gen: u64 = 0u64
+    /// The desktop shows `ui.app.Shell.alert` itself, so `View.alert` draws nothing.
+    host_alerts: bool = false
 }
 
 @budget(max_heap_allocs: 0)
@@ -1204,6 +1206,7 @@ priv fn scope_enter<Msg, Child>(mut v: ui.View<Msg>, key: str, start_open: u64, 
         measure_fill_rev: v.measure_fill_rev
         edit_gen: v.edit_gen
         memo_uncached: true
+        host_alerts: v.host_alerts
         group_gen: next_group_gen()
     }
 }
@@ -3329,6 +3332,8 @@ pub fn View.image_styled<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, imag
 ///
 /// Inside a `Style.overlay` box (a sheet) the native view lies above everything Blood draws,
 /// other overlays too: leave the slot out while a menu or an alert is to cover it.
+/// It moves, fades and grows with the boxes round it. In a box that fades out (`fade_exit`) it does so
+/// until the end, seen only, if the app leaves its view in the slot; take a view with a secret out at once.
 pub fn View.surface<Msg>(mut v: ui.View<Msg>, key: str, slot_id: u32, w: ui.Sizing, h: ui.Sizing) {
     v.surface_styled(key, slot_id, w, h, ui.StyleId.none())
 }

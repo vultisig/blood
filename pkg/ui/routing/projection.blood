@@ -1043,7 +1043,7 @@ fn refresh_hover_sidecars(decl: ui.engine.Decl, now_ns: u64, mut shown: ui.engin
         paint_live(decl, now_ns, mut shown)
         resolve_tris(decl, mut shown)
     }
-    if decl.surfaces.len() > 0u64 {
+    if decl.surfaces.len() > 0u64 || shown.surfaces.len() > 0u64 {
         shown.surfaces.clear()
         collect_surfaces(decl, mut shown)
     }

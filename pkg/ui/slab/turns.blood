@@ -3,8 +3,8 @@
 /// asked back on its way out turns round where it is, with the speed it has.
 ///
 /// The page that left is drawn from what the last frame showed of it (`Shown.leaf`), moved by three
-/// numbers: the app is not asked again, and nothing is laid out. Canvases and hosted views of a page
-/// are gone at once; its texts, icons, pictures and boxes travel.
+/// numbers: the app is not asked again, and nothing is laid out. Canvases of a page are gone at once; its
+/// texts, icons, pictures, hosted views and boxes travel.
 namespace ui.engine
 
 /// Node `node` is the page that the box `place` shows. `dx`, `dy` are the way in, as parts of the page's
@@ -310,11 +310,10 @@ fn leave_turns(decl: Decl, prev: Shown, mut t: Tracks, bare: bool, payload: bool
             }
             if shared || !(prev.alpha[row] > 0.0) || off_clip(prev.presented[row], prev.clip[row]) { continue }
             let k = prev.kind[row]
-            if k is .Surface { slot: _ } { continue }
             let text = if k is .Text | .Button { find_live_fade_text(prev, row, mut ti) } else { ui.NO_NODE }
             let icon = if k is .Icon { find_live_fade_icon(prev, row, mut ii) } else { ui.NO_NODE }
             let image = if k is .Spacer { image_at(prev.fade_images, 0u64, row) } else { ui.ImageId.none() }
-            if text == ui.NO_NODE && icon == ui.NO_NODE && image.is_none() && !style_shows(prev.style[row]) { continue }
+            if text == ui.NO_NODE && icon == ui.NO_NODE && image.is_none() && !(k is .Surface { slot: _ }) && !style_shows(prev.style[row]) { continue }
             let slide = if k is .Text | .Button { find_field_slide(prev.field_slides, row, mut si) } else { Option<TextSlide>.None }
             let q = prev.presented[row]
             let c = own_clip(prev.clip[row], prev.clip[r])

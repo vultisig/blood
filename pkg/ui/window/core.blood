@@ -226,6 +226,12 @@ pub struct ShellCore {
     spins_out: bool = false
     /// The same for the seconds left of one-time codes (`SYS_COUNTDOWNS`).
     counts: ui.engine.Countdowns = ui.engine.Countdowns {}
+    /// Who shows the caret at rest (`SYS_CARET`).
+    caret: ui.engine.CaretHand = ui.engine.CaretHand {}
+    /// The host shows alerts of its own (`SYS_ALERT`).
+    takes_alerts: bool = false
+    /// The system asks for less motion.
+    still: bool = false
     /// The item the app carries over this window; empty for none.
     carry: str = ""
     /// Reused bytes of the `SYS_SURFACES` message.
@@ -359,6 +365,7 @@ pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown:
     let surf_changed = ui.engine.surfaces_differ(c.last_surfaces.view_of(), shown.surfaces.view_of())
     let spins_back = c.hand_spins(decl, shown)
     let sync = c.hand_countdowns(decl, shown) || spins_back
+    c.hand_caret(decl, shown)
     if surf_changed {
         c.last_surfaces.clear()
         for sp in shown.surfaces { c.last_surfaces.push(sp) }

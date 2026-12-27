@@ -481,3 +481,29 @@ test "pages that are kept from one draw to the next still turn, wherever they li
     let s = w.slab.shown
     assert s.leaves.len() == 1 && s.presented[s.turns[0].node.to_u64()].x == 100.0
 }
+
+struct Hosted { page: u64, private: bool }
+fn draw_hosted(s: Hosted, mut v: ui.View<Small>) {
+    v.pages("main", "p${s.page}", ui.Page { depth: s.page.to_i32(), private: s.private }, |mut v| {
+        if s.page == 0 { v.surface("view", 5u32, ui.Box { w: .Fixed(80.0), h: .Fixed(40.0) }) }
+    })
+}
+
+test "a native view goes with its page, and not at all with a private one" {
+    for private in [false, true] {
+        let app = Hosted { page: 0, private }
+        let w = ui.Scene.open<Small>(64, 400.0, 120.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_hosted)
+        assert w.slab.shown.surfaces.len() == 1
+        app.page = 1
+        for i in 1u64..6u64 {
+            w.now_ns = i * FRAME
+            w.invalidate()
+            let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_hosted)
+        }
+        let at = w.slab.shown.surfaces
+        assert at.len() == (if private { 0u64 } else { 1u64 })
+        if !private { assert at[0].leaving && at[0].rect.x < 0.0 && at[0].alpha < 1.0 }
+    }
+}

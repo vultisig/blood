@@ -9,6 +9,7 @@
 @property(nonatomic) uint32_t key;
 @property(nonatomic) uint32_t rev;
 @property(nonatomic, strong) NSMutableIndexSet *disabled;
+@property(nonatomic, weak) NSMenuItem *at_point; // a pop-up menu opens with it at its point
 @end
 
 @implementation UiSysMenuTarget
@@ -130,6 +131,7 @@ static NSMenu *sys_build_menu(UiSysReader *r, UiSysMenuTarget *target, NSString 
         item.representedObject = target;
         item.tag = (NSInteger)it.id;
         item.state = (it.flags & UI_SYS_ITEM_CHECKED) != 0u ? NSControlStateValueOn : NSControlStateValueOff;
+        if ((it.flags & UI_SYS_ITEM_AT_POINT) != 0u && depth == 0u && !target.at_point) target.at_point = item;
         if ((it.flags & UI_SYS_ITEM_ENABLED) == 0u) [target.disabled addIndex:(NSUInteger)it.id];
         if (it.symbol.len > 0u) {
             item.image = [NSImage imageWithSystemSymbolName:sys_nsstring(it.symbol) accessibilityDescription:nil];
@@ -249,14 +251,15 @@ static uint64_t sys_popup(uint64_t host, const uint8_t *data, uint64_t len) {
     uint32_t rev = ui_sys_u32(&r);
     float x = ui_sys_f32(&r);
     float y = ui_sys_f32(&r);
-    NSMenu *menu = sys_build_menu(&r, sys_menu_target(UI_SYS_POPUP_MENU, rev), @"", false);
+    UiSysMenuTarget *target = sys_menu_target(UI_SYS_POPUP_MENU, rev);
+    NSMenu *menu = sys_build_menu(&r, target, @"", false);
     // AppKit tracks a menu in a loop of its own. Opened from the main queue it runs inside the
     // shell's event wait, where a frame can still be drawn, and not inside Blood's update.
     dispatch_async(dispatch_get_main_queue(), ^{
         if (view.window) {
             bool was = tl_live_poll.in_appkit_send;
             tl_live_poll.in_appkit_send = true;
-            [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(x * scale, y * scale) inView:view];
+            [menu popUpMenuPositioningItem:target.at_point atLocation:NSMakePoint(x * scale, y * scale) inView:view];
             tl_live_poll.in_appkit_send = was;
             sys_release_buttons(host);
         }
@@ -740,13 +743,28 @@ static uint64_t sys_drag_picture(uint64_t host, const uint8_t *data, uint64_t le
 @interface UiSurfaceBox : NSView
 @property(nonatomic, strong) NSView *content;
 @property(nonatomic) BOOL over; // its slot is in an overlay box: above Blood's overlay layer
+@property(nonatomic) BOOL leaving; // it fades out: no clicks, keys or screen reader
+@property(nonatomic) BOOL ends; // the host's own view, taken out once it is no longer seen
 @end
 
 @implementation UiSurfaceBox
 - (BOOL)isFlipped { return YES; }
+- (NSView *)hitTest:(NSPoint)point { return self.leaving ? nil : [super hitTest:point]; }
+- (BOOL)isAccessibilityHidden { return self.leaving; }
+@end
+
+// Holds the system's caret and lets clicks through.
+@interface UiCaretBox : NSView
+@end
+
+@implementation UiCaretBox
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)isAccessibilityElement { return NO; }
 @end
 
 static bool sys_over_overlay(NSView *view) {
+    // Beside the metal view only the caret of a field in an overlay lies; others are inside it.
+    if ([view isKindOfClass:[UiCaretBox class]]) return true;
     return [view isKindOfClass:[UiSurfaceBox class]] && ((UiSurfaceBox *)view).over;
 }
 
@@ -786,6 +804,9 @@ static void sys_drop_keyboard(MacShell *s, NSView *leaving) {
 
 static void sys_place(MacShell *s, UiSurfaceBox *box, const UiSysSurface *sf) {
     box.over = (sf->flags & UI_SYS_SURFACE_OVERLAY) != 0u;
+    const BOOL leaving = (sf->flags & UI_SYS_SURFACE_LEAVING) != 0u;
+    if (leaving && !box.leaving) sys_drop_keyboard(s, box);
+    box.leaving = leaving;
     NSView *root = s->window.contentView;
     double k = s->ui_scale > 0.0f ? (double)s->ui_scale : 1.0;
     NSRect full = NSMakeRect(sf->rect[0] * k, sf->rect[1] * k, sf->rect[2] * k, sf->rect[3] * k);
@@ -804,11 +825,30 @@ static void sys_place(MacShell *s, UiSurfaceBox *box, const UiSysSurface *sf) {
     // Blood counts from the top, the window's content view from the bottom.
     NSRect outer = NSMakeRect(seen.origin.x, root.bounds.size.height - NSMaxY(seen), seen.size.width, seen.size.height);
     outer = [root backingAlignedRect:outer options:NSAlignAllEdgesNearest];
-    NSRect inner = NSMakeRect(full.origin.x - seen.origin.x, full.origin.y - seen.origin.y, full.size.width, full.size.height);
+    // Shown larger or smaller, the view keeps its own size and AppKit scales what it draws: laid out
+    // anew at each frame, its lines would break elsewhere.
+    const double z = (double)sf->scale;
+    NSRect inner = NSMakeRect((full.origin.x - seen.origin.x) / z, (full.origin.y - seen.origin.y) / z, full.size.width / z, full.size.height / z);
     if (!NSEqualRects(box.frame, outer)) box.frame = outer;
-    if (!NSEqualRects(box.content.frame, inner)) box.content.frame = inner;
+    NSSize room = NSMakeSize(outer.size.width / z, outer.size.height / z);
+    if (fabs(box.bounds.size.width - room.width) > 0.001 || fabs(box.bounds.size.height - room.height) > 0.001) [box setBoundsSize:room];
+    NSRect has = box.content.frame;
+    if (z != 1.0 && fabs(has.size.width - inner.size.width) < 0.05 && fabs(has.size.height - inner.size.height) < 0.05) inner.size = has.size;
+    if (!NSEqualRects(has, inner)) box.content.frame = inner;
+    if (fabs(box.alphaValue - (double)sf->alpha) > 0.0005) box.alphaValue = (double)sf->alpha;
     box.layer.cornerRadius = NSEqualRects(seen, full) ? (CGFloat)(sf->radius * k) : 0.0;
     if (box.isHidden) box.hidden = NO;
+}
+
+// Takes out what the host put into a slot itself and the app has withdrawn, once it is not seen.
+static void sys_take_out_ended(MacShell *s) {
+    for (NSNumber *slot in s->surface_boxes.allKeys) {
+        UiSurfaceBox *box = (UiSurfaceBox *)s->surface_boxes[slot];
+        if (!box.ends || (box.leaving && !box.isHidden)) continue;
+        sys_drop_keyboard(s, box);
+        [box removeFromSuperview];
+        [s->surface_boxes removeObjectForKey:slot];
+    }
 }
 
 // Runs just before the frame that moves the slots is presented, so both reach the screen in one
@@ -842,6 +882,7 @@ static uint64_t sys_set_surfaces(uint64_t host, const uint8_t *data, uint64_t le
     }
     sys_stack(s, s->window.contentView);
     [CATransaction commit];
+    sys_take_out_ended(s);
     return all;
 }
 
@@ -1098,6 +1139,179 @@ static uint64_t sys_set_countdowns(uint64_t host, const uint8_t *data, uint64_t 
     return 1u;
 }
 
+// ---- Alerts ----
+
+@interface UiAlertField : NSTextField <NSTextFieldDelegate>
+@property(nonatomic) uint32_t rev;
+@end
+
+@implementation UiAlertField
+- (void)tell {
+    const char *text = self.stringValue.UTF8String;
+    if (text) (void)ui_system_emit_alert_text(self.rev, (const uint8_t *)text, strlen(text));
+}
+- (void)controlTextDidChange:(NSNotification *)n {
+    (void)n;
+    [self tell];
+}
+@end
+
+static void sys_enable_buttons(MacShell *s, uint32_t enabled) {
+    NSArray<NSButton *> *buttons = s->alert.buttons;
+    for (NSUInteger i = 0; i < buttons.count && i < UI_SYS_MAX_ALERT_BUTTONS; i++) buttons[i].enabled = (enabled >> s->alert_order[i] & 1u) != 0u;
+}
+
+static void sys_end_alert(MacShell *s) {
+    NSAlert *old = s->alert;
+    s->alert = nil; // first: its handler then says nothing
+    if (old && s->window.attachedSheet == old.window) [s->window endSheet:old.window returnCode:NSModalResponseStop];
+}
+
+static uint64_t sys_set_alert(uint64_t host, const uint8_t *data, uint64_t len) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->window || !s->metal_view) return 0u;
+    if (len == 0u) {
+        sys_end_alert(s);
+        return 1u;
+    }
+    UiSysReader r = ui_sys_reader(data, len);
+    UiSysAlert al;
+    if (!ui_sys_alert(&r, &al)) return 0u;
+    if (s->alert_rev == al.rev) { // perhaps answered already, and the app has yet to hear it
+        sys_enable_buttons(s, al.enabled);
+        return 1u;
+    }
+    sys_end_alert(s);
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = sys_nsstring(al.title);
+    alert.informativeText = sys_nsstring(al.text);
+    // AppKit puts the first at the right and goes on to the left, where Cancel belongs.
+    uint32_t n = 0u;
+    for (uint32_t pass = 0u; pass < 2u; pass++) {
+        for (uint32_t i = 0u; i < al.buttons; i++) {
+            if ((al.role[i] == UI_SYS_BUTTON_CANCEL) != (pass == 1u)) continue;
+            NSButton *b = [alert addButtonWithTitle:sys_nsstring(al.name[i])];
+            // Its own guess goes by the place and by the English word.
+            const bool enter = al.role[i] == UI_SYS_BUTTON_DEFAULT || (al.buttons == 1u && al.role[i] == UI_SYS_BUTTON_PLAIN);
+            b.keyEquivalent = enter ? @"\r" : al.role[i] == UI_SYS_BUTTON_CANCEL ? @"\033" : @"";
+            if (al.role[i] == UI_SYS_BUTTON_DESTRUCTIVE) b.hasDestructiveAction = YES;
+            s->alert_order[n++] = i;
+        }
+    }
+    if (al.field) {
+        UiAlertField *field = [[UiAlertField alloc] initWithFrame:NSMakeRect(0.0, 0.0, 204.0, 24.0)];
+        field.rev = al.rev;
+        field.stringValue = sys_nsstring(al.value);
+        field.placeholderString = sys_nsstring(al.label);
+        [field setAccessibilityLabel:sys_nsstring(al.label)];
+        field.delegate = field;
+        alert.accessoryView = field;
+        alert.window.initialFirstResponder = field;
+    }
+    s->alert = alert;
+    s->alert_rev = al.rev;
+    sys_enable_buttons(s, al.enabled);
+    const uint32_t rev = al.rev;
+    NSWindow *win = s->window;
+    // Not inside Blood's update: AppKit may run its loop while the sheet comes down.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        {
+            BORROW_SHELL(now, host);
+            if (!now || now->alert != alert) return;
+        }
+        [alert beginSheetModalForWindow:win completionHandler:^(NSModalResponse code) {
+            uint32_t button = UI_SYS_MAX_ALERT_BUTTONS;
+            {
+                BORROW_SHELL(then, host);
+                if (!then || then->alert != alert) return; // the app took it down
+                if (code >= NSAlertFirstButtonReturn && code < NSAlertFirstButtonReturn + (NSModalResponse)then->alert.buttons.count)
+                    button = then->alert_order[code - NSAlertFirstButtonReturn];
+                then->alert = nil;
+            }
+            if (button == UI_SYS_MAX_ALERT_BUTTONS) return;
+            // What an input method still held is in the field by now.
+            if ([alert.accessoryView isKindOfClass:[UiAlertField class]]) [(UiAlertField *)alert.accessoryView tell];
+            (void)ui_system_emit_alert(rev, button);
+        }];
+    });
+    return 1u;
+}
+
+// ---- The caret at rest ----
+
+static void sys_caret_key(MacShell *s, bool key) {
+    // As a text field of the system's: none in a window that does not get the keys.
+    s->caret.displayMode = key ? NSTextInsertionIndicatorDisplayModeAutomatic : NSTextInsertionIndicatorDisplayModeHidden;
+}
+
+// Shows it where the last message says, if it is shown at all: for another zoom or display too.
+static void sys_put_caret(MacShell *s) {
+    [s->caret_view removeFromSuperview];
+    s->caret_view = nil;
+    s->caret = nil;
+    if (!s->caret_told || !s->window || !s->metal_view) return;
+    UiSysReader r = ui_sys_reader(s->caret_told.bytes, s->caret_told.length);
+    UiSysCaret ct;
+    if (!ui_sys_caret(&r, &ct)) return;
+    const CGFloat k = s->ui_scale > 0.0f ? (CGFloat)s->ui_scale : 1.0;
+    NSRect at = NSMakeRect((CGFloat)ct.rect[0] * k, (CGFloat)ct.rect[1] * k, (CGFloat)ct.rect[2] * k, (CGFloat)ct.rect[3] * k);
+    NSView *root = s->window.contentView;
+    if (ct.overlay == 1u) at = [root convertRect:at fromView:s->metal_view];
+    UiCaretBox *v = [[UiCaretBox alloc] initWithFrame:at];
+    v.wantsLayer = YES;
+    NSTextInsertionIndicator *caret = [[NSTextInsertionIndicator alloc] initWithFrame:v.bounds];
+    CGColorRef ink = sys_ink(ct.ink);
+    NSColor *color = ink ? [NSColor colorWithCGColor:ink] : nil;
+    if (color) caret.color = color;
+    CGColorRelease(ink);
+    [v addSubview:caret];
+    if (ct.overlay == 1u) {
+        // Above Blood's overlay layer, which lies over what is in the metal view.
+        v.autoresizingMask = NSViewMinYMargin;
+        [root addSubview:v positioned:NSWindowAbove relativeTo:nil];
+        sys_stack(s, root);
+    } else {
+        [s->metal_view addSubview:v];
+    }
+    s->caret_view = v;
+    s->caret = caret;
+    sys_caret_key(s, s->window.isKeyWindow);
+}
+
+static void sys_make_caret(MacShell *s) {
+    if (s->caret_view) sys_put_caret(s);
+}
+
+static uint64_t sys_set_caret(uint64_t host, const uint8_t *data, uint64_t len) {
+    uint32_t rev = 0u;
+    {
+        BORROW_SHELL(s, host);
+        if (!s || s->headless || !s->window || !s->metal_view) return 0u;
+        [s->caret_view removeFromSuperview];
+        s->caret_view = nil;
+        s->caret = nil;
+        s->caret_told = len > 0u ? [NSData dataWithBytes:data length:len] : nil;
+        if (len == 0u) return 1u;
+        UiSysReader r = ui_sys_reader(data, len);
+        rev = ui_sys_u32(&r);
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)UI_SYS_CARET_REST_NS), dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            {
+                BORROW_SHELL(s, host);
+                if (!s || !s->caret_told || s->caret_view) return;
+                UiSysReader r = ui_sys_reader(s->caret_told.bytes, s->caret_told.length);
+                if (ui_sys_u32(&r) != rev) return;
+                sys_put_caret(s);
+                if (!s->caret_view) return;
+            }
+            // Over Blood's own, which goes with its next frame.
+            (void)ui_system_emit_caret(host, rev);
+        }
+    });
+    return 1u;
+}
+
 // The page was zoomed. A slot that is where it was, in Blood's points, is not sent again.
 static void sys_rescaled(MacShell *s) {
     for (NSNumber *slot in s->surface_boxes) {
@@ -1327,10 +1541,27 @@ static uint64_t sys_date_field(uint64_t host, const uint8_t *data, uint64_t len)
         if (!s || s->headless || !s->surface_boxes) return 0u;
         NSView *content = ((UiSurfaceBox *)s->surface_boxes[@(slot)]).content;
         if ([content isKindOfClass:[UiSysDateView class]]) view = (UiSysDateView *)content;
+        if (view && len > 4u) ((UiSurfaceBox *)s->surface_boxes[@(slot)]).ends = NO;
         // A slot the app filled itself stays the app's.
         else if (content) return 0u;
     }
-    if (len == 4u) return view ? blood_mac_surface_attach(host, slot, NULL) : 0u;
+    if (len == 4u) {
+        if (!view) return 0u;
+        BORROW_SHELL(s, host);
+        UiSurfaceBox *box = s ? (UiSurfaceBox *)s->surface_boxes[@(slot)] : nil;
+        if (!box) return 0u;
+        // It may still fade out with the box round it; sys_set_surfaces takes it out then. No frame
+        // may come, as in a window that is covered: at the latest in a second.
+        box.ends = YES;
+        if (box.isHidden) sys_take_out_ended(s);
+        else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            BORROW_SHELL(now, host);
+            if (!now || !box.ends || now->surface_boxes[@(slot)] != box) return;
+            box.leaving = NO;
+            sys_take_out_ended(now);
+        });
+        return 1u;
+    }
     uint32_t year = ui_sys_u32(&r), month = ui_sys_u32(&r), day = ui_sys_u32(&r);
     NSString *label = sys_nsstring(ui_sys_str(&r));
     bool fresh = view == nil;
@@ -1470,6 +1701,8 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
             case UI_SYS_SURFACES:      return sys_set_surfaces(host, data, len);
             case UI_SYS_SPINS:         return sys_set_spins(host, data, len);
             case UI_SYS_COUNTDOWNS:    return sys_set_countdowns(host, data, len);
+            case UI_SYS_ALERT:         return sys_set_alert(host, data, len);
+            case UI_SYS_CARET:         return sys_set_caret(host, data, len);
             case UI_SYS_FRAME_NAME:    return sys_frame_name(host, data, len);
             case UI_SYS_FOCUS_SURFACE: return sys_focus_surface(host, data, len);
             case UI_SYS_DRAG_FILE:     return len > 0u ? sys_drag_file(host, data, len) : 0u;

@@ -69,6 +69,12 @@ static int queue_checks(void) {
     CHECK(!ui_system_emit_date(1u, 3u, 2031u, 2u, 29u) && !ui_system_emit_date(1u, 3u, 0u, 1u, 1u) && !ui_system_pending());
     CHECK(ui_system_day_ok(2000u, 2u, 29u) && !ui_system_day_ok(1900u, 2u, 29u) && ui_system_day_ok(2028u, 2u, 29u) && !ui_system_day_ok(2031u, 4u, 31u));
     CHECK(blood_ui_system_get(0u, UI_SYS_DATE_SIZE, NULL, 0u) == 8u && blood_ui_system_get(0u, UI_SYS_DATE_SIZE, out, 8u) == 8u && out[0] == 97u && out[4] == 22u);
+    CHECK(ui_system_emit_caret(0x0000000100000005uLL, 9u) && next(out, sizeof(out)) == 13u);
+    const uint8_t taken[13] = { 11, 9, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0 };
+    CHECK(memcmp(out, taken, 13u) == 0);
+    CHECK(ui_system_emit_alert(9u, 1u) && next(out, sizeof(out)) == 9u && out[0] == 12u && out[1] == 9u && out[5] == 1u);
+    CHECK(ui_system_emit_alert_text(9u, (const uint8_t *)"abc", 3u) && next(out, sizeof(out)) == 12u && out[0] == 13u && out[5] == 3u && out[11] == 'c');
+    CHECK(ui_system_emit_alert_text(9u, (const uint8_t *)"", 0u) && next(out, sizeof(out)) == 9u && out[5] == 0u);
     CHECK(ui_system_emit_reopen(true) && next(out, sizeof(out)) == 2u && out[0] == 8u && out[1] == 1u);
     CHECK(ui_system_emit_quit() && next(out, sizeof(out)) == 1u && out[0] == 9u);
     return 0;
@@ -256,6 +262,8 @@ static bool is_key(uint64_t key) {
     switch (key) {
         case UI_SYS_SPINS:
         case UI_SYS_COUNTDOWNS:
+        case UI_SYS_CARET:
+        case UI_SYS_ALERT:
         case UI_SYS_MENU_BAR:
         case UI_SYS_STATUS_ITEM:
         case UI_SYS_POPUP_MENU:
@@ -322,6 +330,22 @@ static int countdown_checks(void) {
         // A quarter of a second into second k all p - k are seen, and it stays so to the second's end.
         for (uint32_t k = 0u; k < p; k++) CHECK(level[2u * k + 1u] == (float)(p - k) / (float)p && level[2u * k + 2u] == level[2u * k + 1u]);
     }
+    return 0;
+}
+
+static int caret_checks(void) {
+    struct { uint32_t rev, overlay; float v[8]; } ct = { 7u, 1u, { 10, 20, 1.5f, 14, 0.2f, 0.2f, 0.2f, 0.9f } }, was = ct;
+    const uint8_t *raw = (const uint8_t *)&ct;
+    CHECK(sizeof ct == UI_SYS_CARET_BYTES && ui_system_check(UI_SYS_CARET, NULL, 0u) && ui_system_check(UI_SYS_CARET, raw, 40u));
+    CHECK(!ui_system_check(UI_SYS_CARET, raw, 39u));
+    static const struct { int at; float to; } wrong[] = { { 0, NAN }, { 2, 0 }, { 3, -1 }, { 4, 2 }, { 7, -1 } };
+    for (size_t i = 0; i < sizeof wrong / sizeof wrong[0]; i++) {
+        ct.v[wrong[i].at] = wrong[i].to;
+        CHECK(!ui_system_check(UI_SYS_CARET, raw, 40u));
+        ct = was;
+    }
+    ct.overlay = 2u;
+    CHECK(!ui_system_check(UI_SYS_CARET, raw, 40u));
     return 0;
 }
 
@@ -411,5 +435,5 @@ int main(int argc, char **argv) {
         fclose(f);
         return ui_system_check(strtoull(argv[1], NULL, 10), data, n) ? 0 : 3;
     }
-    return frame_checks() || countdown_checks() || queue_checks() || drop_checks() || picture_checks() || wipe_checks() || key_checks() || refuse_checks() || fuzz();
+    return frame_checks() || countdown_checks() || caret_checks() || queue_checks() || drop_checks() || picture_checks() || wipe_checks() || key_checks() || refuse_checks() || fuzz();
 }

@@ -944,6 +944,7 @@ priv fn assert_initial_surface_placements(scene: ui.Scene<u32>) {
         clip: ui.Rect.new(10.0, 10.0, 50.0, 40.0)
         visible: true
         overlay: true
+        alpha: 0.5
     }
     assert collected[2].slot_id == 12
     assert !collected[2].visible
@@ -1034,6 +1035,9 @@ priv fn exercise_surface_placement_zero_alloc(empty_declaration: Decl, mut scene
     assert !same_placement(first, second)
     assert !same_placement(first, SurfacePlacement { visible: false, ..first })
     assert !same_placement(first, SurfacePlacement { overlay: true, ..first })
+    assert !same_placement(first, SurfacePlacement { alpha: 0.9, ..first })
+    assert !same_placement(first, SurfacePlacement { scale: 0.9, ..first })
+    assert !same_placement(first, SurfacePlacement { leaving: true, ..first })
     assert !same_placement(first, first_moved)
     assert !same_placement(
         first,
