@@ -880,7 +880,9 @@ pub fn RichText.new(text: str, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) 
     let carry = 0u32
     let at: Vec<RichLineAt> = []
     let more: Vec<RichMore> = []
-    rich_split(std.bytes.of_str(text).view_of(), true, mut carry, s.base, 400.0, mut at, mut more, looks)
+    // The text itself, not `std.bytes.of_str`: that copies it, and nobody would overwrite the copy.
+    let bytes: [u8] = text
+    rich_split(bytes, true, mut carry, s.base, 400.0, mut at, mut more, looks)
     s.at = move at
     s.more = move more
     let end = s.text.len()
@@ -921,7 +923,8 @@ pub fn RichText.apply_change(t: ui.RichText, move change: ui.FieldChange, looks:
                 match move own {
                     .Some(e) => s.app_edit(move e, looks)
                     .None => {
-                        let add = rich_clean(std.bytes.of_str(change.text).view_of())
+                        let came: [u8] = change.text
+                        let add = rich_clean(came)
                         let one = change.operation is .Type && change.text != "\n"
                         if add.is_empty() { false } else { s.put(lo, hi, move add, .None, one, looks) }
                     }
