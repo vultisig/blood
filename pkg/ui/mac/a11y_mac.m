@@ -329,6 +329,25 @@ static UiTextSpan area_span(const UiTextArea *a, NSRange r) {
     return NSMakeRange(r.location, MIN(r.length, self.valueText.length - r.location));
 }
 
+// A plain field's alone, one line or many. Not a secret one's: where its caret can go tells how long it is.
+- (BOOL)takesSelection {
+    return self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD && [self takesActions]
+        && (self.flagsRaw & (UI_A11Y_FLAG_READ_ONLY | UI_A11Y_FLAG_SECURE)) == 0u;
+}
+
+// Asks for it: the answer to accessibilitySelectedTextRange is the new one once the app has drawn.
+- (void)setAccessibilitySelectedTextRange:(NSRange)range {
+    UiA11yStore *st = self.store;
+    if (!st || ![self takesSelection] || range.location == (NSUInteger)NSNotFound) return;
+    uint64_t units = (uint64_t)[self accessibilityNumberOfCharacters];
+    if (range.location > units) return;
+    uint64_t left = units - range.location;
+    if (!self.isAccessibilityFocused) [st emitAction:UI_A11Y_ACT_FOCUS nodeId:self.nodeId];
+    [st emitAction:ui_ax_place_event(UI_A11Y_ACT_CARET, range.location, units) nodeId:self.nodeId];
+    if (range.length > 0u && left > 0u)
+        [st emitAction:ui_ax_place_event(UI_A11Y_ACT_SELECT_TO, range.location + (range.length < left ? range.length : left), units) nodeId:self.nodeId];
+}
+
 - (NSString *)accessibilitySelectedText {
     NSRange r = [self accessibilitySelectedTextRange];
     if (r.location == NSNotFound) return nil;
@@ -507,6 +526,10 @@ static UiTextSpan area_span(const UiTextArea *a, NSRange r) {
         selector == @selector(accessibilityFrameForRange:) || selector == @selector(accessibilityRangeForPosition:) ||
         selector == @selector(accessibilityVisibleCharacterRange) ||
         selector == @selector(accessibilityInsertionPointLineNumber)) return [self area] != NULL;
+    if (selector == @selector(setAccessibilitySelectedTextRange:)) return [self takesSelection];
+    // NSAccessibilityElement would keep what these are given, and nothing would come of it.
+    if (selector == @selector(setAccessibilitySelectedText:) || selector == @selector(setAccessibilityValue:) ||
+        selector == @selector(setAccessibilityVisibleCharacterRange:)) return NO;
     if (selector == @selector(accessibilityPerformPress)) return [self takesActions] && ui_ax_can_press(self.roleRaw);
     if (selector == @selector(accessibilityPerformIncrement)) return [self takesActions] && (self.actionBits & UI_A11Y_CAN_INCREMENT) != 0u;
     if (selector == @selector(accessibilityPerformDecrement)) return [self takesActions] && (self.actionBits & UI_A11Y_CAN_DECREMENT) != 0u;

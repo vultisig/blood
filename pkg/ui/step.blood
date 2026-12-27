@@ -133,6 +133,9 @@ pub enum Input {
     /// Bring row `row` (from 0) of list `id` into view. The rows belong to the app: this reaches
     /// the nearest `View.on_input` at or around the list as `InputKind.RevealRow`.
     RevealRow { id: ui.Id, row: u64 }
+    /// A screen reader puts the caret of field `id`, which has the focus, at UTF-16 unit `unit` of its
+    /// whole text; with `extend` it moves the selection's end there. A secret field takes neither.
+    MoveCaret { id: ui.Id, unit: u32, extend: bool = false }
     Resize { width: f32, height: f32 }
     Tick { now_ns: u64 }
 }
@@ -2116,6 +2119,7 @@ priv fn clone_input(ev: ui.Input) -> ui.Input {
         ui.Input.Act { id, act } => ui.Input.Act { id, act }
         ui.Input.Reveal { id } => ui.Input.Reveal { id }
         ui.Input.RevealRow { id, row } => ui.Input.RevealRow { id, row }
+        ui.Input.MoveCaret { id, unit, extend } => ui.Input.MoveCaret { id, unit, extend }
         ui.Input.Resize { width, height } => ui.Input.Resize { width, height }
         ui.Input.Tick { now_ns } => ui.Input.Tick { now_ns }
     }
@@ -4562,6 +4566,10 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             (paint_if(voiced || moved), .Done)
         }
         ui.Input.RevealRow { .. } => (.Idle, .Done)
+        ui.Input.MoveCaret { id, unit, extend } => match ui.engine.field_move_caret(w, id, unit, extend) {
+            .Some(p) => (.Idle, .Edit { pending: move p })
+            .None => (.Idle, .Done)
+        }
         ui.Input.Resize { width, height } => {
             w.slab.v.vw = ui.nonneg_f32(width)
             w.slab.v.vh = ui.nonneg_f32(height)

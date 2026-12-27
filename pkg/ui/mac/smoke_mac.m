@@ -3004,6 +3004,60 @@ static bool ax_offers(NSAccessibilityElement *el, NSArray<NSString *> *want) {
     return true;
 }
 
+typedef struct AxPlaces { uint32_t count, action[8]; uint64_t node; } AxPlaces;
+
+static void record_ax_place(void *ctx, uint32_t action, uint64_t node) {
+    AxPlaces *p = ctx;
+    if (p->count < 8u) p->action[p->count] = action;
+    p->count++;
+    p->node = node;
+}
+
+// A reader puts the caret into a plain field, and into no other.
+static bool verify_a11y_selection(void) {
+    AxPlaces got = {0};
+    UiMacA11y *ax = ui_mac_a11y_create(NULL, record_ax_place, &got);
+    if (!ax) return false;
+    static const char text[] = "abcdef";
+    UiA11yNode tree[] = {
+        {.id = 1, .role = UI_A11Y_ROLE_TEXT_FIELD, .value_len = 6},
+        {.id = 2, .role = UI_A11Y_ROLE_SECURE_FIELD, .flags = UI_A11Y_FLAG_SECURE},
+        {.id = 3, .role = UI_A11Y_ROLE_TEXT_FIELD, .flags = UI_A11Y_FLAG_READ_ONLY, .value_len = 6},
+        {.id = 4, .role = UI_A11Y_ROLE_TEXT_FIELD, .flags = UI_A11Y_FLAG_DISABLED, .value_len = 6},
+        {.id = 5, .role = UI_A11Y_ROLE_BUTTON},
+        {.id = 6, .role = UI_A11Y_ROLE_TEXT_FIELD, .flags = UI_A11Y_FLAG_SECURE},
+    };
+    bool ok = ui_mac_a11y_update(ax, tree, 6, NULL, 0, (const uint8_t *)text, sizeof(text) - 1u, 0, false);
+    NSArray<NSAccessibilityElement *> *roots = (__bridge NSArray *)ui_mac_a11y_root_children(ax);
+    ok = ok && roots.count == 6;
+    if (ok) {
+        NSAccessibilityElement *plain = roots[0];
+        for (NSUInteger i = 0; i < 6; i++) {
+            ok = ok && [roots[i] isAccessibilitySelectorAllowed:@selector(setAccessibilitySelectedTextRange:)] == (i == 0)
+                && ![roots[i] isAccessibilitySelectorAllowed:@selector(setAccessibilityValue:)]
+                && ![roots[i] isAccessibilitySelectorAllowed:@selector(setAccessibilitySelectedText:)];
+            if (i > 0) [roots[i] setAccessibilitySelectedTextRange:NSMakeRange(0, 1)];
+        }
+        [plain setAccessibilitySelectedTextRange:NSMakeRange(7, 0)];
+        [plain setAccessibilitySelectedTextRange:NSMakeRange(NSNotFound, 0)];
+        ok = ok && got.count == 0u;
+        // Without the focus it asks for that first.
+        [plain setAccessibilitySelectedTextRange:NSMakeRange(2, 3)];
+        ok = ok && got.count == 3u && got.node == 1u && got.action[0] == UI_A11Y_ACT_FOCUS
+            && got.action[1] == (UI_A11Y_ACT_CARET | (2u << UI_A11Y_ACT_ROW_SHIFT))
+            && got.action[2] == (UI_A11Y_ACT_SELECT_TO | (5u << UI_A11Y_ACT_ROW_SHIFT));
+        ok = ok && ui_mac_a11y_update(ax, NULL, 0, NULL, 0, NULL, 0, 1, true);
+        got.count = 0u;
+        [plain setAccessibilitySelectedTextRange:NSMakeRange(6, 0)];
+        [plain setAccessibilitySelectedTextRange:NSMakeRange(4, 99)];
+        ok = ok && got.count == 3u && got.action[0] == (UI_A11Y_ACT_CARET | (6u << UI_A11Y_ACT_ROW_SHIFT))
+            && got.action[1] == (UI_A11Y_ACT_CARET | (4u << UI_A11Y_ACT_ROW_SHIFT))
+            && got.action[2] == (UI_A11Y_ACT_SELECT_TO | (6u << UI_A11Y_ACT_ROW_SHIFT));
+    }
+    ui_mac_a11y_destroy(ax);
+    return ok;
+}
+
 static bool verify_a11y_actions(void) {
     AxAsked asked = {0};
     UiMacA11y *ax = ui_mac_a11y_create(NULL, record_ax_action, &asked);
@@ -3044,7 +3098,7 @@ static bool verify_a11y_actions(void) {
         ok = ok && asked.count == 5;
     }
     ui_mac_a11y_destroy(ax);
-    return ok;
+    return ok && verify_a11y_selection();
 }
 #pragma clang diagnostic pop
 

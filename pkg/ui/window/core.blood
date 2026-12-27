@@ -109,6 +109,9 @@ pub const A11Y_ACT_REVEAL: u32 = 7u32
 /// The row, from 0, is in the bits from `A11Y_ACT_ROW_SHIFT` up.
 pub const A11Y_ACT_REVEAL_ROW: u32 = 8u32
 pub const A11Y_ACT_ROW_SHIFT: u32 = 8u32
+/// Both have a place in UTF-16 units of the field's whole text in the bits from `A11Y_ACT_ROW_SHIFT` up.
+pub const A11Y_ACT_CARET: u32 = 9u32
+pub const A11Y_ACT_SELECT_TO: u32 = 10u32
 
 /// Wire key codes carried in `HostEvent.a` (matching `UI_KEY_*` in `pkg/ui/ui_host_abi.h`).
 /// Arrows (`0xF700..0xF703`) and navigation/editing keys (`0xF727..0xF72D`) keep `HostEvent` unchanged.
@@ -317,8 +320,8 @@ pub fn ShellCore.host_handle(c: ui.engine.ShellCore) -> u64 { c.handle }
 
 /// Whether caret or selection moved inside a plain field. Of a secret field nothing is said.
 @budget(max_heap_allocs: 0)
-fn caret_moved(was: ui.ImeCursor, now: ui.ImeCursor) -> bool {
-    was.active == 1u32 && now.active == 1u32 && (was.sel_start != now.sel_start || was.sel_end != now.sel_end)
+fn caret_moved(was: ui.ImeCursor, now: ui.ImeCursor, other_part: bool) -> bool {
+    was.active == 1u32 && now.active == 1u32 && (other_part || was.sel_start != now.sel_start || was.sel_end != now.sel_end)
 }
 
 /// Longer texts are not told: no input method needs a page to convert a word.
@@ -603,6 +606,8 @@ pub fn HostEvent.input(ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32) 
             ui.engine.A11Y_ACT_SHOW_MENU => .Some(ui.Input.Act { id, act: ui.ACT_SHOW_MENU })
             ui.engine.A11Y_ACT_REVEAL => .Some(ui.Input.Reveal { id })
             ui.engine.A11Y_ACT_REVEAL_ROW => .Some(ui.Input.RevealRow { id, row: (ev.mods >> ui.engine.A11Y_ACT_ROW_SHIFT).to_u64() })
+            ui.engine.A11Y_ACT_CARET => .Some(ui.Input.MoveCaret { id, unit: ev.mods >> ui.engine.A11Y_ACT_ROW_SHIFT })
+            ui.engine.A11Y_ACT_SELECT_TO => .Some(ui.Input.MoveCaret { id, unit: ev.mods >> ui.engine.A11Y_ACT_ROW_SHIFT, extend: true })
             _ => .None
         }
     } else {

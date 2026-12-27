@@ -849,6 +849,26 @@ fn field_select_utf16<Msg>(w: ui.Scene<Msg>, start: u32, end: u32) -> Option<Pen
     .Some(field_change_at(w, f.id, ui.FieldOperation.Select, "", clamp_field_selection(w, f.id, sel), f.text_rev))
 }
 
+/// What `Input.MoveCaret` asks of field `id`. Not of a secret, whose places would tell its length, and
+/// not while something is composed there.
+fn field_move_caret<Msg>(w: ui.Scene<Msg>, id: ui.Id, unit: u32, extend: bool) -> Option<PendingField> {
+    let f = focused_single_field(w)?
+    if f.id != id || f.secret is .Some(_) { return .None }
+    if is_secure_node(if w.staged { w.draft.decl } else { w.slab.v.decl }, f.node) { return .None }
+    if w.eph.preedit is .Some(p) && p.field == id { return .None }
+    let was = input_selection(w, id, f)
+    let to = if f.rich is .Some(t) {
+        t.ask(was.caret, |s: ui.RichBook| -> u64 { let at = s.snap(s.byte_of(unit.to_u64())); if extend { at } else { s.settle_caret(at, was.caret) } })
+    } else {
+        let span = current_span(w, id)?
+        let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+        ui.edit_byte_at(bytes, span.0.to_u64(), field_span_avail(bytes, span.0, span.1).to_u64(), unit.to_u64())
+    }
+    let sel = clamp_field_selection(w, id, ui.FieldSelection { anchor: if extend { was.anchor } else { to }, caret: to })
+    if sel.anchor == was.anchor && sel.caret == was.caret { return .None }
+    .Some(field_change_at(w, id, ui.FieldOperation.Select, "", sel, f.text_rev))
+}
+
 fn field_undo<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, redo: bool) -> Option<PendingField> {
     if field_secret(w, field) is .Some(_) { return .None }
     let op = if redo { ui.FieldOperation.Redo } else { ui.FieldOperation.Undo }

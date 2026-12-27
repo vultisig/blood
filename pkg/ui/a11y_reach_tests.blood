@@ -635,3 +635,120 @@ test "Return in a plain and in a secret field is the key of the box round it" {
     assert app.sent == 2
     app.store.close()
 }
+
+// ---- the caret ----
+
+struct Texts { plain: ui.TextField, fixed: ui.TextField, marked: ui.TextField, note: ui.RichText, pw: ui.SecretText, says: u64 = 0u64 }
+enum Edits { Plain { change: ui.FieldChange }, Fixed { change: ui.FieldChange }, Marked { change: ui.FieldChange }, Note { change: ui.FieldChange }, Secret { change: ui.FieldChange } }
+
+priv fn no_looks(_t: [u16], mut _carry: u32, mut _out: Vec<ui.Look>) {}
+priv fn no_edit(_t: [u16], _at: u64) -> Option<ui.RichEdit> { .None }
+
+priv fn texts_draw(s: Texts, mut v: ui.View<Edits>) {
+    v.col("root", ui.Box.fill()) { mut v =>
+        v.text_field("plain", "Name", s.plain, ui.FieldSpec {}, |move c| Edits.Plain { change: move c })
+        v.text_field("fixed", "Fixed", s.fixed, ui.FieldSpec {}, |move c| Edits.Fixed { change: move c })
+        v.text_field("marked", "Marked", s.marked, ui.FieldSpec {}, |move c| Edits.Marked { change: move c })
+        v.describe_secure_field("Marked")
+        v.secret_field("pw", "Password", s.pw, false, ui.FieldSpec {}, |move c| Edits.Secret { change: move c })
+        v.scroll("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.rich_editor("note", "Note", s.note, ui.RichSpec { width: 200.0, base: ui.RichBase { ink: ui.Color.srgb(9u8, 9u8, 9u8, 1.0) } }, |move c| Edits.Note { change: move c })
+        }
+    }
+}
+
+priv fn texts_on(mut s: Texts, move msg: Edits, move cmds: ui.Cmds<Edits>) -> ui.Cmds<Edits> {
+    s.says += 1u64
+    match move msg {
+        .Plain { change } => { let _ = s.plain.apply_change(change) }
+        .Fixed { change } => { let _ = s.fixed.apply_change(change) }
+        .Marked { change } => { let _ = s.marked.apply_change(change) }
+        .Note { change } => { let _ = s.note.apply_change(move change, no_looks, no_edit, no_edit) }
+        .Secret { change } => { let _ = s.pw.apply_change(change) }
+    }
+    move cmds
+}
+
+priv struct TextsRig { s: Texts, w: ui.Scene<Edits>, sh: ui.FakeShell }
+priv fn TextsRig.send(mut r: TextsRig, move input: ui.Input) { r.w.input_with(mut r.s, input, texts_draw, texts_on); let _ = r.w.step_with(r.s, mut r.sh, ui.OutlineText {}, texts_draw) }
+priv fn TextsRig.act(mut r: TextsRig, id: ui.Id, act: u32, at: u64 = 0u64) { r.send(host_event(id, act | (at.to_u32() << ui.engine.A11Y_ACT_ROW_SHIFT))) }
+/// As the Mac sends a range: the focus, the caret, the end.
+priv fn TextsRig.pick(mut r: TextsRig, id: ui.Id, from: u64, len: u64) {
+    if r.w.eph.focus != id { r.act(id, ui.engine.A11Y_ACT_FOCUS) }
+    r.act(id, ui.engine.A11Y_ACT_CARET, from)
+    if len > 0u64 { r.act(id, ui.engine.A11Y_ACT_SELECT_TO, from + len) }
+}
+priv fn field_id(key: str) -> ui.Id { root().child(key) }
+priv fn note_id() -> ui.Id { root().child("page").child("note") }
+
+priv fn texts_rig(store: ui.Secrets, note: str) -> TextsRig {
+    let r = TextsRig { s: Texts { plain: ui.TextField {}, fixed: ui.TextField {}, marked: ui.TextField {}, note: ui.RichText.new(note, no_looks), pw: store.text() }, w: ui.Scene.open<Edits>(64, 300.0, 300.0), sh: ui.FakeShell {} }
+    r.s.plain.set("a\u{1f511}b\u{e9}cd")
+    r.s.fixed.set("fixed")
+    r.s.fixed.read_only = true
+    r.s.marked.set("hunter2")
+    let _ = r.w.step_with(r.s, mut r.sh, ui.OutlineText {}, texts_draw)
+    r
+}
+
+test "a reader puts the caret and the selection where it wants them in a plain field" {
+    let store = ui.Secrets.new()
+    let r = texts_rig(store, "x")
+    // A key is two units and four bytes, an accent one and two.
+    r.pick(field_id("plain"), 3u64, 2u64)
+    assert r.w.eph.focus == field_id("plain")
+    assert "${r.s.plain.selection.anchor} ${r.s.plain.selection.caret}" == "5 8"
+    r.send(.Commit { text: "-" })
+    assert r.s.plain.value == "a\u{1f511}-cd"
+    r.pick(field_id("plain"), 99u64, 0u64)
+    r.send(.Commit { text: "!" })
+    assert r.s.plain.value == "a\u{1f511}-cd!"
+    // Where it is already: the app hears nothing.
+    let says = r.s.says
+    r.pick(field_id("plain"), 7u64, 0u64)
+    assert r.s.says == says
+    // Not while something is composed there, and not in a field without the focus.
+    r.send(.Preedit { text: "ka", cursor_start: 2u32, cursor_end: 2u32 })
+    says = r.s.says
+    r.act(field_id("plain"), ui.engine.A11Y_ACT_CARET, 1u64)
+    assert r.s.says == says && r.w.eph.preedit is .Some(_)
+    r.send(.Preedit { text: "" })
+    r.act(note_id(), ui.engine.A11Y_ACT_CARET, 1u64)
+    r.act(field_id("fixed"), ui.engine.A11Y_ACT_CARET, 1u64)
+    assert r.w.eph.focus == field_id("plain") && r.s.says == says
+    store.close()
+}
+
+test "a secret field, one marked as such and one that is only read take no caret from a reader" {
+    let store = ui.Secrets.new()
+    let r = texts_rig(store, "x")
+    r.act(field_id("pw"), ui.engine.A11Y_ACT_FOCUS)
+    for ch in 97u32..101u32 { r.send(.Key { key: .Char { ch } }) }
+    assert r.s.pw.len() == 4u64
+    for key in ["pw", "marked", "fixed"] {
+        r.act(field_id(key), ui.engine.A11Y_ACT_FOCUS)
+        let (says, caret) = (r.s.says, r.w.eph.caret)
+        for at in [0u64, 1u64, 2u64] { r.pick(field_id(key), at, 1u64) }
+        assert r.s.says == says && r.w.eph.caret == caret
+    }
+    store.close()
+}
+
+test "in a long note places count from its start, not from the part that an input method sees" {
+    let store = ui.Secrets.new()
+    let text = ""
+    for i in 0u64..600u64 { text.push("line ${i + 1000u64}\n") }
+    let r = texts_rig(store, text)
+    // Lines of ten units: number 500 is far from the 4,096 bytes round the caret before.
+    for line in [500u64, 3u64, 450u64] {
+        r.pick(note_id(), line * 10u64 + 5u64, 4u64)
+        let (at, len) = r.s.note.selection()
+        assert "$at $len" == "${line * 10u64 + 5u64} 4"
+        r.send(.Commit { text: "here" })
+        assert r.s.note.with_bytes(|b: [u8]| -> bool { std.bytes.eq(b[line * 10u64..line * 10u64 + 10u64], std.bytes.of_str("line here\n")) }) == .Some(true)
+        // And it is scrolled into view.
+        let place = r.s.note.ask((0.0f32, 1.0f32, 0.0f32), |s: ui.RichBook| -> (f32, f32, f32) { (s.top, s.place(line * 10u64 + 9u64).y, s.bottom) })
+        assert place.0 <= place.1 && place.1 < place.2
+    }
+    store.close()
+}
