@@ -23,7 +23,8 @@ fn AreaHost.take(mut h: AreaHost, b: [u8]) -> bool {
     let (at, gone, add) = (area_u32(b, 8u64), area_u32(b, 12u64), area_u32(b, 16u64))
     let k = 0u64
     while k < h.texts.len() && h.texts[k].0 != id { k += 1u64 }
-    if !there || (k == h.texts.len() && gone != 0xFFFF_FFFFu64) { h.refused += 1u64; return false }
+    let len = if k < h.texts.len() { h.texts[k].1.len() } else { 0u64 }
+    if !there || (gone != 0xFFFF_FFFFu64 && (k == h.texts.len() || at + gone > len)) { h.refused += 1u64; return false }
     if k == h.texts.len() { h.texts.push((id, [])) }
     let was: [u8] = h.texts[k].1.view_of()
     let behind = if gone == 0xFFFF_FFFFu64 { was.len } else { at + gone }
