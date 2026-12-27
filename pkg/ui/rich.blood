@@ -77,6 +77,8 @@ struct RichBook {
     told_len: u64 = 0u64
     told_a: u64 = 0u64
     told_z: u64 = 0u64
+    /// Which of the hosts' copies that is about.
+    told_to: u64 = 0u64
     /// Where the last frame had the text's corner in the window, and how large it drew a point.
     ox: f32 = 0.0
     oy: f32 = 0.0

@@ -291,6 +291,8 @@ static bool is_key(uint64_t key) {
 
 static int frame_checks(void) {
     CHECK(is_key(UI_SYS_FRAME_LOG) && !is_key(0u));
+    const uint8_t area[32] = { 0 };
+    CHECK(ui_system_check(UI_SYS_TEXT_AREA, area, 32u) && ui_system_check(UI_SYS_TEXT_AREA, area, 8u) && !ui_system_check(UI_SYS_TEXT_AREA, area, 9u) && !ui_system_check(UI_SYS_TEXT_AREA, area, 0u));
     enum { WORDS = 17, BYTES = 4 * WORDS };
     static float spin[WORDS * 17]; // the kind and the period are whole numbers in it
     for (int i = 0; i < 17; i++) memcpy(spin + WORDS * i, (float[WORDS]){ 0, 20, 20, 8, 0, 4.7f, 0, 1, 0.1f, 0.2f, 0.3f, 1, 3, 0, 0, 0, 0 }, BYTES);

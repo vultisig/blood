@@ -1,6 +1,6 @@
 // The text of an editor of many lines as a screen reader may ask for it: all of it, by lines, and
 // where on the screen a part of it is. The toolkit sends the piece that changed and the rows in view
-// (UI_SYS_TEXT_AREA). Plain C and no Apple header, so that Linux tests run it
+// (UI_SYS_TEXT_AREA), or the 8 bytes of the node alone: the text goes. Plain C and no Apple header, so that Linux tests run it
 // (pkg/ui/rich_a11y_tests.blood); mac/a11y_mac.m makes the objects.
 //
 // Places count in UTF-16 units. A line is a row where rows are known, and elsewhere what stands

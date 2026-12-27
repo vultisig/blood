@@ -1,0 +1,221 @@
+/// What the host has of the rich editors' texts (`window/areas.blood`), with a host of the test in the place
+/// of the Mac's. It is as strict: a text needs a node, and a piece needs a text that it goes into.
+namespace ui.engine
+
+fn area_test_handle(mut c: ui.engine.ShellCore, handle: u64) { c.handle = handle }
+
+namespace ui
+
+struct AreaHost { nodes: Vec<u64> = [], texts: Vec<(u64, Vec<u8>)> = [], calls: u64 = 0u64, refused: u64 = 0u64 }
+
+priv fn area_u32(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1u64].to_u64() << 8u32) | (b[at + 2u64].to_u64() << 16u32) | (b[at + 3u64].to_u64() << 24u32) }
+
+fn AreaHost.drop_text(mut h: AreaHost, id: u64) {
+    for i in 0u64..h.texts.len() { if h.texts[i].0 == id { std.crypto.Wipe.wipe_in_place(mut h.texts[i].1); let _ = h.texts.swap_remove(i) catch { std.NotFound { .. } => return }; return } }
+}
+
+fn AreaHost.take(mut h: AreaHost, b: [u8]) -> bool {
+    let id = area_u32(b, 0u64) | (area_u32(b, 4u64) << 32u32)
+    if b.len == 8u64 { h.drop_text(id); return true }
+    h.calls += 1u64
+    let there = false
+    for n in h.nodes { if n == id { there = true } }
+    let (at, gone, add) = (area_u32(b, 8u64), area_u32(b, 12u64), area_u32(b, 16u64))
+    let k = 0u64
+    while k < h.texts.len() && h.texts[k].0 != id { k += 1u64 }
+    let len = if k < h.texts.len() { h.texts[k].1.len() } else { 0u64 }
+    if !there || (gone != 0xFFFF_FFFFu64 && (k == h.texts.len() || at + gone > len)) { h.refused += 1u64; return false }
+    if k == h.texts.len() { h.texts.push((id, [])) }
+    let was: [u8] = h.texts[k].1.view_of()
+    let behind = if gone == 0xFFFF_FFFFu64 { was.len } else { at + gone }
+    let next: Vec<u8> = Vec.with_capacity_u8(was.len + add + 1u64)
+    next.push_bytes(was[0u64..at])
+    next.push_bytes(b[b.len - add..b.len])
+    next.push_bytes(was[behind..was.len])
+    std.crypto.Wipe.wipe_in_place(mut h.texts[k].1)
+    h.texts[k].1 = move next
+    true
+}
+
+layer AreaTestHost: TextAreaHost {
+    fn tell(handle: u64, msg: [u8]) -> bool { std.hot.try_with_box_mut<AreaHost, bool>(handle, |mut h: AreaHost| -> bool { h.take(msg) }) ?? false }
+}
+
+/// A window whose host is the test's.
+fn area_window() -> ui.Window {
+    let sh = ui.Window.headless_with(ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {}, ui.Capabilities { bits: ui.CAP_A11Y })
+    ui.engine.area_test_handle(mut sh.core, std.hot.box_new<AreaHost>(AreaHost {}))
+    sh
+}
+fn area_window_gone(mut sh: ui.Window) {
+    let _ = std.hot.try_box_drop<AreaHost>(sh.core.host_handle())
+    ui.engine.area_test_handle(mut sh.core, 0u64)
+}
+
+/// What `flush` does with the tree and the texts. `tree`: the host takes the tree.
+fn area_flush(mut sh: ui.Window, tree: bool = true) {
+    provide { AreaTestHost } {
+        if sh.forgets { sh.forgets = false; drop_areas(mut sh) }
+        if sh.a11y_dirty && tree {
+            let (gone, nodes) = (sh.a11y_removed.clone(), sh.a11y_nodes.clone())
+            let _ = std.hot.try_with_box_mut<AreaHost, ()>(sh.core.host_handle(), |mut h: AreaHost| {
+                for id in gone { h.drop_text(id); h.nodes.retain(|n: u64| -> bool { n != id }) }
+                for n in nodes { h.nodes.retain(|x: u64| -> bool { x != n.id }); h.nodes.push(n.id) }
+            })
+            note_area_tree(mut sh)
+            clear_staged_a11y(mut sh)
+        }
+        sh.sync_areas()
+    }
+}
+
+/// The texts that the host has, one behind the other.
+fn area_has(sh: ui.Window) -> str {
+    std.hot.try_with_box<AreaHost, str>(sh.core.host_handle(), |h: AreaHost| -> str {
+        let s = ""
+        for t in h.texts { if !s.is_empty() { s.push("|") }; s.push(std.text.from_utf8_lossy(t.1.view_of())) }
+        s
+    }) ?? "?"
+}
+priv fn area_count(sh: ui.Window) -> (u64, u64) { std.hot.try_with_box<AreaHost, (u64, u64)>(sh.core.host_handle(), |h: AreaHost| -> (u64, u64) { (h.calls, h.refused) }) ?? (0u64, 9u64) }
+
+struct AreaApp { t: ui.RichText, other: Option<ui.RichText> = .None, open: bool = true, sheet: bool = false, plain: bool = false }
+enum AreaMsg { Edit { change: ui.FieldChange } }
+
+fn area_looks(_t: [u16], mut _carry: u32, mut _out: Vec<ui.Look>) {}
+priv fn area_editor(mut v: ui.View<AreaMsg>, key: str, t: ui.RichText) {
+    v.rich_editor(key, "Note", t, ui.RichSpec { width: 300.0, base: ui.RichBase { ink: ui.Color.srgb(9u8, 9u8, 9u8, 1.0) } }, |move c| AreaMsg.Edit { change: move c })
+}
+fn area_draw(s: AreaApp, mut v: ui.View<AreaMsg>) {
+    v.stack("all", ui.Box.fill()) { mut v =>
+        v.col("page", ui.Box.fill()) { mut v =>
+            if s.open { area_editor(mut v, "f", s.t) } else if s.plain { v.text_field("f", "Note", ui.TextField { value: "plain" }, ui.FieldSpec {}, |move c| AreaMsg.Edit { change: move c }) } else { v.text("locked", "Locked", ui.StyleId.none()) }
+            if s.other is .Some(t) { area_editor(mut v, "g", t) }
+        }
+        if s.sheet {
+            let st = v.style(ui.Style { overlay: true, blocks_input: true })
+            v.col("sheet", ui.Box.with_style(ui.Box.fill(), st)) { mut v => v.text("t", "Sheet", ui.StyleId.none()) }
+        }
+    }
+}
+
+struct AreaRig { s: AreaApp, w: ui.Scene<AreaMsg>, sh: ui.Window }
+fn area_rig(move s: AreaApp) -> AreaRig { AreaRig { s: move s, w: ui.Scene.new<AreaMsg>(320.0, 200.0), sh: area_window() } }
+fn AreaRig.step(mut r: AreaRig) {
+    r.w.pending = r.w.pending.join(.Rebuild(.Msg))
+    let _ = r.w.step_with(r.s, mut r.sh, ui.OutlineText {}, area_draw)
+}
+fn AreaRig.turn(mut r: AreaRig, n: u64) { for _ in 0u64..n { r.step(); area_flush(mut r.sh) } }
+/// A few frames, and what the host has then.
+priv fn AreaRig.frames(mut r: AreaRig, n: u64 = 3u64) -> str {
+    r.turn(n)
+    area_has(r.sh)
+}
+priv fn AreaRig.put(mut r: AreaRig, text: str) { let _ = r.s.t.edit(ui.RichEdit { at: 0u64, len: 0u64, with: std.utf16.utf8_to_utf16(text), sel: 0u64 }, area_looks) }
+/// Ends the test's window; nothing was ever refused.
+fn AreaRig.done(mut r: AreaRig) -> bool { let ok = area_count(r.sh).1 == 0u64; area_window_gone(mut r.sh); ok }
+
+test "an editor that was closed, or covered by a sheet, has its text again as soon as it is back, and none meanwhile" {
+    for away in 1u64..4u64 {
+        for sheet in [false, true] {
+            for edit in [false, true] {
+                let r = area_rig(AreaApp { t: ui.RichText.new("one two", area_looks) })
+                assert r.frames() == "one two"
+                if sheet { r.s.sheet = true } else { r.s.open = false }
+                assert r.frames(1u64) == ""
+                if edit { r.put("x") }
+                assert r.frames(away) == ""
+                r.s.sheet = false
+                r.s.open = true
+                assert r.frames(1u64) == (if edit { "xone two" } else { "one two" })
+                r.put("y")
+                assert r.frames(1u64) == (if edit { "yxone two" } else { "yone two" })
+                assert r.done()
+            }
+        }
+    }
+}
+
+test "an editor that comes under a sheet is told when it goes, and one that closes there leaves nothing" {
+    let r = area_rig(AreaApp { t: ui.RichText.new("one two", area_looks), sheet: true })
+    assert r.frames() == ""
+    r.put("x")
+    assert r.frames() == ""
+    r.s.sheet = false
+    assert r.frames(1u64) == "xone two"
+    r.s.sheet = true
+    r.s.open = false
+    assert r.frames() == ""
+    r.s.sheet = false
+    assert r.frames() == "" && r.sh.area_told.is_empty() && r.done()
+}
+
+test "the host has a text for what stands there now: a plain field, another text, a closed one" {
+    let (one, two) = (ui.RichText.new("one", area_looks), ui.RichText.new("two", area_looks))
+    let r = area_rig(AreaApp { t: one })
+    assert r.frames() == "one"
+    r.s.t = two
+    assert r.frames(1u64) == "two"
+    r.s.t = one
+    assert r.frames(1u64) == "one"
+    // The node stays, and only the message says that the text goes.
+    r.s.open = false
+    r.s.plain = true
+    assert r.frames(1u64) == ""
+    r.s.open = true
+    assert r.frames(1u64) == "one"
+    one.close()
+    assert r.frames(1u64) == "" && r.done()
+}
+
+test "one text in two editors is whole in both, and nothing is sent when nothing changes" {
+    let t = ui.RichText.new("one two", area_looks)
+    let r = area_rig(AreaApp { t, other: .Some(t) })
+    assert r.frames() == "one two|one two"
+    r.put("x")
+    assert r.frames(1u64) == "xone two|xone two"
+    r.s.other = .None
+    assert r.frames() == "xone two"
+    let calls = area_count(r.sh).0
+    assert r.frames(5u64) == "xone two" && area_count(r.sh).0 == calls && r.done()
+}
+
+test "a tree that is not taken takes no text along, and a node that went and came between two calls gets its text anew" {
+    let r = area_rig(AreaApp { t: ui.RichText.new("one two", area_looks) })
+    for _ in 0u64..5u64 { r.step(); area_flush(mut r.sh, false) }
+    assert area_has(r.sh) == ""
+    assert r.frames(1u64) == "one two"
+    // An app may send the tree by itself.
+    r.s.open = false
+    r.step()
+    provide { AreaTestHost } {
+        let _ = std.hot.try_with_box_mut<AreaHost, ()>(r.sh.core.host_handle(), |mut h: AreaHost| { while !h.texts.is_empty() { h.drop_text(h.texts[0u64].0) } })
+        note_area_tree(mut r.sh)
+        clear_staged_a11y(mut r.sh)
+    }
+    r.s.open = true
+    assert r.frames(1u64) == "one two" && r.done()
+}
+
+test "forgetting what was drawn takes the texts from the host, and tells it again what is still shown" {
+    let r = area_rig(AreaApp { t: ui.RichText.new("one two", area_looks) })
+    assert r.frames() == "one two"
+    let calls = area_count(r.sh).0
+    r.w.forget_drawn()
+    assert r.frames(1u64) == "one two" && area_count(r.sh).0 == calls + 1u64
+    r.s.sheet = true
+    assert r.frames(1u64) == ""
+    r.s.open = false
+    r.w.forget_drawn()
+    assert r.frames(1u64) == "" && r.sh.area_told.is_empty() && r.done()
+}
+
+test "the frame's end sends the tree before the texts and the texts before the caret" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let src = std.sys.Fs.read_text("pkg/ui/window/shell.blood")?
+        let at = std.text.find(src, "priv fn flush_with_flags(") ?? src.len
+        let places: Vec<u64> = []
+        for what in ["drop_areas(mut sh)", "sh.flush_a11y()", "sh.sync_areas()", "flush_ime(mut sh)", "present_frame("] { places.push(std.text.find_from(src, what, at) ?? src.len) }
+        for i in 1u64..places.len() { assert places[i - 1u64] < places[i] && places[i] < src.len }
+    }
+}
