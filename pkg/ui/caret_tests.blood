@@ -3,7 +3,7 @@
 namespace ui.caret_tests
 
 enum Msg { Plain { change: ui.FieldChange }, Secret { change: ui.FieldChange } }
-struct App { store: ui.Secrets, name: ui.TextField = ui.TextField {}, pw: ui.SecretText, secret: bool = false, sheet: bool = false, menu: bool = false, over: bool = false, fade: f32 = 1.0, clip: f32 = 200.0, ink: Option<ui.Color> = .None }
+struct App { store: ui.Secrets, name: ui.TextField = ui.TextField {}, pw: ui.SecretText, secret: bool = false, sheet: bool = false, menu: bool = false, over: bool = false, fade: f32 = 1.0, clip: f32 = 200.0, ink: Option<ui.Color> = .None, rows: bool = false }
 
 priv fn draw(s: App, mut v: ui.View<Msg>) {
     let cut = v.style(ui.Style { clip_children: true, opacity: s.fade, overlay: s.sheet, bg: .Some(ui.Color.srgb(250u8, 250u8, 250u8, 1.0)) })
@@ -13,7 +13,8 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
     v.stack("page", ui.Box.fill()) { mut v =>
         v.col("cut", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: s.clip }, style: cut }) { mut v =>
             let spec = ui.FieldSpec { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 30.0 }, style: own }
-            if s.secret { v.secret_field("pw", "Password", s.pw, false, spec) { move c => .Secret { change: move c } } }
+            if s.rows { v.secret_editor("pw", "Key", s.pw, ui.SecretEditorSpec { width: 180.0, font: ui.Font.sized(10.0, ui.FACE_MONO) }) { move c => .Secret { change: move c } } }
+            else if s.secret { v.secret_field("pw", "Password", s.pw, false, spec) { move c => .Secret { change: move c } } }
             else { v.text_field("name", "Name", s.name, spec) { move c => .Plain { change: move c } } }
         }
         if s.over { v.rect("over", ui.Box { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 30.0 }, style: solid }) }
@@ -106,6 +107,30 @@ test "no caret is told, and the host's is taken back, when something lies over i
     assert r.frame() == 1u64 && r.sh.core.caret.at is .Some(_)
     r.s.menu = true
     assert r.frame() == 1u64 && r.sh.core.caret.at is .None
+}
+
+test "a selection has no caret, neither Blood's nor the host's, and one letter brings it back" {
+    for secret in [false, true] {
+        for rows in [false, true] {
+            if rows && !secret { continue }
+            let r = rig(secret, false)
+            defer { r.s.store.close() }
+            if rows {
+                r.s.rows = true
+                let _ = r.frame()
+                r.w.input_with(mut r.s, .Down { x: 20.0, y: 8.0 }, draw, on)
+                r.w.input_with(mut r.s, .Up { x: 20.0, y: 8.0 }, draw, on)
+            }
+            assert r.frame() == 1u64 && r.told() && r.sh.core.caret_taken(r.sh.core.caret.rev) && r.frame() == 0u64
+            r.w.input_with(mut r.s, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, on)
+            assert r.frame() == 0u64 && r.told() && r.sh.core.caret.at is .None && !r.sh.core.caret.out
+            let marked = false
+            for q in r.sh.core.fb.quads { if q.flags & ui.engine.QUAD_FIELD_MARK != 0u32 { marked = true } }
+            assert marked
+            r.type_in("x")
+            assert r.frame() == 1u64 && r.told() && r.sh.core.caret.at is .Some(_)
+        }
+    }
 }
 
 test "a caret of another colour is another one, and a host that shows none hears of none" {

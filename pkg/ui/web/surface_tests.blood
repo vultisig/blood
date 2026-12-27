@@ -1054,7 +1054,8 @@ test "QUAD_FIELD_MARK tags only focused field paints and spares field body, pain
         assert body_seen
         assert mark_seen
         assert badge_seen
-        assert field_marks >= 2u32
+        // The selection, which has no caret beside it.
+        assert field_marks == 1u32
         if rounded { assert indexed_marks == field_marks }
     }
 }
