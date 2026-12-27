@@ -441,6 +441,8 @@ pub struct Style {
     enter_dy: f32 = 0.0
     /// Part of its `scale` that the node grows from when it appears, about `anchor_x`/`anchor_y`.
     enter_scale: f32 = 1.0
+    /// What a press does to this node and all in it.
+    press: ui.Press = ui.Press {}
     vibrancy: bool = false
     /// Clips descendants, local group marks, canvas strokes, and attached triangles to the
     /// presented bounds inset inward by `nonneg_f32(border_w)` with concentric radii.
@@ -546,6 +548,17 @@ pub fn Style.with_focus_for(s: ui.Style, focus_for: ui.Id) -> ui.Style {
 pub fn Style.with_transition(s: ui.Style, transition: ui.Transition) -> ui.Style {
     ui.Style { transition, ..s }
 }
+
+/// Shrinks and fades a box as it is pressed, and lets it out more slowly. Colours and `pressed_opacity`
+/// change at once and add to it. With less motion it only fades.
+@derive(Copy, Eq, Hash)
+pub struct Press { scale: f32 = 1.0, opacity: f32 = 1.0 }
+
+/// The press of a tile or a round button.
+pub fn Press.soft() -> ui.Press { ui.Press { scale: 0.95, opacity: 0.55 } }
+
+pub const PRESS_IN: ui.motion.Spring = ui.motion.Spring { duration: 0.08, bounce: 0.0 }
+pub const PRESS_OUT: ui.motion.Spring = ui.motion.Spring { duration: 0.2, bounce: 0.0 }
 
 /// Opaque 4-byte handle to a deduplicated `ui.Style` in the current frame's `Decl.styles` palette.
 /// `StyleId.none()` (`raw == 0`) refers to slot 0 (`Style.plain()`). Valid only for the frame

@@ -38,6 +38,8 @@ pub enum Prop {
     OffsetH
     Scale
     Rotation
+    /// How far a box with a `Style.press` is pressed in, 0 to 1.
+    Press
 }
 
 /// Where `p` rests with no track: on the layout target, opaque, any handoff done.
@@ -49,7 +51,7 @@ namespace ui.engine
 
 /// How near its target a settled `p` is: 1/100 pt, or 1/1000 of full opacity or progress.
 fn eps_of(p: ui.Prop) -> f32 {
-    if p is .Scale | .Alpha | .Shared | .Red | .Green | .Blue | .FillAlpha { 0.001 } else { 0.01 }
+    if p is .Scale | .Alpha | .Shared | .Press | .Red | .Green | .Blue | .FillAlpha { 0.001 } else { 0.01 }
 }
 
 pub const NS_PER_S: f32 = 1000000000.0
@@ -59,11 +61,11 @@ const TRACKS_PER_NODE: u64 = 17u64
 /// Initial reserved track slot count, decoupled from node capacity.
 pub const INITIAL_TRACK_CAP: u64 = 64u64
 /// Props cleared by an explicit `Transition.Snap` (all but `Scroll`, which belongs to `Ephemera`).
-const SNAP_PROPS: [ui.Prop; 16] = [
+const SNAP_PROPS: [ui.Prop; 17] = [
     ui.Prop.X, ui.Prop.Y, ui.Prop.Alpha, ui.Prop.Shared,
     ui.Prop.Width, ui.Prop.Height, ui.Prop.Radius, ui.Prop.Border,
     ui.Prop.Red, ui.Prop.Green, ui.Prop.Blue, ui.Prop.FillAlpha,
-    ui.Prop.OffsetW, ui.Prop.OffsetH, ui.Prop.Scale, ui.Prop.Rotation
+    ui.Prop.OffsetW, ui.Prop.OffsetH, ui.Prop.Scale, ui.Prop.Rotation, ui.Prop.Press
 ]
 
 /// One sprung value: `seg` left at `start_ns` and sits exactly on its target from `end_ns`.
@@ -201,6 +203,8 @@ pub struct Tracks {
     /// Set for a frame that forgets the last one: `pref` is `Instant` then, and a page may still leave as
     /// an empty box, moving by this.
     turn_pref: Option<ui.MotionPref> = Option<ui.MotionPref>.None
+    /// What was pressed in the last frame.
+    pressed: ui.Id = ui.Id { bits: 0u64 }
     morph: Morph
 }
 
@@ -224,7 +228,7 @@ pub fn Tracks.new(cap: u64) -> ui.engine.Tracks {
 
 priv fn prop_channel(prop: ui.Prop) -> ui.motion.Channel {
     match prop {
-        .Alpha | .Red | .Green | .Blue | .FillAlpha => .Fade
+        .Alpha | .Red | .Green | .Blue | .FillAlpha | .Press => .Fade
         .Scroll => .Scroll
         .X | .Y | .Shared | .Width | .Height | .Radius | .Border | .OffsetW | .OffsetH | .Scale | .Rotation => .Geometry
     }
@@ -265,7 +269,8 @@ priv fn prop_bits(p: ui.Prop) -> u64 {
         .OffsetW => 13,
         .OffsetH => 14,
         .Scale => 15,
-        .Rotation => 16
+        .Rotation => 16,
+        .Press => 17
     }
 }
 
@@ -483,7 +488,7 @@ priv fn track_kind(p: ui.Prop) -> Tracks.Kind {
         .Width | .Height => .Sizing
         .Radius | .Border | .Red | .Green | .Blue | .FillAlpha => .Styling
         .OffsetW | .OffsetH => .Stretching
-        .X | .Y | .Alpha | .Shared | .Scroll | .Scale | .Rotation => .Plain
+        .X | .Y | .Alpha | .Shared | .Scroll | .Scale | .Rotation | .Press => .Plain
     }
 }
 

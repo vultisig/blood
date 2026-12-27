@@ -21,6 +21,8 @@ pub struct Turn {
     /// A deeper page comes in from the far side and pushes the other to the near one. Without it, a page
     /// leaves the way it came.
     sided: bool = false
+    /// A page goes on in the direction it came, as the digits of a counter do.
+    through: bool = false
     /// What was in it may not stay on the screen: only its own empty box leaves.
     private: bool = false
     enter: ui.Transition = ui.Transition.Inherit
@@ -101,7 +103,7 @@ fn lifted_alpha(decl: Decl, t: Tracks, shown: Shown, i: u64, alpha: f32) -> f32 
 
 @budget(max_heap_allocs: 0)
 priv fn side(t: Turn, other: i32, entering: bool) -> f32 {
-    if !t.sided { return 1.0 }
+    if !t.sided { return if t.through && !entering { -1.0 } else { 1.0 } }
     if other == t.depth { return 0.0 }
     let deeper = if entering { t.depth > other } else { other > t.depth }
     if deeper == entering { 1.0 } else { -1.0 }
@@ -279,7 +281,7 @@ fn leave_turns(decl: Decl, prev: Shown, mut t: Tracks, bare: bool, payload: bool
         // No page to follow, and nothing that could be seen: it is just gone.
         if !(prev.alpha[r] > 0.001) || !(shown_at.w > 0.0) || !(laid.w > 0.0) { continue }
         let next = turn_at(decl.turns, o.place)
-        let way = match next { .Some(n) => side(o, n.depth, false), .None => 1.0 }
+        let way = side(o, match next { .Some(n) => n.depth, .None => o.depth }, false)
         let s0 = shown_at.w / laid.w
         let base = ui.Rect { x: place.x + laid.x - prev.laid[pp].x, y: place.y + laid.y - prev.laid[pp].y, w: laid.w, h: laid.h }
         let l = Leave {

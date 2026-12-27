@@ -43,7 +43,7 @@ fn style_shows(st: ui.Style) -> bool {
         scale: d.scale, anchor_x: d.anchor_x, anchor_y: d.anchor_y
         opacity: d.opacity, hover_opacity: d.hover_opacity, pressed_opacity: d.pressed_opacity, inherit_hover: d.inherit_hover
         opacity_window: d.opacity_window, transition: d.transition, animate: d.animate, fade_enter: d.fade_enter, fade_exit: d.fade_exit
-        snap_children: d.snap_children, focus_for: d.focus_for, enter_dy: d.enter_dy, enter_scale: d.enter_scale
+        snap_children: d.snap_children, focus_for: d.focus_for, enter_dy: d.enter_dy, enter_scale: d.enter_scale, press: d.press
         clip_children: d.clip_children, overlay: d.overlay, blocks_input: d.blocks_input
         ..st
     } != d
