@@ -4169,6 +4169,12 @@ priv fn own_edit<Msg>(mut w: ui.Scene<Msg>, edit: ui.EditKey) -> (ui.engine.Fram
         return (.Idle, .Done)
     }
     let field = f.id
+    if f.held {
+        // To select from and copy: the selection is the window's own, and nothing else is done.
+        if edit is .Copy { w.key_handled = ui.engine.field_copy(mut w, field) }
+        if edit is .SelectAll && f.value_len > 0u32 { w.key_handled = true; if w.eph.select(field, 0u32, f.value_len) { return (.Paint, .Done) } }
+        return (.Idle, .Done)
+    }
     let pending: Option<ui.engine.PendingField> = match edit {
         ui.EditKey.SelectAll => ui.engine.field_select_all(w, field)
         ui.EditKey.Undo => ui.engine.field_undo(mut w, field, false)

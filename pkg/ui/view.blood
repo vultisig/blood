@@ -1849,6 +1849,8 @@ pub struct FieldBinding {
     secret: Option<ui.SecretText> = .None
     /// The text is shown, so that the caret may go by its words.
     by_word: bool = false
+    /// To select from and copy, not to edit (`View.secret_lines`): the app is told nothing of it.
+    held: bool = false
     /// Of several lines (`View.secret_editor`), each this high; 0 for one line. `secret` knows its rows.
     row_h: f32 = 0.0
     /// The width of a character.
@@ -2670,6 +2672,8 @@ pub struct SecretEditorSpec {
     font: ui.Font = ui.Font { scale: 1.0, face: ui.FACE_MONO }
     /// It is at least this many lines high, and as high as its text.
     min_rows: u64 = 3u64
+    /// A text of one row makes the field no wider than itself. `width` is then the most it takes.
+    hug: bool = false
 }
 
 /// A field of several lines for a private key or another secret, bound to `t`. It always shows the
@@ -2685,7 +2689,8 @@ pub fn View.secret_editor<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.Sec
 }
 
 /// Shows a secret of several lines as [[View.secret_editor]] sets it, to read and not to edit: it takes
-/// no focus and no keys. A screen reader is told `label`, and with `spoken` the text itself. Only the
+/// no keys that change it. Where [[Secrets.let_copy]] allows copies a person can select in it with the
+/// mouse and copy; elsewhere it takes no focus. Tab passes it by. A screen reader is told `label`, and with `spoken` the text itself. Only the
 /// rows in view are drawn, from the store. Not recorded in an enclosing memo.
 pub fn View.secret_lines<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.SecretEditorSpec, spoken: bool = false) {
     secret_lines_declare(mut v, key, label, t, spec, spoken, std.os.macos())
@@ -2722,10 +2727,13 @@ priv fn secret_rows_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.S
     let row_h = std.f32.ceil(spec.font.effective_pt() * 1.35)
     // The caret takes 1.5 points at the end of a full row.
     let room = ui.nonneg_f32(spec.width - (1000.0 - inside.w) - 1.5)
-    let rows = std.num.max<u64>(t.set_rows(std.num.max<f32>(room / cell, 1.0).to_u32()), spec.min_rows)
+    let set = t.set_rows(std.num.max<f32>(room / cell, 1.0).to_u32())
+    let rows = std.num.max<u64>(set, spec.min_rows)
+    let width = if spec.hug && set == 1u64 { std.num.min<f32>(t.place(t.count()).1.to_f32() * cell + (1000.0 - inside.w) + 1.5, spec.width) } else { spec.width }
+    let held = read_only && t.copy_ms() > 0u64
     let f = t.dots()
-    f.read_only = read_only || !t.is_live()
-    let field = ui.FieldSpec { w: .Fixed { pt: spec.width }, h: .Fixed { pt: rows.to_f32() * row_h + (1000.0 - inside.h) }, font: .Some(spec.font), style: spec.style }
+    f.read_only = (read_only && !held) || !t.is_live()
+    let field = ui.FieldSpec { w: .Fixed { pt: width }, h: .Fixed { pt: rows.to_f32() * row_h + (1000.0 - inside.h) }, font: .Some(spec.font), style: spec.style }
     let emitted = text_field_declare(mut v, key, label, f, field)
     let last = v.fields.len() - 1u64
     let node = v.fields[last].node
@@ -2738,6 +2746,7 @@ priv fn secret_rows_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.S
     }
     v.fields[last].secret = .Some(t)
     v.fields[last].by_word = true
+    v.fields[last].held = held
     v.fields[last].row_h = row_h
     v.fields[last].cell = cell
     v.fields[last].whole = whole
