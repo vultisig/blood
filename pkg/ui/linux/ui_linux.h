@@ -23,6 +23,7 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #endif
 #endif
 #include "../ui_host_abi.h"
+#include <stdlib.h>
 #include <string.h>
 
 // Overwrites words of the screen before their memory is given back or used again.
@@ -31,6 +32,26 @@ static inline void ui_linux_wipe(void *p, size_t n) {
     memset(p, 0, n);
     __asm__ __volatile__("" : : "r"(p) : "memory"); // Keeps the store.
 }
+
+// Gives back what may have held a copied or pasted secret, and forgets where it was.
+static inline void ui_linux_wipe_free(uint8_t **p, size_t *len) {
+    ui_linux_wipe(*p, *len);
+    free(*p);
+    *p = NULL;
+    *len = 0u;
+}
+// realloc would leave the old block as it was. `used` bytes are carried over; NULL: the old block stays.
+static inline uint8_t *ui_linux_wipe_grow(uint8_t *old, size_t used, size_t cap) {
+    uint8_t *n = malloc(cap);
+    if (!n) return NULL;
+    if (old && used > 0u) memcpy(n, old, used);
+    ui_linux_wipe(old, used);
+    free(old);
+    return n;
+}
+// The type KDE's Klipper and other clipboard managers look for: with the value "secret" they keep
+// the copy out of their history. One that does not know it keeps the text all the same.
+#define UI_LINUX_SECRET_HINT "x-kde-passwordManagerHint"
 
 // Optional desktop headers: headless Linux hosts without -dev packages compile fail-closed stubs
 // (NULL / 0 / false with errno = ENOSYS) instead of failing the whole batch at C compile time.

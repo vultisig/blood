@@ -98,6 +98,11 @@ typedef struct LinuxPosts {
     uint64_t  quit_pending_ns;
 } LinuxPosts;
 
+enum {
+    XDND_AWARE, XDND_ENTER, XDND_POSITION, XDND_STATUS, XDND_LEAVE, XDND_DROP, XDND_FINISHED,
+    XDND_SELECTION, XDND_TYPE_LIST, XDND_ACTION_COPY, XDND_URI_LIST, XDND_PROP, XDND_ATOMS
+};
+
 typedef struct LinuxShell {
     UiSurfaceKind kind;
     UiGpu        *gpu;
@@ -116,6 +121,17 @@ typedef struct LinuxShell {
     bool          ignores_mouse;
     bool          activating;
     uint64_t      next_tick_ns;
+    // When the copied secret leaves the clipboard, on the clock that runs in sleep too; 0: there is none.
+    uint64_t      clip_secret_until_ns;
+    // Files dragged over the window (system_linux.inc).
+    bool          drop_accepts; // the app takes files
+    bool          drop_takes;   // the view under the drag does
+    bool          drop_known;   // and it has said so in this drag
+    double        drop_x, drop_y;
+    xcb_atom_t    xdnd[XDND_ATOMS];
+    xcb_window_t  xdnd_from;
+    uint32_t      xdnd_version;
+    bool          xdnd_files;
     char          title[256];
 
     // Headless: the PNG close writes, and how many events the input script runs before it quits.
