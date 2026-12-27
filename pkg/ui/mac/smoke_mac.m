@@ -17,6 +17,7 @@
 #error "pkg/ui/mac requires -fobjc-arc"
 #endif
 #import <Foundation/Foundation.h>
+#import <AppKit/NSAccessibility.h>
 #import <AppKit/NSAccessibilityElement.h>
 #import <AppKit/NSCursor.h>
 #import <AppKit/NSEvent.h>
