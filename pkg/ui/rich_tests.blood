@@ -7,7 +7,7 @@ enum RichMsg { Edit { change: ui.FieldChange } }
 
 /// A small Markdown: "# " a heading, "- " a dot, "[ ] " and "[x] " a box, "``" a block, `*x*` bold with hidden
 /// stars, "_" slanted, "pic" a picture. Not the app's rules, but looks of every kind.
-priv fn rich_test_looks(t: [u16], mut carry: u32, mut out: Vec<ui.Look>) { rich_test_looks_with(t, mut carry, mut out, 0u32) }
+priv fn rich_test_looks(t: [u16], mut carry: u32, mut out: Vec<ui.Look>) { rich_test_looks_with(t, mut carry, mut out, 5u32) }
 
 priv fn rich_begins(t: [u16], s: str) -> bool { if t.len < s.len { return false }; for i in 0u64..s.len { if t[i] != s.byte(i).to_u16() { return false } }; true }
 
@@ -16,13 +16,15 @@ priv fn rich_test_looks_with(t: [u16], mut carry: u32, mut out: Vec<ui.Look>, pi
     out.push(ui.Look { at: 0u32, len: n, what: .Leading { pt: 2.0 } })
     if rich_begins(t, "``") { carry = 1u32 - carry; out.push(ui.Look { at: 0u32, len: n, what: .Mono }); return }
     if carry == 1u32 { out.push(ui.Look { at: 0u32, len: n, what: .Mono }); out.push(ui.Look { at: 0u32, len: n, what: .Ground { color: ui.Color.srgb(1u8, 2u8, 3u8, 1.0) } }); return }
+    let is_big = rich_begins(t, "big")
     let red = ui.Color.srgb(255u8, 0u8, 0u8, 1.0)
     let mark = if rich_begins(t, "# ") || rich_begins(t, "- ") { 2u32 } else if rich_begins(t, "[ ] ") || rich_begins(t, "[x] ") { 4u32 } else { 0u32 }
     if rich_begins(t, "# ") { out.push(ui.Look { at: 0u32, len: n, what: .Size { pt: 22.0 } }); out.push(ui.Look { at: 0u32, len: 2u32, what: .Lead { lead: ui.Lead {} } }); out.push(ui.Look { at: 0u32, len: n, what: .Space { above: 6.0, below: 4.0 } }) }
     if rich_begins(t, "- ") { out.push(ui.Look { at: 0u32, len: 2u32, what: .Lead { lead: ui.Lead { shape: .Dot, x: 8.0, size: 4.0, ink: red } } }); out.push(ui.Look { at: 0u32, len: n, what: .Indent { first: 21.0, rest: 21.0 } }) }
     if mark == 4u32 { out.push(ui.Look { at: 0u32, len: 4u32, what: .Lead { lead: ui.Lead { shape: .Box { on: rich_begins(t, "[x] ") }, x: 0.0, size: 16.0, ink: red, tag: 7u32 } } }); out.push(ui.Look { at: 0u32, len: n, what: .Indent { first: 24.0, rest: 24.0 } }) }
     if mark > 0u32 { out.push(ui.Look { at: 0u32, len: mark, what: if n == mark { .Clear } else { .Hidden } }) }
-    if rich_begins(t, "pic") { out.push(ui.Look { at: 0u32, len: n, what: .Hidden }); out.push(ui.Look { at: 0u32, len: n, what: .Room { room: ui.LineRoom { image: ui.ImageId { raw: 5u32 }, w: 60.0, h: 40.0 + picture.to_f32(), radius: 10.0, above: 6.0, below: 4.0 } } }) }
+    if rich_begins(t, "pic") { out.push(ui.Look { at: 0u32, len: n, what: .Hidden }); out.push(ui.Look { at: 0u32, len: n, what: .Room { room: ui.LineRoom { image: ui.ImageId { raw: picture }, w: 60.0, h: 40.0, radius: 10.0, above: 6.0, below: 4.0, tag: 11u32 } } }) }
+    if is_big { out.push(ui.Look { at: 0u32, len: n, what: .Room { room: ui.LineRoom { image: ui.ImageId { raw: 6u32 }, w: 1200.0, h: 800.0, most_w: 640.0, most_h: 420.0, less: 10.0 } } }) }
     let from = mark
     while from < n {
         let to = from + 1u32
@@ -55,7 +57,7 @@ priv fn rich_test_back(t: [u16], at: u64) -> Option<ui.RichEdit> {
 priv fn rich_draw(s: RichApp, mut v: ui.View<RichMsg>) {
     v.scroll("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 5.0) })
-        v.rich_editor("f", "Note", s.t, ui.RichSpec { width: s.w, base: ui.RichBase { size: 13.0, ink: ui.Color.srgb(9u8, 9u8, 9u8, 1.0) }, style: st }, |move c| RichMsg.Edit { change: move c })
+        v.rich_editor("f", "Note", s.t, ui.RichSpec { width: s.w, min_h: 198.0, base: ui.RichBase { size: 13.0, ink: ui.Color.srgb(9u8, 9u8, 9u8, 1.0) }, style: st }, |move c| RichMsg.Edit { change: move c })
     }
 }
 
@@ -216,7 +218,12 @@ test "a click ticks a box or opens a link without moving the caret, and elsewher
     let (px, py) = r.point(22u64)
     r.click(px + 1.0, py)
     assert r.s.t.selection() == (22u64, 0u64)
-    // Past a line's end, and below everything.
+    // In the margin beside a line, above the text and under it.
+    r.click(2.0, py); assert r.s.t.selection() == (20u64, 0u64)
+    r.click(px, 1.0); assert r.s.t.selection().0 < 4u64 && r.s.t.selection().1 == 0u64
+    r.click(12.0, 190.0); assert r.s.t.selection() == (31u64, 0u64)
+    r.click(px + 1.0, py)
+    // Past a line's end.
     r.click(300.0, py)
     assert r.s.t.selection() == (31u64, 0u64)
     // By words: the same place twice within the time.
@@ -327,4 +334,76 @@ test "a picture that comes late sets only its own line, and a box draws its tick
     r.s.t.relook(.Some(7u32), rich_test_looks)
     r.w.pending = r.w.pending.join(.Rebuild(.Msg)); r.step()
     assert r.s.t.ask(0u64, |s: RichBook| -> u64 { s.set }) == set + 1u64
+    // Not there: its line has no room under it, and is found by its tag when the picture comes.
+    let none = 0u32
+    r.s.t.relook(.None, |t: [u16], mut c: u32, mut o: Vec<ui.Look>| { rich_test_looks_with(t, mut c, mut o, none) })
+    r.w.pending = r.w.pending.join(.Rebuild(.Msg)); r.step()
+    let low = r.s.t.ask(0.0f32, |s: RichBook| -> f32 { s.at[2u64].h })
+    r.s.t.relook(.Some(11u32), rich_test_looks)
+    r.w.pending = r.w.pending.join(.Rebuild(.Msg)); r.step()
+    assert r.s.t.ask(0.0f32, |s: RichBook| -> f32 { s.at[2u64].h }) == low + 50.0
+}
+
+test "a picture is fitted to the text and its limits, again when the text gets another width" {
+    let r = rich_rig("big")
+    let size = r.w.slab.v.decl.rich_marks[0u64].at
+    // 320 less the padding and the caret, less 10.
+    assert size.w == std.f32.round(320.0 - 20.0 - 1.5 - 10.0) && size.h == std.f32.round((320.0 - 31.5) * 2.0 / 3.0)
+    r.s.w = 1400.0
+    r.w.pending = r.w.pending.join(.Rebuild(.Msg)); r.step()
+    let wide = r.w.slab.v.decl.rich_marks[0u64].at
+    assert wide.h == 420.0 && wide.w == 630.0
+}
+
+test "lines end where AppKit's do, and a selection may begin in hidden letters where a caret may not" {
+    let r = rich_rig("a\u{85}b\u{2028}c\u{2029}d\re\r\nf\n*gh*")
+    assert r.s.t.ask(0u64, |s: RichBook| -> u64 { s.at.len() }) == 7u64
+    assert rich_like_new(r.s.t)
+    r.select(13u64, 0u64)
+    r.key(.Right, false, true); r.key(.Right, false, true)
+    assert r.s.t.selection() == (13u64, 2u64)
+    assert (r.s.t.with_text(|t: str| -> bool { t.contains("*gh*") }) ?? false)
+}
+
+struct RichChords { t: ui.RichText, said: str = "" }
+
+/// The editor under keys of the app: B, X with Shift, a quote, and Z, which is the editor's.
+priv fn rich_chord_draw(s: RichChords, mut v: ui.View<u64>) {
+    v.col("all", ui.Box.fill()) { mut v =>
+        v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, 1u64)
+        v.key(.Char { ch: 'x' }, ui.Mods { cmd: true, shift: true }, 2u64)
+        v.key(.Char { ch: '\'' }, ui.Mods { cmd: true }, 3u64)
+        v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, 4u64)
+        v.rich_editor("f", "Note", s.t, ui.RichSpec { width: 300.0, base: ui.RichBase { ink: ui.Color.clear() } }, |move _c| 9u64)
+    }
+}
+priv fn rich_chord_on(mut s: RichChords, move m: u64, move c: ui.Cmds<u64>) -> ui.Cmds<u64> { s.said.push("$m "); c }
+
+test "chords the editor does not know go to the app's own keys, and those it knows do not" {
+    let s = RichChords { t: ui.RichText.new("abc", rich_test_looks) }
+    let w = ui.Scene.new<u64>(320.0, 200.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, rich_chord_draw)
+    w.input_with(mut s, ui.Input.Focus { id: ui.key("all").child("f") }, rich_chord_draw, rich_chord_on)
+    let keys: [(u32, bool); 4] = [('b', false), ('x', true), ('\'', false), ('z', false)]
+    for k in keys { w.input_with(mut s, ui.Input.Key { key: .Char { ch: k.0 }, mods: ui.Mods { cmd: true, shift: k.1 } }, rich_chord_draw, rich_chord_on) }
+    assert s.said == "1 2 3 9 "
+}
+
+/// The fastest of several rounds: what the machine does beside it only adds.
+test "a key and its frame in a note of 100,000 bytes take less than a millisecond" {
+    provide { std.sys.Clock.Live } {
+        let text = ""
+        while text.len < 100_000u64 { text.push(RICH_SAMPLE); text.push("\n") }
+        let r = rich_rig(text)
+        r.rest()
+        r.select(50_000u64, 0u64)
+        let best = std.u64.MAX
+        for _ in 0u64..10u64 {
+            let from = std.sys.Clock.now()
+            for k in 0u64..10u64 { r.key(if k % 2u64 == 0u64 { .Char { ch: 98u32 } } else { .Backspace }) }
+            best = std.num.min<u64>(best, (std.sys.Clock.now() - from) / 10u64)
+        }
+        assert best < 1_000_000u64
+    }
 }

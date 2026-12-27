@@ -863,12 +863,7 @@ fn field_selection_text<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<str> {
     if f.rich is .Some(t) {
         let at = rich_snap(t, sel)
         if at.empty() { return .None }
-        return t.with_bytes(|b: [u8]| -> str {
-            // Into a block of its size: one that grows leaves pieces behind.
-            let out = std.text.with_capacity(at.end() - at.start() + 1u64)
-            for c in b[at.start()..at.end()] { out.push_byte(c) }
-            out
-        })
+        return t.with_bytes(|b: [u8]| -> str { ui.rich_str(b[at.start()..at.end()]) })
     }
     let .Some(span) = current_span(w, field) else { return .None }
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }

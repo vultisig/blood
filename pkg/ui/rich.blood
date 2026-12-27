@@ -28,7 +28,7 @@ pub struct RichDid {
     tapped: Option<ui.RichTap> = .None
 }
 
-/// `at` is the first unit of the letters with the look `Tap`, or of the line whose `Lead` was clicked.
+/// `at` is the unit where the look `Tap` or `Lead` begins that was clicked.
 @derive(Copy, Eq, Show)
 pub struct RichTap { tag: u32, at: u64 }
 
@@ -63,6 +63,8 @@ struct RichBook {
     /// The part of the text's height that the last frame showed.
     top: f32 = 0.0
     bottom: f32 = 0.0
+    caret_ink: Option<ui.Color> = .None
+    selection_ink: Option<ui.Color> = .None
     /// Where the part of the text begins that an input method sees.
     ime: u64 = 0u64
     /// How many lines were set since the text began.
@@ -269,7 +271,7 @@ priv fn rich_guess(bytes: u64, looks: Vec<Look>, base: RichBase, width: f32) -> 
             .Indent { rest, .. } => shown += rest * bytes.to_f32() / std.f32.max(width, 1.0)
             .Space { above, below } => more = above + below
             .Leading { pt } => more += pt
-            .Room { room } => more += room.above + room.h + room.below
+            .Room { room } => { let (_, h) = room.fitted(width); if h > 0.0 { more += room.above + h + room.below } }
             _ => ()
         }
     }
@@ -371,7 +373,7 @@ priv fn RichBook.relook(mut s: RichBook, tag: Option<u32>, looks: |[u16], mut u3
         let len = s.at[i].bytes.to_u64()
         let ask = tag is .None
         if tag is .Some(t) {
-            for l in s.more[i].looks { match l.what { .Tap { tag: x } => if x == t { ask = true }, .Lead { lead } => if lead.tag == t { ask = true }, _ => () } }
+            for l in s.more[i].looks { match l.what { .Tap { tag: x } => if x == t { ask = true }, .Lead { lead } => if lead.tag == t { ask = true }, .Room { room } => if room.tag == t { ask = true }, _ => () } }
         }
         if ask {
             if tag is .None { s.at[i].carry = carry }
@@ -455,7 +457,7 @@ priv fn rich_row_at(l: RichLaid, y: f32) -> u64 {
 /// The byte whose caret is nearest to a point.
 @budget(max_heap_allocs: 0)
 fn RichBook.hit(s: RichBook, x: f32, y: f32) -> u64 {
-    if y < 0.0 { return 0u64 }
+    // Above the text is its first row, below it its end.
     if y >= s.height() && s.at.len() > 0u64 { return s.text.len() }
     let (i, dy) = s.line_at_y(y)
     let l: view RichLaid = s.more[i].laid
@@ -486,12 +488,19 @@ fn RichBook.tap_at(s: RichBook, x: f32, y: f32) -> Option<ui.RichTap> {
     let l: view RichLaid = s.more[i].laid
     if l.rows.is_empty() { return .None }
     let r = l.rows[0u64]
-    if l.lead is .Some(lead) && lead.tag != 0u32 && dy >= r.y && dy <= r.y + r.h && x <= l.indent + 4.0 { return .Some(ui.RichTap { tag: lead.tag, at: s.units_before(i) }) }
-    let row = rich_row_at(l, dy)
-    if dy > l.rows[row].y + l.rows[row].h + 4.0 { return .None }
-    let (tag, from) = l.tag_at(row, x)?
     let start = 0u64
     for k in 0u64..i { start += s.at[k].bytes.to_u64() }
+    if l.lead is .Some(lead) && lead.tag != 0u32 && dy >= r.y && dy <= r.y + r.h && x <= l.indent + 4.0 {
+        let from = 0u32
+        for k in s.more[i].looks { if k.what is .Lead { .. } { from = k.at } }
+        return .Some(ui.RichTap { tag: lead.tag, at: s.units_before(i) + rich_count_units(s.text.view_of()[start..start + from.to_u64()]) })
+    }
+    let row = rich_row_at(l, dy)
+    if dy > l.rows[row].y + l.rows[row].h + 4.0 { return .None }
+    let (tag, at) = l.tag_at(row, x)?
+    // Where the look begins, which other looks may have cut in pieces.
+    let from = at
+    for k in s.more[i].looks { if k.what is .Tap { tag: x } && x == tag && k.at <= at && at < k.at + k.len { from = k.at } }
     .Some(ui.RichTap { tag, at: s.units_before(i) + rich_count_units(s.text.view_of()[start..start + from.to_u64()]) })
 }
 
@@ -805,7 +814,7 @@ pub fn RichText.edit(t: ui.RichText, move e: ui.RichEdit, looks: |[u16], mut u32
 }
 
 /// Asks for the looks again, after other colors or when something they speak of has changed: of every
-/// line, or of those with a `Tap` or a `Lead` that has the tag `tag`.
+/// line, or of those with a `Tap`, a `Lead` or a `Room` that has the tag `tag`.
 pub fn RichText.relook(t: ui.RichText, tag: Option<u32>, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) {
     let _ = std.hot.try_with_box_mut<RichBook, ()>(t.book, |mut s: RichBook| { s.relook(tag, looks) })
 }
@@ -819,6 +828,28 @@ pub fn RichText.with_units<R>(t: ui.RichText, f: |[u16]| -> R from { f }) -> Opt
     rich_to_units(s.text.view_of(), mut u)
     defer { rich_wipe_units(mut u) }
     .Some(f(u.view_of()))
+}
+
+/// Lends the text as a `str` that is wiped behind you. Do not clone what must not stay.
+@inline
+pub fn RichText.with_text<R>(t: ui.RichText, f: |str| -> R from { f }) -> Option<R> {
+    let .Some(s) = std.hot.try_box_take<RichBook>(t.book) else { return .None }
+    defer { let _ = std.hot.try_box_put<RichBook>(t.book, move s) }
+    let all = rich_str(s.text.view_of())
+    defer { std.text.zeroize(mut all) }
+    .Some(f(all))
+}
+
+/// `b` as a text, in a block of its size: one that grows leaves pieces behind.
+fn rich_str(b: [u8]) -> str {
+    let out = std.text.with_capacity(b.len + 1u64)
+    let p = 0u64
+    while p < b.len {
+        let (c, n) = ui.utf8_scalar(b, p, b.len)
+        if std.text.Char.check(c) is .Some(x) { out.push_char(x) }
+        p += n
+    }
+    out
 }
 
 /// Lends the text in UTF-8.

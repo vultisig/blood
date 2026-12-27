@@ -89,7 +89,8 @@ fn refresh_rich(f: FieldBinding, at: ui.Rect, tr: ui.Rect, eph: Ephemera, caret_
     let selects = eph.selection is .Some(sel) && sel.field == f.id && sel.anchor != sel.head
     let composing = eph.preedit is .Some(pre) && pre.field == f.id
     // A selection has no caret on a Mac.
-    if !selects || composing { shown.field_paints.push(PaintAt { node: f.node, mark: ui.PaintRect { at: caret, fill: caret_color }, caret_ink: true }) }
+    let own = t.ask(Option<ui.Color>.None, |s: ui.RichBook| -> Option<ui.Color> { s.caret_ink })
+    if !selects || composing { shown.field_paints.push(PaintAt { node: f.node, mark: ui.PaintRect { at: caret, fill: own ?? caret_color }, caret_ink: own is .None }) }
     shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + caret.x, at.y + caret.y, 1.5, p.h), 0u32, 0u32)
 }
 
@@ -141,7 +142,7 @@ fn place_rich<Msg>(mut w: ui.Scene<Msg>) needs { HostTextOps } {
                         let (more, above) = s.set_between(lo, hi)
                         all = more
                         before = above
-                        s.draw(lo + before, hi + before, tr.x - at.x, tr.y - at.y - before, if focused { .Some(selection_color) } else { .None }, mut bytes, mut out)
+                        s.draw(lo + before, hi + before, tr.x - at.x, tr.y - at.y - before, if focused { .Some(s.selection_ink ?? selection_color) } else { .None }, mut bytes, mut out)
                     }
                     let (some, above) = s.set_some(RICH_AHEAD, lo + before)
                     left = some

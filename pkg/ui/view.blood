@@ -2753,9 +2753,11 @@ pub struct RichSpec {
     width: f32
     /// Letters that no look speaks of.
     base: ui.RichBase
-    /// Padding, background and `caret_ink`.
+    /// Background, and the padding around the text: a click in it goes to the text beside it.
     style: ui.StyleId = ui.StyleId.none()
-    /// At least this high.
+    caret: Option<ui.Color> = .None
+    selection: Option<ui.Color> = .None
+    /// At least this high: the page's height, for an editor that fills it.
     min_h: f32 = 0.0
     read_only: bool = false
 }
@@ -2781,6 +2783,8 @@ fn rich_editor_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.RichTe
     let (rev, sel, len, h) = (0u64, ui.FieldSelection {}, 0u64, 0.0f32)
     t.tell(|mut s: RichBook| {
         s.fit(room, spec.base, fonts)
+        s.caret_ink = spec.caret
+        s.selection_ink = spec.selection
         rev = s.rev
         sel = s.sel
         len = s.text.len()

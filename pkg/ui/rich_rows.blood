@@ -67,8 +67,32 @@ pub enum LeadShape {
     Rule
 }
 
+/// `w` and `h` are the picture's own; it is drawn no larger, no wider than `most_w` and than the text less
+/// `less`, and no higher than `most_h`. Without an image it takes no room: with a `tag` it says which
+/// line [[RichText.relook]] is to ask about when the picture has come.
 @derive(Copy)
-pub struct LineRoom { image: ui.ImageId, w: f32, h: f32, radius: f32 = 0.0, above: f32 = 0.0, below: f32 = 0.0 }
+pub struct LineRoom {
+    image: ui.ImageId = ui.ImageId.none()
+    w: f32 = 0.0
+    h: f32 = 0.0
+    most_w: f32 = 1.0e6
+    most_h: f32 = 1.0e6
+    less: f32 = 0.0
+    radius: f32 = 0.0
+    above: f32 = 0.0
+    below: f32 = 0.0
+    tag: u32 = 0u32
+}
+
+/// The picture's size in a text `width` wide, in whole points.
+@budget(max_heap_allocs: 0)
+fn LineRoom.fitted(r: ui.LineRoom, width: f32) -> (f32, f32) {
+    if r.image.is_none() || !(r.w > 0.0 && r.h > 0.0) { return (0.0, 0.0) }
+    let w = std.f32.max(1.0, std.f32.min(r.w, std.f32.min(r.most_w, width - r.less)))
+    let h = w * r.h / r.w
+    if h > r.most_h { h = r.most_h; w = h * r.w / r.h }
+    (std.f32.round(w), std.f32.round(h))
+}
 
 /// How letters look that no [[Look]] says anything of.
 @derive(Copy)
@@ -275,7 +299,10 @@ fn RichLaid.set(mut l: RichLaid, b: [u8], looks: Vec<Look>, base: RichBase, widt
             .Space { above: a, below: u } => { above = a; below = u }
             .Leading { pt } => leading = pt
             .Lead { lead } => l.lead = .Some(lead)
-            .Room { room } => l.room = .Some(room)
+            .Room { room } => {
+                let (w, h) = room.fitted(width)
+                if w > 0.0 { l.room = .Some(ui.LineRoom { w, h, ..room }) }
+            }
             _ => ()
         }
     }
