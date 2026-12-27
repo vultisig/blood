@@ -57,6 +57,7 @@ priv fn paints(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64) -> bool {
     for a in decl.live_boxes { if a.node == n { return true } }
     for a in decl.paints { if a.node == n { return true } }
     for a in decl.paint_texts { if a.node == n { return true } }
+    for a in decl.rich_marks { if a.node == n { return true } }
     false
 }
 

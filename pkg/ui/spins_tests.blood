@@ -175,6 +175,18 @@ test "a spinner that the host cannot turn, or could not turn unseen, stays Blood
     assert r.over() == 15u64
 }
 
+test "a picture or a tick of a rich editor over a spinner keeps it with Blood" {
+    // The layout puts them in, on boxes that show nothing else.
+    for marked in [false, true] {
+        let r = rig(true, App { over: .Empty })
+        let _ = r.frame()
+        let last = (r.w.slab.v.decl.len() - 1u64).to_u32()
+        if marked { r.w.slab.v.decl.rich_marks.push(ui.engine.RichMarkAt { node: last, at: ui.Rect.new(0.0, 0.0, 9.0, 9.0), image: ui.ImageId { raw: 0u32 } }) }
+        let _ = r.sh.core.hand_spins(r.w.slab.v.decl, r.w.slab.shown)
+        assert r.sh.core.spins_told != marked
+    }
+}
+
 test "a ring that runs down is the host's too, over its track and round the seconds in its hole" {
     let r = rig(true, App { on: false, code: true })
     let faint = r.frame()
