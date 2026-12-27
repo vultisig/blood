@@ -28,7 +28,7 @@ UI_LINUX_DEP_LIB("xcb-randr");
 #  define UI_LINUX_HAS_XRANDR 0
 #endif
 #ifndef UI_LINUX_A11Y_ENABLED
-#define UI_LINUX_A11Y_ENABLED 0
+#define UI_LINUX_A11Y_ENABLED 1
 #endif
 #include "../ui_clips.h"
 #include "../ui_host_table.h"
@@ -382,6 +382,11 @@ UI_LINUX_INTERNAL void set_focus(LinuxShell *s, bool on) {
     compose_reset(s);
     if (s->focused == on) return;
     s->focused = on;
+#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
+    pthread_mutex_lock(&g_linux_a11y_mu);
+    ui_linux_a11y_active(s->a11y, on);
+    pthread_mutex_unlock(&g_linux_a11y_mu);
+#endif
     push(s, (HostEvent){ .kind = on ? EV_FOCUS : EV_BLUR, .t_ns = mono_ns() });
 }
 
@@ -1954,8 +1959,6 @@ uint64_t blood_ui_capabilities(void) {
     const char *wl = getenv("WAYLAND_DISPLAY");
     const char *x = getenv("DISPLAY");
     if (x && *x && !(wl && *wl)) caps |= UI_CAP_PANEL_ORIGIN;
-    // UI_CAP_A11Y stays gated off until a real org.a11y.Bus AT-SPI2 adapter with object
-    // registration and siiva{sv} signals is wired (UI_LINUX_A11Y_ENABLED == 0).
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     caps |= UI_CAP_A11Y;
 #endif
@@ -2367,6 +2370,31 @@ uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_src, uint64_t
 uint64_t blood_ui_shader_reload_status(uint64_t host, uint8_t *msg_out, uint64_t msg_cap) {
     (void)host; (void)msg_out; (void)msg_cap; return 0u;
 }
+#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
+// Both on the adapter's thread, which is gone before the shell's connection and inbox are.
+static void a11y_act(void *ctx, uint32_t action, uint64_t node) {
+    LinuxShell *s = ctx;
+    push(s, (HostEvent){
+        .kind = UI_EV_A11Y_ACTION, .mods = action,
+        .a = (int32_t)(uint32_t)(node & 0xFFFFFFFFuLL), .b = (int32_t)(uint32_t)(node >> 32), .t_ns = mono_ns(),
+    });
+    signal_wake(s);
+}
+static void a11y_place(void *ctx, UiLinuxA11yPlace *out) {
+    LinuxShell *s = ctx;
+    float at[2] = { 0.0f, 0.0f };
+    pthread_mutex_lock(&s->mu);
+    *out = (UiLinuxA11yPlace){ .w = (float)s->w_pt, .h = (float)s->h_pt, .scale = effective_scale(s) };
+    pthread_mutex_unlock(&s->mu);
+    // A Wayland window is not told where it stands.
+    if (s->kind == UI_SURFACE_XCB && !s->dead && x11_panel_origin(s, at)) { out->x = at[0] * s->scale; out->y = at[1] * s->scale; }
+}
+static void a11y_open(LinuxShell *s) {
+    if (s->a11y || s->kind == UI_SURFACE_HEADLESS) return;
+    s->a11y = ui_linux_a11y_create(s->title, (UiLinuxA11yHost){ .ctx = s, .act = a11y_act, .place = a11y_place });
+    ui_linux_a11y_active(s->a11y, s->focused);
+}
+#endif
 uint64_t blood_ui_a11y_update(
     uint64_t host,
     const UiA11yNode *nodes, uint64_t node_count,
@@ -2378,7 +2406,7 @@ uint64_t blood_ui_a11y_update(
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0u;
     pthread_mutex_lock(&g_linux_a11y_mu);
-    if (!s->a11y) s->a11y = ui_linux_a11y_create(s->title);
+    a11y_open(s);
     uint64_t ok = 0u;
     if (s->a11y) {
         ok = ui_linux_a11y_update(
@@ -2401,7 +2429,7 @@ uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t tex
     BORROW_SHELL(s, host);
     if (!s || s->dead || !text || text_len == 0u) return 0u;
     pthread_mutex_lock(&g_linux_a11y_mu);
-    if (!s->a11y) s->a11y = ui_linux_a11y_create(s->title);
+    a11y_open(s);
     uint64_t ok = 0u;
     if (s->a11y) ok = ui_linux_a11y_announce(s->a11y, text, text_len, polite != 0uLL) ? 1u : 0u;
     pthread_mutex_unlock(&g_linux_a11y_mu);

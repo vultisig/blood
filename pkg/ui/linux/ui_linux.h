@@ -170,7 +170,17 @@ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64
 
 // Optional AT-SPI D-Bus accessibility bridge (a11y_linux.c -> shell_linux.c).
 typedef struct UiLinuxA11y UiLinuxA11y;
-UiLinuxA11y *ui_linux_a11y_create(const char *title);
+// Where the window is, in pixels of the screen (0, 0 where the desktop does not say), its size in
+// points and pixels a point.
+typedef struct UiLinuxA11yPlace { float x, y, w, h, scale; } UiLinuxA11yPlace;
+// Both are called on the adapter's thread, until ui_linux_a11y_destroy returns.
+typedef struct UiLinuxA11yHost {
+    void *ctx;
+    void (*act)(void *ctx, uint32_t action, uint64_t node);
+    void (*place)(void *ctx, UiLinuxA11yPlace *out);
+} UiLinuxA11yHost;
+UiLinuxA11y *ui_linux_a11y_create(const char *title, UiLinuxA11yHost host);
+void         ui_linux_a11y_active(UiLinuxA11y *a, bool active);
 bool         ui_linux_a11y_update(
     UiLinuxA11y *a,
     const UiA11yNode *nodes, uint64_t node_count,

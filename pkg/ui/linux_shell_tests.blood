@@ -438,7 +438,7 @@ test "W1-A: ui_ime.h validates full RFC-3629 UTF-8 forward (no interior invalid 
     }
 }
 
-test "W1-A: shell_linux.c eliminates raw pointer casts, gates off UI_CAP_A11Y, coalesces EV_MOVE, snaps buffer_scale, handles UI_PRESENT_OFFSCREEN, and package.blood declares optional desktop libs" {
+test "W1-A: shell_linux.c eliminates raw pointer casts, joins AT-SPI, coalesces EV_MOVE, snaps buffer_scale, handles UI_PRESENT_OFFSCREEN, and package.blood declares optional desktop libs" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let c: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.c")?
         let wl: str = std.sys.Fs.read_text("pkg/ui/linux/wayland_linux.c")?
@@ -451,12 +451,12 @@ test "W1-A: shell_linux.c eliminates raw pointer casts, gates off UI_CAP_A11Y, c
         assert c.contains("#include \"../ui_host_table.h\"")
         assert c.contains("UI_HOST_BORROW(LinuxShell")
         assert c.contains("ui_host_table_close(&g_shells, host, wake_shell_for_close, close_shell_deferred)")
-        assert c.contains("#define UI_LINUX_A11Y_ENABLED 0")
+        assert c.contains("#define UI_LINUX_A11Y_ENABLED 1")
         assert c.contains("UI_PRESENT_OFFSCREEN")
         assert c.contains("s->wl_comp_ver >= 3u")
         assert wl.contains("fstat(fd, &st)")
         assert c.contains("snap_pt_for_buffer_scale(")
-        assert ax.contains("dbus_connection_set_exit_on_disconnect(conn, FALSE);")
+        assert ax.contains("dbus_connection_set_exit_on_disconnect(c, FALSE);")
         assert h.contains("%0x6fff4c04")
         for opt in [
             "optional=wayland-client", "optional=xkbcommon", "optional=xcb", "optional=xcb-randr",
