@@ -632,7 +632,7 @@ priv fn hover_cause<Msg>(w: ui.Scene<Msg>) -> ui.engine.Cause {
 
 @budget(max_heap_allocs: 0)
 priv fn moving<Msg>(w: ui.Scene<Msg>) -> bool {
-    springing(w) || w.motion.busy(w.shown_ns) || w.eph.scroll_busy(w.shown_ns) || w.eph.scroll_clock != w.last_commit_scroll_clock || (w.slab.v.decl.drifting() && !w.eph.spins_out)
+    springing(w) || w.motion.busy(w.shown_ns) || w.eph.scroll_busy(w.shown_ns) || w.eph.scroll_clock != w.last_commit_scroll_clock || (w.slab.v.decl.drifting() && !w.eph.spins_out) || w.eph.counts_due
 }
 
 /// Internal to `pkg/ui`: swaps `w.slab.v` and `w.draft` so single-site inline pump loops always

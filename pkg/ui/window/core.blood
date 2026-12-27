@@ -221,6 +221,8 @@ pub struct ShellCore {
     spins_unsent: bool = false
     spins_beside: u32 = 0u32
     spins_out: bool = false
+    /// The same for the seconds left of one-time codes (`SYS_COUNTDOWNS`).
+    counts: ui.engine.Countdowns = ui.engine.Countdowns {}
     /// The item the app carries over this window; empty for none.
     carry: str = ""
     /// Reused bytes of the `SYS_SURFACES` message.
@@ -352,7 +354,8 @@ pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown:
     c.presented = c.presented + 1u64
     c.last_kind = kind
     let surf_changed = ui.engine.surfaces_differ(c.last_surfaces.view_of(), shown.surfaces.view_of())
-    let sync = c.hand_spins(decl, shown)
+    let spins_back = c.hand_spins(decl, shown)
+    let sync = c.hand_countdowns(decl, shown) || spins_back
     if surf_changed {
         c.last_surfaces.clear()
         for sp in shown.surfaces { c.last_surfaces.push(sp) }

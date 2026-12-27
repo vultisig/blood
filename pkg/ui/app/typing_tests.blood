@@ -11,7 +11,7 @@ priv enum One { Main }
 
 priv enum KMsg { Plain { change: ui.FieldChange }, Secret { change: ui.FieldChange }, Slide { x: f32 } }
 
-priv struct Form { store: ui.Secrets, name: ui.TextField, pw: ui.SecretText, secret: bool, hop: bool, slides: bool = false, waits: bool = false, x: f32 = 0.0 }
+priv struct Form { store: ui.Secrets, name: ui.TextField, pw: ui.SecretText, secret: bool, hop: bool, slides: bool = false, waits: bool = false, left: u32 = 0u32, x: f32 = 0.0 }
 
 priv fn form(secret: bool, hop: bool) -> Form {
     let store = ui.Secrets.new()
@@ -21,6 +21,10 @@ priv fn form(secret: bool, hop: bool) -> Form {
 priv fn draw_form(_w: One, s: Form, mut v: ui.View<KMsg>) {
     v.col("form", ui.Box.fill()) { mut v =>
         if s.waits { ui.kit.spinner(mut v, "busy", 24.0, ui.Color.srgb(232u8, 184u8, 64u8, 1.0)) }
+        if s.left > 0u32 {
+            let ink = ui.Color.srgb(232u8, 184u8, 64u8, 1.0)
+            v.countdown("left", ui.Countdown { left: s.left, period: 30u32, ink, late: ink, track: ink, text: ink })
+        }
         if s.slides {
             v.rect("handle", ui.Box { w: .Fixed(400.0), h: .Fixed(30.0) })
             v.on_drag(|ev| .Some(KMsg.Slide { x: ev.x }))
@@ -145,6 +149,9 @@ priv fn Desk.hand_over(mut d: Desk) {
     // What `flush_spins` does where there is a host.
     if !d.r.live[0u64].sh.core.spins_unsent && d.r.live[0u64].sh.core.spins_told { d.r.live[0u64].sh.core.spins_beside += 1u32 }
     d.r.live[0u64].sh.core.spins_unsent = false
+    // And `flush_countdowns`.
+    if d.r.live[0u64].sh.core.counts.beside_still() { d.r.live[0u64].sh.core.counts.beside += 1u32 }
+    d.r.live[0u64].sh.core.counts.unsent = false
     if !d.alone { d.r.live[0u64].sh.core.clear_submit(0u64) }
     d.got.frames += 1u64
     let vsync = (d.now / HZ120 + 1u64) * HZ120
@@ -424,6 +431,41 @@ test "a window that gets covered while a spinner changes hands ends with one arc
         for _ in 0u64..300u64 { d.turn(0u64) }
         assert d.r.live[0u64].sh.core.spins_out && d.got.frames <= 2u64
         assert !slot_link(d.r.live[0u64], 0u64, pace_of(d.r)) && !d.r.live[0u64].session.has_work()
+    }
+}
+
+test "a countdown that the host runs costs no refresh, and goes over in a covered window too" {
+    provide { ui.WindowHost } {
+        for takes in [false, true] {
+            let d = desk(true, false, false)
+            defer { d.s.store.close(); d.r.close() }
+            d.r.live[0u64].sh.core.counts.takes = takes
+            d.s.left = 17u32
+            d.begin()
+            for _ in 0u64..1_500u64 { d.turn(0u64) }
+            d.got = Typed {}
+            for _ in 0u64..1_000u64 { d.turn(0u64) }
+            assert d.r.live[0u64].sh.core.counts.out == takes && d.got.frames == 0u64 && !slot_link(d.r.live[0u64], 0u64, pace_of(d.r))
+            // A second passes: one draw, one frame handed to the renderer, which sees that it is the same.
+            d.s.left = 16u32
+            d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
+            for _ in 0u64..500u64 { d.turn(0u64) }
+            assert d.got.frames == 1u64 && d.r.live[0u64].sh.core.counts.out == takes
+            if !takes { continue }
+            d.s.left = 0u32
+            d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
+            for _ in 0u64..500u64 { d.turn(0u64) }
+            assert !d.r.live[0u64].sh.core.counts.told && !d.r.live[0u64].session.has_work()
+            // Again, and the window is covered midway.
+            d.s.left = 29u32
+            d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
+            let turns: u64 = 0u64
+            while !d.r.live[0u64].sh.core.counts.beside_still() && turns < 1_000u64 { d.turn(0u64); turns += 1u64 }
+            assert turns < 1_000u64
+            d.covered = true
+            for _ in 0u64..600u64 { d.turn(0u64) }
+            assert d.r.live[0u64].sh.core.counts.out && !slot_link(d.r.live[0u64], 0u64, pace_of(d.r)) && !d.r.live[0u64].session.has_work()
+        }
     }
 }
 

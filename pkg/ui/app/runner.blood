@@ -221,6 +221,7 @@ priv fn slot_hurries<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>) -> bool {
 priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, ix: u64, pace: Pace, kind: ui.engine.FrameKind) needs { ui.WindowHost } {
     lw.pace.stepped()
     lw.session.scene.eph.spins_out = lw.sh.core.spins_out
+    lw.session.scene.eph.counts_due = lw.sh.core.counts.due()
     // The encoded frame stays pending; the next one joins it. The poll tells the host the focus.
     if slot_holds(lw, pace) { return }
     let real = !(kind is ui.engine.FrameKind.Idle) || lw.sh.has_pending_submit()
@@ -2332,6 +2333,10 @@ priv fn note_ticks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, polled_n: u64, 
     while j < r.live.len() {
         if r.live[j].sh.core.spins_beside_still() && r.live[j].pace.silent(r.live[j].sh.link_on(), now) {
             r.live[j].sh.core.spins_beside = ui.engine.SPINS_BESIDE
+            r.live[j].session.scene.pending = r.live[j].session.scene.pending.join(.Paint)
+        }
+        if r.live[j].sh.core.counts.beside_still() && r.live[j].pace.silent(r.live[j].sh.link_on(), now) {
+            r.live[j].sh.core.counts.beside = ui.engine.SPINS_BESIDE
             r.live[j].session.scene.pending = r.live[j].session.scene.pending.join(.Paint)
         }
         j += 1u64

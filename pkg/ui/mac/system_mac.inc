@@ -1091,13 +1091,11 @@ static void sys_make_countdowns(MacShell *s) {
 }
 
 static uint64_t sys_set_countdowns(uint64_t host, const uint8_t *data, uint64_t len) {
-    // A screen reader says the seconds from what Blood draws, so Blood goes on drawing them.
-    if ([NSWorkspace sharedWorkspace].isVoiceOverEnabled) data = NULL;
     BORROW_SHELL(s, host);
     if (!s || s->headless || !s->window || !s->metal_view) return 0u;
-    s->countdowns_told = data && len > 0u ? [NSData dataWithBytes:data length:len] : nil;
+    s->countdowns_told = len > 0u ? [NSData dataWithBytes:data length:len] : nil;
     sys_make_countdowns(s);
-    return data || len == 0u ? 1u : 0u;
+    return 1u;
 }
 
 // The page was zoomed. A slot that is where it was, in Blood's points, is not sent again.
