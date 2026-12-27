@@ -3,7 +3,7 @@
 namespace ui.caret_tests
 
 enum Msg { Plain { change: ui.FieldChange }, Secret { change: ui.FieldChange } }
-struct App { store: ui.Secrets, name: ui.TextField = ui.TextField {}, pw: ui.SecretText, secret: bool = false, sheet: bool = false, menu: bool = false, over: bool = false, fade: f32 = 1.0, clip: f32 = 200.0, ink: Option<ui.Color> = .None, rows: bool = false }
+struct App { store: ui.Secrets, name: ui.TextField = ui.TextField {}, pw: ui.SecretText, secret: bool = false, sheet: bool = false, menu: bool = false, over: bool = false, fade: f32 = 1.0, clip: f32 = 200.0, ink: Option<ui.Color> = .None, rows: bool = false, page: u64 = 0u64, card: bool = false }
 
 priv fn draw(s: App, mut v: ui.View<Msg>) {
     let cut = v.style(ui.Style { clip_children: true, opacity: s.fade, overlay: s.sheet, bg: .Some(ui.Color.srgb(250u8, 250u8, 250u8, 1.0)) })
@@ -18,6 +18,8 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
             else { v.text_field("name", "Name", s.name, spec) { move c => .Plain { change: move c } } }
         }
         if s.over { v.rect("over", ui.Box { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 30.0 }, style: solid }) }
+        if s.page > 0u64 { v.pages("pages", "${s.page}", ui.Page {}) { mut _v => } }
+        if s.card { v.rect("card", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 4.0 }, style: v.style(ui.Style { fade_exit: true, fade_enter: true }) }) }
         // Over the caret alone: a field that is covered whole has no focus and so no caret.
         if s.menu { v.rect("menu", ui.Box { w: .Fixed { pt: 60.0 }, h: .Fixed { pt: 14.0 }, style: above }) }
     }
@@ -142,4 +144,38 @@ test "a caret of another colour is another one, and a host that shows none hears
     let none = rig(false, false, false)
     defer { none.s.store.close() }
     assert none.frame() == 1u64 && !none.told() && none.sh.core.caret.at is .None && !none.sh.core.caret_taken(0u32)
+}
+
+/// Refreshes as the display gives them, until the window wants none; how many there were.
+priv fn Rig.settle(mut r: Rig) -> u64 {
+    let n = 0u64
+    while r.w.wants_frame_now() && n < 400u64 {
+        r.t += 8_333_333u64
+        r.w.input_with(mut r.s, .Tick { now_ns: r.t }, draw, on)
+        let _ = r.w.step_outline_with(r.s, mut r.sh, ui.OutlineText {}, draw)
+        // Never both of them, never none: the host has no caret of a page that is on its way out.
+        assert !r.sh.core.caret.out
+        n += 1u64
+    }
+    n
+}
+
+test "a page or a card that leaves takes the caret back to Blood, and the last frame tells the host again" {
+    for card in [false, true] {
+        for secret in [false, true] {
+            let r = rig(secret, false)
+            defer { r.s.store.close() }
+            if card { r.s.card = true } else { r.s.page = 1u64 }
+            let _ = r.frame()
+            let _ = r.settle()
+            assert r.told() && r.sh.core.caret_taken(r.sh.core.caret.rev) && r.frame() == 0u64
+            if card { r.s.card = false } else { r.s.page = 2u64 }
+            assert r.frame() == 1u64 && r.told() && r.sh.core.caret.at is .None
+            let n = r.settle()
+            assert n > 10u64 && n < 400u64
+            // Nothing draws again by itself, so this has to stand in the last one.
+            assert r.sh.core.caret.at is .Some(_) && r.told() && r.sh.core.caret_taken(r.sh.core.caret.rev)
+            assert r.frame() == 0u64
+        }
+    }
 }

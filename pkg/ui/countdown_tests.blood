@@ -3,7 +3,7 @@
 namespace ui.countdown_tests
 
 enum Msg { None }
-struct App { left: u32 = 17, period: u32 = 30, by_clock: bool = true, menu: bool = false, over: bool = false, fade: f32 = 1.0, clip: f32 = 100.0, x: f32 = 0.0, second: bool = false, on: bool = true, late: ui.Color = ui.Color.srgb(200u8, 40u8, 40u8, 1.0), sheet: bool = false }
+struct App { left: u32 = 17, period: u32 = 30, by_clock: bool = true, menu: bool = false, over: bool = false, fade: f32 = 1.0, clip: f32 = 100.0, x: f32 = 0.0, second: bool = false, on: bool = true, late: ui.Color = ui.Color.srgb(200u8, 40u8, 40u8, 1.0), sheet: bool = false, page: u64 = 0u64 }
 
 priv const INK: ui.Color = ui.Color.srgb(232u8, 184u8, 64u8, 1.0)
 priv const DIM: ui.Color = ui.Color.srgb(90u8, 90u8, 90u8, 1.0)
@@ -25,6 +25,7 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
             v.text("after", "Copy", ui.StyleId.none())
         }
         if s.over { v.rect("over", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 4.0 }, style: v.style(ui.Style { bg: .Some(INK) }) }) }
+        if s.page > 0u64 { v.pages("pages", "${s.page}", ui.Page {}) { mut _v => } }
         if s.menu { v.rect("menu", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: above }) }
     }
 }
@@ -166,4 +167,25 @@ test "a countdown the host could not show just so stays Blood's, and asks for no
     }
     let r = rig(false, App {})
     for _ in 0u64..20u64 { assert r.frame() && !r.sh.core.counts.told && !r.w.wants_frame_now(); let _ = r.told() }
+}
+
+test "while a page leaves, Blood draws the seconds, and the host has them again once it is gone" {
+    let r = rig(true, App { page: 1u64 })
+    assert r.over() > 0u64
+    r.s.page = 2u64
+    assert r.frame() && !r.sh.core.counts.out
+    let n = 0u64
+    while r.w.wants_frame_now() && n < 400u64 {
+        let _ = r.told()
+        r.t += 8_333_333u64
+        r.w.now_ns = r.t
+        r.w.pending = r.w.pending.join(.Paint)
+        r.w.eph.counts_due = r.sh.core.counts.due()
+        let _ = r.w.step_outline_with(r.s, mut r.sh, ui.OutlineText {}, draw)
+        r.w.eph.counts_due = r.sh.core.counts.due()
+        if r.w.slab.shown.leaves.len() > 0u64 { assert !r.sh.core.counts.out && !r.sh.core.counts.told }
+        n += 1u64
+    }
+    // The page, then the frames in which both show it.
+    assert n > 20u64 && n < 400u64 && r.sh.core.counts.out
 }

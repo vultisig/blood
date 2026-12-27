@@ -102,7 +102,9 @@ static inline UiAxValue ui_ax_value(const UiA11yNode *n, bool has_label, bool ha
 }
 
 static inline int ui_ax_state(const UiA11yNode *n, bool mixed) {
+    // One of several is on by either word.
     uint8_t on = n->role == UI_A11Y_ROLE_TAB ? UI_A11Y_FLAG_SELECTED : UI_A11Y_FLAG_CHECKED;
+    if (n->role == UI_A11Y_ROLE_RADIO_BUTTON) on = UI_A11Y_FLAG_SELECTED | UI_A11Y_FLAG_CHECKED;
     if ((n->flags & on) != 0u) return 1;
     return mixed ? 2 : 0;
 }
