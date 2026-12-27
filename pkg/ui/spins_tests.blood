@@ -6,7 +6,7 @@ enum Msg { None }
 @derive(Copy, Eq)
 enum Over { Nothing, Empty, Fill, Picture, Text, Glass, Gradient, Button, Mark, Triangle, Ring }
 
-struct App { x: f32 = 0.0, over: Over = .Nothing, menu: bool = false, fade: f32 = 1.0, code: bool = false, hole: f32 = 20.0, twin: bool = false, ring: bool = false, clip: f32 = 100.0, on: bool = true, second: bool = false }
+struct App { x: f32 = 0.0, over: Over = .Nothing, menu: bool = false, fade: f32 = 1.0, code: bool = false, hole: f32 = 20.0, wire: bool = false, bent: bool = false, twin: bool = false, ring: bool = false, clip: f32 = 100.0, on: bool = true, second: bool = false }
 
 priv const INK: ui.Color = ui.Color.srgb(232u8, 184u8, 64u8, 1.0)
 
@@ -38,6 +38,18 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                 }
                 v.row("mid", ui.Box { pad: ui.Insets.xy((60.0 - s.hole) * 0.5, 24.0) }) { mut v =>
                     v.rect("left", ui.Box { w: .Fixed { pt: s.hole }, h: .Fixed { pt: 12.0 }, style: solid })
+                }
+            }
+        }
+        if s.wire {
+            // A wire, and three dots that follow one another along it.
+            v.canvas("wire", ui.Size { w: 120.0, h: 56.0 }) { mut c, _ =>
+                let (a, b) = (ui.canvas.Pt.new(6.0, 28.0), ui.canvas.Pt.new(114.0, 28.0))
+                c.line(a, b, ui.canvas.StrokeStyle { width: if s.twin { 8.0 } else { 3.0 }, ink: INK, caps: ui.CAP_ROUND })
+                for i in 0u64..3u64 {
+                    let from = i.to_f32() / 3.0
+                    let dot = ui.canvas.StrokeStyle { width: 8.0, ink: INK, caps: ui.CAP_ROUND, s0: from, s1: from + 0.01, drift: .Slide { period_ns: 1_400_000_000u64 } }
+                    if s.bent { c.quad_bezier(a, ui.canvas.Pt.new(60.0, 0.0), b, dot) } else { c.line(a, b, dot) }
                 }
             }
         }
@@ -112,10 +124,10 @@ test "a spinner at rest is told to the host with its second frame, drawn beside 
     assert r.frame() == 0.0 && r.sh.core.spins_out && !r.w.wants_frame_now()
     assert !r.sh.core.pending_onscreen.sync_surfaces && !r.told()
     let s = r.sh.core.spins[0u64]
-    assert s.x == 12.0 && s.y == 12.0 && s.radius == 10.5 && s.half_w == 1.5 && s.a0 == 0.0 && (s.a1 - 4.712389).abs() < 0.0001
+    assert s.kind == ui.engine.SPIN_TURNS && s.at[0u64] == 12.0 && s.at[1u64] == 12.0 && s.at[2u64] == 10.5 && s.half_w == 1.5 && s.at[3u64] == 0.0 && (s.at[4u64] - 4.712389).abs() < 0.0001
     let m: Vec<u8> = []
     ui.engine.sys_encode_spins(r.sh.core.spins, mut m)
-    assert m.len() == 52u64
+    assert m.len() == 68u64
     // Another frame, for whatever reason, leaves it with the host and says nothing new.
     assert r.frame() == 0.0 && r.sh.core.spins_out && !r.told() && !r.sh.core.pending_onscreen.sync_surfaces
     // It is over.
@@ -196,17 +208,38 @@ test "a ring that runs down is the host's too, over its track and round the seco
     let ink = r.frame()
     assert ink > 0.2 && ink < 0.3 && !r.w.wants_frame_now() && !r.told()
     let s = r.sh.core.spins[0u64]
-    assert r.sh.core.spins.len() == 1u64 && s.radius == 24.0 && s.fill_ns == 30_000_000_000u64 && s.rad_per_s == 0.0
+    assert r.sh.core.spins.len() == 1u64 && s.kind == ui.engine.SPIN_FILLS && s.at[2u64] == 24.0 && s.period_ns == 30_000_000_000u64 && s.rate == 0.0
     // Half of the way from -1 to 5, which is what it fills.
-    assert s.a0 == -1.0 && (s.a1 - 2.0).abs() < 0.0001
+    assert s.at[3u64] == -1.0 && (s.at[4u64] - 2.0).abs() < 0.0001
     let m: Vec<u8> = []
     ui.engine.sys_encode_spins(r.sh.core.spins, mut m)
-    let low = m[44u64].to_u64() + m[45u64].to_u64() * 256u64 + m[46u64].to_u64() * 65_536u64 + m[47u64].to_u64() * 16_777_216u64
-    assert m.len() == 52u64 && low == 30_000_000_000u64 % 4_294_967_296u64 && m[48u64] == 6u8
+    let low = m[60u64].to_u64() + m[61u64].to_u64() * 256u64 + m[62u64].to_u64() * 65_536u64 + m[63u64].to_u64() * 16_777_216u64
+    assert m.len() == 68u64 && low == 30_000_000_000u64 % 4_294_967_296u64 && m[64u64] == 6u8
     // What reaches the ring lies over it, and a track of the very same ink could not be told from it.
     for s in [App { on: false, code: true, hole: 44.0 }, App { on: false, code: true, twin: true }] {
         let b = rig(true, App { ..s })
         for _ in 0u64..20u64 { assert b.frame() > 1.0 && !b.sh.core.spins_told && b.w.wants_frame_now() }
+    }
+}
+
+test "dots that run along a wire are the host's, and the wire stays Blood's" {
+    for bent in [false, true] {
+        let r = rig(true, App { on: false, wire: true, bent })
+        assert r.frame() == 4.0 && !r.told()
+        assert r.over(4.0) == 14u64
+        assert r.frame() == 1.0 && !r.w.wants_frame_now() && !r.told()
+        assert r.sh.core.spins.len() == 3u64
+        for i in 0u64..3u64 {
+            let s = r.sh.core.spins[i]
+            assert s.kind == ui.engine.SPIN_RUNS && s.half_w == 4.0 && s.period_ns == 1_400_000_000u64 && s.rate == 0.0
+            assert s.at[0u64] == 6.0 && s.at[1u64] == 28.0 && s.at[4u64] == 114.0 && s.at[5u64] == 28.0 && (!bent || s.at[3u64] == 0.0)
+            assert (s.gone - i.to_f32() / 3.0).abs() < 0.001 && (s.part - 0.01).abs() < 0.001
+        }
+    }
+    // A wire that looks like the dots could not be told from them; a fill over it needs Blood.
+    for s in [App { on: false, wire: true, twin: true }, App { on: false, wire: true, bent: true, over: .Fill }] {
+        let b = rig(true, App { ..s })
+        for _ in 0u64..20u64 { assert b.frame() == 4.0 && !b.sh.core.spins_told && b.w.wants_frame_now() }
     }
 }
 

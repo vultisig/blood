@@ -105,6 +105,8 @@ uint64_t ui_metal_gpu_fence(UiMetal *m, uint64_t token);
 #define UI_METAL_FRAME_SYNC            (1u << 0)
 #define UI_METAL_FRAME_OFFSCREEN       (1u << 1)
 #define UI_METAL_FRAME_NO_GLYPH_BUDGET (1u << 2)
+// The shown secrets are those of the last frame, by what Blood knows of them without their text.
+#define UI_METAL_FRAME_SECRETS_SAME    (1u << 3)
 // The full frame: clip slots 0..clip_count are the frame's clips, the ones StrokeInst.meta[0] and
 // TriInst.meta[0] name; shaped text and icon clips take the slots after them.
 uint64_t ui_metal_render_frame(

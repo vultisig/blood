@@ -43,7 +43,8 @@ typedef struct {
 
 // A frame came at `now_s`, `same` as the one before. True when it should not be handed over.
 static inline bool ui_frame_hold(UiFrameHold *h, bool same, double now_s) {
-    if (h->last_s == 0.0 || now_s - h->last_s > 0.1) h->until_s = now_s + UI_HOLD_AWAKE_S;
+    // An app that asks for a frame now and then with nothing new begins no motion.
+    if (!same && (h->last_s == 0.0 || now_s - h->last_s > 0.1)) h->until_s = now_s + UI_HOLD_AWAKE_S;
     h->last_s = now_s;
     if (same) return now_s >= h->until_s;
     h->run = now_s - h->changed_s > UI_HOLD_CLOSE_S ? 1u : h->run < UI_HOLD_RUN ? (uint8_t)(h->run + 1u) : h->run;

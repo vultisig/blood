@@ -121,7 +121,9 @@ static int hold_checks(void) {
     UiFrameHold h = { 0 };
     for (uint32_t k = 0; k < 200u; k++) (void)ui_frame_hold(&h, k > 0u, 1.0 + k / 120.0);
     CHECK(ui_frame_hold(&h, true, 1.0 + 200.0 / 120.0));
-    CHECK(!ui_frame_hold(&h, true, 5.0) && !ui_frame_hold(&h, true, 5.05) && !ui_frame_hold(&h, false, 5.06));
+    CHECK(!ui_frame_hold(&h, false, 5.0) && !ui_frame_hold(&h, true, 5.05) && !ui_frame_hold(&h, false, 5.06));
+    // One a second with nothing new, as an app sends that looks at its clock: none.
+    for (uint32_t k = 0; k < 20u; k++) CHECK(ui_frame_hold(&h, true, 10.0 + k));
     return 0;
 }
 

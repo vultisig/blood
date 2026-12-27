@@ -63,6 +63,8 @@ pub struct Window {
     priv frame_buf: Vec<u8> = []
     /// The shown secrets of the encoded frame and of the staged accessibility update.
     secret_runs: Vec<ui.engine.SecretRun> = []
+    /// Those of the last onscreen frame handed over, and how often each had changed then.
+    secrets_sent: Vec<(ui.engine.SecretRun, u64)> = []
     a11y_secrets: Vec<(u64, ui.SecretText)> = []
     /// The rich editors of the encoded frame, and what the host was last told of one. `area_refused`: how
     /// often in a row it took none; a host that has no use for them never does.
@@ -1479,6 +1481,22 @@ priv fn flush_spins(mut sh: ui.Window) needs { ui.WindowHost } {
     }
 }
 
+/// Whether the frame shows the secrets of the last one, and notes them for the next.
+/// Told by which they are and how often they changed: nothing made of their text is kept.
+priv fn secrets_same(mut sh: ui.Window) -> bool {
+    let same = !sh.secret_runs.is_empty() && sh.secret_runs.len() == sh.secrets_sent.len()
+    for i in 0u64..sh.secret_runs.len() {
+        if !same { break }
+        let rev = sh.secret_runs[i].text.rev()
+        // 0: its store is closed.
+        same = rev != 0u64 && sh.secrets_sent[i] == (sh.secret_runs[i], rev)
+    }
+    if same { return true }
+    sh.secrets_sent.clear()
+    for r in sh.secret_runs { sh.secrets_sent.push((r, r.text.rev())) }
+    false
+}
+
 priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool, animating: bool, req_flags: u64) -> u64 needs { ui.WindowHost } {
     if sh.core.host_handle() == 0u64 {
         // No display, but a runner without a host still learns what it asked for.
@@ -1515,11 +1533,12 @@ priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
     let tris = sh.core.fb.tris.len()
     let icons = sh.core.fb.icons.len()
     let args = sh.core.present_args(eff_kind, active)
-    sh.core.last_present_flags = args.flags | extra_flags
     if onscreen { sh.last_onscreen_active = active }
     let prev = ui.WindowHost.gpu_fence(sh.core.host_handle(), 0)
     let plain_text: [u8] = if sh.core.fb.text.len() > 0u64 { sh.core.fb.text.view_of() } else { text_bytes }
     let secret = !sh.secret_runs.is_empty()
+    if onscreen && secrets_same(mut sh) { extra_flags = extra_flags | ui.PRESENT_SECRETS_SAME }
+    sh.core.last_present_flags = args.flags | extra_flags
     if secret { stage_secret_runs(mut sh, plain_text) }
     let frame_text: [u8] = if secret { sh.secret_scratch.view_of() } else { plain_text }
     let us = ui.WindowHost.present_frame(

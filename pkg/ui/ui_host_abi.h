@@ -52,6 +52,9 @@
 #ifndef UI_PRESENT_LINK_ONLY
 #define UI_PRESENT_LINK_ONLY      0x20u
 #endif
+#ifndef UI_PRESENT_SECRETS_SAME
+#define UI_PRESENT_SECRETS_SAME   0x40u
+#endif
 #ifndef UI_PRESENT_OFFSCREEN
 #define UI_PRESENT_OFFSCREEN      0x8u
 #endif
