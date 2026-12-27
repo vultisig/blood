@@ -95,6 +95,16 @@ test "the Mac host answers for no imported picture and leaves the chain behind i
     }
 }
 
+test "the Mac host hands a dragged picture's bytes over at once, and takes them off when the drag is over" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("pkg/ui/mac/system_mac.inc")?
+        // A promise of them was never asked for: another program got nothing (seen on a Mac).
+        assert !text.contains("NSPasteboardWritingPromised")
+        assert text.contains("if ([type isEqualToString:self.fileType]) return (NSPasteboardWritingOptions)0;")
+        assert text.contains("[self.board clearContents];") && text.contains("if (op == NSDragOperationNone || dragged.written) [dragged letGo];")
+    }
+}
+
 test "the Mac host places its slots again when the page is zoomed" {
     provide { std.sys.FsSys, std.sys.SystemFs } {
         let text = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?

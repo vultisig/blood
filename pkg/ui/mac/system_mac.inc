@@ -629,8 +629,9 @@ static uint64_t sys_drag_file(uint64_t host, const uint8_t *data, uint64_t len) 
     return [view beginDraggingSessionWithItems:@[ item ] event:e source:(UiMetalView *)view] ? 1u : 0u;
 }
 
-// Offers a picture's bytes beside the promise of a file, for programs that take no files. They
-// leave this process only when a program asks for them.
+// Offers a picture's bytes beside the promise of a file, for programs that take no files. The bytes
+// go to the pasteboard at once: AppKit never asks an NSFilePromiseProvider for a type that was only
+// promised and is not one of its own, and the receiver got nothing. letGo takes them off again.
 @interface UiSysPictureProvider : NSFilePromiseProvider
 @end
 
@@ -639,7 +640,7 @@ static uint64_t sys_drag_file(uint64_t host, const uint8_t *data, uint64_t len) 
     return [[super writableTypesForPasteboard:board] arrayByAddingObject:self.fileType];
 }
 - (NSPasteboardWritingOptions)writingOptionsForType:(NSPasteboardType)type pasteboard:(NSPasteboard *)board {
-    if ([type isEqualToString:self.fileType]) return NSPasteboardWritingPromised;
+    if ([type isEqualToString:self.fileType]) return (NSPasteboardWritingOptions)0;
     return [super writingOptionsForType:type pasteboard:board];
 }
 - (id)pasteboardPropertyListForType:(NSPasteboardType)type {
