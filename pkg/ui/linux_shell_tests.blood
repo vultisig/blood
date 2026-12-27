@@ -645,9 +645,10 @@ priv fn run_wayland_probe(probe: str) -> bool needs { std.sys.Fs, std.sys.Env, s
     defer std.r#test.TempDir.close_quiet(move td)
     let cpath: str = td.join("wayland.c")?
     let bpath: str = td.join("wayland.bin")?
-    // No probe links the GPU, so every one needs its limit.
-    std.sys.write_text(cpath, "${probe}\nuint32_t ui_gpu_max_dim(const UiGpu *) { return UI_MAX_IMAGE_DIM; }\n")?
-    let argv: Vec<str> = ["clang-23", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-pthread", "-I."]
+    // No probe links the GPU, so every one needs its limit; nor the text, whose symbols are asked for.
+    std.sys.write_text(cpath, "#define _GNU_SOURCE 1\n${probe}\nuint32_t ui_gpu_max_dim(const UiGpu *) { return UI_MAX_IMAGE_DIM; }\nbool ui_text_set_symbols(UiText *, const char *) { return false; }\nuint32_t ui_text_symbol(const UiText *, const uint8_t *, uint32_t, char[5]) { return 0u; }\n")?
+    // Nor does one link the adapter for screen readers.
+    let argv: Vec<str> = ["clang-23", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-pthread", "-I.", "-DUI_LINUX_A11Y_ENABLED=0"]
     for f in cflags { argv.push(f.clone()) }
     for a in [
         cpath, "pkg/ui/linux/protocols_linux.c", "-ffunction-sections", "-Wl,--gc-sections",
@@ -1572,7 +1573,7 @@ test "Linux font metrics and clipboard ABI: FreeType metrics + Wayland/X11 selec
         assert t.contains("bool ui_text_font_metrics(") && t.contains("FT_TRUETYPE_TABLES_H")
         assert c.contains("ui_text_font_metrics(t, size_pt, (uint32_t)face, m)")
         assert c.contains("wayland_clipboard_read(s, out, cap)") && c.contains("x11_clipboard_read(s, out, cap)")
-        assert c.contains("wayland_clipboard_write(s, text, (size_t)len)") && c.contains("x11_clipboard_write(s, text, (size_t)len)")
+        assert c.contains("wayland_clipboard_write(s, text, (size_t)len, secret)") && c.contains("x11_clipboard_write(s, text, (size_t)len, secret)")
         assert !c.contains("Phase 1 leaves FreeType metrics")
         let stub_ix = c.find("#else") ?? 0
         assert stub_ix > 0
@@ -6508,7 +6509,7 @@ test "X11 configure size, WM_SIZE_HINTS, WM_CLASS, repaint drain latch, and Wayl
         assert id_body.contains("x11_format_wm_class(")
 
         let px_ix = x11.find("UI_LINUX_INTERNAL void pump_x11(") ?? 0
-        let px_end = x11.find("UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len) {") ?? 0
+        let px_end = x11.find("UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len, bool secret) {") ?? 0
         assert px_ix > 0 && px_end > px_ix
         let px_body: str = x11[px_ix..px_end].clone()
         assert px_body.contains("if (exposed) ui_linux_request_repaint(s);")
@@ -7193,7 +7194,13 @@ typedef struct LinuxShell {
     size_t    icon_text_len;
     ClipRect *icon_clips;
     size_t    icon_clips_cap;
+    bool symbols_asked;
 } LinuxShell;
+// No font of an app's own symbols here: the lookup below is the toolkit's.
+#define UI_FACE_SYMBOLS 14u
+static char g_linux_symbols[1];
+static bool ui_text_set_symbols(UiText *t, const char *path) { (void)t; (void)path; return false; }
+static uint32_t ui_text_symbol(const UiText *t, const uint8_t *name, uint32_t len, char out[5]) { (void)t; (void)name; (void)len; (void)out; return 0u; }
 
 static int g_dummy_text = 1;
 static float g_measure_scale = 0.5f;

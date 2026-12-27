@@ -70,7 +70,7 @@ typedef struct WlClipOffer {
 } WlClipOffer;
 
 typedef struct WlClipState {
-    const LinuxShell              *owner;
+    LinuxShell                    *owner;
     struct wl_data_device_manager *mgr;
     uint32_t                       mgr_ver;
     struct wl_data_device         *dev;
@@ -137,7 +137,7 @@ static void wl_clip_destroy_slot(WlClipState *cs) {
     memset(cs, 0, sizeof(*cs));
 }
 
-static WlClipState *wl_clip_acquire(const LinuxShell *s) {
+static WlClipState *wl_clip_acquire(LinuxShell *s) {
     if (!s) return NULL;
     pthread_mutex_lock(&g_wl_clip_mu);
     WlClipState *slot = NULL;
@@ -253,7 +253,7 @@ static void wl_clip_dd_offer(void *d, struct wl_data_device *dev, struct wl_data
 
 // ---- Files dragged over the window ----
 
-static LinuxShell *wl_clip_shell(const WlClipState *cs) { return cs ? (LinuxShell *)(uintptr_t)cs->owner : NULL; }
+static LinuxShell *wl_clip_shell(const WlClipState *cs) { return cs ? cs->owner : NULL; }
 
 // The desktop raises a window for a token that it gave to the start that asks; without one it does nothing.
 UI_LINUX_INTERNAL void wayland_raise(LinuxShell *s, const char *token) {
