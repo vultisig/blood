@@ -2633,6 +2633,7 @@ static bool menu_bar_perform_key(NSEvent *e, bool skip_close_key) {
 
 static void ensure_app_initialized(NSString *title) {
     if (g_app_inited) return;
+    ui_metal_begin_early();
     [NSApplication sharedApplication];
     START_STEP("the application object");
     NSWindow.allowsAutomaticWindowTabbing = NO;

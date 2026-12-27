@@ -341,6 +341,8 @@ static void sys_start(void) {
 }
 
 static bool ui_system_platform_look(uint32_t *bits_out) {
+    // Asked before a window opens: the earliest that Blood runs at all.
+    ui_metal_begin_early();
     START_STEP("the app's first question");
     @autoreleasepool {
         *bits_out = sys_look_now();
