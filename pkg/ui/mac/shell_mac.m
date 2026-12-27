@@ -254,6 +254,8 @@ static void sys_make_spins(MacShell *s);
 static void sys_note_input(NSEvent *e);
 static void sys_unwatch_surfaces(MacShell *s);
 static void sys_rescaled(MacShell *s);
+static bool sys_over_overlay(NSView *view);
+static void sys_stack(MacShell *s, NSView *root);
 static bool sys_perform_app_item(NSMenu *menu, NSEvent *e);
 static void sync_close_menu_item(bool tabbed);
 static void sync_close_menu_for_key_window(NSWindow *ignoring);
@@ -1362,7 +1364,7 @@ static inline void shell_clear_pointer_latch(MacShell *s) {
 static bool shell_overlay_blocks_view(MacShell *s, bool overlay_active, NSView *view) {
     if (!s || !overlay_active) return false;
     NSView *mv = s->metal_view;
-    if (!view || !mv || view.window != mv.window) return false;
+    if (!view || !mv || view.window != mv.window || sys_over_overlay(view)) return false;
     NSRect sr = NSIntersectionRect([mv convertRect:view.bounds fromView:view], mv.bounds);
     double ui_sc = (s->ui_scale > 0.0f) ? (double)s->ui_scale : 1.0;
     pthread_mutex_lock(&s->mu);
@@ -3220,7 +3222,7 @@ static uint64_t poll_headless_shell(
     return written;
 }
 
-static bool shell_has_sibling_above_metal(const MacShell *s) {
+static bool shell_has_sibling(const MacShell *s, bool under_overlay_only) {
     if (!s || s->headless || !s->window || !s->metal_view) return false;
     NSArray<NSView *> *subs = s->window.contentView.subviews;
     NSUInteger metal_ix = [subs indexOfObjectIdenticalTo:s->metal_view];
@@ -3228,6 +3230,7 @@ static bool shell_has_sibling_above_metal(const MacShell *s) {
     for (NSUInteger i = metal_ix + 1; i < subs.count; i++) {
         NSView *sub = subs[i];
         if (sub == s->overlay_metal_view || sub.isHidden) continue;
+        if (under_overlay_only && sys_over_overlay(sub)) continue;
         return true;
     }
     return false;
@@ -3332,7 +3335,7 @@ static uint64_t blood_ui_poll_impl(
                 } else {
                     uint64_t ts = shell_now_ns(dst);
                     double inv_ui = (dst->ui_scale > 0.0f) ? (1.0 / (double)dst->ui_scale) : 1.0;
-                    bool has_sibling = shell_has_sibling_above_metal(dst);
+                    bool has_sibling = shell_has_sibling(dst, false);
                     bool overlay_active = dst->overlay_metal_view && !dst->overlay_metal_view.isHidden;
                     bool is_middle_ev = (t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp || t == NSEventTypeOtherMouseDragged)
                         && e.buttonNumber == 2;
@@ -3782,7 +3785,7 @@ static bool frame_has_overlay(
     return false;
 }
 
-// Ensures overlay_metal_view is mounted above all sibling subviews iff want_ov is true.
+// Ensures overlay_metal_view is mounted above all sibling subviews, but for slots in overlay boxes, iff want_ov is true.
 // Tears down the view on dismiss so CoreAnimation releases the last presented front IOSurface
 // without assigning CAMetalLayer.contents = nil (which detaches CAImageQueue) and reopen starts
 // with a fresh layer even if the first frame drops or has no painted overlay primitives.
@@ -3822,10 +3825,8 @@ static bool sync_overlay_metal_view_in(MacShell *s, NSView *root, bool want_ov) 
             ov.frame = s->metal_view.frame;
             [CATransaction commit];
         }
-        if (root.subviews.lastObject != ov) {
-            [root addSubview:ov positioned:NSWindowAbove relativeTo:root.subviews.lastObject];
-        }
     }
+    sys_stack(s, root);
     if (ov.layer) {
         ui_metal_set_overlay_layer(s->metal, (__bridge void *)ov.layer);
         sync_metal_view_layer(s, ov);
@@ -3888,7 +3889,8 @@ uint64_t blood_ui_present_frame(
     if (!offscreen_only && !s->headless) {
         if (on_main) {
             @autoreleasepool {
-                bool has_sib = shell_has_sibling_above_metal(s);
+                // Only a view that Blood's overlay has to cover needs a layer of its own above it.
+                bool has_sib = shell_has_sibling(s, true);
                 bool want_ov = has_sib && (shell_overlay_has_hits(s)
                     || frame_has_overlay(quads, qn, tris, tn, icons, ic_n, runs, rn, strokes, sn, images, img_n));
                 ov_toggled = sync_overlay_metal_view(s, want_ov);

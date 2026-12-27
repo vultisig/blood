@@ -63,7 +63,7 @@ struct RowSeen { field: u64 = 0u64, at: u32 = 0u32, len: u32 = 0u32 }
 @budget(max_heap_allocs: 0)
 fn reveal_row_caret<Msg>(mut w: Scene<Msg>) -> bool {
     let .Some(c) = w.eph.caret else { return false }
-    if c.field != w.eph.focus || w.slab.shown.ime_cursor.active != ui.IME_SECURE { return false }
+    if c.field != w.eph.focus || w.slab.shown.ime_cursor.active == 0u32 { return false }
     for f in w.slab.v.fields {
         if f.id != c.field { continue }
         let now = RowSeen { field: f.id.bits, at: c.at, len: f.value_len }

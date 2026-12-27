@@ -13,6 +13,7 @@
 #include <string.h>
 #include "ui_abi.h"
 #include "a11y_map.h"
+#include "../ui_text_area.h"
 #if __has_include(<CoreFoundation/CoreFoundation.h>) // Not in the stand-in for AppKit of the tests.
 #include "secret_text_mac.h"
 #define UI_AX_WIPED_STRINGS 1
@@ -113,6 +114,13 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, strong) NSMutableArray<UiA11yElement *> *order;
 @property (nonatomic, strong) NSMutableArray<UiA11yElement *> *roots;
 @property (nonatomic, strong) NSMutableSet<UiA11yElement *> *textFields;
+// The texts of the editors of many lines, by node: ours, and overwritten when they go.
+@property (nonatomic, assign) UiTextArea *areas;
+- (UiTextArea *)areaOf:(uint64_t)nodeId;
+- (BOOL)takeArea:(const uint8_t *)msg length:(uint64_t)len;
+- (void)dropArea:(uint64_t)nodeId;
+- (NSRect)screenRect:(const float *)rect;
+- (NSPoint)windowPoint:(NSPoint)screen;
 - (NSRect)viewFrameForElement:(UiA11yElement *)el;
 - (NSRect)screenFrameForElement:(UiA11yElement *)el;
 - (void)emitAction:(uint32_t)action nodeId:(uint64_t)nodeId;
@@ -162,6 +170,25 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (void)dealloc { [self wipeSecret]; }
+
+// The text of an editor of many lines, or NULL: this is no such editor. A secure field never has one.
+- (UiTextArea *)area {
+    return self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD && self.nodeId != 0uLL ? [self.store areaOf:self.nodeId] : NULL;
+}
+
+- (NSString *)textOf:(UiTextSpan)span in:(const UiTextArea *)a {
+    size_t len = 0u;
+    const uint8_t *bytes = ui_text_slice(a, span, &len);
+    return bytes && len > 0u && len <= UINT32_MAX ? utf8_slice(bytes, len, 0u, (uint32_t)len) : @"";
+}
+
+// The part of a range that is in the text.
+static UiTextSpan area_span(const UiTextArea *a, NSRange r) {
+    uint32_t from = r.location < a->units ? (uint32_t)r.location : a->units;
+    uint32_t left = a->units - from;
+    return (UiTextSpan){ from, r.length < left ? (uint32_t)r.length : left };
+}
+
 // Enough of the wire record for a11y_map.h to answer from.
 - (UiA11yNode)record {
     return (UiA11yNode){
@@ -172,7 +199,10 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     };
 }
 
-- (BOOL)hasValue { return self.valueText.length > 0 || self.secretLen > 0u; }
+- (BOOL)hasValue {
+    UiTextArea *a = [self area];
+    return a ? a->len > 0u : self.valueText.length > 0 || self.secretLen > 0u;
+}
 
 - (BOOL)valueRepeatsLabel {
     return self.valueText.length > 0 && [self.labelText isEqualToString:self.valueText];
@@ -193,6 +223,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (NSAccessibilityRole)accessibilityRole {
+    if ([self area]) return @"AXTextArea";
     return @(ui_ax_role(self.roleRaw));
 }
 
@@ -224,6 +255,8 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (id)accessibilityValue {
+    UiTextArea *a = [self area];
+    if (a) return [self textOf:(UiTextSpan){ 0u, a->units } in:a];
     UiA11yNode n = [self record];
     switch (self.valueKind) {
         case UI_AX_VALUE_TEXT:
@@ -278,10 +311,15 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 - (NSInteger)accessibilityNumberOfCharacters {
     // Not even how long a secret is.
     if (self.roleRaw == UI_A11Y_ROLE_SECURE_FIELD) return 0;
+    UiTextArea *a = [self area];
+    if (a) return (NSInteger)a->units;
     return (NSInteger)self.valueText.length;
 }
 
 - (NSRange)accessibilitySelectedTextRange {
+    // The input method counts in a part of a long text; the area has the places in all of it.
+    UiTextArea *a = [self area];
+    if (a) return self.isAccessibilityFocused ? NSMakeRange(a->sel_from, a->sel_to - a->sel_from) : NSMakeRange(NSNotFound, 0);
     NSView *view = self.store.hostView;
     if (self.roleRaw != UI_A11Y_ROLE_TEXT_FIELD || !self.isAccessibilityFocused ||
         ![view conformsToProtocol:@protocol(NSTextInputClient)]) return NSMakeRange(NSNotFound, 0);
@@ -293,7 +331,65 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 
 - (NSString *)accessibilitySelectedText {
     NSRange r = [self accessibilitySelectedTextRange];
-    return r.location == NSNotFound ? nil : [self.valueText substringWithRange:r];
+    if (r.location == NSNotFound) return nil;
+    UiTextArea *a = [self area];
+    return a ? [self textOf:area_span(a, r) in:a] : [self.valueText substringWithRange:r];
+}
+
+// By lines and places, for an editor of many lines alone: isAccessibilitySelectorAllowed: hides these
+// everywhere else, and what they answer there says nothing.
+- (NSInteger)accessibilityInsertionPointLineNumber {
+    UiTextArea *a = [self area];
+    UiTextSpan s;
+    return a ? (NSInteger)ui_text_line(a, UINT32_MAX, a->sel_to, &s) : 0;
+}
+
+- (NSInteger)accessibilityLineForIndex:(NSInteger)index {
+    UiTextArea *a = [self area];
+    UiTextSpan s;
+    if (!a || index < 0) return 0;
+    return (NSInteger)ui_text_line(a, UINT32_MAX, (uint64_t)index < a->units ? (uint32_t)index : a->units, &s);
+}
+
+- (NSRange)accessibilityRangeForLine:(NSInteger)line {
+    UiTextArea *a = [self area];
+    UiTextSpan s;
+    if (!a || line < 0 || (uint64_t)line >= UINT32_MAX ||
+        ui_text_line(a, (uint32_t)line, UINT32_MAX, &s) != (uint32_t)line) return NSMakeRange(NSNotFound, 0);
+    return NSMakeRange(s.from, s.units);
+}
+
+- (NSString *)accessibilityStringForRange:(NSRange)range {
+    UiTextArea *a = [self area];
+    return a && range.location <= a->units ? [self textOf:area_span(a, range) in:a] : nil;
+}
+
+- (NSAttributedString *)accessibilityAttributedStringForRange:(NSRange)range {
+    NSString *s = [self accessibilityStringForRange:range];
+    return s ? [[NSAttributedString alloc] initWithString:s] : nil;
+}
+
+// What is out of view has no place on the screen: then the editor's own.
+- (NSRect)accessibilityFrameForRange:(NSRange)range {
+    UiTextArea *a = [self area];
+    float r[4];
+    if (!a || !ui_text_rect(a, area_span(a, range), r)) return [self accessibilityFrame];
+    return [self.store screenRect:r];
+}
+
+- (NSRange)accessibilityRangeForPosition:(NSPoint)point {
+    UiTextArea *a = [self area];
+    UiTextSpan s;
+    if (!a) return NSMakeRange(NSNotFound, 0);
+    NSPoint p = [self.store windowPoint:point];
+    if (!ui_text_at_point(a, (float)p.x, (float)p.y, &s)) return NSMakeRange(NSNotFound, 0);
+    return NSMakeRange(s.from, s.units);
+}
+
+- (NSRange)accessibilityVisibleCharacterRange {
+    UiTextArea *a = [self area];
+    UiTextSpan s = a ? ui_text_seen(a) : (UiTextSpan){ 0u, 0u };
+    return NSMakeRange(s.from, s.units);
 }
 
 - (void)setAccessibilityFocused:(BOOL)focused {
@@ -375,9 +471,14 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     return st ? [st screenFrameForElement:self] : NSZeroRect;
 }
 
+// Nothing can be done to a disabled control, or to a row that is not built.
+- (BOOL)takesActions {
+    return self.nodeId != 0uLL && (self.flagsRaw & UI_A11Y_FLAG_DISABLED) == 0u;
+}
+
 - (BOOL)ask:(uint32_t)action if:(BOOL)allowed {
     UiA11yStore *st = self.store;
-    if (!allowed || !st || self.nodeId == 0uLL || (self.flagsRaw & UI_A11Y_FLAG_DISABLED) != 0u) return NO;
+    if (!allowed || !st || ![self takesActions]) return NO;
     [st emitAction:action nodeId:self.nodeId];
     return YES;
 }
@@ -401,10 +502,15 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 // Only what a node can do is offered: without this every element would claim every action whose
 // method exists above.
 - (BOOL)isAccessibilitySelectorAllowed:(SEL)selector {
-    if (selector == @selector(accessibilityPerformPress)) return ui_ax_can_press(self.roleRaw);
-    if (selector == @selector(accessibilityPerformIncrement)) return (self.actionBits & UI_A11Y_CAN_INCREMENT) != 0u;
-    if (selector == @selector(accessibilityPerformDecrement)) return (self.actionBits & UI_A11Y_CAN_DECREMENT) != 0u;
-    if (selector == @selector(accessibilityPerformShowMenu)) return (self.actionBits & UI_A11Y_CAN_SHOW_MENU) != 0u;
+    if (selector == @selector(accessibilityLineForIndex:) || selector == @selector(accessibilityRangeForLine:) ||
+        selector == @selector(accessibilityStringForRange:) || selector == @selector(accessibilityAttributedStringForRange:) ||
+        selector == @selector(accessibilityFrameForRange:) || selector == @selector(accessibilityRangeForPosition:) ||
+        selector == @selector(accessibilityVisibleCharacterRange) ||
+        selector == @selector(accessibilityInsertionPointLineNumber)) return [self area] != NULL;
+    if (selector == @selector(accessibilityPerformPress)) return [self takesActions] && ui_ax_can_press(self.roleRaw);
+    if (selector == @selector(accessibilityPerformIncrement)) return [self takesActions] && (self.actionBits & UI_A11Y_CAN_INCREMENT) != 0u;
+    if (selector == @selector(accessibilityPerformDecrement)) return [self takesActions] && (self.actionBits & UI_A11Y_CAN_DECREMENT) != 0u;
+    if (selector == @selector(accessibilityPerformShowMenu)) return [self takesActions] && (self.actionBits & UI_A11Y_CAN_SHOW_MENU) != 0u;
     return [super isAccessibilitySelectorAllowed:selector];
 }
 
@@ -416,13 +522,20 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 // Scrolling to an element has no method in the NSAccessibility protocol, only this action name,
-// which VoiceOver sends as its cursor moves. The two methods are the older interface to actions.
+// which VoiceOver sends as its cursor moves. The methods are the older interface to actions. AppKit
+// declares it for every object, but NSAccessibilityElement does not implement it: a call to super
+// here raises, and the element then answers with an error instead of its actions.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #pragma clang diagnostic ignored "-Wdeprecated-implementations"
 - (NSArray<NSAccessibilityActionName> *)accessibilityActionNames {
-    NSArray<NSAccessibilityActionName> *names = [super accessibilityActionNames] ?: @[];
-    return [names containsObject:kScrollToVisible] ? names : [names arrayByAddingObject:kScrollToVisible];
+    NSMutableArray<NSAccessibilityActionName> *names = [NSMutableArray array];
+    if ([self isAccessibilitySelectorAllowed:@selector(accessibilityPerformPress)]) [names addObject:NSAccessibilityPressAction];
+    if ([self isAccessibilitySelectorAllowed:@selector(accessibilityPerformIncrement)]) [names addObject:NSAccessibilityIncrementAction];
+    if ([self isAccessibilitySelectorAllowed:@selector(accessibilityPerformDecrement)]) [names addObject:NSAccessibilityDecrementAction];
+    if ([self isAccessibilitySelectorAllowed:@selector(accessibilityPerformShowMenu)]) [names addObject:NSAccessibilityShowMenuAction];
+    [names addObject:kScrollToVisible];
+    return names;
 }
 
 - (NSString *)accessibilityActionDescription:(NSAccessibilityActionName)action {
@@ -431,7 +544,10 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 
 - (void)accessibilityPerformAction:(NSAccessibilityActionName)action {
     if ([action isEqualToString:kScrollToVisible]) [self scrollToVisible];
-    else [super accessibilityPerformAction:action];
+    else if ([action isEqualToString:NSAccessibilityPressAction]) [self accessibilityPerformPress];
+    else if ([action isEqualToString:NSAccessibilityIncrementAction]) [self accessibilityPerformIncrement];
+    else if ([action isEqualToString:NSAccessibilityDecrementAction]) [self accessibilityPerformDecrement];
+    else if ([action isEqualToString:NSAccessibilityShowMenuAction]) [self accessibilityPerformShowMenu];
 }
 #pragma clang diagnostic pop
 
@@ -508,6 +624,65 @@ static uint64_t next_update_seq(UiA11yStore *st) {
     if (!view || !view.window) return vr;
     NSRect wr = [view convertRect:vr toView:nil];
     return [view.window convertRectToScreen:wr];
+}
+
+- (UiTextArea *)areaOf:(uint64_t)nodeId {
+    UiTextArea *a = self.areas;
+    while (a && a->id != nodeId) a = a->next;
+    return a;
+}
+
+- (BOOL)takeArea:(const uint8_t *)msg length:(uint64_t)len {
+    if (!msg || len < UI_TEXT_AREA_HEAD || len > SIZE_MAX) return NO;
+    uint64_t nodeId = ui_text_id(msg);
+    UiTextArea *a = [self areaOf:nodeId];
+    BOOL fresh = a == NULL;
+    if (fresh) {
+        if (nodeId == 0uLL || !(a = calloc(1u, sizeof *a))) return NO;
+        a->id = nodeId;
+    }
+    bool changed = false;
+    if (!ui_text_area_take(a, msg, (size_t)len, &changed)) {
+        if (fresh) free(a);
+        return NO;
+    }
+    if (fresh) { a->next = self.areas; self.areas = a; }
+    UiA11yElement *el = self.byId[@(nodeId)];
+    if (changed && el.roleRaw == UI_A11Y_ROLE_TEXT_FIELD && self.hostView.window)
+        NSAccessibilityPostNotification(el, NSAccessibilityValueChangedNotification);
+    return YES;
+}
+
+// 0 drops them all.
+- (void)dropArea:(uint64_t)nodeId {
+    UiTextArea *kept = NULL;
+    for (UiTextArea *a = self.areas; a;) {
+        UiTextArea *next = a->next;
+        if (nodeId == 0uLL || a->id == nodeId) { ui_text_area_clear(a); free(a); }
+        else { a->next = kept; kept = a; }
+        a = next;
+    }
+    self.areas = kept;
+}
+
+- (void)dealloc { [self dropArea:0uLL]; }
+
+- (double)pointScale { return (isfinite(self.uiScale) && self.uiScale > 0.0f) ? (double)self.uiScale : 1.0; }
+
+- (NSRect)screenRect:(const float *)rect {
+    double sc = [self pointScale];
+    NSRect vr = NSMakeRect((double)rect[0] * sc, (double)rect[1] * sc, (double)rect[2] * sc, (double)rect[3] * sc);
+    NSView *view = self.hostView;
+    if (!view || !view.window) return vr;
+    return [view.window convertRectToScreen:[view convertRect:vr toView:nil]];
+}
+
+- (NSPoint)windowPoint:(NSPoint)screen {
+    double sc = [self pointScale];
+    NSView *view = self.hostView;
+    if (!view || !view.window) return NSMakePoint(screen.x / sc, screen.y / sc);
+    NSRect r = [view convertRect:[view.window convertRectFromScreen:NSMakeRect(screen.x, screen.y, 0.0, 0.0)] fromView:nil];
+    return NSMakePoint(r.origin.x / sc, r.origin.y / sc);
 }
 
 // `kids` with each layout box replaced by what is in it, and without what the name of `owner`
@@ -832,6 +1007,7 @@ bool ui_mac_a11y_update(
             UiA11yElement *el = st.byId[key];
             if (el) {
                 if (is_field_role(el.roleRaw)) {
+                    [st dropArea:el.nodeId];
                     field_bounds_changed = true;
                     [st.textFields removeObject:el];
                 } else {
@@ -1073,6 +1249,13 @@ bool ui_mac_a11y_update(
     return true;
 }
 
+bool ui_mac_a11y_text_area(UiMacA11y *a, const uint8_t *msg, uint64_t len) {
+    UiA11yStore *st = store_of(a);
+    bool taken = false;
+    @autoreleasepool { taken = st && [st takeArea:msg length:len]; }
+    return taken;
+}
+
 bool ui_mac_a11y_caret_moved(UiMacA11y *a) {
     UiA11yStore *st = store_of(a);
     if (!st || st.focusId == 0uLL || !st.hostView || !st.hostView.window) return false;
@@ -1195,6 +1378,7 @@ void ui_mac_a11y_destroy(UiMacA11y *a) {
         if (a->store_ref) {
             UiA11yStore *st = (UiA11yStore *)CFBridgingRelease(a->store_ref);
             a->store_ref = NULL;
+            [st dropArea:0uLL];
             st.hostView = nil;
             st.actionCb = NULL;
             st.actionCtx = NULL;

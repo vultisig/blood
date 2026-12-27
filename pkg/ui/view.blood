@@ -67,6 +67,8 @@ pub struct View<Msg> {
     reads_hover: bool = false
     /// Set when `draw` called `View.measure_bytes` or `View.measure_text` on non-empty text.
     reads_measure: bool = false
+    /// How many of `decl.bytes` the declaration made; what rich editors draw comes behind them.
+    rich_from: u64 = std.u64.MAX
     /// Set when a `View.measure_*` call during this draw missed the live host cache and fell back.
     priv measure_miss: bool = false
     /// `measure.font_epoch` recorded when this draw began.
@@ -184,6 +186,7 @@ pub fn View.begin<Msg>(mut v: ui.View<Msg>) {
     v.scopes.clear()
     v.hover_trail.clear()
     v.hovered = ui.Id.none()
+    v.rich_from = std.u64.MAX
     v.reads_viewport = false
     v.reads_hover = false
     v.reads_measure = false
@@ -1855,6 +1858,8 @@ pub struct FieldBinding {
     /// The host keeps [[ui.engine.RUN_SECRET]] out of its caches, so that a run may be longer than one
     /// character.
     whole: bool = false
+    /// Set by `View.rich_editor`: the text, which the declaration does not hold.
+    rich: Option<ui.RichText> = .None
 }
 
 /// Whether a declared field is edited by `Scene` (`View.field` / `View.text_field`) or by a
@@ -2741,6 +2746,64 @@ priv fn secret_rows_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.S
     emitted
 }
 
+/// How [[View.rich_editor]] is set.
+@derive(Copy)
+pub struct RichSpec {
+    /// The whole editor's width in points: where the lines wrap depends on it.
+    width: f32
+    /// Letters that no look speaks of.
+    base: ui.RichBase
+    /// Background, and the padding around the text: a click in it goes to the text beside it.
+    style: ui.StyleId = ui.StyleId.none()
+    caret: Option<ui.Color> = .None
+    selection: Option<ui.Color> = .None
+    /// At least this high: the page's height, for an editor that fills it.
+    min_h: f32 = 0.0
+    read_only: bool = false
+}
+
+/// An editor of many lines whose letters look different, bound to `t`. Put it in a `v.scroll`: it is as
+/// high as its text, only the rows in view are drawn, and the caret stays in view. In `update` hand the
+/// change to [[RichText.apply_change]]. Not recorded in an enclosing memo.
+@inline
+pub fn View.rich_editor<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.RichText, spec: ui.RichSpec, send: |move ui.FieldChange| -> Msg) {
+    let emitted = rich_editor_declare(mut v, key, label, t, spec)
+    if emitted is .Some(change) { v.reply = .Some(send(move change)) }
+}
+
+fn rich_editor_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.RichText, spec: ui.RichSpec) -> Option<ui.FieldChange> {
+    v.memo.recording = .None
+    v.memo_poisoned = true
+    let slot = resolve_style_slot(v.decl, spec.style)
+    let inside = ui.engine.button_text_rect(ui.Rect.new(0.0, 0.0, 1000.0, 1000.0), v.decl.styles[slot.to_u64()].pad)
+    // All of it, as a text view has it: the caret behind a full row stands in the padding.
+    let room = ui.nonneg_f32(spec.width - (1000.0 - inside.w))
+    v.reads_measure = true
+    let fonts = v.measure.handle ^ v.measure.font_epoch.wrapping_mul(std.hash.FNV_PRIME)
+    let (rev, sel, len, h) = (0u64, ui.FieldSelection {}, 0u64, 0.0f32)
+    t.tell(|mut s: RichBook| {
+        s.fit(room, spec.base, fonts)
+        s.caret_ink = spec.caret
+        s.selection_ink = spec.selection
+        rev = s.rev
+        sel = s.sel
+        len = s.text.len()
+        h = s.height()
+    })
+    let f = ui.TextField { read_only: spec.read_only || !t.is_live(), rev, selection: sel }
+    let high = std.f32.max(h + (1000.0 - inside.h), spec.min_h)
+    declare_field_with_hint(mut v, key, label, "", .Fixed { pt: spec.width }, .Fixed { pt: high }, ui.Font.sized(spec.base.size, ui.FACE_REGULAR), slot,
+        "", sel, rev, .SingleLine, f.read_only, .Scene)
+    let last = v.fields.len() - 1u64
+    v.fields[last].rich = .Some(t)
+    v.decl.areas.push(ui.engine.RichArea { id: v.fields[last].id, text: t })
+    v.fields[last].value_len = len.to_u32()
+    v.fields[last].row_h = std.f32.ceil(spec.base.size * 1.2)
+    v.fields[last].cell = spec.min_h
+    if v.request is .Some(_) { return take_field_change(mut v, f) }
+    .None
+}
+
 /// How [[View.secret_text]] sets a secret.
 @derive(Copy)
 pub struct SecretTextSpec {
@@ -3258,6 +3321,9 @@ pub fn View.image_styled<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, imag
 /// A native subview placeholder slot (`WKWebView`, `NSView`, etc.) sized like a leaf. Phase 3
 /// resolves its rect, corner radii, clip, visibility, and overlay layer into `Shown.surfaces`
 /// and emits accessibility role `Role.Embed`.
+///
+/// Inside a `Style.overlay` box (a sheet) the native view lies above everything Blood draws,
+/// other overlays too: leave the slot out while a menu or an alert is to cover it.
 pub fn View.surface<Msg>(mut v: ui.View<Msg>, key: str, slot_id: u32, w: ui.Sizing, h: ui.Sizing) {
     v.surface_styled(key, slot_id, w, h, ui.StyleId.none())
 }

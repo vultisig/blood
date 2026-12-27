@@ -118,10 +118,17 @@ uint64_t blood_linux_display_at_pointer(uint64_t host, UiDisplayMetrics *out, ui
 uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t out_cap);
 
 // TextRun.face slots 0..3 are the system sans at regular, medium, semibold and bold, 4 the system
-// monospace, 5 light sans, 6 tabular-digits mono; from UI_FACE_USER on an app registers its own.
+// monospace, 5 light sans, 6 tabular-digits mono, 8..10 the sans slanted at regular, semibold and
+// bold, 11..13 the monospace in bold, slanted, and both; from UI_FACE_USER on an app registers its own.
 #define UI_FACE_MONO         4u
 #define UI_FACE_LIGHT        5u
 #define UI_FACE_TABULAR_MONO 6u
+#define UI_FACE_ITALIC           8u
+#define UI_FACE_SEMIBOLD_ITALIC  9u
+#define UI_FACE_BOLD_ITALIC      10u
+#define UI_FACE_MONO_BOLD        11u
+#define UI_FACE_MONO_ITALIC      12u
+#define UI_FACE_MONO_BOLD_ITALIC 13u
 #define UI_FACE_USER         16u
 #define UI_FACE_SLOTS   256u
 // TextRun.align: bits 0..1 horizontal align (0..2), bit 2 trim cap, bit 3 banded (clip lane 1

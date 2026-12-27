@@ -2256,11 +2256,12 @@ static bool ui_measure_name_matches(FcPattern *m, const char *object, const char
     return false;
 }
 
-static bool ui_measure_fc_find(const char *object, const char *name, int weight, bool exact, MeasureFaceFile *out) {
+static bool ui_measure_fc_find_slant(const char *object, const char *name, int weight, int slant, bool exact, MeasureFaceFile *out) {
     FcPattern *pat = FcPatternCreate();
     if (!pat) return false;
     FcPatternAddString(pat, object, (const FcChar8 *)name);
     FcPatternAddInteger(pat, FC_WEIGHT, weight);
+    if (slant != FC_SLANT_ROMAN) FcPatternAddInteger(pat, FC_SLANT, slant);
     FcConfigSubstitute(NULL, pat, FcMatchPattern);
     FcDefaultSubstitute(pat);
     FcResult res = FcResultNoMatch;
@@ -2284,6 +2285,10 @@ static bool ui_measure_fc_find(const char *object, const char *name, int weight,
     }
     FcPatternDestroy(pat);
     return ok;
+}
+
+static bool ui_measure_fc_find(const char *object, const char *name, int weight, bool exact, MeasureFaceFile *out) {
+    return ui_measure_fc_find_slant(object, name, weight, FC_SLANT_ROMAN, exact, out);
 }
 
 static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len, uint32_t weight, bool allow_alias, MeasureFaceFile *out) {
@@ -2326,6 +2331,12 @@ static bool ui_measure_ensure_init_locked(void) {
     ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_MONO]);
     ui_measure_fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, &g_measure.sys_faces[UI_FACE_LIGHT]);
     ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_TABULAR_MONO]);
+    ui_measure_fc_find_slant(FC_FAMILY, "sans-serif", FC_WEIGHT_REGULAR, FC_SLANT_ITALIC, false, &g_measure.sys_faces[UI_FACE_ITALIC]);
+    ui_measure_fc_find_slant(FC_FAMILY, "sans-serif", ui_measure_fc_weight(2u), FC_SLANT_ITALIC, false, &g_measure.sys_faces[UI_FACE_SEMIBOLD_ITALIC]);
+    ui_measure_fc_find_slant(FC_FAMILY, "sans-serif", ui_measure_fc_weight(3u), FC_SLANT_ITALIC, false, &g_measure.sys_faces[UI_FACE_BOLD_ITALIC]);
+    ui_measure_fc_find(FC_FAMILY, "monospace", ui_measure_fc_weight(3u), false, &g_measure.sys_faces[UI_FACE_MONO_BOLD]);
+    ui_measure_fc_find_slant(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, FC_SLANT_ITALIC, false, &g_measure.sys_faces[UI_FACE_MONO_ITALIC]);
+    ui_measure_fc_find_slant(FC_FAMILY, "monospace", ui_measure_fc_weight(3u), FC_SLANT_ITALIC, false, &g_measure.sys_faces[UI_FACE_MONO_BOLD_ITALIC]);
     if (!ui_measure_fc_find(FC_FAMILY, "DejaVu Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback) &&
         !ui_measure_fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback)) {
         g_measure.fallback = g_measure.sys_faces[0];

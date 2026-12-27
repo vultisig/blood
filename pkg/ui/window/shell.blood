@@ -64,6 +64,11 @@ pub struct Window {
     /// The shown secrets of the encoded frame and of the staged accessibility update.
     secret_runs: Vec<ui.engine.SecretRun> = []
     a11y_secrets: Vec<(u64, ui.SecretText)> = []
+    /// The rich editors of the encoded frame, and what the host was last told of one. `area_refused`: how
+    /// often in a row it took none; a host that has no use for them never does.
+    areas: Vec<ui.engine.RichArea> = []
+    area_msg: Vec<u8> = []
+    area_refused: u32 = 0u32
     /// What the host was last told of a change of focus still under way.
     focus_moving: bool = false
     /// Text with the secrets put in. Zero but for the length of one host call.
@@ -1134,6 +1139,9 @@ fn wipe_old_window_texts(mut sh: ui.Window) {
     std.crypto.wipe_spare(mut sh.core.fb.text)
     std.crypto.wipe_spare(mut sh.core.ime_text)
     std.crypto.wipe_spare(mut sh.core.sys_buf)
+    std.crypto.Wipe.wipe_in_place(mut sh.area_msg)
+    sh.area_msg.clear()
+    std.crypto.wipe_spare(mut sh.area_msg)
 }
 
 /// For a window that has closed.
@@ -1417,6 +1425,33 @@ priv fn flush_ime(mut sh: ui.Window) needs { ui.WindowHost } {
     }
 }
 
+/// Brings the host's copy of each rich editor's text up to date. One that is refused is sent whole the
+/// next time.
+priv fn flush_areas(mut sh: ui.Window) needs { ui.WindowHost } {
+    if sh.area_refused >= 3u32 || sh.areas.is_empty() || !sh.caps.has(ui.CAP_A11Y) { return }
+    let msg = std.mem.replace(mut sh.area_msg, [])
+    let next: Vec<u8> = []
+    for a in sh.areas {
+        let more = true
+        while more {
+            let (goes_on, changed) = (false, false)
+            a.text.tell(|mut s: RichBook| { let (m, c) = s.tell_host(a.id.bits, mut next); goes_on = m; changed = c })
+            more = goes_on
+            // Nothing new, and it stands where it stood.
+            if next.is_empty() || (!changed && std.bytes.eq(next, msg)) { break }
+            if ui.WindowHost.system_set(sh.core.host_handle(), ui.engine.SYS_TEXT_AREA, next.view_of()) == 0u64 {
+                a.text.tell(|mut s: RichBook| { s.told = false })
+                sh.area_refused += 1u32
+                break
+            }
+            sh.area_refused = 0u32
+        }
+        std.mem.swap(mut msg, mut next)
+    }
+    std.crypto.Wipe.wipe_in_place(mut next)
+    sh.area_msg = move msg
+}
+
 /// Tells the host where the slots of the frame about to be presented are, so that it moves the
 /// native views in the same transaction.
 priv fn flush_surfaces(mut sh: ui.Window) needs { ui.WindowHost } {
@@ -1459,6 +1494,8 @@ priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
         sh.forgets = false
         let _ = ui.WindowHost.system_set(sh.core.host_handle(), ui.engine.SYS_FORGET_TEXTS, [])
     }
+    // Before the caret, whose place in the text a reader then asks for.
+    flush_areas(mut sh)
     flush_ime(mut sh)
     if sh.a11y_dirty && sh.caps.has(ui.CAP_A11Y) { let _ = sh.flush_a11y() }
     let .Some(fence) = sh.begin_gpu() else { return 0 }
@@ -1620,6 +1657,8 @@ pub fn Window.flush_sync(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
 fn keep_secret_runs(mut sh: ui.Window, decl: ui.engine.Decl) {
     sh.secret_runs.clear()
     for r in decl.secrets { sh.secret_runs.push(r) }
+    sh.areas.clear()
+    for a in decl.areas { sh.areas.push(a) }
 }
 
 /// Encodes `w`'s current declaration and shown slabs into `sh`'s GPU frame buffers without

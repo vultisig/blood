@@ -2985,6 +2985,68 @@ static bool verify_a11y_row_updates(void) {
     return ok;
 }
 
+typedef struct AxAsked { uint32_t count, action; uint64_t node; } AxAsked;
+
+static void record_ax_action(void *ctx, uint32_t action, uint64_t node) {
+    AxAsked *a = ctx;
+    *a = (AxAsked){ .count = a->count + 1u, .action = action, .node = node };
+}
+
+// macOS reads an element's actions, and sends them, by name through the older interface. It is asked
+// here as macOS asks it: a method that only seems to be inherited raises, and ends this program.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static bool ax_offers(NSAccessibilityElement *el, NSArray<NSString *> *want) {
+    NSArray<NSString *> *names = [el accessibilityActionNames];
+    if (names.count != want.count) return false;
+    for (NSString *name in want) if (![names containsObject:name]) return false;
+    return true;
+}
+
+static bool verify_a11y_actions(void) {
+    AxAsked asked = {0};
+    UiMacA11y *ax = ui_mac_a11y_create(NULL, record_ax_action, &asked);
+    if (!ax) return false;
+    UiA11yNode tree[] = {
+        {.id = 1, .role = UI_A11Y_ROLE_BUTTON},
+        {.id = 2, .role = UI_A11Y_ROLE_SLIDER, .range_max = 1.0f, .actions = UI_A11Y_CAN_INCREMENT | UI_A11Y_CAN_DECREMENT},
+        {.id = 3, .role = UI_A11Y_ROLE_LIST_ITEM, .actions = UI_A11Y_CAN_SHOW_MENU},
+        {.id = 4, .role = UI_A11Y_ROLE_LABEL},
+        {.id = 5, .role = UI_A11Y_ROLE_BUTTON, .flags = UI_A11Y_FLAG_DISABLED},
+    };
+    bool ok = ui_mac_a11y_update(ax, tree, 5, NULL, 0, NULL, 0, 0, false);
+    NSArray<NSAccessibilityElement *> *roots = (__bridge NSArray *)ui_mac_a11y_root_children(ax);
+    NSString *scroll = @"AXScrollToVisible";
+    ok = ok && roots.count == 5
+        && ax_offers(roots[0], @[ NSAccessibilityPressAction, scroll ])
+        && ax_offers(roots[1], @[ NSAccessibilityIncrementAction, NSAccessibilityDecrementAction, scroll ])
+        && ax_offers(roots[2], @[ NSAccessibilityPressAction, NSAccessibilityShowMenuAction, scroll ])
+        && ax_offers(roots[3], @[ scroll ])
+        && ax_offers(roots[4], @[ scroll ]);
+    if (ok) {
+        struct { NSUInteger at; NSString *name; uint32_t action; } sent[] = {
+            {0, NSAccessibilityPressAction, UI_A11Y_ACT_PRESS},
+            {1, NSAccessibilityIncrementAction, UI_A11Y_ACT_INCREMENT},
+            {1, NSAccessibilityDecrementAction, UI_A11Y_ACT_DECREMENT},
+            {2, NSAccessibilityShowMenuAction, UI_A11Y_ACT_SHOW_MENU},
+            {3, scroll, UI_A11Y_ACT_REVEAL},
+        };
+        for (uint32_t i = 0; i < sizeof(sent) / sizeof(sent[0]); i++) {
+            [roots[sent[i].at] accessibilityPerformAction:sent[i].name];
+            ok = ok && asked.count == i + 1u && asked.action == sent[i].action && asked.node == tree[sent[i].at].id;
+        }
+        // What is not offered does nothing.
+        [roots[1] accessibilityPerformAction:NSAccessibilityPressAction];
+        [roots[3] accessibilityPerformAction:NSAccessibilityShowMenuAction];
+        [roots[4] accessibilityPerformAction:NSAccessibilityPressAction];
+        [roots[0] accessibilityPerformAction:@"AXConfirm"];
+        ok = ok && asked.count == 5;
+    }
+    ui_mac_a11y_destroy(ax);
+    return ok;
+}
+#pragma clang diagnostic pop
+
 // Exercises a11y_mac.m strictly headless (hostView == NULL): declaration order (no hash sort),
 // cycle parentId clearing, focus guard on deleted/unknown ids, row count, and single label speech.
 static bool verify_a11y_headless(void) {
@@ -3123,7 +3185,7 @@ static bool verify_a11y_headless(void) {
         ok = ok && ui_mac_a11y_update(sax, sw, 3u, NULL, 0u, stb, sizeof(stb) - 1u, 0uLL, false);
         ok = ok && [[sroots[2] accessibilityValue] isEqual:@1];
         ui_mac_a11y_destroy(sax);
-        return ok && verify_a11y_row_updates();
+        return ok && verify_a11y_row_updates() && verify_a11y_actions();
     }
 }
 
@@ -4655,6 +4717,18 @@ static bool verify_overlay_layer_lifecycle(int *out_allocated) {
     NSView *second = (__bridge NSView *)p;
     ok = ok && second != first && second.layer != first.layer && second.superview == root
         && root.subviews.lastObject == second && second.shellHandle == h;
+    // A slot in an overlay box lies above Blood's overlay, whoever was put on top last.
+    Class box_class = NSClassFromString(@"UiSurfaceBox");
+    NSView *over = [[box_class alloc] initWithFrame:NSMakeRect(0, 0, 40, 40)];
+    NSView *under = [[box_class alloc] initWithFrame:NSMakeRect(0, 0, 40, 40)];
+    [over setValue:@YES forKey:@"over"];
+    [root addSubview:over positioned:NSWindowAbove relativeTo:mv];
+    [root addSubview:under positioned:NSWindowAbove relativeTo:second];
+    NSArray *stack = @[ mv, sib, under, second, over ];
+    ok = ok && !ui_shell_test_sync_overlay(h, (__bridge void *)root, (__bridge void *)mv, true, &p) && [root.subviews isEqualToArray:stack];
+    ok = ok && !ui_shell_test_sync_overlay(h, (__bridge void *)root, (__bridge void *)mv, true, &p) && [root.subviews isEqualToArray:stack];
+    [over setValue:@NO forKey:@"over"];
+    ok = ok && !ui_shell_test_sync_overlay(h, (__bridge void *)root, (__bridge void *)mv, true, &p) && root.subviews.lastObject == second;
     bool dismissed = ui_shell_test_sync_overlay(h, (__bridge void *)root, (__bridge void *)mv, false, &p);
     ok = ok && dismissed && p == NULL;
     blood_ui_close(h);

@@ -328,8 +328,8 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
     }
     ui.engine.grow_vec(mut fb.icons, decl.icons.len() + ghost_icons)
     ui.engine.grow_vec(mut fb.tris, std.num.max<u64>(decl.tris.len(), shown.tris.len()))
-    ui.engine.grow_vec(mut fb.images, decl.images.len())
-    ui.engine.grow_vec(mut fb.strokes, std.num.max<u64>(decl.strokes.len(), shown.live.len()))
+    ui.engine.grow_vec(mut fb.images, decl.images.len() + decl.rich_marks.len())
+    ui.engine.grow_vec(mut fb.strokes, std.num.max<u64>(decl.strokes.len(), shown.live.len()) + 2u64 * decl.rich_marks.len())
     let ml_fields: u64 = 0
     for mk in decl.marks { if mk.multiline_field { ml_fields += 1 } }
     let ghost_field_clips: u64 = 0
@@ -340,7 +340,7 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
         }
     }
     let pt_clip_bound = std.num.min<u64>(decl.paint_texts.len(), shown.id.len())
-    ui.engine.grow_vec(mut fb.clips, std.num.min<u64>(shown.clips.len() + rounded_clips + ax_run_clips + shown.field_slides.len() + ml_fields + ghost_field_clips + decl.paints.len() + shown.field_paints.len() + pt_clip_bound, ui.engine.MAX_CLIPS))
+    ui.engine.grow_vec(mut fb.clips, std.num.min<u64>(shown.clips.len() + rounded_clips + ax_run_clips + shown.field_slides.len() + ml_fields + ghost_field_clips + decl.paints.len() + shown.field_paints.len() + pt_clip_bound + decl.rich_marks.len(), ui.engine.MAX_CLIPS))
     fb.clip_index.ensure()
 }
 
@@ -379,7 +379,7 @@ fn resolve_band_clip(raw_ix: u32, cull_clip: ui.Rect) -> ui.Rect {
 /// Interns a rounded `ClipRect` into `fb.clips` through the frame's `ClipIndex` (O(1) per clip),
 /// returning `ui.MAX_CLIPS` on overflow (fail closed).
 @budget(max_heap_allocs: 0)
-priv fn intern_fb_clip(mut fb: FrameBuffers, clip: ui.Rect, radii: [f32; 4]) -> u32 {
+fn intern_fb_clip(mut fb: FrameBuffers, clip: ui.Rect, radii: [f32; 4]) -> u32 {
     let cr = ui.engine.clip_rect_rounded(safe_clip(clip), radii[0u64], radii[1u64], radii[2u64], radii[3u64])
     fb.clip_index.intern(mut fb.clips, cr)
 }
@@ -403,7 +403,7 @@ fn apply_quad_clip(q: ui.engine.QuadInst, clip: ui.Rect, radii: [f32; 4], mut fb
 }
 
 @budget(max_heap_allocs: 0)
-priv fn apply_image_clip(im: ui.engine.ImageInst, clip: ui.Rect, radii: [f32; 4], mut fb: FrameBuffers) -> ui.engine.ImageInst {
+fn apply_image_clip(im: ui.engine.ImageInst, clip: ui.Rect, radii: [f32; 4], mut fb: FrameBuffers) -> ui.engine.ImageInst {
     if !ui.has_clip_radii(radii) || !(clip.w > 0.0 && clip.h > 0.0) { return im }
     im.with_clip_ix(intern_fb_clip(mut fb, clip, radii))
 }
@@ -1552,16 +1552,19 @@ pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
     let pi: u64 = 0
     let fi: u64 = 0
     let ti: u64 = 0
-    while pi < decl.paints.len() || fi < shown.field_paints.len() || ti < decl.paint_texts.len() {
+    let mi: u64 = 0
+    while pi < decl.paints.len() || fi < shown.field_paints.len() || ti < decl.paint_texts.len() || mi < decl.rich_marks.len() {
         let pn = if pi < decl.paints.len() { decl.paints[pi].node.to_u64() } else { std.u64.MAX }
         let fn_ = if fi < shown.field_paints.len() { shown.field_paints[fi].node.to_u64() } else { std.u64.MAX }
         let tn = if ti < decl.paint_texts.len() { decl.paint_texts[ti].node.to_u64() } else { std.u64.MAX }
-        let target = std.num.min<u64>(pn, std.num.min<u64>(fn_, tn))
+        let mn = if mi < decl.rich_marks.len() { decl.rich_marks[mi].node.to_u64() } else { std.u64.MAX }
+        let target = std.num.min<u64>(std.num.min<u64>(pn, mn), std.num.min<u64>(fn_, tn))
         if target >= n || target >= shown.id.len() || target >= shown.exiting_from.to_u64()
             || target + 1 < cur.row || decl.id[target] != shown.id[target] {
             while pi < decl.paints.len() && decl.paints[pi].node.to_u64() == target { pi += 1 }
             while fi < shown.field_paints.len() && shown.field_paints[fi].node.to_u64() == target { fi += 1 }
             while ti < decl.paint_texts.len() && decl.paint_texts[ti].node.to_u64() == target { ti += 1 }
+            while mi < decl.rich_marks.len() && decl.rich_marks[mi].node.to_u64() == target { mi += 1 }
             continue
         }
         if cur.row <= target { encode_through(decl, shown, theme, gctx, target + 1, mut cur, mut bands, mut fb) }
@@ -1588,6 +1591,7 @@ pub fn encode_gpu(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens
         if ti < decl.paint_texts.len() && decl.paint_texts[ti].node.to_u64() == target {
             ti = emit_paint_texts_at(decl, shown, theme, target, ti, mut bands, mut fb)
         }
+        if mi < decl.rich_marks.len() && decl.rich_marks[mi].node.to_u64() == target { mi = emit_rich_marks_at(decl, shown, target, mi, mut bands, mut fb) }
     }
     encode_through(decl, shown, theme, gctx, shown.id.len(), mut cur, mut bands, mut fb)
     emit_sidecars_before(decl, shown, theme, gctx, std.u64.MAX, mut bands, mut fb)

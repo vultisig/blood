@@ -616,6 +616,14 @@ pub const FACE_BOLD: u8 = 3u8
 pub const FACE_MONO: u8 = 4u8
 pub const FACE_LIGHT: u8 = 5u8
 pub const FACE_TABULAR_MONO: u8 = 6u8
+/// Slanted, and the monospaced face in bold. Like those above they are the system's own. (7 is the
+/// Windows host's icon font.)
+pub const FACE_ITALIC: u8 = 8u8
+pub const FACE_SEMIBOLD_ITALIC: u8 = 9u8
+pub const FACE_BOLD_ITALIC: u8 = 10u8
+pub const FACE_MONO_BOLD: u8 = 11u8
+pub const FACE_MONO_ITALIC: u8 = 12u8
+pub const FACE_MONO_BOLD_ITALIC: u8 = 13u8
 pub const FACE_USER: u8 = 16u8
 
 namespace ui.engine

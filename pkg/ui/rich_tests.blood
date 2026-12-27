@@ -1,0 +1,524 @@
+/// The editor of many lines whose letters look different, without a window. Every shortcut it takes is
+/// held against the long way: a text built afresh.
+namespace ui
+
+struct RichApp { t: ui.RichText, w: f32 = 320.0, tapped: Option<ui.RichTap> = .None, texts: u64 = 0u64, picture: u32 = 0u32 }
+enum RichMsg { Edit { change: ui.FieldChange } }
+
+/// A small Markdown: "# " a heading, "- " a dot, "[ ] " and "[x] " a box, "``" a block, `*x*` bold with hidden
+/// stars, "_" slanted, "pic" a picture. Not the app's rules, but looks of every kind.
+priv fn rich_test_looks(t: [u16], mut carry: u32, mut out: Vec<ui.Look>) { rich_test_looks_with(t, mut carry, mut out, 5u32) }
+
+priv fn rich_begins(t: [u16], s: str) -> bool { if t.len < s.len { return false }; for i in 0u64..s.len { if t[i] != s.byte(i).to_u16() { return false } }; true }
+
+priv fn rich_test_looks_with(t: [u16], mut carry: u32, mut out: Vec<ui.Look>, picture: u32) {
+    let n = t.len.to_u32()
+    out.push(ui.Look { at: 0u32, len: n, what: .Leading { pt: 2.0 } })
+    if rich_begins(t, "``") { carry = 1u32 - carry; out.push(ui.Look { at: 0u32, len: n, what: .Mono }); return }
+    if carry == 1u32 { out.push(ui.Look { at: 0u32, len: n, what: .Mono }); out.push(ui.Look { at: 0u32, len: n, what: .Ground { color: ui.Color.srgb(1u8, 2u8, 3u8, 1.0) } }); return }
+    let is_big = rich_begins(t, "big")
+    let red = ui.Color.srgb(255u8, 0u8, 0u8, 1.0)
+    let mark = if rich_begins(t, "# ") || rich_begins(t, "- ") { 2u32 } else if rich_begins(t, "[ ] ") || rich_begins(t, "[x] ") { 4u32 } else { 0u32 }
+    if rich_begins(t, "# ") { out.push(ui.Look { at: 0u32, len: n, what: .Size { pt: 22.0 } }); out.push(ui.Look { at: 0u32, len: 2u32, what: .Lead { lead: ui.Lead {} } }); out.push(ui.Look { at: 0u32, len: n, what: .Space { above: 6.0, below: 4.0 } }) }
+    if rich_begins(t, "- ") { out.push(ui.Look { at: 0u32, len: 2u32, what: .Lead { lead: ui.Lead { shape: .Dot, x: 8.0, size: 4.0, ink: red } } }); out.push(ui.Look { at: 0u32, len: n, what: .Indent { first: 21.0, rest: 21.0 } }) }
+    if mark == 4u32 { out.push(ui.Look { at: 0u32, len: 4u32, what: .Lead { lead: ui.Lead { shape: .Box { on: rich_begins(t, "[x] ") }, x: 0.0, size: 16.0, ink: red, tag: 7u32 } } }); out.push(ui.Look { at: 0u32, len: n, what: .Indent { first: 24.0, rest: 24.0 } }) }
+    if mark > 0u32 { out.push(ui.Look { at: 0u32, len: mark, what: if n == mark { .Clear } else { .Hidden } }) }
+    if rich_begins(t, "pic") { out.push(ui.Look { at: 0u32, len: n, what: .Hidden }); out.push(ui.Look { at: 0u32, len: n, what: .Room { room: ui.LineRoom { image: ui.ImageId { raw: picture }, w: 60.0, h: 40.0, radius: 10.0, above: 6.0, below: 4.0, tag: 11u32 } } }) }
+    if is_big { out.push(ui.Look { at: 0u32, len: n, what: .Room { room: ui.LineRoom { image: ui.ImageId { raw: 6u32 }, w: 1200.0, h: 800.0, most_w: 640.0, most_h: 420.0, less: 10.0 } } }) }
+    let from = mark
+    while from < n {
+        let to = from + 1u32
+        while to < n && t[to.to_u64()] != t[from.to_u64()] { to += 1u32 }
+        if t[from.to_u64()] == 42u16 && to < n && to > from + 1u32 {
+            out.push(ui.Look { at: from, len: to + 1u32 - from, what: .Weight { face: ui.FACE_BOLD } })
+            out.push(ui.Look { at: from, len: 1u32, what: .Hidden })
+            out.push(ui.Look { at: to, len: 1u32, what: .Hidden })
+            out.push(ui.Look { at: from + 1u32, len: to - from - 1u32, what: .Tap { tag: 9u32 } })
+            // A second look cuts the first in pieces.
+            for q in from..to { if t[q.to_u64()] == 81u16 { out.push(ui.Look { at: q, len: 1u32, what: .Ink { color: red } }) } }
+            from = to
+        } else if t[from.to_u64()] == 95u16 && to < n { out.push(ui.Look { at: from, len: to + 1u32 - from, what: .Italic }); out.push(ui.Look { at: from, len: to + 1u32 - from, what: .Strike }); from = to }
+        from += 1u32
+    }
+}
+
+/// Return in a "- " line begins another; on an empty one the list ends.
+priv fn rich_test_enter(t: [u16], at: u64) -> Option<ui.RichEdit> {
+    let from = at
+    while from > 0u64 && t[from - 1u64] != 10u16 { from -= 1u64 }
+    if at < from + 2u64 || t[from] != 45u16 || t[from + 1u64] != 32u16 { return .None }
+    if at == from + 2u64 { return .Some(ui.RichEdit { at: from, len: 2u64, with: [], sel: from }) }
+    .Some(ui.RichEdit { at, len: 0u64, with: [10u16, 45u16, 32u16], sel: at + 3u64 })
+}
+
+priv fn rich_test_back(t: [u16], at: u64) -> Option<ui.RichEdit> {
+    if at >= 2u64 && t[at - 1u64] == 32u16 && t[at - 2u64] == 45u16 && (at == 2u64 || t[at - 3u64] == 10u16) { return .Some(ui.RichEdit { at: at - 2u64, len: 2u64, with: [], sel: at - 2u64 }) }
+    .None
+}
+
+priv fn rich_draw(s: RichApp, mut v: ui.View<RichMsg>) {
+    v.scroll("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 5.0) })
+        v.rich_editor("f", "Note", s.t, ui.RichSpec { width: s.w, min_h: 198.0, base: ui.RichBase { size: 13.0, ink: ui.Color.srgb(9u8, 9u8, 9u8, 1.0) }, style: st }, |move c| RichMsg.Edit { change: move c })
+    }
+}
+
+priv fn rich_on(mut s: RichApp, move msg: RichMsg, move cmds: ui.Cmds<RichMsg>) -> ui.Cmds<RichMsg> {
+    match move msg {
+        .Edit { change } => {
+            let did = s.t.apply_change(move change, rich_test_looks, rich_test_enter, rich_test_back)
+            if did.text { s.texts += 1u64 }
+            if did.tapped is .Some(_) { s.tapped = did.tapped }
+        }
+    }
+    move cmds
+}
+
+priv struct RichRig { w: ui.Scene<RichMsg>, sh: ui.Window, s: RichApp }
+
+priv fn rich_rig(text: str) -> RichRig {
+    let r = RichRig { w: ui.Scene.new<RichMsg>(340.0, 200.0), sh: ui.Window.headless(ui.tokens.Theme.Dark), s: RichApp { t: ui.RichText.new(text, rich_test_looks) } }
+    r.step()
+    r.send(.Focus { id: rich_id() })
+    r
+}
+priv fn rich_id() -> ui.Id { ui.key("page").child("f") }
+priv fn RichRig.step(mut r: RichRig) { let _ = r.w.step_with(r.s, mut r.sh, ui.OutlineText {}, rich_draw) }
+priv fn RichRig.send(mut r: RichRig, move input: ui.Input) { r.w.input_with(mut r.s, input, rich_draw, rich_on); r.step() }
+priv fn RichRig.key(mut r: RichRig, key: ui.KeyIn, cmd: bool = false, shift: bool = false) { r.send(.Key { key, mods: ui.Mods { cmd, shift } }) }
+priv fn RichRig.type_in(mut r: RichRig, text: str) { r.send(.Commit { text: text.clone(), composed: false }) }
+/// Frames until nothing is left to do.
+priv fn RichRig.rest(mut r: RichRig) { for _ in 0u64..200u64 { if r.w.pending is .Idle { return }; r.step() } }
+priv fn RichRig.text(r: RichRig) -> str { r.s.t.with_bytes(|b: [u8]| -> str { std.text.from_utf8_lossy(b) }) ?? "" }
+priv fn RichRig.select(mut r: RichRig, at: u64, len: u64) { r.s.t.select(at, len); r.w.pending = r.w.pending.join(.Rebuild(.Msg)); r.step() }
+
+/// Where on the screen the caret before byte `at` is.
+priv fn RichRig.point(r: RichRig, at: u64) -> (f32, f32) {
+    let node = r.w.slab.v.decl.find(rich_id()) ?? 0u32
+    let box = r.w.slab.shown.presented[node.to_u64()]
+    let p = r.s.t.ask((0.0f32, 0.0f32), |s: RichBook| -> (f32, f32) { let p = s.place(at); (p.x, p.y + p.h / 2.0) })
+    (box.x + 10.0 + p.0, box.y + 5.0 + p.1)
+}
+priv fn RichRig.click(mut r: RichRig, x: f32, y: f32) { r.send(.Down { x, y }); r.send(.Up { x, y }) }
+
+/// The table, looks and rows of `t` as those of a text built afresh from the same bytes.
+priv fn rich_like_new(t: ui.RichText) -> bool {
+    t.ask(false, |s: RichBook| -> bool {
+        let other = ui.RichText.new(std.text.from_utf8_lossy(s.text.view_of()), rich_test_looks)
+        let good = true
+        provide { PlainRichMeasure } {
+            other.tell(|mut o: RichBook| {
+                o.fit(s.width, s.base, s.fonts)
+                let _ = o.set_between(0.0, 1.0e9)
+                good = o.at.len() == s.at.len() && s.more.len() == s.at.len()
+                for i in 0u64..(if good { s.at.len() } else { 0u64 }) {
+                    let (a, b) = (s.at[i], o.at[i])
+                    if a.bytes != b.bytes || a.units != b.units || a.carry != b.carry || s.more[i].looks.len() != o.more[i].looks.len() { good = false; break }
+                    for k in 0u64..s.more[i].looks.len() { if s.more[i].looks[k].at != o.more[i].looks[k].at || s.more[i].looks[k].len != o.more[i].looks[k].len { good = false } }
+                    if !s.more[i].laid.ok { continue }
+                    if a.h != b.h || s.more[i].laid.rows.len() != o.more[i].laid.rows.len() || s.more[i].laid.pieces.len() != o.more[i].laid.pieces.len() { good = false }
+                }
+            })
+        }
+        other.close()
+        good
+    })
+}
+
+priv fn rich_next(mut seed: u64, n: u64) -> u64 { seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64); (seed >> 33u64) % n }
+
+/// All the letters of the frame, in the order they are drawn.
+priv fn RichRig.drawn(r: RichRig) -> str {
+    let out = ""
+    for p in r.w.slab.v.decl.paint_texts { out.push(std.text.from_utf8_lossy(r.w.slab.v.decl.bytes.view_of()[p.byte_off.to_u64()..(p.byte_off + p.byte_len).to_u64()])) }
+    out
+}
+
+const RICH_SAMPLE: str = "# A heading\nplain words with *bold ones* and _slanted ones_ in a line that is long enough to go on in a second row, or a third\n- a dot\n- \n[ ] a box\n[x] ticked\n``\ncode *not bold*\n``\npic\n\nend 🔋 bätterý 漢字"
+
+test "a rich text sets hidden letters as nothing, indents, leaves room for pictures and measures only what it shows" {
+    let r = rich_rig(RICH_SAMPLE)
+    r.rest()
+    assert rich_like_new(r.s.t)
+    r.s.t.ask((), |s: RichBook| {
+        assert s.at.len() == 12u64
+        // The heading's mark takes no place, and its letters begin at the edge.
+        let l: view RichLaid = s.more[0u64].laid
+        assert l.pieces.len() == 1u64 && l.pieces[0u64].from == 2u32 && l.pieces[0u64].x == 0.0
+        assert l.rows[0u64].y == 6.0
+        // Three fonts and four hidden stars; the line has several rows, none wider than the text.
+        let p: view RichLaid = s.more[1u64].laid
+        assert p.rows.len() >= 3u64
+        for r in p.rows { let last = p.pieces[(r.piece + r.pieces).to_u64() - 1u64]; assert last.x + last.w <= s.width + 8.0 }
+        let star = false
+        for k in p.pieces { for q in k.from..k.to { if s.text[12u64 + q.to_u64()] == 42u8 { star = true } } }
+        assert !star
+        // A list goes on under its words, and an empty item keeps its place with its mark not drawn.
+        assert s.more[2u64].laid.rows[0u64].x == 21.0 && s.more[3u64].laid.spans[0u64].clear
+        assert s.more[9u64].laid.h == s.more[9u64].laid.bottom + 2.0 + 50.0
+    })
+}
+
+test "the caret steps over hidden letters, up and down keep the column, and a mark before a line is passed whole" {
+    let r = rich_rig("ab *cd* ef\n- item\nlast")
+    r.select(3u64, 0u64)
+    // In front of the first star; one step on it is behind it and before "c", which looks the same.
+    r.key(.Right); assert r.s.t.selection() == (4u64, 0u64)
+    r.key(.Right); assert r.s.t.selection() == (5u64, 0u64)
+    r.key(.Right); assert r.s.t.selection() == (6u64, 0u64)
+    r.key(.Right); assert r.s.t.selection() == (7u64, 0u64)
+    r.key(.Left); assert r.s.t.selection() == (6u64, 0u64)
+    // Behind the dot's mark; back from there is the end of the line above.
+    r.select(13u64, 0u64)
+    r.key(.Left); assert r.s.t.selection() == (10u64, 0u64)
+    r.key(.Right); assert r.s.t.selection() == (13u64, 0u64)
+    r.key(.Down); r.key(.Up); assert r.s.t.selection().0 >= 13u64
+    // Over a shorter line and back in the column it came from.
+    let c = rich_rig("a long line of words\nab\nanother long line")
+    c.select(12u64, 0u64)
+    c.key(.Down); assert c.s.t.selection() == (23u64, 0u64)
+    c.key(.Down); assert c.s.t.selection() == (36u64, 0u64)
+    c.key(.Up); c.key(.Up); assert c.s.t.selection() == (12u64, 0u64)
+    r.key(.End); assert r.s.t.selection() == (17u64, 0u64)
+    r.key(.Home); assert r.s.t.selection() == (13u64, 0u64)
+    r.key(.Down, false, true)
+    assert r.s.t.selection().0 == 13u64 && r.s.t.selection().1 >= 5u64
+}
+
+test "typing, Return and Backspace go through the app's own answers, and undo knows them" {
+    let r = rich_rig("- one")
+    r.key(.Enter); r.type_in("two")
+    assert r.text() == "- one\n- two"
+    r.key(.Enter); r.key(.Enter)
+    assert r.text() == "- one\n- two\n"
+    assert rich_like_new(r.s.t)
+    r.key(.Char { ch: 'z' }, true)
+    assert r.text() == "- one\n- two\n- "
+    r.key(.Char { ch: 'z' }, true); r.key(.Char { ch: 'z' }, true)
+    assert r.text() == "- one\n- "
+    r.key(.Char { ch: 'z' }, true)
+    assert r.text() == "- one" && r.s.t.selection() == (5u64, 0u64)
+    r.key(.Char { ch: 'z' }, true, true); r.key(.Char { ch: 'z' }, true, true)
+    assert r.text() == "- one\n- two"
+    r.select(8u64, 0u64)
+    r.key(.Backspace)
+    assert r.text() == "- one\ntwo"
+    r.key(.Backspace)
+    assert r.text() == "- onetwo"
+    // Letters typed in one go are one step, a click or an arrow begins another.
+    let c = rich_rig("")
+    for ch in [97u32, 98u32, 99u32] { c.key(.Char { ch }) }
+    c.key(.Left); c.key(.Char { ch: 100u32 })
+    assert c.text() == "abdc"
+    c.key(.Char { ch: 'z' }, true); assert c.text() == "abc" && c.s.t.selection() == (2u64, 0u64)
+    c.key(.Char { ch: 'z' }, true); assert c.text() == ""
+    // What was selected when it went is selected when it is back.
+    let d = rich_rig("one two three")
+    d.select(4u64, 3u64); d.key(.Backspace)
+    assert d.text() == "one  three"
+    d.key(.Char { ch: 'z' }, true); assert d.text() == "one two three" && d.s.t.selection() == (4u64, 3u64)
+    // The app's own edit is one step, with the selection it asks for.
+    assert r.s.t.edit(ui.RichEdit { at: 2u64, len: 3u64, with: [42u16, 111u16, 42u16], sel: 3u64, sel_len: 1u64 }, rich_test_looks)
+    assert r.text() == "- *o*two" && r.s.t.selection() == (3u64, 1u64)
+    r.w.pending = r.w.pending.join(.Rebuild(.Msg)); r.step()
+    r.key(.Char { ch: 'z' }, true)
+    assert r.text() == "- onetwo"
+}
+
+test "a click ticks a box or opens a link without moving the caret, and elsewhere it places the caret" {
+    let r = rich_rig("ab *cd* ef\n[ ] milk\nplain words")
+    r.select(2u64, 0u64)
+    let (x, y) = r.point(15u64)
+    r.click(x - 14.0, y)
+    assert r.s.tapped == .Some(ui.RichTap { tag: 7u32, at: 11u64 }) && r.s.t.selection() == (2u64, 0u64)
+    let (lx, ly) = r.point(5u64)
+    r.click(lx, ly)
+    assert r.s.tapped == .Some(ui.RichTap { tag: 9u32, at: 4u64 }) && r.s.t.selection() == (2u64, 0u64)
+    assert r.s.texts == 0u64
+    // The tap says where its look begins, whichever piece of it was clicked.
+    let c = rich_rig("a *linkQed words* b")
+    let (qx, qy) = c.point(12u64)
+    c.click(qx, qy)
+    assert c.s.tapped == .Some(ui.RichTap { tag: 9u32, at: 3u64 })
+    let (px, py) = r.point(22u64)
+    r.click(px + 1.0, py)
+    assert r.s.t.selection() == (22u64, 0u64)
+    // In the margin beside a line, above the text and under it.
+    r.click(2.0, py); assert r.s.t.selection() == (20u64, 0u64)
+    r.click(px, 1.0); assert r.s.t.selection().0 < 4u64 && r.s.t.selection().1 == 0u64
+    r.click(12.0, 190.0); assert r.s.t.selection() == (31u64, 0u64)
+    r.click(px + 1.0, py)
+    // Past a line's end.
+    r.click(300.0, py)
+    assert r.s.t.selection() == (31u64, 0u64)
+    // By words: the same place twice within the time.
+    r.w.eph.field_press = ui.engine.FieldPress { clicks: 2u32 }
+    let _ = ui.engine.place_field_hit(mut r.w, rich_id(), px + 1.0, .None)
+}
+
+test "after any edits the text, its lines and looks are those of a text built afresh, and undo gives the first one back" {
+    let r = rich_rig(RICH_SAMPLE)
+    let bits: [str; 12] = ["a", " ", "*", "\n", "- ", "``\n", "漢", "\r\n", "🔋", "word word ", "_", "pic\n"]
+    let seed = 7u64
+    let edits = 0u64
+    for round in 0u64..300u64 {
+        let units = r.s.t.with_units(|u: [u16]| -> u64 { u.len }) ?? 0u64
+        let at = rich_next(mut seed, units + 1u64)
+        let len = if rich_next(mut seed, 3u64) == 0u64 { std.num.min<u64>(rich_next(mut seed, 20u64), units - at) } else { 0u64 }
+        r.s.t.select(at, len)
+        r.w.pending = r.w.pending.join(.Rebuild(.Msg)); r.step()
+        let before = r.s.texts
+        match rich_next(mut seed, 5u64) { 0u64 => r.key(.Backspace), 1u64 => r.key(.Enter), 2u64 => r.key(.Delete), _ => r.type_in(bits[rich_next(mut seed, 12u64)]) }
+        edits += r.s.texts - before
+        if !rich_like_new(r.s.t) { assert round == 1000u64 }
+        // The places of the two countings agree.
+        r.s.t.ask((), |s: RichBook| { let b = s.snap(rich_next(mut seed, s.text.len() + 1u64)); assert s.byte_of(s.unit_of(b)) == b })
+    }
+    assert edits > 150u64
+    for _ in 0u64..edits { r.key(.Char { ch: 'z' }, true) }
+    assert r.text() == RICH_SAMPLE && rich_like_new(r.s.t)
+    for _ in 0u64..edits { r.key(.Char { ch: 'z' }, true, true) }
+    assert r.text() != RICH_SAMPLE && rich_like_new(r.s.t)
+}
+
+test "a key sets one line and draws the rows in view, however long the text is" {
+    let long = ""
+    for i in 0u64..3000u64 { long.push("- line $i of *many* words\n") }
+    let r = rich_rig(long)
+    r.rest()
+    r.select(40u64, 0u64)
+    let was = r.s.t.ask(0u64, |s: RichBook| -> u64 { s.set })
+    r.type_in("x")
+    assert r.s.t.ask(0u64, |s: RichBook| -> u64 { s.set }) == was + 1u64
+    let d: view ui.engine.Decl = r.w.slab.v.decl
+    // Three pieces a line and some twelve lines in 200 points.
+    assert d.paint_texts.len() > 20u64 && d.paint_texts.len() < 60u64
+    assert d.bytes.len() < 6000u64
+    // The end of the text: its lines are drawn in the frame of the key itself.
+    r.key(.End, true)
+    r.s.t.select(1_000_000u64, 0u64)
+    r.w.pending = r.w.pending.join(.Rebuild(.Msg)); r.step(); r.rest()
+    let seen = false
+    for p in r.w.slab.v.decl.paint_texts {
+        let b = std.text.from_utf8_lossy(r.w.slab.v.decl.bytes.view_of()[p.byte_off.to_u64()..(p.byte_off + p.byte_len).to_u64()])
+        if b.contains("line 2999 of") { seen = true }
+    }
+    assert seen
+    // Only what is near the view knows where its letters stand; the height of all the others is measured.
+    r.s.t.ask((), |s: RichBook| {
+        let (laid, known) = (0u64, 0u64)
+        for i in 0u64..s.at.len() { if s.more[i].laid.ok { laid += 1u64 }; if s.at[i].known { known += 1u64 } }
+        assert laid <= RICH_LAID && known == s.at.len()
+    })
+}
+
+test "a composition stands in its line until it is accepted, and an input method's places count from what it was told" {
+    let r = rich_rig("ab *cd* ef\nnext")
+    r.select(9u64, 0u64)
+    r.send(.Preedit { text: "かな", cursor_start: 6u32, cursor_end: 6u32 })
+    assert r.text() == "ab *cd* ef\nnext"
+    assert r.drawn().contains("かな")
+    assert r.w.slab.shown.ime_cursor.sel_start == 9u32 && r.w.slab.shown.ime_text_len == 15u32
+    r.send(.Commit { text: "仮名", composed: true })
+    assert r.text() == "ab *cd* e仮名f\nnext" && !r.drawn().contains("かな")
+    assert rich_like_new(r.s.t)
+    r.send(.SelectText { start: 9u32, end: 11u32 })
+    assert r.s.t.selection() == (9u64, 2u64)
+    // Far into a long text the places are counted from the part that was told.
+    let long = ""
+    for i in 0u64..2000u64 { long.push("line $i ä\n") }
+    let f = rich_rig(long)
+    f.select(15_000u64, 0u64); f.rest()
+    let at = f.w.slab.shown.ime_cursor.sel_start
+    assert f.w.slab.shown.ime_text_len <= 4096u32 && at < 4096u32
+    f.send(.SelectText { start: at - 3u32, end: at })
+    assert f.s.t.selection() == (14_997u64, 3u64)
+}
+
+test "copy, cut and paste carry the plain text with its lines, and a wiped text leaves no undo" {
+    let r = rich_rig("one *two*\nthree")
+    r.key(.Char { ch: 'a' }, true); r.key(.Char { ch: 'c' }, true)
+    assert r.w.clipboard == "one *two*\nthree"
+    r.select(3u64, 7u64); r.key(.Char { ch: 'x' }, true)
+    assert r.text() == "onethree" && r.w.clipboard == " *two*\n"
+    r.key(.Char { ch: 'v' }, true)
+    assert r.text() == "one *two*\nthree"
+    r.s.t.wipe()
+    r.w.pending = r.w.pending.join(.Rebuild(.Msg)); r.step()
+    assert r.text() == "" && r.s.t.is_live()
+    r.key(.Char { ch: 'z' }, true)
+    assert r.text() == ""
+    r.type_in("new")
+    assert r.text() == "new" && rich_like_new(r.s.t)
+    r.s.t.close()
+    assert !r.s.t.is_live() && r.s.t.len() == 0u64 && ui.RichText.none().len() == 0u64
+    r.w.pending = r.w.pending.join(.Rebuild(.Msg)); r.step()
+}
+
+test "a picture that comes late sets only its own line, and a box draws its tick" {
+    let r = rich_rig("[x] done\nwords\npic")
+    r.rest()
+    assert r.w.slab.v.decl.rich_marks.len() == 2u64
+    r.sh.core.encode(r.w.slab.v.decl, r.w.slab.shown, .Paint)
+    assert r.sh.core.fb.images.len() == 1u64 && r.sh.core.fb.strokes.len() == 2u64
+    let set = r.s.t.ask(0u64, |s: RichBook| -> u64 { s.set })
+    r.s.t.relook(.Some(7u32), rich_test_looks)
+    r.w.pending = r.w.pending.join(.Rebuild(.Msg)); r.step()
+    assert r.s.t.ask(0u64, |s: RichBook| -> u64 { s.set }) == set + 1u64
+    // Not there: its line has no room under it, and is found by its tag when the picture comes.
+    let none = 0u32
+    r.s.t.relook(.None, |t: [u16], mut c: u32, mut o: Vec<ui.Look>| { rich_test_looks_with(t, mut c, mut o, none) })
+    r.w.pending = r.w.pending.join(.Rebuild(.Msg)); r.step()
+    let low = r.s.t.ask(0.0f32, |s: RichBook| -> f32 { s.at[2u64].h })
+    r.s.t.relook(.Some(11u32), rich_test_looks)
+    r.w.pending = r.w.pending.join(.Rebuild(.Msg)); r.step()
+    assert r.s.t.ask(0.0f32, |s: RichBook| -> f32 { s.at[2u64].h }) == low + 50.0
+}
+
+test "a picture is fitted to the text and its limits, again when the text gets another width" {
+    let r = rich_rig("big")
+    let size = r.w.slab.v.decl.rich_marks[0u64].at
+    // 320 less the padding, less 10.
+    assert size.w == 290.0 && size.h == std.f32.round(290.0 * 2.0 / 3.0)
+    r.s.w = 1400.0
+    r.w.pending = r.w.pending.join(.Rebuild(.Msg)); r.step()
+    let wide = r.w.slab.v.decl.rich_marks[0u64].at
+    assert wide.h == 420.0 && wide.w == 630.0
+}
+
+test "lines end where AppKit's do, and a selection may begin in hidden letters where a caret may not" {
+    let r = rich_rig("a\u{85}b\u{2028}c\u{2029}d\re\r\nf\n*gh*")
+    assert r.s.t.ask(0u64, |s: RichBook| -> u64 { s.at.len() }) == 7u64
+    assert rich_like_new(r.s.t)
+    // A line feed behind a return makes one line break of two halves, and parting them makes two.
+    let c = rich_rig("a\rb")
+    c.select(2u64, 0u64); c.key(.Enter)
+    assert c.text() == "a\r\nb" && c.s.t.ask(0u64, |s: RichBook| -> u64 { s.at.len() }) == 2u64 && rich_like_new(c.s.t)
+    r.select(13u64, 0u64)
+    r.key(.Right, false, true); r.key(.Right, false, true)
+    assert r.s.t.selection() == (13u64, 2u64)
+    assert (r.s.t.with_text(|t: str| -> bool { t.contains("*gh*") }) ?? false)
+}
+
+struct RichChords { t: ui.RichText, said: str = "" }
+
+/// The editor under keys of the app: B, X with Shift, a quote, and Z, which is the editor's.
+priv fn rich_chord_draw(s: RichChords, mut v: ui.View<u64>) {
+    v.col("all", ui.Box.fill()) { mut v =>
+        v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, 1u64)
+        v.key(.Char { ch: 'x' }, ui.Mods { cmd: true, shift: true }, 2u64)
+        v.key(.Char { ch: '\'' }, ui.Mods { cmd: true }, 3u64)
+        v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, 4u64)
+        v.rich_editor("f", "Note", s.t, ui.RichSpec { width: 300.0, base: ui.RichBase { ink: ui.Color.clear() } }, |move _c| 9u64)
+    }
+}
+priv fn rich_chord_on(mut s: RichChords, move m: u64, move c: ui.Cmds<u64>) -> ui.Cmds<u64> { s.said.push("$m "); c }
+
+test "chords the editor does not know go to the app's own keys, and those it knows do not" {
+    let s = RichChords { t: ui.RichText.new("abc", rich_test_looks) }
+    let w = ui.Scene.new<u64>(320.0, 200.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, rich_chord_draw)
+    w.input_with(mut s, ui.Input.Focus { id: ui.key("all").child("f") }, rich_chord_draw, rich_chord_on)
+    let keys: [(u32, bool); 4] = [('b', false), ('x', true), ('\'', false), ('z', false)]
+    for k in keys { w.input_with(mut s, ui.Input.Key { key: .Char { ch: k.0 }, mods: ui.Mods { cmd: true, shift: k.1 } }, rich_chord_draw, rich_chord_on) }
+    assert s.said == "1 2 3 9 "
+}
+
+/// Four keys in a row under the bar are enough: what else the machine does only adds to the others.
+test "a key, its frame and what a screen reader is told take less than a millisecond in a note of 100,000 bytes" {
+    provide { std.sys.Clock.Live } {
+        let text = ""
+        while text.len < 100_000u64 { text.push(RICH_SAMPLE); text.push("\n") }
+        let r = rich_rig(text)
+        r.rest()
+        r.select(50_000u64, 0u64)
+        let best = std.u64.MAX
+        let told: Vec<u8> = []
+        for _ in 0u64..1000u64 {
+            if best < 1_000_000u64 { break }
+            let from = std.sys.Clock.now()
+            for k in 0u64..4u64 { r.key(.Char { ch: 98u32 + k.to_u32() }); r.s.t.tell(|mut s: RichBook| { let _ = s.tell_host(7u64, mut told) }) }
+            best = std.num.min<u64>(best, (std.sys.Clock.now() - from) / 4u64)
+        }
+        assert best < 1_000_000u64
+    }
+}
+
+priv fn rich_run_c(argv: Vec<str>) -> (i32, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0u64])
+    for i in 1u64..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    try { (0i32, std.sys.Process.run(cmd)?.stdout.clone()) } catch { std.sys.Nonzero { .. } => (1i32, ""), _ => ? }
+}
+
+/// All that the host is to be told now, each message behind its length.
+priv fn RichRig.tell(r: RichRig, mut all: Vec<u8>) {
+    let more = true
+    while more {
+        let one: Vec<u8> = []
+        r.s.t.tell(|mut s: RichBook| { let (m, _) = s.tell_host(7u64, mut one); more = m })
+        rich_u32(mut all, one.len().to_u32())
+        all.push_bytes(one.view_of())
+    }
+}
+
+test "a screen reader is told the pieces that change, and has the whole text, the selection and its place" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_text_area")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe = td.join("area")?
+        assert rich_run_c(["clang", "-std=c11", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-Ipkg/ui", "pkg/ui/ui_text_area_test.c", "-lm", "-o", exe.clone()])?.0 == 0i32
+        assert rich_run_c([exe.clone()])?.0 == 0i32
+        let r = rich_rig(RICH_SAMPLE)
+        let all: Vec<u8> = []
+        let seed = 11u64
+        let bits: [str; 6] = ["a", "*", "\n", "漢", "🔋", "word word "]
+        r.tell(mut all)
+        for _ in 0u64..60u64 {
+            let units = r.s.t.with_units(|u: [u16]| -> u64 { u.len }) ?? 0u64
+            r.select(rich_next(mut seed, units + 1u64), rich_next(mut seed, 4u64))
+            match rich_next(mut seed, 4u64) { 0u64 => r.key(.Backspace), 1u64 => r.key(.Char { ch: 'z' }, true), _ => r.type_in(bits[rich_next(mut seed, 6u64)]) }
+            // Now and then two edits come before the host is told.
+            if rich_next(mut seed, 4u64) > 0u64 { r.tell(mut all) }
+        }
+        r.select(20u64, 6u64)
+        r.tell(mut all)
+        let file = td.join("told")?
+        std.sys.Fs.write(file, all)?
+        let (code, said) = rich_run_c([exe.clone(), file.clone()])?
+        let (x, y) = r.point(r.s.t.ask(0u64, |s: RichBook| -> u64 { s.byte_of(20u64) }))
+        let cut = std.text.find(said, "\n") ?? 0u64
+        assert code == 0i32 && said[cut + 1u64..said.len] == r.text()
+        let nums = std.text.split_whitespace(said[0u64..cut])
+        let units = r.s.t.with_units(|u: [u16]| -> u64 { u.len }) ?? 0u64
+        assert nums[1u64] == "${units}" && nums[2u64] == "20" && nums[3u64] == "26"
+        // The selection's left edge is the caret's, and its row's middle is as far down.
+        let place = r.s.t.ask((0.0f32, 0.0f32), |s: RichBook| -> (f32, f32) { (s.ox, s.oy) })
+        assert std.f32.abs(place.0 - 10.0) < 0.01 && y > place.1
+        let left = std.num.parse_f64(nums[4u64])?.to_f32()
+        assert std.f32.abs(left - x) < 0.02
+    }
+}
+
+test "a long text goes to the host in several messages, and one that lost the thread gets all of it" {
+    let text = ""
+    while text.len < 1_200_000u64 { text.push("some words of a long text, line after line\n") }
+    let r = rich_rig(text)
+    let sizes: Vec<u64> = []
+    let more = true
+    while more {
+        let one: Vec<u8> = []
+        r.s.t.tell(|mut s: RichBook| { let (m, _) = s.tell_host(7u64, mut one); more = m })
+        sizes.push(one.len())
+    }
+    assert sizes.len() == 3u64
+    for n in sizes { assert n < ui.engine.SYS_MAX_BYTES }
+    let next: Vec<u8> = []
+    r.select(0u64, 0u64)
+    r.type_in("x")
+    r.s.t.tell(|mut s: RichBook| { let _ = s.tell_host(7u64, mut next) })
+    assert next.len() < 20_000u64
+    r.s.t.tell(|mut s: RichBook| { s.told = false; let _ = s.tell_host(7u64, mut next) })
+    assert next.len() > 500_000u64
+}

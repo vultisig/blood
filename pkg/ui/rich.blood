@@ -1,0 +1,1055 @@
+/// A text of many lines whose letters look different: the store that [[View.rich_editor]] edits.
+///
+/// Covers [[RichText]], [[RichText.new]], [[RichText.apply_change]], [[RichText.edit]],
+/// [[RichText.relook]], [[RichText.with_units]], [[RichText.selection]], [[RichText.wipe]],
+/// [[RichText.close]], [[Look]] and [[RichEdit]].
+///
+/// The app says how a line looks, one line at a time; the text itself never changes for its look. Places
+/// that the app sees are UTF-16 units, as AppKit counts them. The text, its undo and what is lent to the
+/// app lie in blocks that are overwritten when they are left and by [[RichText.wipe]].
+namespace ui
+
+/// The longest text, in UTF-8 bytes. An edit that would make it longer does nothing.
+pub const RICH_CAP: u64 = 16_777_216u64
+/// Undo keeps this many bytes of what was taken out and put in.
+const RICH_UNDO_BYTES: u64 = 1_048_576u64
+const RICH_UNDO_STEPS: u64 = 1000u64
+/// Above this many lines whose letters' places are known, those out of view give them up.
+const RICH_LAID: u64 = 400u64
+
+/// `len` units at `at` become `with`; then `sel_len` units at `sel` are selected, counted in the text
+/// after the edit.
+pub struct RichEdit { at: u64, len: u64, with: Vec<u16>, sel: u64, sel_len: u64 = 0u64 }
+
+/// What a change did.
+@derive(Copy)
+pub struct RichDid {
+    /// The text is another one.
+    text: bool = false
+    /// A click on something with a tag.
+    tapped: Option<ui.RichTap> = .None
+}
+
+/// `at` is the unit where the look `Tap` or `Lead` begins that was clicked.
+@derive(Copy, Eq, Show)
+pub struct RichTap { tag: u32, at: u64 }
+
+/// One line with its line break. The last one has none and may be empty. `known`: its height was measured.
+@derive(Copy)
+struct RichLineAt { bytes: u32, units: u32, h: f32, carry: u32, known: bool = false }
+
+/// What only a line that is looked at needs. The places in `looks` are bytes of the line.
+struct RichMore { looks: Vec<Look> = [], laid: RichLaid = RichLaid {} }
+
+struct RichStep { at: u64, gone: Vec<u8>, came: Vec<u8>, before: ui.FieldSelection, after: ui.FieldSelection }
+
+/// A composition: `text` in place of bytes `lo..hi`.
+struct RichMark { text: Vec<u8> = [], lo: u64 = 0u64, hi: u64 = 0u64, from: u64 = 0u64, to: u64 = 0u64 }
+
+struct RichBook {
+    text: Vec<u8> = []
+    rev: u64 = 1u64
+    sel: ui.FieldSelection = ui.FieldSelection {}
+    at: Vec<RichLineAt> = []
+    more: Vec<RichMore> = []
+    undo: Vec<RichStep> = []
+    redo: Vec<RichStep> = []
+    undo_bytes: u64 = 0u64
+    /// Letters typed now go into the last step.
+    typing: bool = false
+    mark: RichMark = RichMark {}
+    width: f32 = 0.0
+    base: RichBase = RichBase { ink: ui.Color.clear() }
+    fonts: u64 = 0u64
+    tap: Option<ui.RichTap> = .None
+    /// The part of the text's height that the last frame showed.
+    top: f32 = 0.0
+    bottom: f32 = 0.0
+    caret_ink: Option<ui.Color> = .None
+    selection_ink: Option<ui.Color> = .None
+    /// Where the part of the text begins that an input method sees.
+    ime: u64 = 0u64
+    /// How many lines were set since the text began.
+    set: u64 = 0u64
+    /// The host's copy for a screen reader: whether it has one, how long it is, and how many bytes from its
+    /// beginning and its end are still these.
+    told: bool = false
+    told_len: u64 = 0u64
+    told_a: u64 = 0u64
+    told_z: u64 = 0u64
+    /// Where the last frame had the text's corner in the window, and how large it drew a point.
+    ox: f32 = 0.0
+    oy: f32 = 0.0
+    zoom: f32 = 1.0
+}
+
+/// A handle to one text. Copying it copies no text. Belongs to the thread that made it.
+@derive(Copy, Eq)
+pub struct RichText { priv book: u64 = 0u64 }
+
+impl std.Show for RichText {
+    fn show(x: Self, mut s: str) { s.push("<text>") }
+}
+
+/// What ends a line, as `getLineStart` has it: a line feed, a return with or without one, U+0085,
+/// U+2028 or U+2029. Its length at `p`, or 0.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rich_break(b: [u8], p: u64) -> u64 {
+    let c = b[p]
+    if c == 10u8 { return 1u64 }
+    if c == 13u8 { return if p + 1u64 < b.len && b[p + 1u64] == 10u8 { 2u64 } else { 1u64 } }
+    if c == 0xC2u8 { return if p + 1u64 < b.len && b[p + 1u64] == 0x85u8 { 2u64 } else { 0u64 } }
+    if c == 0xE2u8 && p + 2u64 < b.len && b[p + 1u64] == 0x80u8 && (b[p + 2u64] == 0xA8u8 || b[p + 2u64] == 0xA9u8) { return 3u64 }
+    0u64
+}
+
+/// How many bytes of the line `b` come before its line break.
+@budget(max_heap_allocs: 0)
+fn rich_body(b: [u8]) -> u64 {
+    let n = b.len
+    if n == 0u64 { return 0u64 }
+    if b[n - 1u64] == 10u8 { return if n >= 2u64 && b[n - 2u64] == 13u8 { n - 2u64 } else { n - 1u64 } }
+    if b[n - 1u64] == 13u8 { return n - 1u64 }
+    if n >= 2u64 && rich_break(b, n - 2u64) == 2u64 { return n - 2u64 }
+    if n >= 3u64 && rich_break(b, n - 3u64) == 3u64 { return n - 3u64 }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+fn rich_count_units(b: [u8]) -> u64 {
+    let n = 0u64
+    for c in b { if (c & 0xC0u8) != 0x80u8 { n += if c >= 0xF0u8 { 2u64 } else { 1u64 } } }
+    n
+}
+
+/// The byte of `b` at which UTF-16 unit `unit` begins; within a character, that character's.
+@budget(max_heap_allocs: 0)
+fn rich_byte_at(b: [u8], unit: u64) -> u64 {
+    let (p, u) = (0u64, 0u64)
+    while p < b.len {
+        let c = b[p]
+        let w: u64 = if c >= 0xF0u8 { 2u64 } else { 1u64 }
+        if u + w > unit { return p }
+        u += w
+        p += if c < 0x80u8 { 1u64 } else if c < 0xE0u8 { 2u64 } else if c < 0xF0u8 { 3u64 } else { 4u64 }
+    }
+    b.len
+}
+
+/// Puts the units of `b` behind those of `out`, for which there is room.
+fn rich_to_units(b: [u8], mut out: Vec<u16>) {
+    let p = 0u64
+    while p < b.len {
+        if b[p] < 0x80u8 { out.push(b[p].to_u16()); p += 1u64; continue }
+        let (c, n) = ui.utf8_scalar(b, p, b.len)
+        if c >= 0x10000u32 {
+            out.push((0xD800u32 + ((c - 0x10000u32) >> 10u32)).to_u16())
+            out.push((0xDC00u32 + ((c - 0x10000u32) & 0x3FFu32)).to_u16())
+        } else { out.push(c.to_u16()) }
+        p += n
+    }
+}
+
+/// Half a pair becomes U+FFFD.
+priv fn rich_from_units(u: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(u.len * 3u64)
+    let i = 0u64
+    while i < u.len {
+        let c = u[i].to_u32()
+        i += 1u64
+        if c >= 0xD800u32 && c < 0xDC00u32 && i < u.len && u[i] >= 0xDC00u16 && u[i] < 0xE000u16 {
+            c = 0x10000u32 + ((c - 0xD800u32) << 10u32) + (u[i].to_u32() - 0xDC00u32)
+            i += 1u64
+        } else if c >= 0xD800u32 && c < 0xE000u32 { c = 0xFFFDu32 }
+        rich_push_scalar(mut out, c)
+    }
+    out
+}
+
+priv fn rich_push_scalar(mut out: Vec<u8>, c: u32) {
+    if c < 0x80u32 { out.push(c.to_u8()) }
+    else if c < 0x800u32 { out.push((0xC0u32 | (c >> 6u32)).to_u8()); out.push((0x80u32 | (c & 63u32)).to_u8()) }
+    else if c < 0x10000u32 { out.push((0xE0u32 | (c >> 12u32)).to_u8()); out.push((0x80u32 | ((c >> 6u32) & 63u32)).to_u8()); out.push((0x80u32 | (c & 63u32)).to_u8()) }
+    else { out.push((0xF0u32 | (c >> 18u32)).to_u8()); out.push((0x80u32 | ((c >> 12u32) & 63u32)).to_u8()); out.push((0x80u32 | ((c >> 6u32) & 63u32)).to_u8()); out.push((0x80u32 | (c & 63u32)).to_u8()) }
+}
+
+/// `text` without the control characters that a text view shows as nothing. Line breaks and tabs stay.
+priv fn rich_clean(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(text.len * 3u64)
+    let p = 0u64
+    while p < text.len {
+        let (c, n) = ui.utf8_scalar(text, p, text.len)
+        if n == 0u64 { break }
+        if c == 9u32 || c == 10u32 || c == 13u32 || c == 0x85u32 || (c >= 32u32 && (c < 127u32 || c >= 160u32)) { rich_push_scalar(mut out, c) }
+        p += n
+    }
+    out
+}
+
+priv fn rich_wipe_units(mut u: Vec<u16>) { std.mem.volatile_zero_slice(mut u) }
+
+priv fn RichStep.wipe(mut s: RichStep) {
+    std.crypto.Wipe.wipe_in_place(mut s.gone)
+    std.crypto.Wipe.wipe_in_place(mut s.came)
+}
+
+priv fn rich_forget_steps(mut v: Vec<RichStep>) {
+    for s in mut v { s.wipe() }
+    v.clear()
+}
+
+// ------------------------------------------------------------------ the lines
+
+/// The line that has byte `byte` in it, and where it begins.
+@budget(max_heap_allocs: 0)
+fn RichBook.line_of(s: RichBook, byte: u64) -> (u64, u64) {
+    let (i, start) = (0u64, 0u64)
+    while i + 1u64 < s.at.len() && start + s.at[i].bytes.to_u64() <= byte { start += s.at[i].bytes.to_u64(); i += 1u64 }
+    (i, start)
+}
+
+@budget(max_heap_allocs: 0)
+fn RichBook.units_before(s: RichBook, line: u64) -> u64 {
+    let n = 0u64
+    for k in 0u64..line { n += s.at[k].units.to_u64() }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+fn RichBook.y_of(s: RichBook, line: u64) -> f32 {
+    let y = 0.0f32
+    for k in 0u64..line { y += s.at[k].h }
+    y
+}
+
+@budget(max_heap_allocs: 0)
+fn RichBook.height(s: RichBook) -> f32 { s.y_of(s.at.len()) }
+
+@budget(max_heap_allocs: 0)
+fn RichBook.unit_of(s: RichBook, byte: u64) -> u64 {
+    let (i, start) = s.line_of(byte)
+    s.units_before(i) + rich_count_units(s.text.view_of()[start..std.num.max<u64>(byte, start)])
+}
+
+@budget(max_heap_allocs: 0)
+fn RichBook.byte_of(s: RichBook, unit: u64) -> u64 {
+    let (i, start, u) = (0u64, 0u64, 0u64)
+    while i + 1u64 < s.at.len() && u + s.at[i].units.to_u64() <= unit { start += s.at[i].bytes.to_u64(); u += s.at[i].units.to_u64(); i += 1u64 }
+    start + rich_byte_at(s.text.view_of()[start..start + s.at[i].bytes.to_u64()], unit - u)
+}
+
+@budget(max_heap_allocs: 0)
+fn RichBook.snap(s: RichBook, byte: u64) -> u64 {
+    let at = std.num.min<u64>(byte, s.text.len())
+    let (i, start) = s.line_of(at)
+    let b: [u8] = s.text.view_of()
+    ui.snap_utf8_cluster(b, start, start + s.at[i].bytes.to_u64(), at)
+}
+
+/// Asks the app how the line `b` looks. Answers what the line hands to the next.
+priv fn rich_look(b: [u8], carry: u32, mut out: Vec<Look>, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) -> u32 {
+    out.clear()
+    let body: [u8] = b[0u64..rich_body(b)]
+    let units: Vec<u16> = Vec.with_capacity<u16>(body.len)
+    rich_to_units(body, mut units)
+    let next = carry
+    looks(units.view_of(), mut next, mut out)
+    let n = units.len()
+    if n != body.len {
+        for l in mut out {
+            let end = rich_byte_at(body, std.num.min<u64>(l.at.to_u64() + l.len.to_u64(), n)).to_u32()
+            l.at = rich_byte_at(body, l.at.to_u64()).to_u32()
+            l.len = if end > l.at { end - l.at } else { 0u32 }
+        }
+    } else {
+        for l in mut out {
+            l.at = std.num.min<u32>(l.at, n.to_u32())
+            l.len = std.num.min<u32>(l.len, n.to_u32() - l.at)
+        }
+    }
+    rich_wipe_units(mut units)
+    next
+}
+
+/// About how high the line is, before anyone has measured it.
+@budget(max_heap_allocs: 0)
+priv fn rich_guess(bytes: u64, looks: Vec<Look>, base: RichBase, width: f32) -> f32 {
+    let (size, shown, more) = (base.size, bytes.to_f32(), 0.0f32)
+    for l in looks {
+        match l.what {
+            .Size { pt } => size = pt
+            .Hidden => shown -= l.len.to_f32()
+            .Indent { rest, .. } => shown += rest * bytes.to_f32() / std.f32.max(width, 1.0)
+            .Space { above, below } => more = above + below
+            .Leading { pt } => more += pt
+            .Room { room } => { let (_, h) = room.fitted(width); if h > 0.0 { more += room.above + h + room.below } }
+            _ => ()
+        }
+    }
+    let rows = if width > 0.0 { std.f32.max(1.0, std.f32.ceil(shown * size * 0.5 / width)) } else { 1.0f32 }
+    rows * std.f32.ceil(size * 1.2) + more
+}
+
+/// The lines of `b` with their looks. `last`: the text ends here, so that a line without a break
+/// follows the breaks.
+priv fn rich_split(b: [u8], last: bool, mut carry: u32, base: RichBase, width: f32, mut at: Vec<RichLineAt>, mut more: Vec<RichMore>, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) {
+    let start = 0u64
+    let p = 0u64
+    loop {
+        let n = if p < b.len { rich_break(b, p) } else { 0u64 }
+        if p < b.len && n == 0u64 { p += 1u64; continue }
+        p += n
+        if n == 0u64 && start == p && !last { break }
+        let m = RichMore {}
+        let line: [u8] = b[start..p]
+        let was = carry
+        carry = rich_look(line, carry, mut m.looks, looks)
+        at.push(RichLineAt { bytes: line.len.to_u32(), units: rich_count_units(line).to_u32(), h: rich_guess(line.len, m.looks, base, width), carry: was })
+        more.push(move m)
+        start = p
+        if n == 0u64 { break }
+    }
+}
+
+/// Bytes `lo..hi` become `add`.
+fn RichBook.splice(mut s: RichBook, lo: u64, hi: u64, add: [u8], looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) {
+    let n = s.at.len()
+    let (first, start) = s.line_of(lo)
+    // A return before the place and a line feed at it are one line break.
+    if start == lo && first > 0u64 && s.text[lo - 1u64] == 13u8 { first -= 1u64; start -= s.at[first].bytes.to_u64() }
+    let (past, end) = (first, start)
+    while past < n && (past == first || end <= hi) { end += s.at[past].bytes.to_u64(); past += 1u64 }
+    let used = s.text.len()
+    let next = used - (hi - lo) + add.len
+    s.told_a = std.num.min<u64>(s.told_a, lo)
+    s.told_z = std.num.min<u64>(s.told_z, used - hi)
+    if add.len > hi - lo { std.crypto.reserve_wiping(mut s.text, add.len - (hi - lo)) }
+    for _ in used..next { s.text.push(0u8) }
+    if used - hi > 0u64 && add.len != hi - lo { s.text.copy_within(lo + add.len, hi, used - hi) }
+    for k in 0u64..add.len { s.text[lo + k] = add[k] }
+    if next < used {
+        let rest: [u8] = s.text.slice_mut(next, used)
+        std.mem.volatile_zero(mut rest)
+        s.text.truncate(next)
+    }
+    let carry = s.at[first].carry
+    let at: Vec<RichLineAt> = []
+    let more: Vec<RichMore> = []
+    {
+        let b: [u8] = s.text.view_of()
+        rich_split(b[start..end - (hi - lo) + add.len], past == n, mut carry, s.base, s.width, mut at, mut more, looks)
+    }
+    let count = at.len()
+    if count == past - first {
+        for k in 0u64..count {
+            // Its height is nearly right: the caret does not jump before it is measured.
+            if count == 1u64 { at[k].h = s.at[first].h }
+            s.at[first + k] = at[k]
+            s.more[first + k].looks = std.mem.replace(mut more[k].looks, [])
+            s.more[first + k].laid.ok = false
+            s.at[first + k].known = false
+        }
+    } else {
+        let all: Vec<RichLineAt> = Vec.with_capacity<RichLineAt>(n + count)
+        for k in 0u64..first { all.push(s.at[k]) }
+        for l in at { all.push(l) }
+        for k in past..n { all.push(s.at[k]) }
+        s.at = move all
+        let old = std.mem.replace(mut s.more, [])
+        let kept: Vec<RichMore> = Vec.with_capacity<RichMore>(n + count)
+        let i = 0u64
+        for m in move old {
+            if i == first { for x in move std.mem.replace(mut more, []) { kept.push(move x) } }
+            if i < first || i >= past { kept.push(move m) }
+            i += 1u64
+        }
+        s.more = move kept
+    }
+    // What the lines hand on may have changed: a code block that opens or closes.
+    let i = first + count
+    let p = end - (hi - lo) + add.len
+    while i < s.at.len() && s.at[i].carry != carry {
+        s.at[i].carry = carry
+        let len = s.at[i].bytes.to_u64()
+        let mine: Vec<Look> = []
+        carry = rich_look(s.text.view_of()[p..p + len], carry, mut mine, looks)
+        s.more[i].looks = move mine
+        s.more[i].laid.ok = false
+        s.at[i].known = false
+        p += len
+        i += 1u64
+    }
+}
+
+/// Asks for the looks of every line again, or of those that have a tag `tag`.
+priv fn RichBook.relook(mut s: RichBook, tag: Option<u32>, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) {
+    let (p, carry) = (0u64, 0u32)
+    for i in 0u64..s.at.len() {
+        let len = s.at[i].bytes.to_u64()
+        let ask = tag is .None
+        if tag is .Some(t) {
+            for l in s.more[i].looks { match l.what { .Tap { tag: x } => if x == t { ask = true }, .Lead { lead } => if lead.tag == t { ask = true }, .Room { room } => if room.tag == t { ask = true }, _ => () } }
+        }
+        if ask {
+            if tag is .None { s.at[i].carry = carry }
+            let mine: Vec<Look> = []
+            carry = rich_look(s.text.view_of()[p..p + len], s.at[i].carry, mut mine, looks)
+            s.more[i].looks = move mine
+            s.more[i].laid.ok = false
+            s.at[i].known = false
+        }
+        p += len
+    }
+}
+
+// ------------------------------------------------------------------ the caret
+
+/// Where the caret may stand when it lands on `to`, coming from `old`: never in hidden letters, and on
+/// a line with a mark of its own behind it. Back over that mark goes to the line above.
+@budget(max_heap_allocs: 0)
+fn RichBook.settle_caret(s: RichBook, to: u64, old: u64) -> u64 {
+    if to >= s.text.len() { return s.text.len() }
+    let (i, start) = s.line_of(to)
+    let k = (to - start).to_u32()
+    if !rich_off(s.more[i].looks, k) { return to }
+    let (lo, hi) = (k, k)
+    while lo > 0u32 && rich_off(s.more[i].looks, lo - 1u32) { lo -= 1u32 }
+    while hi.to_u64() < s.at[i].bytes.to_u64() && rich_off(s.more[i].looks, hi) { hi += 1u32 }
+    let (from, end) = (start + lo.to_u64(), start + hi.to_u64())
+    let own = false
+    for l in s.more[i].looks { if l.what is .Lead { .. } && l.at == 0u32 { own = true } }
+    if lo == 0u32 && own {
+        if to < old && old <= end && from > 0u64 { return s.snap(from - 1u64) }
+        return end
+    }
+    if to == from { to } else if to >= old { end } else { from }
+}
+
+/// After an edit, with the caret at `old` before it.
+@budget(max_heap_allocs: 0)
+fn RichBook.keep_caret_out(mut s: RichBook, old: u64) {
+    if !s.sel.empty() { return }
+    let at = s.settle_caret(s.sel.caret, old)
+    s.sel = ui.FieldSelection { anchor: at, caret: at }
+}
+
+/// Whether byte `k` of a line is laid out as nothing or not drawn.
+@budget(max_heap_allocs: 0)
+priv fn rich_off(looks: Vec<Look>, k: u32) -> bool {
+    for l in looks { if (l.what is .Hidden || l.what is .Clear) && k >= l.at && k < l.at + l.len { return true } }
+    false
+}
+
+/// Its line, its row there, and where it stands from the text's corner: left, top and height.
+@derive(Copy)
+struct RichPlace { line: u64, row: u64, x: f32, y: f32, h: f32 }
+
+@budget(max_heap_allocs: 0)
+fn RichBook.place(s: RichBook, byte: u64) -> RichPlace {
+    let (i, start) = s.line_of(byte)
+    let l: view RichLaid = s.more[i].laid
+    let y = s.y_of(i)
+    if l.rows.is_empty() { return RichPlace { line: i, row: 0u64, x: (byte - start).to_f32() * s.base.size * 0.5, y, h: std.f32.ceil(s.base.size * 1.2) } }
+    let (row, x) = l.place(s.shown_at(i, start, byte))
+    let r = l.rows[row]
+    RichPlace { line: i, row, x, y: y + r.y, h: r.h }
+}
+
+/// The line at height `y`, how far below its top that is.
+@budget(max_heap_allocs: 0)
+fn RichBook.line_at_y(s: RichBook, y: f32) -> (u64, f32) {
+    let (i, top) = (0u64, 0.0f32)
+    while i + 1u64 < s.at.len() && top + s.at[i].h <= y { top += s.at[i].h; i += 1u64 }
+    (i, y - top)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rich_row_at(l: RichLaid, y: f32) -> u64 {
+    let r = 0u64
+    while r + 1u64 < l.rows.len() && l.rows[r + 1u64].y <= y { r += 1u64 }
+    r
+}
+
+/// The byte whose caret is nearest to a point.
+@budget(max_heap_allocs: 0)
+fn RichBook.hit(s: RichBook, x: f32, y: f32) -> u64 {
+    // Above the text is its first row, below it its end.
+    if y >= s.height() && s.at.len() > 0u64 { return s.text.len() }
+    let (i, dy) = s.line_at_y(y)
+    let l: view RichLaid = s.more[i].laid
+    s.hit_row(i, rich_row_at(l, dy), x)
+}
+
+@budget(max_heap_allocs: 0)
+fn RichBook.hit_row(s: RichBook, line: u64, row: u64, x: f32) -> u64 {
+    let start = 0u64
+    for k in 0u64..line { start += s.at[k].bytes.to_u64() }
+    let b: [u8] = s.text.view_of()[start..start + s.at[line].bytes.to_u64()]
+    let body = rich_body(b)
+    let l: view RichLaid = s.more[line].laid
+    if l.rows.is_empty() { return start + ui.snap_utf8_cluster(b, 0u64, body, ui.nonneg_f32(x / (s.base.size * 0.5)).to_u64()) }
+    let marked = s.mark_in(start, body)
+    let shown = if marked { body - (std.num.min<u64>(s.mark.hi, start + body) - s.mark.lo) + s.mark.text.len() } else { body }
+    let at = l.hit(row, x, shown.to_u32()).to_u64()
+    if !marked || start + at <= s.mark.lo { return start + std.num.min<u64>(at, body) }
+    let end = s.mark.lo - start + s.mark.text.len()
+    if at <= end { s.mark.lo } else { std.num.min<u64>(at - end + std.num.min<u64>(s.mark.hi, start + body), start + body) }
+}
+
+/// What a click at a point is on: a mark before a line's first row, or letters with a tag.
+@budget(max_heap_allocs: 0)
+fn RichBook.tap_at(s: RichBook, x: f32, y: f32) -> Option<ui.RichTap> {
+    if y < 0.0 || y >= s.height() { return .None }
+    let (i, dy) = s.line_at_y(y)
+    let l: view RichLaid = s.more[i].laid
+    if l.rows.is_empty() { return .None }
+    let r = l.rows[0u64]
+    let start = 0u64
+    for k in 0u64..i { start += s.at[k].bytes.to_u64() }
+    if l.lead is .Some(lead) && lead.tag != 0u32 && dy >= r.y && dy <= r.y + r.h && x <= l.indent + 4.0 {
+        let from = 0u32
+        for k in s.more[i].looks { if k.what is .Lead { .. } { from = k.at } }
+        return .Some(ui.RichTap { tag: lead.tag, at: s.units_before(i) + rich_count_units(s.text.view_of()[start..start + from.to_u64()]) })
+    }
+    let row = rich_row_at(l, dy)
+    if dy > l.rows[row].y + l.rows[row].h + 4.0 { return .None }
+    let (tag, at) = l.tag_at(row, x)?
+    // Where the look begins, which other looks may have cut in pieces.
+    let from = at
+    for k in s.more[i].looks { if k.what is .Tap { tag: x } && x == tag && k.at <= at && at < k.at + k.len { from = k.at } }
+    .Some(ui.RichTap { tag, at: s.units_before(i) + rich_count_units(s.text.view_of()[start..start + from.to_u64()]) })
+}
+
+/// One `unit` on from `from`. A line ends where its row does.
+@budget(max_heap_allocs: 0)
+fn RichBook.step(s: RichBook, from: u64, right: bool, unit: ui.CaretUnit) -> u64 {
+    let b: [u8] = s.text.view_of()
+    if unit is .Line {
+        let p = s.place(from)
+        return s.hit_row(p.line, p.row, if right { 1.0e6 } else { -1.0e6 })
+    }
+    // A word may lie some lines away, never far.
+    ui.edit_step(b, 0u64, b.len, from, right, unit)
+}
+
+/// The caret one row up or down at `x`, or the text's end from the last one.
+@budget(max_heap_allocs: 0)
+fn RichBook.step_row(s: RichBook, from: u64, down: bool, x: f32) -> u64 {
+    let p = s.place(from)
+    let rows = s.more[p.line].laid.rows.len()
+    if down {
+        if p.row + 1u64 < rows { return s.hit_row(p.line, p.row + 1u64, x) }
+        return if p.line + 1u64 < s.at.len() { s.hit_row(p.line + 1u64, 0u64, x) } else { s.text.len() }
+    }
+    if p.row > 0u64 { return s.hit_row(p.line, p.row - 1u64, x) }
+    if p.line == 0u64 { return 0u64 }
+    let above = s.more[p.line - 1u64].laid.rows.len()
+    s.hit_row(p.line - 1u64, if above > 0u64 { above - 1u64 } else { 0u64 }, x)
+}
+
+// ------------------------------------------------------------------ compositions
+
+/// Whether something is composed in the line at `start`, whose text is `body` long.
+@budget(max_heap_allocs: 0)
+fn RichBook.mark_in(s: RichBook, start: u64, body: u64) -> bool { s.mark.text.len() > 0u64 && s.mark.lo >= start && s.mark.lo <= start + body }
+
+/// Where byte `byte` is in the line as it is shown, with the composition in it.
+@budget(max_heap_allocs: 0)
+fn RichBook.shown_at(s: RichBook, line: u64, start: u64, byte: u64) -> u32 {
+    let body = rich_body(s.text.view_of()[start..start + s.at[line].bytes.to_u64()])
+    if !s.mark_in(start, body) || byte < s.mark.lo { return (byte - start).to_u32() }
+    if byte <= s.mark.hi { return (s.mark.lo - start + s.mark.to).to_u32() }
+    (byte - start - (s.mark.hi - s.mark.lo) + s.mark.text.len()).to_u32()
+}
+
+/// Shows `text` in place of the selection, or takes it away when it is empty.
+fn RichBook.compose(mut s: RichBook, text: [u8], from: u64, to: u64) {
+    let (lo, hi) = (s.sel.start(), s.sel.end())
+    if s.mark.text.len() == text.len && (text.len == 0u64 || (std.bytes.eq(s.mark.text, text) && s.mark.from == from && s.mark.to == to && s.mark.lo == lo && s.mark.hi == hi)) { return }
+    let (was, _) = s.line_of(s.mark.lo)
+    s.more[was].laid.ok = false
+    s.at[was].known = false
+    std.crypto.Wipe.wipe_in_place(mut s.mark.text)
+    s.mark = RichMark { text: [], lo, hi, from, to }
+    s.mark.text.push_bytes(text)
+    let (now, _) = s.line_of(lo)
+    s.more[now].laid.ok = false
+    s.at[now].known = false
+}
+
+// ------------------------------------------------------------------ layout
+
+/// Sets line `i`, which begins at `start`. Answers by how much its height was wrong.
+fn RichBook.set_line(mut s: RichBook, i: u64, start: u64) -> f32 needs { RichMeasure } {
+    let laid = std.mem.replace(mut s.more[i].laid, RichLaid {})
+    {
+        let line: [u8] = s.text.view_of()[start..start + s.at[i].bytes.to_u64()]
+        let body = rich_body(line)
+        if s.mark_in(start, body) {
+            let (lo, hi, n) = (s.mark.lo - start, std.num.min<u64>(s.mark.hi - start, body), s.mark.text.len())
+            let shown: Vec<u8> = Vec.with_capacity_u8(body + n)
+            shown.push_bytes(line[0u64..lo])
+            shown.push_bytes(s.mark.text.view_of())
+            shown.push_bytes(line[hi..body])
+            // The letters around it keep their looks; it has that of the letter before it.
+            let looks: Vec<Look> = []
+            for l in s.more[i].looks {
+                let (a, b) = (l.at.to_u64(), (l.at + l.len).to_u64())
+                let off = l.what is .Hidden || l.what is .Clear
+                let a2 = if a < lo || (a == lo && !off && b > lo && lo == 0u64) { a } else if a >= hi { a - (hi - lo) + n } else { lo + n }
+                let b2 = if b < lo || (b == lo && off) { b } else if b >= hi { b - (hi - lo) + n } else { lo + n }
+                looks.push(Look { at: a2.to_u32(), len: (if b2 > a2 { b2 - a2 } else { 0u64 }).to_u32(), what: l.what })
+            }
+            looks.push(Look { at: lo.to_u32(), len: n.to_u32(), what: .Under })
+            laid.set(shown.view_of(), looks, s.base, s.width)
+            std.crypto.Wipe.wipe_in_place(mut shown)
+        } else { laid.set(line[0u64..body], s.more[i].looks, s.base, s.width) }
+    }
+    s.set += 1u64
+    let more = laid.h - s.at[i].h
+    s.at[i].h = laid.h
+    s.at[i].known = true
+    s.more[i].laid = move laid
+    more
+}
+
+/// A text of another width or in other fonts: nothing that was measured holds.
+fn RichBook.fit(mut s: RichBook, width: f32, base: RichBase, fonts: u64) {
+    let same_ink = base.ink.r == s.base.ink.r && base.ink.g == s.base.ink.g && base.ink.b == s.base.ink.b && base.ink.a == s.base.ink.a
+    if s.width == width && s.base.size == base.size && same_ink && s.fonts == fonts { return }
+    s.width = width
+    s.base = base
+    s.fonts = fonts
+    for i in 0u64..s.at.len() {
+        // One in view keeps its height until it is set again, so that nothing jumps.
+        if !s.more[i].laid.ok { s.at[i].h = rich_guess(s.at[i].bytes.to_u64(), s.more[i].looks, base, width) }
+        s.more[i].laid.ok = false
+        s.at[i].known = false
+    }
+}
+
+/// Sets the lines between two heights that are not set, and the caret's with its neighbours. Answers how
+/// much the heights changed, and how much of that above `top`.
+fn RichBook.set_between(mut s: RichBook, top: f32, bottom: f32) -> (f32, f32) needs { RichMeasure } {
+    let (all, before) = (0.0f32, 0.0f32)
+    let (caret, _) = s.line_of(s.sel.caret)
+    let (y, start) = (0.0f32, 0u64)
+    for i in 0u64..s.at.len() {
+        let near = i + 1u64 >= caret && i <= caret + 1u64
+        if !s.more[i].laid.ok && (near || (y + s.at[i].h >= top && y <= bottom)) {
+            let more = s.set_line(i, start)
+            all += more
+            if y + s.at[i].h - more < top { before += more }
+        }
+        y += s.at[i].h
+        start += s.at[i].bytes.to_u64()
+        if y > bottom && i > caret { break }
+    }
+    s.drop_far(top, bottom, caret)
+    (all, before)
+}
+
+/// Where each letter stands takes some 30 bytes a letter: of many lines that are out of view only the
+/// height is kept.
+priv fn RichBook.drop_far(mut s: RichBook, top: f32, bottom: f32, caret: u64) {
+    let n = 0u64
+    for m in s.more { if m.laid.ok { n += 1u64 } }
+    if n <= RICH_LAID { return }
+    let (y, far) = (0.0f32, bottom - top + 1000.0)
+    for i in 0u64..s.at.len() {
+        if s.more[i].laid.ok && (y + s.at[i].h < top - far || y > bottom + far) && !(i + 1u64 >= caret && i <= caret + 1u64) { s.more[i].laid = RichLaid {} }
+        y += s.at[i].h
+    }
+}
+
+/// Measures lines that nobody has looked at yet, some `bytes` of them. `false`: there are none left.
+fn RichBook.set_some(mut s: RichBook, bytes: u64, top: f32) -> (bool, f32) needs { RichMeasure } {
+    let (left, y, start, before) = (bytes, 0.0f32, 0u64, 0.0f32)
+    for i in 0u64..s.at.len() {
+        let len = s.at[i].bytes.to_u64()
+        if !s.at[i].known {
+            if left == 0u64 { return (true, before) }
+            let more = s.set_line(i, start)
+            s.more[i].laid = RichLaid {}
+            if y + s.at[i].h - more <= top { before += more }
+            left = if left > len + 16u64 { left - len - 16u64 } else { 0u64 }
+        }
+        y += s.at[i].h
+        start += len
+    }
+    (false, before)
+}
+
+// ------------------------------------------------------------------ the host's copy
+
+fn rich_u32(mut out: Vec<u8>, v: u32) { for k in 0u32..4u32 { out.push(((v >> (k * 8u32)) & 255u32).to_u8()) } }
+
+/// One message takes at most this many bytes of the text; a longer change goes in several.
+priv const RICH_TOLD: u64 = 524_288u64
+
+/// Writes into `out` what the host does not know yet of the text (ui_text_area.h): the piece that
+/// changed, the selection, and the rows in view with the place of each letter. Answers whether more is
+/// to come, and in the second place whether the text is another one.
+fn RichBook.tell_host(mut s: RichBook, id: u64, mut out: Vec<u8>) -> (bool, bool) {
+    let n = s.text.len()
+    let a = if s.told { std.num.min<u64>(s.told_a, std.num.min<u64>(n, s.told_len)) } else { 0u64 }
+    let z = if s.told { std.num.min<u64>(s.told_z, std.num.min<u64>(n, s.told_len) - a) } else { 0u64 }
+    let gone = if s.told { s.told_len - a - z } else { 0xFFFF_FFFFu64 }
+    let add = std.num.min<u64>(n - a - z, RICH_TOLD)
+    let more = a + add + z < n
+    let changed = !s.told || gone > 0u64 || add > 0u64
+    std.crypto.Wipe.wipe_in_place(mut out)
+    std.crypto.reserve_wiping(mut out, 32u64 + add + 8192u64)
+    out.clear()
+    rich_u32(mut out, (id & 0xFFFF_FFFFu64).to_u32())
+    rich_u32(mut out, (id >> 32u64).to_u32())
+    rich_u32(mut out, a.to_u32())
+    rich_u32(mut out, gone.to_u32())
+    rich_u32(mut out, add.to_u32())
+    rich_u32(mut out, s.unit_of(s.sel.start()).to_u32())
+    rich_u32(mut out, s.unit_of(s.sel.end()).to_u32())
+    rich_u32(mut out, 0u32)
+    // The rows speak of the whole text, so they come with the last piece of it.
+    if !more {
+        let count = s.tell_rows(mut out)
+        for k in 0u64..4u64 { out[28u64 + k] = ((count >> (k.to_u32() * 8u32)) & 255u32).to_u8() }
+    }
+    std.crypto.reserve_wiping(mut out, add)
+    out.push_bytes(s.text.view_of()[a..a + add])
+    s.told = true
+    s.told_len = a + add + z
+    s.told_a = if more { a + add } else { n }
+    s.told_z = if more { z } else { n }
+    (more, changed)
+}
+
+priv fn RichBook.tell_rows(s: RichBook, mut out: Vec<u8>) -> u32 {
+    let (count, y, start, unit) = (0u32, 0.0f32, 0u64, 0u32)
+    for i in 0u64..s.at.len() {
+        if y > s.bottom { break }
+        let len = s.at[i].bytes.to_u64()
+        let l: view RichLaid = s.more[i].laid
+        // While something is composed its line is another one than the text's.
+        if y + s.at[i].h >= s.top && l.ok && !s.mark_in(start, len) {
+            let line: [u8] = s.text.view_of()[start..start + len]
+            let at = 0u64
+            let u = unit
+            for r in 0u64..l.rows.len() {
+                let row = l.rows[r]
+                let end = if r + 1u64 < l.rows.len() { l.rows[r + 1u64].from.to_u64() } else { len }
+                let units = rich_count_units(line[at..end]).to_u32()
+                if y + row.y + row.h > s.top && y + row.y < s.bottom {
+                    std.crypto.reserve_wiping(mut out, 20u64 + 4u64 * units.to_u64())
+                    rich_u32(mut out, u)
+                    rich_u32(mut out, units)
+                    rich_u32(mut out, std.f32.to_bits(s.oy + (y + row.y) * s.zoom))
+                    rich_u32(mut out, std.f32.to_bits(row.h * s.zoom))
+                    s.tell_row(l, r, line, at, end, mut out)
+                    count += 1u32
+                }
+                u += units
+                at = end
+            }
+        }
+        y += s.at[i].h
+        start += len
+        unit += s.at[i].units
+    }
+    count
+}
+
+/// The caret before each unit of row `r`, which has bytes `at..end` of `line`, and the one behind the last.
+priv fn RichBook.tell_row(s: RichBook, l: RichLaid, r: u64, line: [u8], at: u64, end: u64, mut out: Vec<u8>) {
+    let row = l.rows[r]
+    let k = row.first.to_u64()
+    let last = (row.first + row.count).to_u64()
+    let p = at
+    let x = row.x
+    while p < end {
+        while k < last && l.cells[k].to.to_u64() <= p { k += 1u64 }
+        if k < last { x = l.edge(l.piece_of(row, k), k, false) } else if last > row.first.to_u64() { x = l.edge(l.piece_of(row, last - 1u64), last - 1u64, true) }
+        let c = line[p]
+        rich_u32(mut out, std.f32.to_bits(s.ox + x * s.zoom))
+        if c >= 0xF0u8 { rich_u32(mut out, std.f32.to_bits(s.ox + x * s.zoom)) }
+        p += if c < 0x80u8 { 1u64 } else if c < 0xE0u8 { 2u64 } else if c < 0xF0u8 { 3u64 } else { 4u64 }
+    }
+    if last > row.first.to_u64() { x = l.edge(l.piece_of(row, last - 1u64), last - 1u64, true) }
+    rich_u32(mut out, std.f32.to_bits(s.ox + x * s.zoom))
+}
+
+// ------------------------------------------------------------------ edits
+
+/// Bytes `lo..hi` become `add`, as one step of undo or with the letters typed before.
+priv fn RichBook.put(mut s: RichBook, lo: u64, hi: u64, move add: Vec<u8>, sel: Option<(u64, u64)>, joins: bool, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) -> bool {
+    let n = add.len()
+    if (lo == hi && n == 0u64) || s.text.len() - (hi - lo) + n > RICH_CAP { return false }
+    let gone: Vec<u8> = Vec.with_capacity_u8(hi - lo)
+    gone.push_bytes(s.text.view_of()[lo..hi])
+    let before = s.sel
+    s.splice(lo, hi, add.view_of(), looks)
+    // A joiner can make one character of both sides.
+    let caret = s.snap(lo + n)
+    if caret < lo + n { caret = ui.next_utf8_cluster(s.text.view_of(), caret, s.text.len()) }
+    s.sel = ui.FieldSelection { anchor: caret, caret }
+    if sel is .Some((a, len)) {
+        let from = s.byte_of(a)
+        s.sel = ui.FieldSelection { anchor: s.snap(from), caret: s.snap(if len == 0u64 { from } else { s.byte_of(a + len) }) }
+    }
+    s.rev += 1u64
+    for x in mut s.redo { x.wipe() }
+    s.redo.clear()
+    let k = s.undo.len()
+    if joins && s.typing && k > 0u64 && gone.is_empty() && s.undo[k - 1u64].at + s.undo[k - 1u64].came.len() == lo {
+        std.crypto.reserve_wiping(mut s.undo[k - 1u64].came, n)
+        s.undo[k - 1u64].came.push_bytes(add.view_of())
+        s.undo[k - 1u64].after = s.sel
+        s.undo_bytes += n
+        std.crypto.Wipe.wipe_in_place(mut add)
+    } else {
+        s.undo_bytes += n + gone.len()
+        s.undo.push(RichStep { at: lo, gone: move gone, came: move add, before, after: s.sel })
+    }
+    s.typing = joins
+    let drop = 0u64
+    while drop < s.undo.len() && (s.undo_bytes > RICH_UNDO_BYTES || s.undo.len() - drop > RICH_UNDO_STEPS) {
+        s.undo_bytes -= s.undo[drop].gone.len() + s.undo[drop].came.len()
+        s.undo[drop].wipe()
+        drop += 1u64
+    }
+    if drop > 0u64 { s.undo.drop_front(drop) }
+    true
+}
+
+priv fn RichBook.back_step(mut s: RichBook, redo: bool, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) -> bool {
+    s.typing = false
+    if (if redo { s.redo.is_empty() } else { s.undo.is_empty() }) { return false }
+    let step = try { if redo { s.redo.pop()? } else { s.undo.pop()? } } catch { _ => return false }
+    if redo {
+        s.splice(step.at, step.at + step.gone.len(), step.came.view_of(), looks)
+        s.sel = step.after
+        s.undo_bytes += step.gone.len() + step.came.len()
+        s.undo.push(move step)
+    } else {
+        s.splice(step.at, step.at + step.came.len(), step.gone.view_of(), looks)
+        s.sel = step.before
+        s.undo_bytes -= step.gone.len() + step.came.len()
+        s.redo.push(move step)
+    }
+    s.rev += 1u64
+    true
+}
+
+/// Lends the whole text in units, from a block that is wiped.
+@inline
+priv fn rich_lend<R>(text: [u8], f: |[u16]| -> R from { f }) -> R {
+    let u: Vec<u16> = Vec.with_capacity<u16>(text.len)
+    rich_to_units(text, mut u)
+    defer { rich_wipe_units(mut u) }
+    f(u.view_of())
+}
+
+priv fn RichBook.app_edit(mut s: RichBook, move e: ui.RichEdit, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) -> bool {
+    let was = s.sel.caret
+    let (lo, hi) = (s.byte_of(e.at), s.byte_of(e.at + e.len))
+    let add = rich_from_units(e.with.view_of())
+    rich_wipe_units(mut e.with)
+    s.typing = false
+    s.compose([], 0u64, 0u64)
+    let done = s.put(lo, hi, move add, .Some((e.sel, e.sel_len)), false, looks)
+    if !done {
+        let from = s.byte_of(e.sel)
+        s.sel = ui.FieldSelection { anchor: from, caret: s.byte_of(e.sel + e.sel_len) }
+    }
+    s.keep_caret_out(was)
+    s.typing = false
+    done
+}
+
+// ------------------------------------------------------------------ what the app calls
+
+/// A text that begins as `text`, with the caret at its end. `looks` says how a line looks: it gets the
+/// line's units without its line break, what the line before handed on (0 for the first), and puts the
+/// looks into the list. What it leaves in the number goes to the next line.
+pub fn RichText.new(text: str, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) -> ui.RichText {
+    let s = RichBook {}
+    s.text = Vec.with_capacity_u8(text.len + 256u64)
+    s.text.push_bytes(text)
+    let carry = 0u32
+    let at: Vec<RichLineAt> = []
+    let more: Vec<RichMore> = []
+    rich_split(std.bytes.of_str(text).view_of(), true, mut carry, s.base, 400.0, mut at, mut more, looks)
+    s.at = move at
+    s.more = move more
+    let end = s.text.len()
+    let caret = s.settle_caret(end, 0u64)
+    s.sel = ui.FieldSelection { anchor: caret, caret }
+    ui.RichText { book: std.hot.box_new<RichBook>(move s) }
+}
+
+/// No text, for a place that has none yet: it reads as empty, and its editor takes no keys.
+pub fn RichText.none() -> ui.RichText { ui.RichText {} }
+
+/// Whether the text is still there.
+pub fn RichText.is_live(t: ui.RichText) -> bool { std.hot.try_with_box<RichBook, bool>(t.book, |_s: RichBook| -> bool { true }) ?? false }
+
+/// Applies what [[View.rich_editor]] sent. `enter` and `back` may answer Return and Backspace, at a
+/// unit of the text, with an edit of their own; `.None` leaves the key as it is. They, and `looks`, must
+/// not use this text. The change is wiped.
+pub fn RichText.apply_change(t: ui.RichText, move change: ui.FieldChange, looks: |[u16], mut u32, mut Vec<ui.Look>| -> (),
+    enter: |[u16], u64| -> Option<ui.RichEdit>, back: |[u16], u64| -> Option<ui.RichEdit>) -> ui.RichDid {
+    let did = std.hot.try_with_box_mut<RichBook, ui.RichDid>(t.book, |mut s: RichBook| -> ui.RichDid {
+        let tapped = s.tap
+        s.tap = .None
+        if tapped is .Some(_) { return ui.RichDid { tapped } }
+        if change.basis is .Some(rev) && rev != s.rev { return ui.RichDid {} }
+        let (a, c) = (s.snap(change.selection.anchor), s.snap(change.selection.caret))
+        if a != s.sel.anchor || c != s.sel.caret { s.sel = ui.FieldSelection { anchor: a, caret: c }; s.typing = false }
+        s.compose([], 0u64, 0u64)
+        let (lo, hi) = (s.sel.start(), s.sel.end())
+        let plain = lo == hi
+        let was = s.sel.caret
+        let text = match change.operation {
+            .Select => false
+            .Undo => s.back_step(false, looks)
+            .Redo => s.back_step(true, looks)
+            .Cut => { s.typing = false; s.put(lo, hi, [], .None, false, looks) }
+            .Type | .Commit | .Paste => {
+                let own: Option<ui.RichEdit> = if plain && change.operation is .Type && change.text == "\n" { rich_lend(s.text.view_of(), |u: [u16]| -> Option<ui.RichEdit> { enter(u, s.unit_of(lo)) }) } else { .None }
+                match move own {
+                    .Some(e) => s.app_edit(move e, looks)
+                    .None => {
+                        let add = rich_clean(std.bytes.of_str(change.text).view_of())
+                        let one = change.operation is .Type && change.text != "\n"
+                        if add.is_empty() { false } else { s.put(lo, hi, move add, .None, one, looks) }
+                    }
+                }
+            }
+            .Backspace | .ForwardDelete => {
+                let left = change.operation is .Backspace
+                let own: Option<ui.RichEdit> = if plain && left && lo > 0u64 { rich_lend(s.text.view_of(), |u: [u16]| -> Option<ui.RichEdit> { back(u, s.unit_of(lo)) }) } else { .None }
+                match move own {
+                    .Some(e) => s.app_edit(move e, looks)
+                    .None => {
+                        let to = if plain { s.step(lo, !left, .Grapheme) } else { hi }
+                        s.typing = false
+                        s.put(std.num.min<u64>(lo, to), std.num.max<u64>(lo, to), [], .None, false, looks)
+                    }
+                }
+            }
+        }
+        if text { s.keep_caret_out(was) }
+        ui.RichDid { text }
+    }) ?? ui.RichDid {}
+    std.text.zeroize(mut change.text)
+    did
+}
+
+/// An edit of the app's own, as one step of undo. Its letters are wiped. `false`: the text is as it was.
+pub fn RichText.edit(t: ui.RichText, move e: ui.RichEdit, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) -> bool {
+    std.hot.try_with_box_mut<RichBook, bool>(t.book, |mut s: RichBook| -> bool { s.app_edit(move e, looks) }) ?? false
+}
+
+/// Asks for the looks again, after other colors or when something they speak of has changed: of every
+/// line, or of those with a `Tap`, a `Lead` or a `Room` that has the tag `tag`.
+pub fn RichText.relook(t: ui.RichText, tag: Option<u32>, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) {
+    let _ = std.hot.try_with_box_mut<RichBook, ()>(t.book, |mut s: RichBook| { s.relook(tag, looks) })
+}
+
+/// Lends the text in UTF-16 units. Copy them only into memory that you wipe.
+@inline
+pub fn RichText.with_units<R>(t: ui.RichText, f: |[u16]| -> R from { f }) -> Option<R> {
+    let .Some(s) = std.hot.try_box_take<RichBook>(t.book) else { return .None }
+    defer { let _ = std.hot.try_box_put<RichBook>(t.book, move s) }
+    let u: Vec<u16> = Vec.with_capacity<u16>(s.text.len())
+    rich_to_units(s.text.view_of(), mut u)
+    defer { rich_wipe_units(mut u) }
+    .Some(f(u.view_of()))
+}
+
+/// Lends the text as a `str` that is wiped behind you. Do not clone what must not stay.
+@inline
+pub fn RichText.with_text<R>(t: ui.RichText, f: |str| -> R from { f }) -> Option<R> {
+    let .Some(s) = std.hot.try_box_take<RichBook>(t.book) else { return .None }
+    defer { let _ = std.hot.try_box_put<RichBook>(t.book, move s) }
+    let all = rich_str(s.text.view_of())
+    defer { std.text.zeroize(mut all) }
+    .Some(f(all))
+}
+
+/// `b` as a text, in a block of its size: one that grows leaves pieces behind.
+fn rich_str(b: [u8]) -> str {
+    let out = std.text.with_capacity(b.len + 1u64)
+    let p = 0u64
+    while p < b.len {
+        let (c, n) = ui.utf8_scalar(b, p, b.len)
+        if std.text.Char.check(c) is .Some(x) { out.push_char(x) }
+        p += n
+    }
+    out
+}
+
+/// Lends the text in UTF-8.
+@inline
+pub fn RichText.with_bytes<R>(t: ui.RichText, f: |[u8]| -> R from { f }) -> Option<R> {
+    let .Some(s) = std.hot.try_box_take<RichBook>(t.book) else { return .None }
+    defer { let _ = std.hot.try_box_put<RichBook>(t.book, move s) }
+    .Some(f(s.text.view_of()))
+}
+
+/// Where the selection begins and how long it is, in units.
+pub fn RichText.selection(t: ui.RichText) -> (u64, u64) {
+    std.hot.try_with_box<RichBook, (u64, u64)>(t.book, |s: RichBook| -> (u64, u64) {
+        let at = s.unit_of(s.sel.start())
+        (at, s.unit_of(s.sel.end()) - at)
+    }) ?? (0u64, 0u64)
+}
+
+/// Selects `len` units from `at`.
+pub fn RichText.select(t: ui.RichText, at: u64, len: u64) {
+    let _ = std.hot.try_with_box_mut<RichBook, ()>(t.book, |mut s: RichBook| {
+        s.typing = false
+        s.sel = ui.FieldSelection { anchor: s.snap(s.byte_of(at)), caret: s.snap(s.byte_of(at + len)) }
+    })
+}
+
+/// Changes with every edit.
+pub fn RichText.rev(t: ui.RichText) -> u64 { std.hot.try_with_box<RichBook, u64>(t.book, |s: RichBook| -> u64 { s.rev }) ?? 0u64 }
+
+/// Length in UTF-8 bytes.
+pub fn RichText.len(t: ui.RichText) -> u64 { std.hot.try_with_box<RichBook, u64>(t.book, |s: RichBook| -> u64 { s.text.len() }) ?? 0u64 }
+
+/// Overwrites the text and its undo. The handle stays good and has an empty text: what a lock calls,
+/// with [[Cmds.forget_drawn]] for what was on the screen.
+pub fn RichText.wipe(t: ui.RichText) {
+    let _ = std.hot.try_with_box_mut<RichBook, ()>(t.book, |mut s: RichBook| {
+        let rev = s.rev
+        std.crypto.Wipe.wipe_in_place(mut s.text)
+        std.crypto.wipe_spare(mut s.text)
+        std.crypto.Wipe.wipe_in_place(mut s.mark.text)
+        rich_forget_steps(mut s.undo)
+        rich_forget_steps(mut s.redo)
+        s = RichBook { rev: rev + 1u64, at: [RichLineAt { bytes: 0u32, units: 0u32, h: 17.0, carry: 0u32 }], more: [RichMore {}] }
+    })
+}
+
+/// Overwrites the text and frees it.
+pub fn RichText.close(t: ui.RichText) {
+    t.wipe()
+    let _ = std.hot.try_box_drop<RichBook>(t.book)
+}
+
+/// Asks the book `f`, or answers `none` when it is closed or lent.
+@inline
+fn RichText.ask<R: std.Copy>(t: ui.RichText, none: R, f: |RichBook| -> R from { f }) -> R {
+    let .Some(s) = std.hot.try_box_take<RichBook>(t.book) else { return none }
+    defer { let _ = std.hot.try_box_put<RichBook>(t.book, move s) }
+    f(s)
+}
+
+@inline
+fn RichText.tell(t: ui.RichText, f: |mut RichBook| -> ()) {
+    let .Some(s) = std.hot.try_box_take<RichBook>(t.book) else { return }
+    defer { let _ = std.hot.try_box_put<RichBook>(t.book, move s) }
+    f(mut s)
+}
