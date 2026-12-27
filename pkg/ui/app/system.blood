@@ -280,7 +280,8 @@ pub fn Shell.drag_file<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, id: u32, na
 /// `drag_file` until `SystemEvent.DragEnded { id, .. }`. Make the picture with
 /// `Picture.from_bytes` in the message that starts the drag. A folder gets it as a file called
 /// `name` and the ending of its format, written straight to that place; other programs can take
-/// the bytes. The app is not asked again. `shown`, a small picture, is drawn at the pointer with
+/// the bytes. For that the system's drag pasteboard has a copy while the drag lasts, and for up to a
+/// minute after a program took it. The app is not asked again. `shown`, a small picture, is drawn at the pointer with
 /// round corners; without it the pointer carries the format's icon.
 pub fn Shell.drag_picture<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, id: u32, name: str, picture: ui.Picture, shown: Option<ui.Picture> = .None) {
     if probing(sh) { return }
