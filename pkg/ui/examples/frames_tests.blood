@@ -10,9 +10,9 @@ test "every scene plays without a window, moves, and allocates nothing once warm
             // Typing draws a frame for each letter, a slide only while it slides, the rest at every refresh.
             let least: u64 = match p { .Type => 30u64, .Push | .Pages | .Sheet | .Rows | .Lock => 60u64, _ => 200u64 }
             assert log.total() > least && s.frames > least / 2u64
-            // The typed text grows its own buffer.
+            // The typed text grows its own buffer, and a shown secret has its characters counted at each draw.
             // The first move that interrupts one that interrupts one may make room, once.
-            if p.turns() { assert s.allocs_frames <= 1u64 } else if !(p is .Type) { assert s.allocs_most == 0u64 }
+            if p.turns() { assert s.allocs_frames <= 1u64 } else if !(p is .Type) && !(p is .Letters { secret: true }) { assert s.allocs_most == 0u64 }
         }
     }
 }

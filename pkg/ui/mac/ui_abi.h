@@ -89,6 +89,8 @@ void       ui_mac_a11y_destroy(UiMacA11y *a);
 
 // Metal renderer internal C interface (metal_mac.m -> shell_mac.m).
 typedef struct UiMetal UiMetal;
+// Lets another thread make what the first window needs of Metal; does nothing the second time.
+void     ui_metal_begin_early(void);
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless);
 void     ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float scale);
 uint64_t ui_metal_render(

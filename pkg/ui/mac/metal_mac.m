@@ -403,6 +403,19 @@ typedef struct UiMetalPipelines {
     id<MTLRenderPipelineState> state[PIPE_COUNT];
 } UiMetalPipelines;
 
+// What a window's first frame needs of Metal, made on another thread while AppKit starts
+// (ui_metal_begin_early). `base` guards all but the pipelines after the first, `rest` those. The first
+// window takes it.
+typedef struct UiMetalEarly {
+    dispatch_group_t    base;
+    dispatch_group_t    rest;
+    id<MTLDevice>       device;
+    id<MTLCommandQueue> queue;
+    UiMetalPipelines    pipelines;
+    bool                metallib;
+    bool                ok;
+} UiMetalEarly;
+
 typedef struct {
     id<MTLRenderPipelineState> state[UI_MAX_MATERIALS];
     bool any;
@@ -485,6 +498,7 @@ struct UiMetal {
     id<MTLDevice>              device;
     id<MTLCommandQueue>        queue;
     UiMetalPipelines           pipelines;
+    UiMetalEarly              *early;   // until its other pipelines are taken
     UiMaterialPipelines        materials;
     // Frosted backdrops use a separable blur ping-pong at half-point resolution.
     id<MTLTexture>             blur_tex_a;
@@ -5090,8 +5104,8 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
 
 // No file or driver-cache prerequisite. A source edit made before regeneration, or
 // a device that rejects the offline library, takes the same MSL path as live reload.
-static bool open_ui_pipelines(UiMetal *m, char *diag, size_t cap) {
-    UiMetalPipelines *p = &m->pipelines;
+static bool open_ui_pipelines(id<MTLDevice> dev, UiMetalPipelines *p, bool *metallib, char *diag, size_t cap) {
+    *metallib = false;
 #if TARGET_OS_OSX
     START_STEP("Metal: before the shaders");
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
@@ -5101,18 +5115,16 @@ static bool open_ui_pipelines(UiMetal *m, char *diag, size_t cap) {
     if (memcmp(digest, ui_metallib_source_hash, sizeof(digest)) == 0) {
         // Static bytes outlive the library; the empty destructor avoids a copy.
         dispatch_data_t data = dispatch_data_create(ui_metallib, sizeof(ui_metallib), NULL, ^{});
-        if (data) p->library = [m->device newLibraryWithData:data error:NULL];
+        if (data) p->library = [dev newLibraryWithData:data error:NULL];
         START_STEP("Metal: the shaders");
         if (p->library && build_pipeline(p, PIPE_QUAD, diag, cap)) {
             START_STEP("Metal: the first pipeline");
-#ifdef UI_METAL_TEST
-            m->used_metallib = true;
-#endif
+            *metallib = true;
             return true;
         }
     }
 #endif
-    p->library = source_library(m->device, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, cap);
+    p->library = source_library(dev, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, cap);
     return p->library && build_pipeline(p, PIPE_QUAD, diag, cap);
 }
 
@@ -5127,6 +5139,30 @@ static bool build_ui_pipelines(id<MTLDevice> dev, const char *src, size_t len,
     return true;
 }
 
+static void early_free(UiMetalEarly *e) {
+    if (!e) return;
+    (void)dispatch_group_wait(e->rest, DISPATCH_TIME_FOREVER);
+    *e = (UiMetalEarly){ 0 };
+    free(e);
+}
+
+// UI thread. Takes the pipelines that were made beside, once a frame lacks one of them.
+static void take_early_pipelines(UiMetal *m, const bool needed[PIPE_COUNT]) {
+    UiMetalEarly *e = m->early;
+    bool lacks = false;
+    for (UiPipeline i = 0; i < PIPE_COUNT; i++) lacks = lacks || (needed[i] && !m->pipelines.state[i]);
+    if (!e || !lacks) return;
+    (void)dispatch_group_wait(e->rest, DISPATCH_TIME_FOREVER);
+    pthread_mutex_lock(&m->pso_mu);
+    // Not over those of shaders that were loaded since.
+    if (m->pipelines.library == e->pipelines.library) {
+        for (UiPipeline i = 0; i < PIPE_COUNT; i++) if (!m->pipelines.state[i]) m->pipelines.state[i] = e->pipelines.state[i];
+    }
+    pthread_mutex_unlock(&m->pso_mu);
+    m->early = NULL;
+    early_free(e);
+}
+
 static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, UiMetalPipelines *out) {
     const bool needed[PIPE_COUNT] = {
         [PIPE_TRI] = f->base_t_count || f->ov_t_count,
@@ -5138,6 +5174,7 @@ static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, UiMeta
         [PIPE_BLUR] = frost,
         [PIPE_FROST] = frost,
     };
+    take_early_pipelines(m, needed);
     pthread_mutex_lock(&m->pso_mu);
     *out = m->pipelines;
     uint64_t generation = m->shader_reload_gen;
@@ -5505,6 +5542,49 @@ static id<MTLDevice> ui_default_device(void) {
     return MTLCreateSystemDefaultDevice();
 }
 
+static UiMetalEarly *s_early; // UI thread
+
+// Called on the UI thread as a program starts, with a window to come. BLOOD_UI_METAL_EARLY=1 turns it on:
+// for now, so that a start with it and one without can be timed.
+void ui_metal_begin_early(void) {
+    static bool asked;
+    if (asked) return;
+    asked = true;
+    const char *v = getenv("BLOOD_UI_METAL_EARLY");
+    if (!v || strcmp(v, "1") != 0) return;
+    UiMetalEarly *e = calloc(1, sizeof(*e));
+    if (!e) return;
+    e->base = dispatch_group_create();
+    e->rest = dispatch_group_create();
+    if (!e->base || !e->rest) { *e = (UiMetalEarly){ 0 }; free(e); return; }
+    // Said here, so that the other thread finds the clock set.
+    START_STEP("Metal: begun on another thread");
+    dispatch_group_enter(e->base);
+    dispatch_group_enter(e->rest);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        @autoreleasepool {
+            char diag[512];
+            e->device = ui_default_device();
+            START_STEP("beside: the device");
+            e->queue = [e->device newCommandQueue];
+            e->ok = e->queue && open_ui_pipelines(e->device, &e->pipelines, &e->metallib, diag, sizeof(diag));
+            const bool ok = e->ok;
+            dispatch_group_leave(e->base);
+            if (ok) {
+                static const UiPipeline page[] = { PIPE_GLYPH, PIPE_ICON, PIPE_STROKE, PIPE_TRI };
+                // One that fails is made again, and told of, where the frame needs it.
+                dispatch_apply(sizeof(page) / sizeof(page[0]), DISPATCH_APPLY_AUTO, ^(size_t i) {
+                    char why[512];
+                    (void)build_pipeline(&e->pipelines, page[i], why, sizeof(why));
+                });
+                START_STEP("beside: a page's other pipelines");
+            }
+            dispatch_group_leave(e->rest);
+        }
+    });
+    s_early = e;
+}
+
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless) {
     UiMetal *m = calloc(1, sizeof(UiMetal));
     if (!m) return NULL;
@@ -5538,10 +5618,24 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     m->icon_mu_init = true;
     m->pso_mu_init = true;
 
-    m->device = ui_default_device();
+    if (!headless && s_early) {
+        UiMetalEarly *e = s_early;
+        s_early = NULL;
+        (void)dispatch_group_wait(e->base, DISPATCH_TIME_FOREVER);
+        if (e->ok) {
+            m->early = e;
+            m->device = e->device;
+            m->queue = e->queue;
+            m->pipelines.library = e->pipelines.library;
+            m->pipelines.state[PIPE_QUAD] = e->pipelines.state[PIPE_QUAD];
+        } else {
+            early_free(e);
+        }
+    }
+    if (!m->device) m->device = ui_default_device();
     if (!m->device) { ui_metal_destroy(m); return NULL; }
     START_STEP("Metal: the device");
-    m->queue = [m->device newCommandQueue];
+    if (!m->queue) m->queue = [m->device newCommandQueue];
     m->inflight = dispatch_semaphore_create(RING_COUNT);
     START_STEP("Metal: the queue");
     if (!m->queue || !m->inflight) {
@@ -5559,11 +5653,18 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     if (!m->async_state) { ui_metal_destroy(m); return NULL; }
     atomic_init(&m->async_state->fail_bits, 0u);
     char init_diag[512] = { 0 };
-    if (!open_ui_pipelines(m, init_diag, sizeof(init_diag))) {
+    bool metallib = m->early && m->early->metallib;
+    if (!m->early && !open_ui_pipelines(m->device, &m->pipelines, &metallib, init_diag, sizeof(init_diag))) {
         fprintf(stderr, "ui metal PSO error: %s\n", init_diag[0] ? init_diag : "unknown");
         ui_metal_destroy(m);
         return NULL;
     }
+
+#ifdef UI_METAL_TEST
+    m->used_metallib = metallib;
+#else
+    (void)metallib;
+#endif
 
     if (headless) {
         // offscreen_tex is allocated lazily on the first headless render or capture.
@@ -7385,6 +7486,8 @@ void ui_metal_destroy(UiMetal *m) {
     }
     m->async_state = nil;
     m->pipelines = (UiMetalPipelines){0};
+    early_free(m->early);
+    m->early = NULL;
     for (uint32_t i = 0; i < UI_MAX_MATERIALS; i++) m->materials.state[i] = nil;
     m->materials.any = false;
     m->blur_tex_a = nil;
