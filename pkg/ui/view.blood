@@ -3321,6 +3321,9 @@ pub fn View.image_styled<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, imag
 /// A native subview placeholder slot (`WKWebView`, `NSView`, etc.) sized like a leaf. Phase 3
 /// resolves its rect, corner radii, clip, visibility, and overlay layer into `Shown.surfaces`
 /// and emits accessibility role `Role.Embed`.
+///
+/// Inside a `Style.overlay` box (a sheet) the native view lies above everything Blood draws,
+/// other overlays too: leave the slot out while a menu or an alert is to cover it.
 pub fn View.surface<Msg>(mut v: ui.View<Msg>, key: str, slot_id: u32, w: ui.Sizing, h: ui.Sizing) {
     v.surface_styled(key, slot_id, w, h, ui.StyleId.none())
 }

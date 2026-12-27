@@ -727,11 +727,43 @@ static uint64_t sys_drag_picture(uint64_t host, const uint8_t *data, uint64_t le
 // Holds the app's view and cuts it at the slot's clip.
 @interface UiSurfaceBox : NSView
 @property(nonatomic, strong) NSView *content;
+@property(nonatomic) BOOL over; // its slot is in an overlay box: above Blood's overlay layer
 @end
 
 @implementation UiSurfaceBox
 - (BOOL)isFlipped { return YES; }
 @end
+
+static bool sys_over_overlay(NSView *view) {
+    return [view isKindOfClass:[UiSurfaceBox class]] && ((UiSurfaceBox *)view).over;
+}
+
+static uint32_t sys_rank(MacShell *s, NSView *view) {
+    if (sys_over_overlay(view)) return 2u;
+    return view == s->overlay_metal_view ? 1u : 0u;
+}
+
+// Puts Blood's overlay layer above every other view of `root`, and the slots in overlay boxes above
+// that. Reorders in place, so no view leaves the window or loses the keyboard.
+static void sys_stack(MacShell *s, NSView *root) {
+    NSArray<NSView *> *subs = root.subviews;
+    uint32_t last = 0u;
+    bool stands = true;
+    for (NSView *view in subs) {
+        uint32_t rank = sys_rank(s, view);
+        if (rank < last) stands = false;
+        last = rank;
+    }
+    if (stands) return;
+    NSMutableArray<NSView *> *sorted = [NSMutableArray arrayWithCapacity:subs.count];
+    for (uint32_t rank = 0u; rank <= 2u; rank++) {
+        for (NSView *view in subs) if (sys_rank(s, view) == rank) [sorted addObject:view];
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    root.subviews = sorted;
+    [CATransaction commit];
+}
 
 static void sys_drop_keyboard(MacShell *s, NSView *leaving) {
     NSResponder *fr = s->window.firstResponder;
@@ -741,6 +773,7 @@ static void sys_drop_keyboard(MacShell *s, NSView *leaving) {
 }
 
 static void sys_place(MacShell *s, UiSurfaceBox *box, const UiSysSurface *sf) {
+    box.over = (sf->flags & UI_SYS_SURFACE_OVERLAY) != 0u;
     NSView *root = s->window.contentView;
     double k = s->ui_scale > 0.0f ? (double)s->ui_scale : 1.0;
     NSRect full = NSMakeRect(sf->rect[0] * k, sf->rect[1] * k, sf->rect[2] * k, sf->rect[3] * k);
@@ -795,6 +828,7 @@ static uint64_t sys_set_surfaces(uint64_t host, const uint8_t *data, uint64_t le
             box.hidden = YES;
         }
     }
+    sys_stack(s, s->window.contentView);
     [CATransaction commit];
     return all;
 }
@@ -846,7 +880,7 @@ static void sys_unwatch_surfaces(MacShell *s) {
 
 // Puts `view` (an NSView, retained until replaced or the window closes) into `View.surface` slot
 // `slot` of `host`; NULL takes it out. The host moves, clips, hides and shows it from then on,
-// under menus Blood draws. Returns 1 on success.
+// under what Blood draws as overlay unless the slot is in an overlay itself. Returns 1 on success.
 uint64_t blood_mac_surface_attach(uint64_t host, uint32_t slot, void *view) {
     if (![NSThread isMainThread]) return 0u;
     @autoreleasepool {
@@ -881,6 +915,7 @@ uint64_t blood_mac_surface_attach(uint64_t host, uint32_t slot, void *view) {
         if (place.length == sizeof(sf)) {
             [place getBytes:&sf length:sizeof(sf)];
             sys_place(s, box, &sf);
+            sys_stack(s, s->window.contentView);
         }
         return 1u;
     }

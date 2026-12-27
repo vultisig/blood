@@ -116,6 +116,22 @@ test "the Mac host places its slots again when the page is zoomed" {
     }
 }
 
+test "the Mac host stacks a slot in an overlay above Blood's overlay layer, and lets it have the keys" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let inc = std.sys.Fs.read_text("pkg/ui/mac/system_mac.inc")?
+        assert inc.contains("box.over = (sf->flags & UI_SYS_SURFACE_OVERLAY) != 0u;")
+        assert inc.contains("if (sys_over_overlay(view)) return 2u;")
+        // When the slots move, and when a view comes into a slot that is placed already.
+        assert inc.contains("    sys_stack(s, s->window.contentView);\n    [CATransaction commit];\n    return all;")
+        assert inc.contains("sys_place(s, box, &sf);\n            sys_stack(s, s->window.contentView);")
+        let shell = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        assert shell.contains("    }\n    sys_stack(s, root);\n    if (ov.layer) {")
+        assert !shell.contains("[root addSubview:ov")
+        assert shell.contains("|| sys_over_overlay(view)) return false;")
+        assert shell.contains("bool has_sib = shell_has_sibling(s, true);") && shell.contains("bool has_sibling = shell_has_sibling(dst, false);")
+    }
+}
+
 test "slots cross as the hosts read them: the first of two alike, unclipped or clipped, and at most 64" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         if std.os.target_os() == 2u8 { return }
@@ -138,6 +154,10 @@ test "slots cross as the hosts read them: the first of two alike, unclipped or c
         assert m[0u64] == 3u8 && m[4u64] == 3u8
         assert m[48u64] == 4u8 && m[52u64] == 0u8
         assert h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
+        ui.engine.sys_encode_surfaces([ui.engine.SurfacePlacement { overlay: true, ..one }], mut m)
+        assert m[4u64] == 7u8 && h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
+        m[4u64] = 8u8
+        assert !h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
         let many: Vec<ui.engine.SurfacePlacement> = []
         for i in 0u64..70u64 { many.push(ui.engine.SurfacePlacement { slot_id: i.to_u32(), ..one }) }
         ui.engine.sys_encode_surfaces(many.view_of(), mut m)
