@@ -57,6 +57,16 @@ static bool linux_visit_wake(void *shell, void *ctx) {
 }
 static void ui_system_platform_wake(void) { (void)ui_host_table_for_each(&g_shells, linux_visit_wake, NULL); }
 
+// The font file with the app's symbols (ui_text_set_symbols), for every window opened after this. Before
+// the first window, on the thread that opens it.
+static char g_linux_symbols[PATH_MAX];
+uint64_t blood_linux_set_symbols(const uint8_t *path, uint64_t len) {
+    if (!path || len == 0uLL || len >= sizeof(g_linux_symbols) || path[0] != '/' || memchr(path, 0, (size_t)len)) return 0uLL;
+    memcpy(g_linux_symbols, path, (size_t)len);
+    g_linux_symbols[len] = 0;
+    return access(g_linux_symbols, R_OK) == 0 ? 1uLL : 0uLL;
+}
+
 // bits: UI_LOOK_*. Any thread. 1 when it is news.
 uint64_t blood_linux_set_look(uint64_t bits) {
     if (bits > 15uLL) return 0uLL;

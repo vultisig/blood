@@ -102,8 +102,13 @@ static inline const uint8_t *shape_entry_bytes(const ShapeEntry *e) {
     return (const uint8_t *)e->buf + (size_t)e->glyph_count * sizeof(Shaped);
 }
 
+#define SYMBOL_CAP 512u
+typedef struct { char name[64]; uint32_t len, code; } Symbol;
+
 struct UiText {
     FT_Library   ft;
+    Symbol       symbols[SYMBOL_CAP];
+    uint32_t     symbol_n;
     float        scale;
     FaceFile     faces[UI_FACE_SLOTS];
     FaceFile     fallback;
@@ -308,6 +313,44 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     forget_shapes(t);
     t->faces[face] = found;
     return found.set;
+}
+
+bool ui_text_set_symbols(UiText *t, const char *path) {
+    if (!t || !path || strlen(path) >= PATH_CAP) return false;
+    FT_Face face = NULL;
+    if (FT_New_Face(t->ft, path, 0, &face) != 0) return false;
+    t->symbol_n = 0u;
+    FT_UInt gid = 0u;
+    for (FT_ULong c = FT_Get_First_Char(face, &gid); gid != 0u && t->symbol_n < SYMBOL_CAP; c = FT_Get_Next_Char(face, c, &gid)) {
+        Symbol *s = &t->symbols[t->symbol_n];
+        // Of the private area alone: a font of letters has no symbols.
+        if (c < 0xE000u || c > 0xF8FFu || FT_Get_Glyph_Name(face, gid, s->name, sizeof(s->name)) != 0) continue;
+        s->len = (uint32_t)strnlen(s->name, sizeof(s->name));
+        if (s->len == 0u || s->len >= sizeof(s->name) - 1u) continue; // cut short, it could be taken for another
+        s->code = (uint32_t)c;
+        t->symbol_n++;
+    }
+    FT_Done_Face(face);
+    if (t->symbol_n == 0u) return false;
+    FaceFile *ff = &t->faces[UI_FACE_SYMBOLS];
+    snprintf(ff->path, sizeof(ff->path), "%s", path);
+    ff->index = 0;
+    ff->set = true;
+    return true;
+}
+
+uint32_t ui_text_symbol(const UiText *t, const uint8_t *name, uint32_t len, char out[5]) {
+    if (!t || !name) return 0u;
+    for (uint32_t i = 0u; i < t->symbol_n; i++) {
+        const Symbol *s = &t->symbols[i];
+        if (s->len != len || memcmp(s->name, name, len) != 0) continue;
+        out[0] = (char)(0xE0u | s->code >> 12);
+        out[1] = (char)(0x80u | (s->code >> 6 & 0x3Fu));
+        out[2] = (char)(0x80u | (s->code & 0x3Fu));
+        out[3] = 0;
+        return 3u;
+    }
+    return 0u;
 }
 
 // Slot 'slot' at 'size_milli', made on first use and kept in a small LRU; a slot nobody filled
@@ -866,6 +909,9 @@ bool ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4])
 
 #else
 #include <errno.h>
+
+bool ui_text_set_symbols(UiText *t, const char *path) { (void)t; (void)path; return false; }
+uint32_t ui_text_symbol(const UiText *t, const uint8_t *name, uint32_t len, char out[5]) { (void)t; (void)name; (void)len; (void)out; return 0u; }
 
 UiText *ui_text_create(float scale) {
     (void)scale;

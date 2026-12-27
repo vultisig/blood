@@ -1441,6 +1441,10 @@ static void linux_lower_icons(
     uint32_t in_n = (uint32_t)(icon_count < (uint64_t)UINT32_MAX ? icon_count : (uint64_t)UINT32_MAX);
     float scale = effective_scale(s);
     UiText *txt = ui_gpu_text(s->gpu);
+    if (txt && !s->symbols_asked) {
+        s->symbols_asked = true;
+        if (g_linux_symbols[0]) (void)ui_text_set_symbols(txt, g_linux_symbols);
+    }
     bool copied_text = false;
     bool copied_clips = false;
     uint32_t ic_out = 0u;
@@ -1536,6 +1540,8 @@ static void linux_lower_icons(
 
         const uint8_t *name = text_bytes + ic->byte_off;
         const char *glyph = NULL;
+        char symbol_utf8[5];
+        bool symbol = false;
         bool passthrough = (base_kind == UI_ICON_EMOJI)
                         || (base_kind == UI_ICON_SYMBOL && ((name[0] & 0x80u) != 0u || ui_is_ascii_keycap(name, ic->byte_len)));
         if (passthrough) {
@@ -1545,9 +1551,10 @@ static void linux_lower_icons(
         } else if (base_kind == UI_ICON_FILE) {
             glyph = ui_icon_is_folder(name, ic->byte_len) ? "\xE2\x96\xA0" : "\xE2\x96\xA1";
         } else {
-            glyph = ui_lookup_symbol(name, ic->byte_len);
+            symbol = ui_text_symbol(txt, name, ic->byte_len, symbol_utf8) > 0u;
+            glyph = symbol ? symbol_utf8 : ui_lookup_symbol(name, ic->byte_len);
         }
-        tr.face = 0u;
+        tr.face = symbol ? UI_FACE_SYMBOLS : 0u;
 
         // File and emoji icons ignore size_milli (matching macOS). Symbol icons clamp explicit
         // size_milli to 0.95*side, and glyphs are fitted against actual shaped advance so wide
@@ -1561,7 +1568,9 @@ static void linux_lower_icons(
         } else {
             pt = side * ((base_kind == UI_ICON_EMOJI) ? 0.65f : 0.8f);
         }
-        if (txt && side > 1.0f) {
+        // Its own shapes are as wide as they are high, and need no fitting.
+        if (symbol) pt = fminf(pt, side);
+        if (txt && side > 1.0f && !symbol) {
             const uint8_t *gb = glyph ? (const uint8_t *)glyph : name;
             uint64_t gl_m = glyph ? (uint64_t)strlen(glyph) : (uint64_t)ic->byte_len;
             float fit_pt = pt < 1.0f ? 1.0f : (pt > 4095.9375f ? 4095.9375f : pt);
@@ -2826,6 +2835,7 @@ uint64_t blood_ui_clipboard_write_secret(uint64_t host, const uint8_t *text, uin
 }
 uint64_t blood_ui_clipboard_forget(uint64_t host) { (void)host; return 0uLL; }
 uint64_t blood_linux_set_look(uint64_t bits) { (void)bits; return 0uLL; }
+uint64_t blood_linux_set_symbols(const uint8_t *path, uint64_t len) { (void)path; (void)len; return 0uLL; }
 #endif
 
 // Linux has no native caret map: pkg/ui/field_offsets.blood lays the line out in Blood

@@ -191,6 +191,12 @@ void           ui_text_set_scale(UiText *t, float scale);
 // Starts the atlas over, and answers true, when a glyph has not fit or the scale or a face has changed
 // since the last call; every glyph shaped before it must be shaped again.
 bool           ui_text_begin_frame(UiText *t);
+// The app's own symbols: a font file in which each glyph is NAMED as its symbol ("lock.fill") and has a
+// character code of its own. True when FreeType reads it and it has one. ui_text_symbol: the UTF-8 of the
+// glyph of that name, to draw as a run of face UI_FACE_SYMBOLS; 0 when there is none.
+#define UI_FACE_SYMBOLS 14u
+bool           ui_text_set_symbols(UiText *t, const char *path);
+uint32_t       ui_text_symbol(const UiText *t, const uint8_t *name, uint32_t len, char out[5]);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 // Shapes the runs of one layer into glyphs from out[start], each glyph clipped by a rect this
 // appends to clips; answers how many glyphs it wrote.

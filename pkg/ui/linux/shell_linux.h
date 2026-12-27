@@ -123,6 +123,7 @@ typedef struct LinuxShell {
     uint64_t      next_tick_ns;
     // When the copied secret leaves the clipboard, on the clock that runs in sleep too; 0: there is none.
     uint64_t      clip_secret_until_ns;
+    bool          symbols_asked; // the app's font of symbols was given to this window's text
     // Files dragged over the window (system_linux.inc).
     bool          drop_accepts; // the app takes files
     bool          drop_takes;   // the view under the drag does
