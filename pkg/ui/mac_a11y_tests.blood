@@ -67,6 +67,7 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
         ui.kit.checkbox(mut v, "some", "Some", .Indeterminate, .Nothing, .Dark)
         ui.kit.switch(mut v, "wifi", "Bonjour", false, .Nothing, .Dark)
         ui.kit.radio_group(mut v, "who", ["Me", "Us"], 1u64, .Dark, |_i| .Nothing)
+        ui.kit.segments(mut v, "seg", ["Picture", "Code"], 1u64, 200.0, .Dark, |_i| .Nothing)
         ui.kit.tabs(mut v, "nav", ["Passwords", "Files"], 0u64, .Pill, .Dark, |_i| .Nothing)
         ui.kit.slider(mut v, "len", "Length", 20.0, ui.kit.SliderSpec { min: 8.0, max: 64.0, step: 1.0 }, .Dark, |v| .To { v })
         ui.kit.select(mut v, "sort", "Sort", ["Name", "Recent"], .Some(1u64), true, .Dark, .Nothing, |_i| .Nothing)
@@ -93,6 +94,8 @@ AXCheckBox title=\"Some\" value=2 AXPress
 AXCheckBox/AXSwitch title=\"Bonjour\" value=0 AXPress
 AXRadioButton title=\"Me\" value=0 AXPress
 AXRadioButton title=\"Us\" value=1 selected AXPress
+AXRadioButton title=\"Picture\" value=0 AXPress
+AXRadioButton title=\"Code\" value=1 selected AXPress
 AXTabGroup
 AXRadioButton/AXTabButton title=\"Passwords\" value=1 selected AXPress
 AXRadioButton/AXTabButton title=\"Files\" value=0 AXPress
