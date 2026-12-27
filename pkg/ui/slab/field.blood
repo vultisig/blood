@@ -442,6 +442,8 @@ priv fn refresh_rows(f: ui.engine.FieldBinding, at: ui.Rect, tr: ui.Rect, focuse
             }
         }
     }
+    // Nothing can be typed: no caret, and nothing for an input method.
+    if f.held { return }
     let (row, x) = field_row_at(f, head)
     let caret = ui.Rect.new(ox + x, oy + row.to_f32() * f.row_h, 1.5, f.row_h)
     shown.field_paints.push(ui.engine.PaintAt { node: f.node, mark: ui.PaintRect { at: caret, fill: caret_color }, caret_ink: true })
@@ -481,6 +483,10 @@ fn current_field<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<FieldBinding> {
 
 @budget(max_heap_allocs: 0)
 fn current_span<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<(u32, u32)> {
+    // Its mark tells a reader of a text and not of a field: the dots are where the declaration put them.
+    if current_field(w, field) is .Some(f) && f.held {
+        return .Some((if w.staged { w.draft.decl.text_at[f.node.to_u64()] } else { w.slab.v.decl.text_at[f.node.to_u64()] }, f.value_len))
+    }
     if w.staged { field_text_span(w.draft.decl, field) } else { field_text_span(w.slab.v.decl, field) }
 }
 
@@ -771,6 +777,7 @@ fn secret_change<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, t: ui.SecretText, oper
 }
 
 fn field_type<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, move text: str) -> Option<PendingField> {
+    if current_field(w, field) is .Some(f) && f.held { return .None }
     if field_secret(w, field) is .Some(t) {
         let _ = t.offer(text, field_has_rows(w, field))
         std.text.zeroize(mut text)
@@ -875,7 +882,20 @@ fn field_undo<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, redo: bool) -> Option<Pen
     field_change(mut w, field, op, "")
 }
 
-/// The selected text, for copy and cut. A secret field has none to give.
+/// The selected part of a secret that is shown, when its store lets it be copied: where it is, not what.
+@budget(max_heap_allocs: 0)
+fn field_secret_part<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<SecretOut> {
+    let .Some(f) = current_field(w, field) else { return .None }
+    let .Some(t) = f.secret else { return .None }
+    let ms = t.copy_ms()
+    let sel = input_selection(w, field, f)
+    if !f.by_word || ms == 0u64 || sel.anchor == sel.caret { return .None }
+    let (from, to) = t.bytes_at(sel.start() / ui.SECRET_DOT_LEN, sel.end() / ui.SECRET_DOT_LEN)
+    if from >= to { return .None }
+    .Some(SecretOut.Part { text: t, rev: t.rev(), from, to, ms })
+}
+
+/// The selected text, for copy and cut. A secret field has none to give here (`field_secret_part`).
 fn field_selection_text<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<str> {
     let .Some(f) = current_field(w, field) else { return .None }
     if f.secret is .Some(_) { return .None }
@@ -893,7 +913,7 @@ fn field_selection_text<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<str> {
     let hi = if a < b { b } else { a }
     if hi <= lo { return .None }
     let base = span.0.to_u64()
-    .Some(std.text.from_utf8_lossy(bytes[base + lo..base + hi]))
+    .Some(ui.rich_str(bytes[base + lo..base + hi]))
 }
 
 /// Upper bound on a single `host_clipboard_read` allocation (64 MiB, matching
@@ -924,8 +944,11 @@ priv fn read_clipboard_text(host: u64) -> Option<str> needs { ClipboardReadHost 
             let out: [u8] = std.slice.new<u8>(needed, 0)
             let got = ClipboardReadHost.read(host, mut out)
             if got == needed {
-                return .Some(std.text.from_utf8_lossy(out[0u64..needed]))
+                let text = ui.rich_str(out[0u64..needed])
+                std.mem.volatile_zero(mut out)
+                return .Some(move text)
             }
+            std.mem.volatile_zero(mut out)
         }
     }
     .None
@@ -999,6 +1022,7 @@ fn secret_from_commit<Msg>(w: ui.Scene<Msg>, host: u64, ev: ui.engine.HostEvent)
     if host == 0u64 || ev.kind != ui.engine.EV_COMMIT { return false }
     let .Some(f) = focused_single_field(w) else { return false }
     let .Some(t) = f.secret else { return false }
+    if f.held { return false }
     provide { SecretReadHost.Live } { secret_read_commit(t, host, f.row_h > 0.0) }
     true
 }
@@ -1024,6 +1048,7 @@ pub fn sync_field_clipboard_in<Msg>(mut w: ui.Scene<Msg>, host: u64, ev: ui.engi
     let .Some(f) = focused_single_field(w) else { return }
     match edit {
         .Paste => {
+            if f.held { w.host_clip = .Rejected; return }
             if f.secret is .Some(t) {
                 w.host_clip = if secret_from_clipboard(t, host, f.row_h > 0.0) { .Read } else { .Rejected }
                 return
@@ -1031,22 +1056,34 @@ pub fn sync_field_clipboard_in<Msg>(mut w: ui.Scene<Msg>, host: u64, ev: ui.engi
             w.clipboard_dirty = false
             match host_clipboard_read(host) {
                 .Some(sys_text) => { std.text.zeroize(mut w.clipboard); w.clipboard = move sys_text; w.host_clip = .Read }
-                .None => { w.clipboard = ""; w.host_clip = .Rejected }
+                .None => { std.text.zeroize(mut w.clipboard); w.clipboard = ""; w.host_clip = .Rejected }
             }
         }
-        .Copy | .Cut => { w.host_clip = host_write_selection(mut w, host, f.id) }
+        // A part of a secret goes at the end of the turn, by the way of `Cmds.copy_secret`. A cut has it copied
+        // now: what could not be copied is not deleted.
+        .Copy | .Cut => { w.host_clip = if f.secret is .None { host_write_selection(mut w, host, f.id) } else if edit is .Copy { .Local } else { host_cut_secret(mut w, host, f) } }
         .Pass | .Move | .Delete | .SelectAll | .Undo | .Redo => ()
     }
 }
 
+fn host_cut_secret<Msg>(mut w: ui.Scene<Msg>, host: u64, f: FieldBinding) -> ui.HostClip needs { ui.WindowHost } {
+    if f.held { return .Rejected }
+    let _ = flush_deferred_selection(mut w)
+    let .Some(.Part { text, from, to, ms, .. }) = field_secret_part(w, f.id) else { return .Rejected }
+    w.secret_copy = host_copy_part(host, text, from, to, ms)
+    if w.secret_copy is .Refused { .Rejected } else { .Wrote }
+}
+
 @derive(Copy)
-enum SecretOut { Copy { text: ui.SecretText, ms: u64 }, Forget }
+enum SecretOut { Copy { text: ui.SecretText, ms: u64 }, Part { text: ui.SecretText, rev: u64, from: u64, to: u64, ms: u64 }, Forget }
 
 /// Copies `text` without a `str` in between, by way of one buffer that is wiped.
-fn host_copy_secret(host: u64, text: ui.SecretText, ms: u64) -> ui.SecretCopy needs { ui.WindowHost } {
-    if host == 0u64 { return .Refused }
-    let buf: Vec<u8> = Vec.with_capacity_u8(text.len())
-    let _ = text.with_bytes(|bytes: [u8]| { buf.push_bytes(bytes) })
+fn host_copy_secret(host: u64, text: ui.SecretText, ms: u64) -> ui.SecretCopy needs { ui.WindowHost } { host_copy_part(host, text, 0u64, text.len(), ms) }
+
+fn host_copy_part(host: u64, text: ui.SecretText, from: u64, to: u64, ms: u64) -> ui.SecretCopy needs { ui.WindowHost } {
+    if host == 0u64 || from >= to { return .Refused }
+    let buf: Vec<u8> = Vec.with_capacity_u8(to - from)
+    let _ = text.with_bytes(|bytes: [u8]| { if to <= bytes.len { buf.push_bytes(bytes[from..to]) } })
     let done = if buf.is_empty() { 0u64 } else { ui.WindowHost.clipboard_write_secret(host, buf.view_of(), ms) }
     std.crypto.Wipe.wipe_in_place(mut buf)
     match done { 1u64 => .Guarded, 2u64 => .WhileRunning, _ => .Refused }
@@ -1060,6 +1097,8 @@ pub fn sync_field_clipboard_out<Msg>(mut w: ui.Scene<Msg>, host: u64) needs { ui
         w.secret_out = .None
         match out {
             .Copy { text, ms } => { w.secret_copy = host_copy_secret(host, text, ms) }
+            // The text may have changed, or be wiped, in the same turn.
+            .Part { text, rev, from, to, ms } => { w.secret_copy = if text.rev() == rev { host_copy_part(host, text, from, to, ms) } else { .Refused } }
             .Forget => { if host != 0u64 { let _ = ui.WindowHost.clipboard_forget(host) } }
         }
     }
@@ -1076,6 +1115,11 @@ fn field_copy<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> bool {
     if gate is .Wrote { return true }
     if gate is .Rejected { return false }
     let _ = flush_deferred_selection(mut w)
+    if field_secret(w, field) is .Some(_) {
+        let .Some(part) = field_secret_part(w, field) else { return false }
+        w.secret_out = .Some(part)
+        return true
+    }
     let .Some(text) = field_selection_text(w, field) else { return false }
     std.text.zeroize(mut w.clipboard)
     w.clipboard = move text
@@ -1087,6 +1131,8 @@ fn field_cut<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField> {
     let gate = w.host_clip
     w.host_clip = .Local
     if gate is .Rejected { return .None }
+    // Deleted like a selection by Backspace: a secret's changes carry no text. Only when the host has the copy.
+    if field_secret(w, field) is .Some(_) { return if gate is .Wrote { field_change(mut w, field, ui.FieldOperation.Backspace, "") } else { .None } }
     if !(gate is .Wrote) {
         let _ = flush_deferred_selection(mut w)
         let .Some(text) = field_selection_text(w, field) else { return .None }
@@ -1161,6 +1207,7 @@ fn field_preedit<Msg>(mut w: ui.Scene<Msg>, text: str, cursor_start: u32, cursor
 
 fn field_commit<Msg>(mut w: ui.Scene<Msg>, text: str, composed: bool) -> CommitPrep {
     let .Some(f) = focused_single_field(w) else { return CommitPrep { pending: .None, had: false } }
+    if f.held { return CommitPrep { pending: .None, had: false } }
     let field = f.id
     let (had, pre) = w.eph.take_commit_preedit(field)
     if f.secret is .Some(t) {
