@@ -844,8 +844,12 @@ uint64_t blood_ui_system_get(uint64_t host, uint64_t key, uint8_t *out, uint64_t
 
 #ifndef UI_SYSTEM_HAS_PLATFORM
 // Linux and Windows have no native half yet: every request answers 0, and no event is ever queued.
+// A host whose text caches can be emptied names the function that does it.
 static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_t *data, uint64_t len) {
     (void)host; (void)key; (void)data; (void)len;
+#ifdef UI_SYSTEM_FORGET_TEXTS
+    if (key == UI_SYS_FORGET_TEXTS) return UI_SYSTEM_FORGET_TEXTS(host);
+#endif
     return 0u;
 }
 static bool ui_system_platform_look(uint32_t *bits_out) { (void)bits_out; return false; }

@@ -2230,6 +2230,7 @@ typedef struct {
     bool              failed;
     FT_Library        ft;
     hb_buffer_t      *buf;
+    unsigned int      buf_room; // the longest text or run of glyphs that was in `buf`
     MeasureFaceFile   sys_faces[UI_FACE_USER];
     MeasureFaceFile   fallback;
     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
@@ -2405,6 +2406,21 @@ static const MeasureRegFace *ui_measure_find_reg_locked(const UiText *t, uint8_t
     return NULL;
 }
 
+// HarfBuzz keeps the characters of the last text in its block. Lengthening the emptied buffer zeroes them.
+static void ui_measure_wipe_shaping_locked(void) {
+    unsigned int n = 0;
+    hb_buffer_clear_contents(g_measure.buf);
+    if (hb_buffer_set_length(g_measure.buf, g_measure.buf_room)) (void)hb_buffer_get_glyph_positions(g_measure.buf, &n);
+    hb_buffer_clear_contents(g_measure.buf);
+}
+
+void ui_text_forget_measured(void) {
+    pthread_mutex_lock(&g_measure_mu);
+    ui_linux_wipe(g_measure.widths, sizeof(g_measure.widths));
+    if (g_measure.buf) ui_measure_wipe_shaping_locked();
+    pthread_mutex_unlock(&g_measure_mu);
+}
+
 #if UI_LINUX_HAS_WGPU
 static void ui_measure_clear_widths_for_locked(MeasureWidthEntry *widths, uint64_t owner_id) {
     if (!widths || owner_id == 0uLL) return;
@@ -2550,12 +2566,18 @@ float ui_text_measure(
     }
     if (fb == f) fb = NULL;
 
+    if (text_len > g_measure.buf_room) {
+        // All at once and while it is empty: it would grow step by step and leave a piece of the text each time.
+        ui_measure_wipe_shaping_locked();
+        if (hb_buffer_pre_allocate(g_measure.buf, (unsigned int)text_len)) g_measure.buf_room = (unsigned int)text_len;
+    }
     hb_buffer_clear_contents(g_measure.buf);
     hb_buffer_add_utf8(g_measure.buf, (const char *)text, (int)text_len, 0, (int)text_len);
     hb_buffer_guess_segment_properties(g_measure.buf);
     hb_shape(f->hb, g_measure.buf, NULL, 0);
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
+    if (count > g_measure.buf_room) g_measure.buf_room = count;
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
     double w_px = 0.0;
     for (unsigned int i = 0; i < count; i++) {
@@ -2598,6 +2620,8 @@ typedef struct {
 
 static MeasureWidthEntry g_mock_widths[MEASURE_WIDTH_CAP] = { 0 };
 static MeasureMockOwners g_mock_owners = { 0 };
+
+void ui_text_forget_measured(void) { ui_linux_wipe(g_mock_widths, sizeof(g_mock_widths)); }
 
 static uint64_t ui_measure_mock_owner_id(MeasureMockOwners *tab, const UiText *t) {
     for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
@@ -2734,6 +2758,8 @@ float ui_text_measure(
 #endif
 #else
 #include <errno.h>
+
+void ui_text_forget_measured(void) {}
 
 float ui_text_measure(
     UiText *t, float scale, const uint8_t *text, uint64_t text_len,

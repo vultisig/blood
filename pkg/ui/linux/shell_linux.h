@@ -271,6 +271,7 @@ typedef struct LinuxShell {
     size_t    icon_runs_cap;
     uint8_t  *icon_text;
     size_t    icon_text_cap;
+    size_t    icon_text_len; // how much of it holds words
     ClipRect *icon_clips;
     size_t    icon_clips_cap;
 

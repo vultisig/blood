@@ -29,7 +29,7 @@ namespace ui
 /// after the state has lost what is to be forgotten: whatever the next frame shows, stays. Nothing of
 /// the old frame fades out. [[ui.SecretText]] has a wipe of its own, and so do the app's own strings.
 ///
-/// Out of reach are the picture of the last frame, which the system's window server and the GPU hold
+/// The Mac's and the Linux host drop their text caches; the Windows host does not yet. Out of reach are the picture of the last frame, which the system's window server and the GPU hold
 /// until another is shown, single glyphs in the atlas, and what the system's text and accessibility
 /// services allocate for themselves.
 @budget(max_heap_allocs: 0)
