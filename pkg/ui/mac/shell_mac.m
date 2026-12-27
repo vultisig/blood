@@ -152,6 +152,7 @@ typedef struct MacShell {
     // Main thread only (system_mac.inc): the verdict on files dragged over the window, the file
     // being dragged out, and the native views in View.surface slots with where each slot is.
     bool               drop_takes;
+    bool               drop_known; // Blood has said so of the drag that is over the window now
     uint8_t            accepts; // UI_SYS_TAKES_*
     uint32_t           drag_id;
     uint32_t           surface_keys;     // slot whose view has the keyboard, plus one; 0 for none
@@ -269,6 +270,7 @@ static void sys_make_countdowns(MacShell *s);
 static void sys_make_caret(MacShell *s);
 static void sys_caret_key(MacShell *s, bool key);
 static void sys_note_input(NSEvent *e);
+static void sys_take_drags(MacShell *s, NSView *view);
 static void sys_unwatch_surfaces(MacShell *s);
 static void sys_rescaled(MacShell *s);
 static bool sys_over_overlay(NSView *view);
@@ -3872,6 +3874,7 @@ static bool sync_overlay_metal_view_in(MacShell *s, NSView *root, bool want_ov) 
         fresh.wantsLayer = YES;
         fresh.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         [root addSubview:fresh positioned:NSWindowAbove relativeTo:root.subviews.lastObject];
+        sys_take_drags(s, fresh);
         s->overlay_metal_view = fresh;
         ov = fresh;
         toggled = true;

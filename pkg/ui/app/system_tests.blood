@@ -382,6 +382,81 @@ test "an item carried inside the window reaches the view under the pointer, and 
     }
 }
 
+/// Like a list: it knows what it carries once the pointer has moved, not at the press.
+priv fn late_update(mut s: SApp, move msg: SMsg, mut _c: ui.Cmds<SMsg>) {
+    if msg is .Drag { kind } {
+        if kind is .Move { s.popup = true }
+        if kind is .End | .Cancel { s.popup = false }
+    }
+    s.got.push(move msg)
+}
+
+/// Pointer events that one poll returned together, and turns until there is nothing left of them.
+priv fn c_burst(mut r: ui.app.Runner<SWin, SMsg>, mut s: SApp, all: [(u32, i32)]) -> u64 needs { ui.WindowHost } {
+    ensure_ev_buf(mut r, 1u64)
+    r.ev_win.clear()
+    r.ev_i = 0u64
+    r.ev_n = all.len
+    for i in 0u64..all.len {
+        r.ev_buf.set(i, ui.engine.HostEvent { kind: all[i].0, mods: 0u32, a: all[i].1 * 16i32, b: 160i32, t_ns: r.last_now_ns + 1u64 + i })
+        r.ev_win.push(1u64)
+    }
+    let n = 0u64
+    loop {
+        let _ = r.next(mut s, c_shell, c_draw, late_update)
+        n += 1u64
+        if r.ev_i >= r.ev_n || n == 9u64 { return n }
+    }
+}
+
+test "a drag as quick as one turn still drops what it carries, and any other release waits for nothing" {
+    provide { ui.WindowHost } {
+        let (down, move_to, up) = (ui.engine.EV_DOWN, ui.engine.EV_MOVE, ui.engine.EV_UP)
+        for whole in [true, false] {
+            let r = c_open()
+            defer r.close()
+            let s = SApp {}
+            let _ = r.next(mut s, c_shell, c_draw, late_update)
+            if whole { assert c_burst(mut r, mut s, [(down, 10i32), (move_to, 100i32), (up, 100i32)]) == 2u64 }
+            else {
+                assert c_burst(mut r, mut s, [(down, 10i32)]) == 1u64
+                assert c_burst(mut r, mut s, [(move_to, 100i32), (up, 100i32)]) == 2u64
+            }
+            assert c_log(s) == "start move put:file-7 end "
+            let _ = r.next(mut s, c_shell, c_draw, late_update)
+            assert r.live[0u64].sh.core.carry.is_empty()
+            // Nothing is carried by a press that does not move, nor by a motion without one.
+            s.got.clear()
+            assert c_burst(mut r, mut s, [(down, 10i32), (up, 10i32)]) == 1u64 && c_log(s) == "start end "
+            assert c_burst(mut r, mut s, [(move_to, 100i32), (up, 100i32)]) == 1u64
+        }
+    }
+}
+
+priv fn said(mut r: ui.app.Runner<SWin, SMsg>, phase: u32) -> Option<bool> needs { ui.WindowHost } {
+    r.system.out.clear()
+    note_drag(mut r, 1u64, ui.engine.HostEvent { kind: ui.engine.EV_DROP, mods: phase, a: 0i32, b: 0i32, t_ns: 1u64 })
+    send_drop_verdict(mut r, 0u64)
+    r.system.drag_over.clear()
+    r.system.drag_gone.clear()
+    if r.system.out.is_empty() { .None } else { .Some(r.system.out[0u64] == 1u8) }
+}
+
+test "the desktop is told of each drag anew whether files may be dropped, and not again while that holds" {
+    provide { ui.WindowHost } {
+        let r = c_open()
+        defer r.close()
+        let s = SApp {}
+        let _ = r.next(mut s, c_shell, c_draw, c_update)
+        r.system.accepts = [(1u64, ui.engine.SYS_TAKES_FILES, .None)]
+        // No view takes files here.
+        assert said(mut r, ui.engine.DROP_OVER) == .Some(false) && said(mut r, ui.engine.DROP_OVER) is .None
+        for ends in [ui.engine.DROP_LEAVE, ui.engine.DROP_FILES] {
+            assert said(mut r, ends) is .None && said(mut r, ui.engine.DROP_OVER) == .Some(false)
+        }
+    }
+}
+
 test "an item given up over a view is taken back from it" {
     provide { ui.WindowHost } {
         let r = c_open()

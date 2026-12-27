@@ -353,9 +353,14 @@ static bool ui_system_platform_look(uint32_t *bits_out) {
 
 // When the user last did something in one of the app's windows, by the clock of NSEvent.timestamp.
 static NSTimeInterval g_sys_last_input = 0.0;
+// The press or the motion with the left button that came last, until it is let go: a drag out of the window
+// begins with it. Not [NSApp currentEvent], which is as often the shell's own wake-up.
+static NSEvent *g_sys_press = nil;
 
 static void sys_note_input(NSEvent *e) {
     if (!e) return;
+    if (e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeLeftMouseDragged) g_sys_press = e;
+    if (e.type == NSEventTypeLeftMouseUp || e.type == NSEventTypeMouseMoved) g_sys_press = nil;
     switch (e.type) {
         case NSEventTypeKeyDown: case NSEventTypeLeftMouseDown: case NSEventTypeRightMouseDown:
         case NSEventTypeOtherMouseDown: case NSEventTypeScrollWheel: case NSEventTypeMouseMoved:
@@ -471,19 +476,32 @@ static UiSysPromise *g_sys_dragged = nil; // the drag going on; main thread
     return [board availableTypeFromArray:sys_picture_types()] != nil;
 }
 // Blood answers a turn later whether the view at the pointer takes the files; AppKit asks again
-// all the time while a drag is over the window, moving or not.
+// all the time while a drag is over the window, moving or not. Until the first answer it is a yes: AppKit
+// asks a last time as the button is let go, and with a no a quick drop would fly back.
 - (NSDragOperation)sysOver:(id<NSDraggingInfo>)info {
+    // What this window gives is for others.
+    if ([(id)info.draggingSource isKindOfClass:[UiMetalView class]]) return NSDragOperationNone;
     uint32_t what = [self sysPictures:info] ? UI_DROP_PICTURES : 0u;
     sys_push_drop(self.shellHandle, self, info.draggingLocation, UI_DROP_OVER | what);
     BORROW_SHELL(s, self.shellHandle);
-    return s && s->drop_takes ? NSDragOperationCopy : NSDragOperationNone;
+    return s && (s->drop_takes || !s->drop_known) ? NSDragOperationCopy : NSDragOperationNone;
 }
-- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info { return [self sysOver:info]; }
+- (void)sysNewDrag {
+    BORROW_SHELL(s, self.shellHandle);
+    if (s) s->drop_known = s->drop_takes = false;
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info {
+    [self sysNewDrag];
+    return [self sysOver:info];
+}
 - (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)info { return [self sysOver:info]; }
 - (void)draggingExited:(id<NSDraggingInfo>)info {
+    [self sysNewDrag];
     sys_push_drop(self.shellHandle, self, info ? info.draggingLocation : NSZeroPoint, UI_DROP_LEAVE);
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)info {
+    if ([(id)info.draggingSource isKindOfClass:[UiMetalView class]]) return NO;
+    [self sysNewDrag];
     if ([self sysPictures:info]) {
         uint32_t got = [self sysDropPictures:info.draggingPasteboard];
         sys_push_drop(self.shellHandle, self, info.draggingLocation, got != 0u ? (UI_DROP_FILES | UI_DROP_PICTURES | got << 8) : UI_DROP_LEAVE);
@@ -548,6 +566,22 @@ static UiSysPromise *g_sys_dragged = nil; // the drag going on; main thread
     }
     (void)ui_system_emit_drag_ended(drag_id, op != NSDragOperationNone);
 }
+@end
+
+// Views that lie over the page, Blood's overlay layer and the boxes of native views, hand a drag to it: a
+// view that takes none might else hide the page from it.
+#define SYS_HANDS_DRAGS_ON \
+    - (UiMetalView *)sysPage { \
+        BORROW_SHELL(s, self.shellHandle); \
+        return s && [s->metal_view isKindOfClass:[UiMetalView class]] ? (UiMetalView *)s->metal_view : nil; \
+    } \
+    - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info { return [[self sysPage] draggingEntered:info]; } \
+    - (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)info { return [[self sysPage] draggingUpdated:info]; } \
+    - (void)draggingExited:(id<NSDraggingInfo>)info { [[self sysPage] draggingExited:info]; } \
+    - (BOOL)performDragOperation:(id<NSDraggingInfo>)info { return [[self sysPage] performDragOperation:info]; }
+
+@implementation UiOverlayMetalView (UiSystem)
+SYS_HANDS_DRAGS_ON
 @end
 
 // One file the receiver of a drag may ask for. The provider keeps it alive as its userInfo.
@@ -625,9 +659,8 @@ static uint64_t sys_drag_file(uint64_t host, const uint8_t *data, uint64_t len) 
     uint32_t drag_id = ui_sys_u32(&r);
     NSString *name = sys_nsstring(ui_sys_str(&r));
     NSString *type = sys_nsstring(ui_sys_str(&r));
-    NSEvent *e = [NSApp currentEvent];
+    NSEvent *e = g_sys_press;
     if (!e || ([NSEvent pressedMouseButtons] & 1u) == 0u) return 0u;
-    if (e.type != NSEventTypeLeftMouseDragged && e.type != NSEventTypeLeftMouseDown) return 0u;
     UTType *ut = [UTType typeWithIdentifier:type];
     if (!ut) return 0u;
     NSView *view = nil;
@@ -719,9 +752,8 @@ static uint64_t sys_drag_picture(uint64_t host, const uint8_t *data, uint64_t le
     NSString *name = sys_nsstring(ui_sys_str(&r));
     uint32_t token = ui_sys_u32(&r);
     NSImage *image = sys_drag_image(sys_picture_data(ui_sys_u32(&r)));
-    NSEvent *e = [NSApp currentEvent];
+    NSEvent *e = g_sys_press;
     if (!e || ([NSEvent pressedMouseButtons] & 1u) == 0u) return 0u;
-    if (e.type != NSEventTypeLeftMouseDragged && e.type != NSEventTypeLeftMouseDown) return 0u;
     NSView *view = nil;
     {
         BORROW_SHELL(s, host);
@@ -746,6 +778,7 @@ static uint64_t sys_drag_picture(uint64_t host, const uint8_t *data, uint64_t le
 
 // Holds the app's view and cuts it at the slot's clip.
 @interface UiSurfaceBox : NSView
+@property(nonatomic) uint64_t shellHandle;
 @property(nonatomic, strong) NSView *content;
 @property(nonatomic) BOOL over; // its slot is in an overlay box: above Blood's overlay layer
 @property(nonatomic) BOOL leaving; // it fades out: no clicks, keys or screen reader
@@ -756,6 +789,7 @@ static uint64_t sys_drag_picture(uint64_t host, const uint8_t *data, uint64_t le
 - (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(NSPoint)point { return self.leaving ? nil : [super hitTest:point]; }
 - (BOOL)isAccessibilityHidden { return self.leaving; }
+SYS_HANDS_DRAGS_ON
 @end
 
 // Holds the system's caret and lets clicks through.
@@ -1393,6 +1427,8 @@ uint64_t blood_mac_surface_attach(uint64_t host, uint32_t slot, void *view) {
         // The page's own element for the slot has the view as its child; not a second time here.
         [s->window.contentView setAccessibilityChildren:@[ s->metal_view ]];
         s->surface_boxes[@(slot)] = box;
+        box.shellHandle = host;
+        sys_take_drags(s, box);
         sys_watch_surfaces(s);
         UiSysSurface sf;
         NSData *place = s->surface_places[@(slot)];
@@ -1628,15 +1664,21 @@ static uint64_t sys_frame_name(uint64_t host, const uint8_t *data, uint64_t len)
 
 // ---- Messages from Blood ----
 
+static void sys_take_drags(MacShell *s, NSView *view) {
+    NSArray<NSString *> *types = (s->accepts & UI_SYS_TAKES_FILES) != 0u ? @[ NSPasteboardTypeFileURL ] : @[];
+    if ((s->accepts & UI_SYS_TAKES_PICTURES) != 0u) types = [types arrayByAddingObjectsFromArray:sys_picture_types()];
+    [view unregisterDraggedTypes];
+    if (types.count > 0u) [view registerForDraggedTypes:types];
+}
+
 static uint64_t sys_accept(uint64_t host, uint8_t takes) {
     BORROW_SHELL(s, host);
     if (!s || s->headless || !s->metal_view) return 0u;
-    s->drop_takes = false;
+    s->drop_known = s->drop_takes = false;
     s->accepts = takes;
-    NSArray<NSString *> *types = (takes & UI_SYS_TAKES_FILES) != 0u ? @[ NSPasteboardTypeFileURL ] : @[];
-    if ((takes & UI_SYS_TAKES_PICTURES) != 0u) types = [types arrayByAddingObjectsFromArray:sys_picture_types()];
-    [s->metal_view unregisterDraggedTypes];
-    if (types.count > 0u) [s->metal_view registerForDraggedTypes:types];
+    sys_take_drags(s, s->metal_view);
+    if (s->overlay_metal_view) sys_take_drags(s, s->overlay_metal_view);
+    for (NSNumber *slot in s->surface_boxes) sys_take_drags(s, s->surface_boxes[slot]);
     return 1u;
 }
 
@@ -1696,6 +1738,7 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
                 BORROW_SHELL(s, host);
                 if (!s) return 0u;
                 s->drop_takes = len == 1u && data[0] == 1u;
+                s->drop_known = true;
                 return 1u;
             }
             case UI_SYS_FRAME_LOG: {
