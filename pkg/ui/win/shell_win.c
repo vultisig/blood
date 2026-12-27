@@ -422,6 +422,7 @@ typedef struct WinShell {
     size_t            icon_runs_cap;
     uint8_t          *icon_text;
     size_t            icon_text_cap;
+    size_t            icon_text_len; // how much of it holds words
     ClipRect         *icon_clips;
     size_t            icon_clips_cap;
 } WinShell;
@@ -3008,6 +3009,26 @@ static const WinIconMap k_win_icon_map[] = {
     { "tray",                       "\xEE\xA3\xB1", "=", true },               // E8F1 Library / =
 };
 
+// Room for `need` bytes of the frame's text behind the `used` that are there.
+static bool win_ensure_text(WinShell *s, size_t used, size_t need) {
+    if (need <= s->icon_text_cap) return true;
+    size_t next = s->icon_text_cap ? s->icon_text_cap : 256u;
+    while (next < need) {
+        if (next > SIZE_MAX / 2u) { next = need; break; }
+        next *= 2u;
+    }
+    uint8_t *grown = malloc(next);
+    if (!grown) return false;
+    if (used > 0u) {
+        memcpy(grown, s->icon_text, used);
+        SecureZeroMemory(s->icon_text, used);
+    }
+    free(s->icon_text);
+    s->icon_text = grown;
+    s->icon_text_cap = next;
+    return true;
+}
+
 static void *win_ensure_buf(void *ptr, size_t *cap, size_t need, size_t elem_size) {
     if (need <= *cap) return ptr;
     if (need > SIZE_MAX / elem_size) return NULL;
@@ -3332,9 +3353,7 @@ static void win_lower_icons(
         s->icon_runs = nr;
 
         if (gl > 0u) {
-            uint8_t *nt = (uint8_t *)win_ensure_buf(s->icon_text, &s->icon_text_cap, out_tlen + gl, 1u);
-            if (!nt) break;
-            s->icon_text = nt;
+            if (!win_ensure_text(s, copied_text ? out_tlen : 0u, out_tlen + gl)) break;
         }
 
         if (need_synth_clip) {
@@ -3361,6 +3380,7 @@ static void win_lower_icons(
             tr.byte_off = (uint32_t)out_tlen;
             tr.byte_len = (uint32_t)gl;
             out_tlen += gl;
+            s->icon_text_len = out_tlen;
         }
         s->icon_runs[ic_out++] = tr;
     }
@@ -3495,6 +3515,9 @@ uint64_t blood_ui_present_frame(
         flags
     );
     win_oob_filter_free(&oob_owned);
+    // The frame's text went in there with the characters of the secrets it shows.
+    if (s->icon_text_len > 0u) SecureZeroMemory(s->icon_text, s->icon_text_len);
+    s->icon_text_len = 0u;
     if (!offscreen_only && s->uses_dcomp) {
         (void)sync_dcomp_swapchain(s);
     }
