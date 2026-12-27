@@ -16,6 +16,42 @@ pub const REQ_DRAGGING: u32 = 16u32
 /// selection (`a` = start UTF-16 offset, `b` = end UTF-16 offset).
 pub const EV_SELECT: u32 = ui.engine.EV_SELECT
 
+/// `BloodView`: how much of the surface the system covers, `Edges.decode` of the payload.
+pub const EV_EDGES: u32 = 257u32
+/// `BloodView.post`: `a` and the payload are the app's own.
+pub const EV_EXTERNAL: u32 = 265u32
+/// `BloodView` sends Escape for a swipe from the left edge, and for VoiceOver's, while a page or a layer can close.
+pub const REQ_BACK: u32 = 32u32
+
+/// Keyboard kinds for `Surface.requests`' editor budget with `BloodView`, whose fields Blood draws and edits:
+/// `View.field`, `View.secret_field`, `View.secret_editor`, `View.rich_editor`.
+pub const TYPING_NONE: u32 = 0u32
+pub const TYPING_TEXT: u32 = 1u32
+/// iOS's own keyboard, which suggests and learns nothing. The view is told neither the text nor its length.
+pub const TYPING_SECRET: u32 = ui.IME_SECURE
+
+@derive(Copy, Eq, Show)
+pub struct Edges {
+    /// The bars, the cutout and the home indicator.
+    pub safe: ui.Insets
+    /// The keyboard's height above the bottom of the surface, as far as it has come. 0 without one.
+    pub keyboard: f32
+}
+
+pub fn Edges.decode(data: [u8]) -> Option<Edges> {
+    if data.len() != 20u64 { return .None }
+    .Some(Edges {
+        safe: ui.Insets { left: edge(data, 0u64), top: edge(data, 4u64), right: edge(data, 8u64), bottom: edge(data, 12u64) }
+        keyboard: edge(data, 16u64)
+    })
+}
+priv fn edge(data: [u8], at: u64) -> f32 { std.bytes.load_u32_le(data, at).to_f32() / 16.0 }
+
+/// The room to keep free. The keyboard covers the home indicator.
+pub fn Edges.combined(e: Edges) -> ui.Insets {
+    ui.Insets { bottom: std.num.max<f32>(e.safe.bottom, e.keyboard), ..e.safe }
+}
+
 pub struct Surface<Msg> {
     window: ui.Scene<Msg>
     shell: ui.Window
@@ -249,7 +285,7 @@ priv fn byte_at(bytes: [u8], at: u64, len: u64, units: i32) -> u64 {
 /// Focused editable single-line field and its UTF-8 span in the active declaration bytes.
 priv fn editor<Msg>(w: ui.Scene<Msg>) -> Option<(ui.engine.FieldBinding, u32, u32)> {
     let .Some(f) = ui.engine.current_field(w, w.eph.focus) else { return .None }
-    if !(f.kind is .SingleLine) || f.read_only { return .None }
+    if !(f.kind is .SingleLine) || f.read_only || f.secret is .Some(_) { return .None }
     let .Some(span) = ui.engine.current_span(w, f.id) else { return .None }
     .Some((f, span.0, span.1))
 }
@@ -495,6 +531,55 @@ priv fn finish_frame<Msg>(mut s: Surface<Msg>, handle: u64, max_run_dp: f32, max
         fb.clips.view_of(), 0, 0)
     if shown_secrets { std.crypto.Wipe.wipe_in_place(mut s.revealed) }
     s.shell.core.restore_auto_loose()
+}
+
+/// What is being typed into, as the last frame drew it: `TYPING_*`.
+pub fn Surface.typing<Msg>(s: Surface<Msg>) -> u32 { s.window.slab.shown.ime_cursor.active }
+
+/// After `frame`: tells `BloodView` where the caret is, and of a field that is no secret its text and selection.
+/// Does nothing while neither has changed.
+pub fn Surface.show_typing<Msg>(mut s: Surface<Msg>, handle: u64) needs { ui.WindowHost } {
+    if !s.shell.core.ime_dirty && !s.shell.core.ime_text_dirty { return }
+    s.shell.core.ime_dirty = false
+    s.shell.core.ime_text_dirty = false
+    let c = s.window.slab.shown.ime_cursor
+    let at: [ui.ImeCursor; 1] = [c]
+    let _ = ui.WindowHost.set_ime_cursor(handle, at)
+    let len = s.window.slab.shown.ime_text_len
+    // Without a word of a longer text the keyboard still types and deletes.
+    if c.active != TYPING_TEXT || len.to_u64() > ui.engine.IME_TEXT_MAX { return }
+    let node: [ui.engine.A11yNode; 1] = [ui.engine.A11yNode {
+        id: s.window.eph.focus.bits, parent: 0, x: 0.0, y: 0.0, w: 0.0, h: 0.0
+        label_at: 0, label_len: 0, value_at: s.window.slab.shown.ime_text_at, value_len: len
+        pos_in_set: c.sel_start, set_size: c.sel_end
+        role: ui.engine.Role.TextField.raw(), flags: 0
+    }]
+    let removed: [u64; 0] = []
+    let _ = ui.WindowHost.a11y_update(handle, node, removed, s.window.slab.v.decl.bytes.view_of(), s.window.eph.focus.bits, 0)
+}
+
+/// `route_with` for an app whose fields Blood edits: text from the keyboard (EV_PREEDIT, EV_COMMIT) comes with
+/// its event and goes to the field that has the focus.
+@inline
+pub fn route_text_with<A, Msg: std.Clone + std.Storable>(
+    mut w: ui.Scene<Msg>,
+    mut app: A,
+    ev: ui.engine.HostEvent,
+    text: [u8],
+    draw: |A, mut ui.View<Msg>| -> () from { draw },
+    on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
+) {
+    if ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT {
+        let said = ui.field_decode(text, text.len())
+        if ev.ime_input(move said) is .Some(put) { w.input_with(mut app, put, draw, on) }
+        return
+    }
+    // Counted in what `show_typing` told of the field, whatever kind of field it is.
+    if ev.kind == EV_SELECT {
+        if ev.a >= 0i32 && ev.b >= 0i32 { w.input_with(mut app, .SelectText { start: ev.a.to_u32(), end: ev.b.to_u32() }, draw, on) }
+        return
+    }
+    route_with(mut w, mut app, ev, draw, on)
 }
 
 /// Low bits drive the display link, keyboard, snapshot, and active drag state.

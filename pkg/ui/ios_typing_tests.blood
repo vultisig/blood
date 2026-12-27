@@ -1,0 +1,133 @@
+/// Tests for what `pkg/ui/ios/BloodView.m` needs of `ui.ios`: typing into fields that Blood draws, and the
+/// room that iOS takes. The Objective-C itself is compiled on macOS alone.
+namespace ui.ios_typing_tests
+
+priv struct Desk { store: ui.Secrets, name: ui.TextField, pw: ui.SecretText }
+priv enum Said { Name { change: ui.FieldChange }, Pw { change: ui.FieldChange } }
+
+priv fn draw(s: Desk, mut v: ui.View<Said>) {
+    v.col("form", ui.Box.fill()) { mut v =>
+        v.text_field("name", "Name", s.name, ui.FieldSpec { h: .Fixed(30.0) }, |move c| Said.Name { change: move c })
+        v.secret_field("pw", "Password", s.pw, false, ui.FieldSpec { h: .Fixed(30.0) }, |move c| Said.Pw { change: move c })
+    }
+}
+
+priv fn on(mut s: Desk, move m: Said, move cmds: ui.Cmds<Said>) -> ui.Cmds<Said> {
+    match move m {
+        .Name { change } => { let _ = s.name.apply_change(change) }
+        .Pw { change } => { let _ = s.pw.apply_change(change) }
+    }
+    move cmds
+}
+
+priv struct Rig { s: Desk, at: ui.ios.Surface<Said>, now: u64 }
+
+priv fn rig() -> Rig needs { ui.WindowHost } {
+    let store = ui.Secrets.new()
+    let r = Rig { s: Desk { store, name: ui.TextField {}, pw: store.text() }, at: ui.ios.Surface.new<Said>(256u64, .Light), now: 10u64 }
+    r.at.window.prefer(.Instant)
+    r.send(ui.engine.EV_RESIZE, 0u32, 390 * 16, 800 * 16, [])
+    r
+}
+
+priv fn Rig.send(mut r: Rig, kind: u32, mods: u32, a: i32, b: i32, text: [u8]) needs { ui.WindowHost } {
+    r.now += 10u64
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: r.now }
+    ui.ios.route_text_with(mut r.at.window, mut r.s, ev, text, draw, on)
+    r.at.frame_with(r.s, 0u64, draw)
+}
+
+priv fn Rig.focus(mut r: Rig, key: str) needs { ui.WindowHost } {
+    r.at.window.input_with(mut r.s, .Focus { id: ui.key("form").child(key) }, draw, on)
+    r.at.frame_with(r.s, 0u64, draw)
+}
+
+priv fn Rig.type(mut r: Rig, text: str) needs { ui.WindowHost } { r.send(ui.engine.EV_COMMIT, 0u32, 0, 0, std.bytes.of_str(text)) }
+priv fn Rig.name(r: Rig) -> str { r.s.name.value.clone() }
+priv fn Rig.secret(r: Rig, want: str) -> bool { r.s.pw.with_bytes(|b: [u8]| -> bool { std.bytes.eq(b, want) }) ?? false }
+
+test "text from the keyboard goes to the field that has the focus, a secret's too" {
+    provide { ui.WindowHost } {
+        let r = rig()
+        assert r.at.typing() == ui.ios.TYPING_NONE
+        r.type("nobody")
+        assert r.name() == "" && r.secret("")
+        r.focus("name")
+        assert r.at.typing() == ui.ios.TYPING_TEXT
+        r.type("é")
+        r.type("a")
+        r.type("😀")
+        assert r.name() == "éa😀"
+        r.focus("pw")
+        assert r.at.typing() == ui.ios.TYPING_SECRET
+        r.type("W")
+        r.type("ü")
+        assert r.secret("Wü") && r.name() == "éa😀"
+        r.s.store.close()
+    }
+}
+
+test "a plain field lends the keyboard its text, a secret field neither text nor place" {
+    provide { ui.WindowHost } {
+        let r = rig()
+        r.focus("name")
+        r.type("lamp")
+        assert r.at.window.slab.shown.ime_text_len == 4u32 && r.at.window.slab.shown.ime_cursor.sel_start == 4u32
+        r.at.show_typing(0u64)
+        // Said once, and not again until it is another.
+        assert !r.at.shell.core.ime_dirty && !r.at.shell.core.ime_text_dirty
+        r.type("s")
+        assert r.at.shell.core.ime_text_dirty
+        r.focus("pw")
+        r.type("hidden")
+        assert r.at.window.slab.shown.ime_text_len == 0u32
+        assert r.at.shell.core.ime_text.len() == 0u64
+        r.s.store.close()
+    }
+}
+
+test "a word that is composed stands in the field when it is committed, once" {
+    provide { ui.WindowHost } {
+        let r = rig()
+        r.focus("name")
+        r.send(ui.engine.EV_PREEDIT, 3u32, 3, 3, std.bytes.of_str("に"))
+        r.send(ui.engine.EV_PREEDIT, 6u32, 6, 6, std.bytes.of_str("にほ"))
+        assert r.name() == ""
+        r.send(ui.engine.EV_COMMIT, ui.engine.COMMIT_COMPOSED, 0, 0, std.bytes.of_str("日本"))
+        assert r.name() == "日本"
+        // Taken back, nothing of it stays.
+        r.send(ui.engine.EV_PREEDIT, 3u32, 3, 3, std.bytes.of_str("ご"))
+        r.send(ui.engine.EV_PREEDIT, 0u32, 0, 0, [])
+        assert r.name() == "日本"
+        r.s.store.close()
+    }
+}
+
+test "what the keyboard selects is replaced, counted in UTF-16" {
+    provide { ui.WindowHost } {
+        let r = rig()
+        r.focus("name")
+        r.type("a😀b")
+        r.send(ui.ios.EV_SELECT, 0u32, 1, 3, [])
+        r.type("-")
+        assert r.name() == "a-b"
+        r.send(ui.ios.EV_SELECT, 0u32, -1, 2, [])
+        r.type("!")
+        assert r.name() == "a-!b"
+        r.s.store.close()
+    }
+}
+
+test "Edges reads the bars and the keyboard, and the keyboard covers the home indicator" {
+    let data: [u8; 20] = [0; 20]
+    // Sixteenths: 59 points above, 34 below, a keyboard of 336.5.
+    data[4] = 0xB0; data[5] = 0x03
+    data[12] = 0x20; data[13] = 0x02
+    let .Some(shut) = ui.ios.Edges.decode(data) else { assert false; return }
+    assert shut.safe.top == 59.0 && shut.safe.bottom == 34.0 && shut.safe.left == 0.0 && shut.keyboard == 0.0
+    assert shut.combined().bottom == 34.0
+    data[16] = 0x08; data[17] = 0x15
+    let .Some(open) = ui.ios.Edges.decode(data) else { assert false; return }
+    assert open.keyboard == 336.5 && open.combined().bottom == 336.5 && open.combined().top == 59.0
+    assert ui.ios.Edges.decode(data[0..19]) is .None
+}
