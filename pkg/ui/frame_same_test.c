@@ -195,4 +195,37 @@ static int unseen_checks(void) {
     return 0;
 }
 
-int main(void) { return unseen_checks() || same_checks() || drain_checks() || hold_checks() || secret_checks(); }
+// Two of all that a frame is made of, one of the texts a secret, told as unchanged. Whatever else is another
+// (colour, place, clip, size, picture, a line, how many there are), it is another frame.
+static int part_checks(void) {
+    static struct { QuadInst q[2]; TriInst t[2]; IconRun i[2]; TextRun r[2]; StrokeInst s[2]; ImageInst m[2]; ClipRect c[2]; } f;
+    const uint8_t *text = (const uint8_t *)"linelockopendots";
+    for (uint32_t k = 0; k < 2u; k++) {
+        f.r[k].byte_off = 12u * k; f.r[k].byte_len = 4u;
+        f.i[k].byte_off = 4u + 4u * k; f.i[k].byte_len = 4u;
+    }
+    f.r[1].align = UI_RUN_SECRET;
+    #define SIG(n, w) ui_frame_sig(f.q, 2u, f.t, 2u, f.i, 2u, f.r, (n), text, 16u, f.s, 2u, f.m, 2u, f.c, 2u, (w))
+    const uint64_t h = SIG(2u, 0.0f);
+    CHECK(h != 0u && SIG(2u, 1.0f) != h && SIG(1u, 0.0f) != h);
+    uint8_t *raw = (uint8_t *)&f;
+    for (size_t at = 0; at < sizeof f; at++) {
+        bool off = false;
+        for (uint32_t k = 0; k < 2u; k++) {
+            const size_t r = (size_t)((uint8_t *)&f.r[k].byte_off - raw), i = (size_t)((uint8_t *)&f.i[k].byte_off - raw);
+            off = off || (at >= r && at < r + 4u) || (at >= i && at < i + 4u);
+        }
+        if (off) continue; // where a text lies says nothing by itself: unseen_checks
+        raw[at] ^= 0x20u;
+        CHECK(SIG(2u, 0.0f) != h);
+        raw[at] ^= 0x20u;
+    }
+    CHECK(SIG(2u, 0.0f) == h);
+    // A picture that others draw to: never the same.
+    f.m[1].image = UI_IMAGE_EXTERNAL | 1u;
+    CHECK(SIG(2u, 0.0f) == 0u);
+    #undef SIG
+    return 0;
+}
+
+int main(void) { return part_checks() || unseen_checks() || same_checks() || drain_checks() || hold_checks() || secret_checks(); }

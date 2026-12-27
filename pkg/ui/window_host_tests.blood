@@ -686,6 +686,18 @@ test "The host is told whether the shown secrets are those of the last frame" {
             // Told or not, the host gets the frame: whether it is one to show is its decision (`mac/ui_frame_sig.h`).
             assert !(kind is ui.engine.FrameKind.Idle) && (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) == 0u64
         }
+        // The app locks and opens again within one message: a new store, with another text that has changed as
+        // often as the old one.
+        s.store.close()
+        s.store = ui.Secrets.new()
+        s.pw = s.store.text()
+        for text in ["one two", "two one", "two one"] { s.pw.set(text)? }
+        for same in [false, true] {
+            w.pending = .Rebuild(.Msg)
+            let kind = w.step_with(s, mut sh, ui.OutlineText {}, shown_secret_draw)
+            let _ = sh.flush(w.slab.v.decl.bytes.view_of(), kind, true)
+            assert ((sh.core.last_present_flags & ui.PRESENT_SECRETS_SAME) != 0u64) == same
+        }
         sh.core.handle = 0u64
         s.store.close()
     }
