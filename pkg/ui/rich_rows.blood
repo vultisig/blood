@@ -1,0 +1,447 @@
+/// How one line of a [[ui.RichText]] is set: which letters look how, where its rows end, and where each
+/// letter stands. A line knows nothing of the others, so a key sets one line again.
+namespace ui
+
+/// What a look says of its letters, or of the whole line they are in.
+@derive(Copy)
+pub enum LookIs {
+    /// In points.
+    Size { pt: f32 }
+    /// `ui.FACE_REGULAR`, `FACE_MEDIUM`, `FACE_SEMIBOLD` or `FACE_BOLD`.
+    Weight { face: u8 }
+    Italic
+    Mono
+    Ink { color: ui.Color }
+    /// Behind the letters.
+    Ground { color: ui.Color }
+    Under
+    Strike
+    /// Laid out as nothing. The caret does not stand in it.
+    Hidden
+    /// Has its place and is not drawn. The caret does not stand in it.
+    Clear
+    /// A single click on it goes to the app instead of moving the caret.
+    Tap { tag: u32 }
+    /// The line's first row begins `first` points in, the others `rest`.
+    Indent { first: f32, rest: f32 }
+    /// The other rows begin where these letters end.
+    HangBehind
+    /// These letters end where the first row would begin.
+    EndAtIndent
+    /// Room around the line.
+    Space { above: f32, below: f32 }
+    /// Room under each row.
+    Leading { pt: f32 }
+    /// These letters are the line's own mark, and this is drawn for it.
+    Lead { lead: ui.Lead }
+    /// A picture under the line.
+    Room { room: ui.LineRoom }
+}
+
+/// `len` UTF-16 units of a line from its unit `at`. Of two that say the same thing the later one wins.
+@derive(Copy)
+pub struct Look { at: u32, len: u32, what: ui.LookIs }
+
+/// What stands before a line's first row, on the middle of its capitals. `x` is its left edge from the
+/// text's, `size` its width.
+@derive(Copy)
+pub struct Lead {
+    shape: ui.LeadShape = .Nothing
+    x: f32 = 0.0
+    size: f32 = 0.0
+    ink: ui.Color = ui.Color.clear()
+    /// Not 0: a click before the first row goes to the app.
+    tag: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub enum LeadShape {
+    /// Only the caret heeds it.
+    Nothing
+    Dot
+    /// A round box, `on` with a tick in it.
+    Box { on: bool }
+    /// As high as the line's rows.
+    Bar
+    /// Across the text, in the middle of the first row.
+    Rule
+}
+
+@derive(Copy)
+pub struct LineRoom { image: ui.ImageId, w: f32, h: f32, radius: f32 = 0.0, above: f32 = 0.0, below: f32 = 0.0 }
+
+/// How letters look that no [[Look]] says anything of.
+@derive(Copy)
+pub struct RichBase { size: f32 = 14.0, ink: ui.Color }
+
+/// Letters that follow each other and look the same.
+@derive(Copy)
+struct RichSpan {
+    from: u32
+    to: u32
+    size: f32
+    face: u8
+    ink: ui.Color
+    ground: ui.Color
+    under: bool
+    strike: bool
+    hidden: bool
+    clear: bool
+    tag: u32
+}
+
+/// One character: its bytes in the line, its left edge from that of its piece, its width.
+@derive(Copy)
+struct RichCell { at: u32, to: u32, left: f32, w: f32, span: u32, run: u32, rtl: bool, blank: bool }
+
+/// Characters of one look in one row.
+@derive(Copy)
+struct RichPiece { from: u32, to: u32, first: u32, count: u32, x: f32, w: f32, span: u32, asc: f32 = 0.0, desc: f32 = 0.0 }
+
+@derive(Copy)
+struct RichRow { from: u32, first: u32, count: u32, piece: u32, pieces: u32, x: f32, y: f32, h: f32, base: f32 }
+
+struct RichLaid {
+    ok: bool = false
+    spans: Vec<RichSpan> = []
+    cells: Vec<RichCell> = []
+    pieces: Vec<RichPiece> = []
+    rows: Vec<RichRow> = []
+    lead: Option<ui.Lead> = .None
+    room: Option<ui.LineRoom> = .None
+    /// Where the first row's text begins, and where the rows end.
+    indent: f32 = 0.0
+    bottom: f32 = 0.0
+    /// The capitals of the plain font, for what stands before the line.
+    cap: f32 = 0.0
+    h: f32 = 0.0
+}
+
+/// Where letters stand, from the host or by a rule without one.
+service RichMeasure {
+    /// The caret before each of `bytes` in `text`, which starts with 0 and ends with its length.
+    /// `false`: not known.
+    fn stops(size: f32, face: u8, text: Vec<u8>, bytes: Vec<u64>, mut out: Vec<f32>) -> bool
+    fn metrics(size: f32, face: u8) -> ui.FontMetrics
+}
+
+/// Every character as wide as `ui.engine.HostText.headless` has it.
+layer PlainRichMeasure: RichMeasure {
+    fn stops(_size: f32, _face: u8, _text: Vec<u8>, _bytes: Vec<u64>, mut _out: Vec<f32>) -> bool { false }
+    fn metrics(size: f32, _face: u8) -> ui.FontMetrics { ui.FontMetrics.fallback(size / 13.0) }
+}
+
+/// The face slot of a weight, slanted or not, of one width or not.
+@budget(max_heap_allocs: 0)
+fn rich_face(weight: u8, italic: bool, mono: bool) -> u8 {
+    let heavy = weight == ui.FACE_BOLD || weight == ui.FACE_SEMIBOLD
+    if mono {
+        return if heavy { if italic { ui.FACE_MONO_BOLD_ITALIC } else { ui.FACE_MONO_BOLD } }
+            else if italic { ui.FACE_MONO_ITALIC } else { ui.FACE_MONO }
+    }
+    if !italic { return weight }
+    if weight == ui.FACE_BOLD { ui.FACE_BOLD_ITALIC } else if weight == ui.FACE_SEMIBOLD { ui.FACE_SEMIBOLD_ITALIC } else { ui.FACE_ITALIC }
+}
+
+/// The spans of a line of `len` bytes. `looks` count in bytes here.
+priv fn rich_spans(len: u32, looks: Vec<Look>, base: RichBase, mut out: Vec<RichSpan>) {
+    out.clear()
+    let cuts: Vec<u32> = [0u32, len]
+    for l in looks {
+        if l.at < len { cuts.push(l.at) }
+        if l.at + l.len < len { cuts.push(l.at + l.len) }
+    }
+    std.slice.sort_u32(mut cuts)
+    cuts.dedup()
+    // Which looks begin where: those that hold go into `on`, kept in their order.
+    let order: Vec<u32> = []
+    for i in 0u64..looks.len() { if looks[i].len > 0u32 && looks[i].at < len { order.push(i.to_u32()) } }
+    order.sort_by(|i: u32, j: u32| -> std.Ordering { std.Ord.cmp(looks[i.to_u64()].at, looks[j.to_u64()].at) })
+    let on: Vec<u32> = []
+    let next = 0u64
+    for c in 0u64..cuts.len() - 1u64 {
+        let (from, to) = (cuts[c], cuts[c + 1u64])
+        while next < order.len() && looks[order[next].to_u64()].at <= from {
+            let k = on.len()
+            on.push(order[next])
+            while k > 0u64 && on[k - 1u64] > on[k] { on.swap(k - 1u64, k); k -= 1u64 }
+            next += 1u64
+        }
+        let keep = 0u64
+        for i in 0u64..on.len() {
+            let l = looks[on[i].to_u64()]
+            if l.at + l.len <= from { continue }
+            on[keep] = on[i]
+            keep += 1u64
+        }
+        on.truncate(keep)
+        let s = RichSpan { from, to, size: base.size, face: 0u8, ink: base.ink, ground: ui.Color.clear(), under: false, strike: false, hidden: false, clear: false, tag: 0u32 }
+        let (weight, italic, mono) = (ui.FACE_REGULAR, false, false)
+        for i in on {
+            match looks[i.to_u64()].what {
+                .Size { pt } => s.size = std.f32.max(pt, 1.0)
+                .Weight { face } => weight = face
+                .Italic => italic = true
+                .Mono => mono = true
+                .Ink { color } => s.ink = color
+                .Ground { color } => s.ground = color
+                .Under => s.under = true
+                .Strike => s.strike = true
+                .Hidden => s.hidden = true
+                .Clear => s.clear = true
+                .Tap { tag } => s.tag = tag
+                .Indent { .. } | .HangBehind | .EndAtIndent | .Space { .. } | .Leading { .. } | .Lead { .. } | .Room { .. } => ()
+            }
+        }
+        s.face = rich_face(weight, italic, mono)
+        out.push(s)
+    }
+    if len == 0u32 {
+        out.clear()
+        out.push(RichSpan { from: 0u32, to: 0u32, size: base.size, face: 0u8, ink: base.ink, ground: ui.Color.clear(), under: false, strike: false, hidden: false, clear: false, tag: 0u32 })
+    }
+}
+
+/// Where a tab ends that begins at `x`, as AppKit's own stops are.
+priv const RICH_TAB: f32 = 28.0
+
+/// Whether a row may end between two characters neither of which is a blank.
+@budget(max_heap_allocs: 0)
+priv fn rich_breaks(b: [u8], left: RichCell, right: RichCell) -> bool {
+    let (l, _) = ui.utf8_scalar(b, left.at.to_u64(), left.to.to_u64())
+    let (r, _) = ui.utf8_scalar(b, right.at.to_u64(), right.to.to_u64())
+    if l == 45u32 { return r != 45u32 && !(r >= 48u32 && r <= 57u32) && left.at > 0u32 && b[left.at.to_u64() - 1u64] > 32u8 && b[left.at.to_u64() - 1u64] != 45u8 }
+    rich_wide(l) && rich_wide(r) && !rich_closes(r) && !rich_opens(l) || rich_wide(l) && r < 0x2E80u32 && !rich_opens(l) && r > 127u32 || rich_wide(r) && l < 0x2E80u32 && l > 127u32 && !rich_closes(r)
+}
+
+/// Written without blanks between the words.
+@budget(max_heap_allocs: 0)
+priv fn rich_wide(c: u32) -> bool { (c >= 0x2E80u32 && c < 0xAC00u32) || (c >= 0xF900u32 && c < 0xFB00u32) || (c >= 0xFF00u32 && c < 0xFFE0u32) || (c >= 0x20000u32 && c < 0x40000u32) }
+
+/// Does not begin a row.
+@budget(max_heap_allocs: 0)
+priv fn rich_closes(c: u32) -> bool {
+    match c { 0x3001u32 | 0x3002u32 | 0x3009u32 | 0x300Bu32 | 0x300Du32 | 0x300Fu32 | 0x3011u32 | 0x3015u32 | 0x3005u32 | 0x30FCu32 | 0xFF01u32 | 0xFF09u32 | 0xFF0Cu32 | 0xFF0Eu32 | 0xFF1Au32 | 0xFF1Bu32 | 0xFF1Fu32 => true, _ => false }
+}
+
+/// Does not end a row.
+@budget(max_heap_allocs: 0)
+priv fn rich_opens(c: u32) -> bool { match c { 0x3008u32 | 0x300Au32 | 0x300Cu32 | 0x300Eu32 | 0x3010u32 | 0x3014u32 | 0xFF08u32 => true, _ => false } }
+
+/// Measures the characters from `from` to `to`, which have one font.
+priv fn rich_measure_run(b: [u8], from: u64, to: u64, size: f32, face: u8, run: u32, spans: Vec<RichSpan>, mut ix: u64, mut out: Vec<RichCell>) needs { RichMeasure } {
+    let text: Vec<u8> = Vec.with_capacity_u8(to - from)
+    text.push_bytes(b[from..to])
+    let bytes: Vec<u64> = [0u64]
+    let p = 0u64
+    let n = text.len()
+    while p < n { p = ui.next_utf8_cluster(text.view_of(), p, n); bytes.push(p) }
+    let xs: Vec<f32> = []
+    let known = RichMeasure.stops(size, face, text, bytes, mut xs) && xs.len() == bytes.len()
+    let x = 0.0f32
+    for k in 0u64..bytes.len() - 1u64 {
+        let (at, end) = (from + bytes[k], from + bytes[k + 1u64])
+        while ix + 1u64 < spans.len() && spans[ix].to.to_u64() <= at { ix += 1u64 }
+        let (c, _) = ui.utf8_scalar(b, at, end)
+        let cell = RichCell { at: at.to_u32(), to: end.to_u32(), left: x, w: 0.0, span: ix.to_u32(), run, rtl: false, blank: c == 32u32 || c == 9u32 }
+        if known {
+            cell.left = std.f32.min(xs[k], xs[k + 1u64])
+            cell.w = std.f32.abs(xs[k + 1u64] - xs[k])
+            cell.rtl = xs[k + 1u64] < xs[k]
+        } else {
+            cell.w = ui.engine.host_fallback_width(7.8, size / 13.0, b[at..end])
+            x += cell.w
+        }
+        out.push(cell)
+    }
+    std.crypto.Wipe.wipe_in_place(mut text)
+}
+
+/// Sets the line `b`, which has no line break in it, in rows `width` points wide.
+fn RichLaid.set(mut l: RichLaid, b: [u8], looks: Vec<Look>, base: RichBase, width: f32) needs { RichMeasure } {
+    rich_spans(b.len.to_u32(), looks, base, mut l.spans)
+    l.cells.clear()
+    l.pieces.clear()
+    l.rows.clear()
+    l.lead = .None
+    l.room = .None
+    let (first, rest, above, below, leading) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let (hang, ends): (Option<Look>, Option<Look>) = (.None, .None)
+    for k in looks {
+        match k.what {
+            .Indent { first: a, rest: r } => { first = a; rest = r }
+            .HangBehind => hang = .Some(k)
+            .EndAtIndent => ends = .Some(k)
+            .Space { above: a, below: u } => { above = a; below = u }
+            .Leading { pt } => leading = pt
+            .Lead { lead } => l.lead = .Some(lead)
+            .Room { room } => l.room = .Some(room)
+            _ => ()
+        }
+    }
+    // One run a font: the shaper sees whole words, whatever colors are in them.
+    let run = 0u32
+    let i = 0u64
+    while i < l.spans.len() {
+        let s = l.spans[i]
+        if s.hidden || s.from == s.to { i += 1u64; continue }
+        let j = i
+        while j + 1u64 < l.spans.len() && !l.spans[j + 1u64].hidden && l.spans[j + 1u64].size == s.size && l.spans[j + 1u64].face == s.face { j += 1u64 }
+        let end = l.spans[j].to.to_u64()
+        let p = s.from.to_u64()
+        let ix = i
+        while p < end {
+            let q = p
+            while q < end && b[q] != 9u8 { q += 1u64 }
+            if q > p { rich_measure_run(b, p, q, s.size, s.face, run, l.spans, mut ix, mut l.cells); run += 1u32 }
+            if q < end {
+                while ix + 1u64 < l.spans.len() && l.spans[ix].to.to_u64() <= q { ix += 1u64 }
+                l.cells.push(RichCell { at: q.to_u32(), to: q.to_u32() + 1u32, left: 0.0, w: 0.0, span: ix.to_u32(), run, rtl: false, blank: true })
+                run += 1u32
+                q += 1u64
+            }
+            p = q
+        }
+        i = j + 1u64
+    }
+    if hang is .Some(k) { rest = first + rich_width(l.cells, k) }
+    if ends is .Some(k) { first = std.f32.max(0.0, first - rich_width(l.cells, k)) }
+    l.indent = rest
+    l.cap = RichMeasure.metrics(base.size, ui.FACE_REGULAR).cap_height
+    let y = above
+    let at = 0u64
+    let n = l.cells.len()
+    loop {
+        let x0 = if l.rows.is_empty() { first } else { rest }
+        // How far the row goes, and the last place where it may end.
+        let k = at
+        let x = x0
+        let cut = at
+        while k < n {
+            let c = l.cells[k]
+            if c.blank && b[c.at.to_u64()] == 9u8 { c.w = RICH_TAB - x % RICH_TAB; l.cells[k].w = c.w }
+            if k > at && !c.blank && (l.cells[k - 1u64].blank || rich_breaks(b, l.cells[k - 1u64], c)) { cut = k }
+            if !c.blank && x + c.w > width + 0.01 && k > at { break }
+            x += c.w
+            k += 1u64
+        }
+        if k < n && cut > at { k = cut }
+        l.put_row(at, k, x0, y, leading, b.len)
+        y = l.rows[l.rows.len() - 1u64].y + l.rows[l.rows.len() - 1u64].h + leading
+        at = k
+        if at >= n { break }
+    }
+    l.bottom = y - leading
+    l.h = y + below
+    if l.room is .Some(r) { l.h += r.above + r.h + r.below }
+    l.ok = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rich_width(cells: Vec<RichCell>, k: Look) -> f32 {
+    let w = 0.0f32
+    for c in cells { if c.at >= k.at && c.at < k.at + k.len { w += c.w } }
+    w
+}
+
+/// Adds the row of cells `at..to`.
+priv fn RichLaid.put_row(mut l: RichLaid, at: u64, to: u64, x0: f32, y: f32, leading: f32, len: u64) needs { RichMeasure } {
+    let (asc, desc, lead) = (0.0f32, 0.0f32, 0.0f32)
+    let first_piece = l.pieces.len()
+    let x = x0
+    let k = at
+    while k < to {
+        let c = l.cells[k]
+        let j = k
+        let (lo, w) = (c.left, 0.0f32)
+        while j < to && l.cells[j].run == c.run && l.cells[j].span == c.span {
+            lo = std.f32.min(lo, l.cells[j].left)
+            w += l.cells[j].w
+            j += 1u64
+        }
+        for i in k..j { l.cells[i].left -= lo }
+        l.pieces.push(RichPiece { from: c.at, to: l.cells[j - 1u64].to, first: k.to_u32(), count: (j - k).to_u32(), x, w, span: c.span })
+        x += w
+        k = j
+    }
+    // A row with nothing in it is as high as its line's first letters would be.
+    let n = if to > at { l.pieces.len() - first_piece } else { 1u64 }
+    for i in 0u64..n {
+        let s = l.spans[if to > at { l.pieces[first_piece + i].span.to_u64() } else { 0u64 }]
+        let m = RichMeasure.metrics(s.size, s.face)
+        asc = std.f32.max(asc, m.ascent)
+        desc = std.f32.max(desc, m.descent)
+        lead = std.f32.max(lead, m.leading)
+        if to > at { l.pieces[first_piece + i].asc = m.ascent; l.pieces[first_piece + i].desc = m.descent }
+    }
+    l.rows.push(RichRow {
+        from: if to > at { l.cells[at].at } else { len.to_u32() }
+        first: at.to_u32(), count: (to - at).to_u32(), piece: first_piece.to_u32(), pieces: (l.pieces.len() - first_piece).to_u32()
+        x: x0, y, h: std.f32.ceil(asc + desc + lead), base: asc
+    })
+}
+
+/// The caret on one side of a cell of piece `p`.
+@budget(max_heap_allocs: 0)
+priv fn RichLaid.edge(l: RichLaid, p: RichPiece, cell: u64, after: bool) -> f32 {
+    let c = l.cells[cell]
+    p.x + c.left + (if after != c.rtl { c.w } else { 0.0 })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn RichLaid.piece_of(l: RichLaid, r: RichRow, cell: u64) -> RichPiece {
+    let i = r.piece.to_u64()
+    while i + 1u64 < (r.piece + r.pieces).to_u64() && (l.pieces[i].first + l.pieces[i].count).to_u64() <= cell { i += 1u64 }
+    l.pieces[i]
+}
+
+/// The row that a caret before byte `at` stands in, and how far along.
+@budget(max_heap_allocs: 0)
+fn RichLaid.place(l: RichLaid, at: u32) -> (u64, f32) {
+    if l.rows.is_empty() { return (0u64, 0.0) }
+    let r = l.rows.len() - 1u64
+    while r > 0u64 && l.rows[r].from > at { r -= 1u64 }
+    let row = l.rows[r]
+    let (lo, hi) = (row.first.to_u64(), (row.first + row.count).to_u64())
+    if hi == lo { return (r, row.x) }
+    // The first character that does not end before it.
+    while lo < hi { let mid = (lo + hi) / 2u64; if l.cells[mid].to <= at { lo = mid + 1u64 } else { hi = mid } }
+    if lo == (row.first + row.count).to_u64() { return (r, l.edge(l.piece_of(row, lo - 1u64), lo - 1u64, true)) }
+    (r, l.edge(l.piece_of(row, lo), lo, false))
+}
+
+/// The byte whose caret is nearest to `x` in row `r` of a line of `len` bytes.
+@budget(max_heap_allocs: 0)
+fn RichLaid.hit(l: RichLaid, r: u64, x: f32, len: u32) -> u32 {
+    if l.rows.is_empty() { return len }
+    let row = l.rows[std.num.min<u64>(r, l.rows.len() - 1u64)]
+    if row.count == 0u32 { return len }
+    let best = l.cells[row.first.to_u64()].at
+    let best_d = std.f32.MAX
+    for p in row.piece.to_u64()..(row.piece + row.pieces).to_u64() {
+        let piece = l.pieces[p]
+        for k in piece.first.to_u64()..(piece.first + piece.count).to_u64() {
+            let d = std.f32.abs(x - l.edge(piece, k, false))
+            if d < best_d { best = l.cells[k].at; best_d = d }
+        }
+    }
+    // Behind the last character only in the last row: elsewhere that is the next row's beginning.
+    if r + 1u64 >= l.rows.len() {
+        let last = (row.first + row.count).to_u64() - 1u64
+        if std.f32.abs(x - l.edge(l.piece_of(row, last), last, true)) < best_d { return len }
+    }
+    best
+}
+
+/// The tag of the letters at `x` in row `r`, some points of grace around them, and where they begin.
+@budget(max_heap_allocs: 0)
+fn RichLaid.tag_at(l: RichLaid, r: u64, x: f32) -> Option<(u32, u32)> {
+    if r >= l.rows.len() { return .None }
+    let row = l.rows[r]
+    for p in row.piece.to_u64()..(row.piece + row.pieces).to_u64() {
+        let piece = l.pieces[p]
+        let s = l.spans[piece.span.to_u64()]
+        if s.tag != 0u32 && x >= piece.x - 8.0 && x <= piece.x + piece.w + 8.0 { return .Some((s.tag, s.from)) }
+    }
+    .None
+}

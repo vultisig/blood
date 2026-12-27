@@ -1,0 +1,441 @@
+/// The scene's side of `View.rich_editor`: which lines are set and drawn, where the caret goes, and what
+/// a press is on. The text and its layout are in [[ui.RichText]].
+namespace ui.engine
+
+priv layer HostRichMeasure: ui.RichMeasure needs { HostTextOps } {
+    fn stops(size: f32, face: u8, text: Vec<u8>, bytes: Vec<u64>, mut out: Vec<f32>) -> bool { HostTextOps.stops(size, face, text, bytes, mut out) }
+    fn metrics(size: f32, face: u8) -> ui.FontMetrics { HostTextOps.metrics(size, face) ?? ui.FontMetrics.fallback(size / 13.0) }
+}
+
+/// The lines that nobody has looked at yet are measured this many bytes a frame.
+priv const RICH_AHEAD: u64 = 6000u64
+
+@budget(max_heap_allocs: 0)
+priv fn has_rich<Msg>(w: ui.Scene<Msg>) -> bool {
+    for f in w.slab.v.fields { if f.rich is .Some(_) { return true } }
+    false
+}
+
+/// Before the frame is laid out: sets the lines around the view and the caret, and gives the editor the
+/// height of its text.
+fn settle_rich<Msg>(mut w: ui.Scene<Msg>) needs { HostTextOps } {
+    if !has_rich(w) { return }
+    for k in 0u64..w.slab.v.fields.len() {
+        let f = w.slab.v.fields[k]
+        let .Some(t) = f.rich else { continue }
+        let i = f.node.to_u64()
+        let vh = w.slab.v.vh
+        let (h, before) = (0.0f32, 0.0f32)
+        provide { HostRichMeasure } {
+            t.tell(|mut s: ui.RichBook| {
+                let (_, above) = s.set_between(s.top - vh * 0.5, std.f32.max(s.bottom, s.top + vh) + vh * 0.5)
+                before = above
+                h = s.height()
+            })
+        }
+        let inside = ui.engine.button_text_rect(ui.Rect.new(0.0, 0.0, 1000.0, 1000.0), w.slab.v.decl.style_of(i).pad)
+        w.slab.v.decl.h[i] = .Fixed { pt: std.f32.max(h + (1000.0 - inside.h), f.cell) }
+        if before != 0.0 { let _ = slide_rich(mut w, i, before) }
+    }
+}
+
+/// Keeps what is in view where it is when the text above it turns out `by` higher.
+@budget(max_heap_allocs: 0)
+priv fn slide_rich<Msg>(mut w: ui.Scene<Msg>, i: u64, by: f32) -> bool {
+    let p = w.slab.v.decl.parent[i]
+    while p != ui.NO_NODE {
+        let px = p.to_u64()
+        if w.slab.v.decl.kind[px] is .Scroll {
+            // At its top a scroll stays there.
+            if !(w.eph.scroll_at(w.slab.v.decl.id[px], w.now_ns).x > 0.0) { return false }
+            w.scroll_moved = true
+            return w.eph.scroll_by(w.slab.v.decl.id[px], by, 1.0e9, w.now_ns)
+        }
+        p = w.slab.v.decl.parent[px]
+    }
+    false
+}
+
+/// Before the caret is drawn: takes the composition over, and sets the lines around the caret, which may
+/// have jumped.
+fn ready_rich<Msg>(mut w: ui.Scene<Msg>) needs { HostTextOps } {
+    if !has_rich(w) { return }
+    for f in w.slab.v.fields {
+        let .Some(t) = f.rich else { continue }
+        let composing = w.eph.preedit is .Some(p) && p.field == f.id && w.eph.focus == f.id
+        let (from, to) = if composing && w.eph.preedit is .Some(p) { (p.cursor_start.to_u64(), p.cursor_end.to_u64()) } else { (0u64, 0u64) }
+        let grown = false
+        provide { HostRichMeasure } {
+            t.tell(|mut s: ui.RichBook| {
+                if composing { s.compose(w.eph.preedit_text(), from, to) } else { s.compose([], 0u64, 0u64) }
+                let (more, _) = s.set_between(0.0, -1.0)
+                grown = more != 0.0
+            })
+        }
+        if grown { w.pending = w.pending.join(.Relayout) }
+    }
+}
+
+/// The caret of the focused rich editor, and where a window for candidates belongs.
+@budget(max_heap_allocs: 0)
+fn refresh_rich(f: FieldBinding, at: ui.Rect, tr: ui.Rect, eph: Ephemera, caret_color: ui.Color, mut shown: Shown) {
+    let .Some(t) = f.rich else { return }
+    if eph.focus != f.id || f.read_only { return }
+    let .Some(c) = eph.caret else { return }
+    if c.field != f.id { return }
+    let none = ui.RichPlace { line: 0u64, row: 0u64, x: 0.0, y: 0.0, h: 0.0 }
+    let p = t.ask(none, |s: ui.RichBook| -> ui.RichPlace { s.place(c.at.to_u64()) })
+    let caret = ui.Rect.new(tr.x - at.x + p.x, tr.y - at.y + p.y, 1.5, p.h)
+    let selects = eph.selection is .Some(sel) && sel.field == f.id && sel.anchor != sel.head
+    let composing = eph.preedit is .Some(pre) && pre.field == f.id
+    // A selection has no caret on a Mac.
+    if !selects || composing { shown.field_paints.push(PaintAt { node: f.node, mark: ui.PaintRect { at: caret, fill: caret_color }, caret_ink: true }) }
+    shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + caret.x, at.y + caret.y, 1.5, p.h), 0u32, 0u32)
+}
+
+/// What one frame draws of a rich editor.
+priv struct RichFrame {
+    node: u32
+    paints: Vec<PaintAt> = []
+    texts: Vec<PaintTextAt> = []
+    marks: Vec<RichMarkAt> = []
+}
+
+priv fn RichFrame.box(mut r: RichFrame, at: ui.Rect, fill: ui.Color, radius: f32, border_w: f32) {
+    if !(at.w > 0.0 && at.h > 0.0) { return }
+    let mark = if border_w > 0.0 { ui.PaintRect { at, fill: ui.Color.clear(), radius, border_w, border_color: fill } } else { ui.PaintRect { at, fill, radius } }
+    r.paints.push(PaintAt { node: r.node, mark })
+}
+
+/// Makes the runs, boxes and pictures of the rows that the scroll shows, and of no others.
+fn place_rich<Msg>(mut w: ui.Scene<Msg>) needs { HostTextOps } {
+    if !has_rich(w) { return }
+    if w.slab.v.rich_from == std.u64.MAX { w.slab.v.rich_from = w.slab.v.decl.bytes.len() }
+    w.slab.v.decl.bytes.truncate(w.slab.v.rich_from)
+    w.slab.v.decl.rich_marks.clear()
+    let selection_color = ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
+    for k in 0u64..w.slab.v.fields.len() {
+        let f = w.slab.v.fields[k]
+        let .Some(t) = f.rich else { continue }
+        let i = f.node.to_u64()
+        let out = RichFrame { node: f.node }
+        if i < w.slab.shown.presented.len() {
+            let at = w.slab.shown.presented[i]
+            let tr = ui.engine.button_text_rect(at, w.slab.shown.style[i].pad)
+            // What is around it cuts it, and the window; no rectangle says that nothing does.
+            let clip = w.slab.shown.clip[i]
+            let top = if clip.h > 0.0 { std.f32.max(clip.y, 0.0) } else { 0.0 }
+            let bottom = if clip.h > 0.0 { std.f32.min(clip.y + clip.h, w.slab.v.vh) } else { w.slab.v.vh }
+            let zoom = if w.slab.shown.scale_y_at(i) > 0.0 { w.slab.shown.scale_y_at(i) } else { 1.0f32 }
+            let (lo, hi) = ((top - tr.y) / zoom, (bottom - tr.y) / zoom)
+            let focused = w.eph.focus == f.id && !f.read_only
+            let sel = ui.engine.input_selection(w, f.id, f)
+            let (left, before, ime, all) = (false, 0.0f32, (0u64, 0u64, 0u32, 0u32), 0.0f32)
+            let bytes = std.mem.replace(mut w.slab.v.decl.bytes, [])
+            provide { HostRichMeasure } {
+                t.tell(|mut s: ui.RichBook| {
+                    s.top = std.f32.max(lo, 0.0)
+                    s.bottom = std.f32.max(hi, 0.0)
+                    if focused { s.sel = sel }
+                    if hi > lo {
+                        let (more, above) = s.set_between(lo, hi)
+                        all = more
+                        before = above
+                        s.draw(lo + before, hi + before, tr.x - at.x, tr.y - at.y - before, if focused { .Some(selection_color) } else { .None }, mut bytes, mut out)
+                    }
+                    let (some, above) = s.set_some(RICH_AHEAD, lo + before)
+                    left = some
+                    before += above
+                    if focused { ime = s.lend_ime(mut bytes) }
+                })
+            }
+            w.slab.v.decl.bytes = move bytes
+            if focused && w.slab.shown.ime_cursor.active != 0u32 {
+                w.slab.shown.ime_text_at = ime.0.to_u32()
+                w.slab.shown.ime_text_len = ime.1.to_u32()
+                w.slab.shown.ime_cursor.sel_start = ime.2
+                w.slab.shown.ime_cursor.sel_end = ime.3
+            }
+            if before != 0.0 { let _ = slide_rich(mut w, i, before) }
+            if left || all != 0.0 || before != 0.0 { w.pending = w.pending.join(.Relayout) }
+        }
+        swap_node_items(mut w.slab.v.decl.paints, f.node, mut out.paints, |p: PaintAt| -> u32 { p.node })
+        swap_node_items(mut w.slab.v.decl.paint_texts, f.node, mut out.texts, |p: PaintTextAt| -> u32 { p.node })
+        for m in out.marks { w.slab.v.decl.rich_marks.push(m) }
+    }
+}
+
+/// Puts `with` in the place of node `node`'s items of a list that goes by nodes.
+priv fn swap_node_items<T: std.Clone>(mut v: Vec<T>, node: u32, mut with: Vec<T>, of: T -> u32) {
+    let lo = 0u64
+    while lo < v.len() && of(v[lo]) < node { lo += 1u64 }
+    let hi = lo
+    while hi < v.len() && of(v[hi]) == node { hi += 1u64 }
+    for k in hi..v.len() { with.push(v[k].clone()) }
+    v.truncate(lo)
+    for x in with { v.push(x.clone()) }
+}
+
+namespace ui
+
+/// Draws the rows between two heights, the text's corner at `ox`, `oy` of its node.
+fn RichBook.draw(s: RichBook, lo: f32, hi: f32, ox: f32, oy: f32, selected: Option<ui.Color>, mut bytes: Vec<u8>, mut out: ui.engine.RichFrame) {
+    let (y, start) = (0.0f32, 0u64)
+    let (from, to) = (s.sel.start(), s.sel.end())
+    let composing = s.mark.text.len() > 0u64
+    for i in 0u64..s.at.len() {
+        if y > hi { break }
+        let len = s.at[i].bytes.to_u64()
+        if y + s.at[i].h >= lo && s.more[i].laid.ok {
+            let line: [u8] = s.text.view_of()[start..start + len]
+            let body = rich_body(line)
+            if s.mark_in(start, body) {
+                let shown: Vec<u8> = Vec.with_capacity_u8(body + s.mark.text.len())
+                shown.push_bytes(line[0u64..s.mark.lo - start])
+                shown.push_bytes(s.mark.text.view_of())
+                shown.push_bytes(line[std.num.min<u64>(s.mark.hi - start, body)..body])
+                rich_draw_line(s.more[i].laid, shown.view_of(), s.width, lo - y, hi - y, ox, oy + y, .None, mut bytes, mut out)
+                std.crypto.Wipe.wipe_in_place(mut shown)
+            } else {
+                // The line break counts: a line selected to its end is marked to the edge.
+                let span: Option<(u32, u32, bool, ui.Color)> = if selected is .Some(color) && !composing && from < to && from < start + len && to > start {
+                    .Some(((if from > start { from - start } else { 0u64 }).to_u32(), std.num.min<u64>(to - start, body).to_u32(), to > start + body, color))
+                } else { .None }
+                rich_draw_line(s.more[i].laid, line[0u64..body], s.width, lo - y, hi - y, ox, oy + y, span, mut bytes, mut out)
+            }
+        }
+        y += s.at[i].h
+        start += len
+    }
+}
+
+/// The part of the text that an input method sees: what is around the caret, by whole characters. Answers
+/// where it was put, how long it is, and the selection in its units.
+fn RichBook.lend_ime(mut s: RichBook, mut bytes: Vec<u8>) -> (u64, u64, u32, u32) {
+    let most = ui.engine.IME_TEXT_MAX
+    let (lo, hi) = (s.sel.start(), s.sel.end())
+    let n = s.text.len()
+    // It stays where it is while the caret is well inside: offsets that are under way still count.
+    if s.ime > lo || std.num.min<u64>(hi, lo + most / 4u64) > s.ime + most * 3u64 / 4u64 || s.snap(s.ime) != s.ime || (n <= most && s.ime > 0u64) {
+        s.ime = if n <= most { 0u64 } else { s.snap(lo - std.num.min<u64>(lo, most / 2u64)) }
+    }
+    let end = s.snap(std.num.min<u64>(n, s.ime + most))
+    let b: [u8] = s.text.view_of()
+    let at = bytes.len()
+    ui.engine.put_drawn_bytes(mut bytes, b[s.ime..end])
+    (at, end - s.ime, rich_count_units(b[s.ime..std.num.min<u64>(lo, end)]).to_u32(), rich_count_units(b[s.ime..std.num.min<u64>(hi, end)]).to_u32())
+}
+
+priv fn rich_draw_line(l: RichLaid, b: [u8], width: f32, lo: f32, hi: f32, ox: f32, oy: f32, selected: Option<(u32, u32, bool, ui.Color)>, mut bytes: Vec<u8>, mut out: ui.engine.RichFrame) {
+    if l.rows.is_empty() { return }
+    if l.lead is .Some(lead) { rich_draw_lead(l, lead, width, ox, oy, mut out) }
+    if l.room is .Some(room) {
+        if !room.image.is_none() { out.marks.push(ui.engine.RichMarkAt { node: out.node, at: ui.Rect.new(ox + l.indent, oy + l.bottom + room.above, room.w, room.h), image: room.image, radius: room.radius }) }
+    }
+    for r in 0u64..l.rows.len() {
+        let row = l.rows[r]
+        if row.y > hi { break }
+        if row.y + row.h < lo { continue }
+        let y = oy + row.y
+        let base = y + row.base
+        for k in row.piece.to_u64()..(row.piece + row.pieces).to_u64() {
+            let p = l.pieces[k]
+            let s = l.spans[p.span.to_u64()]
+            if s.ground.a > 0.0 { out.box(ui.Rect.new(ox + p.x, y, p.w, row.h), s.ground, 0.0, 0.0) }
+        }
+        if selected is .Some((from, to, on, color)) {
+            // Those of the row's characters that are in it, piece by piece.
+            let edge = row.x
+            for k in row.piece.to_u64()..(row.piece + row.pieces).to_u64() {
+                let p = l.pieces[k]
+                let (a, z) = (std.f32.MAX, -1.0f32)
+                for c in p.first.to_u64()..(p.first + p.count).to_u64() {
+                    let cell = l.cells[c]
+                    if cell.at >= to || cell.to <= from { continue }
+                    a = std.f32.min(a, cell.left)
+                    z = std.f32.max(z, cell.left + cell.w)
+                }
+                if z > a { out.box(ui.Rect.new(ox + p.x + a, y, std.f32.min(z, std.f32.max(width - p.x, a)) - a, row.h), color, 0.0, 0.0) }
+                edge = p.x + p.w
+            }
+            // It goes on in the next row.
+            let end = if r + 1u64 < l.rows.len() { l.rows[r + 1u64].from } else { b.len.to_u32() }
+            let goes = if r + 1u64 < l.rows.len() { to > end } else { on }
+            if goes && from <= end && width > edge { out.box(ui.Rect.new(ox + edge, y, width - edge, row.h), color, 0.0, 0.0) }
+        }
+        for k in row.piece.to_u64()..(row.piece + row.pieces).to_u64() {
+            let p = l.pieces[k]
+            let s = l.spans[p.span.to_u64()]
+            if s.clear || p.to <= p.from || b[p.from.to_u64()] == 9u8 { continue }
+            let thick = std.f32.max(1.0, std.f32.round(s.size / 14.0))
+            if s.under { out.box(ui.Rect.new(ox + p.x, std.f32.round(base + s.size * 0.1), p.w, thick), s.ink, 0.0, 0.0) }
+            if s.strike { out.box(ui.Rect.new(ox + p.x, std.f32.round(base - s.size * 0.27), p.w, thick), s.ink, 0.0, 0.0) }
+            if !(s.ink.a > 0.0) { continue }
+            let at = bytes.len()
+            ui.engine.put_drawn_bytes(mut bytes, b[p.from.to_u64()..p.to.to_u64()])
+            // As high as its font: the host puts the baseline where that font has it. Wider than the letters, so that it never cuts them.
+            out.texts.push(ui.engine.rich_run(out.node, at, bytes.len() - at, ui.Rect.new(ox + p.x, base - p.asc, p.w + 4.0, p.asc + p.desc), s.size, s.face, s.ink))
+        }
+    }
+}
+
+/// `NoteLayoutManager`'s places: on the middle of the first row's capitals.
+priv fn rich_draw_lead(l: RichLaid, lead: ui.Lead, width: f32, ox: f32, oy: f32, mut out: ui.engine.RichFrame) {
+    let row = l.rows[0u64]
+    let mid = oy + row.y + row.base - l.cap / 2.0
+    let d = lead.size
+    let round = ui.Rect.new(ox + lead.x, mid - d / 2.0, d, d)
+    match lead.shape {
+        .Nothing => ()
+        .Dot => out.box(round, lead.ink, d / 2.0, 0.0)
+        .Box { on } => if on {
+            out.box(round, lead.ink, d / 2.0, 0.0)
+            out.marks.push(ui.engine.RichMarkAt { node: out.node, at: round, image: ui.ImageId.none() })
+        } else { out.box(round, lead.ink, d / 2.0, 1.4) }
+        .Bar => out.box(ui.Rect.new(ox + lead.x, oy + row.y + 1.0, d, std.f32.max(l.bottom - row.y - 2.0, 4.0)), lead.ink, 0.0, 0.0)
+        .Rule => out.box(ui.Rect.new(ox + lead.x, std.f32.round(oy + row.y + row.h / 2.0) - 0.5, width - lead.x, std.f32.max(d, 1.0)), lead.ink, 0.0, 0.0)
+    }
+}
+
+namespace ui.engine
+
+fn rich_run(node: u32, byte: u64, len: u64, at: ui.Rect, size_pt: f32, face: u8, ink: ui.Color) -> PaintTextAt {
+    PaintTextAt {
+        node, byte_off: byte.to_u32(), byte_len: len.to_u32()
+        x: at.x, y: at.y, w: at.w, h: at.h
+        shift_x: 0.0, shift_y: 0.0, fade_y: 0.0, scale: 1.0
+        size_pt, run_style: 0u32, color_a: ink.a, ink_lin: lin_y(ink)
+        rgb: [ui.linear_to_srgb_u8(ink.r), ui.linear_to_srgb_u8(ink.g), ui.linear_to_srgb_u8(ink.b)]
+        face, align: 0u8, flags: 0u8
+    }
+}
+
+/// Draws the pictures and ticks of node `i`, whose first is at `from`. Answers where the next node's are.
+@budget(max_heap_allocs: 0)
+fn emit_rich_marks_at(decl: Decl, shown: Shown, i: u64, from: u64, mut bands: DrawBands, mut fb: FrameBuffers) -> u64 {
+    let k = from
+    let box = shown.presented[i]
+    let alpha = shown.alpha[i]
+    let overlay = shown.style[i].overlay
+    let (zx, zy) = (shown.scale_at(i), shown.scale_y_at(i))
+    let clip = safe_clip(shown.clip[i])
+    while k < decl.rich_marks.len() && decl.rich_marks[k].node.to_u64() == i {
+        let m = decl.rich_marks[k]
+        k += 1u64
+        let at = m.at.scaled_xy(zx, zy).offset(box.x, box.y)
+        if !(alpha > 0.0) || !touches_clip(at, clip, 0.0) { continue }
+        if m.image.is_none() {
+            let d = at.w
+            let band = band_place_rect(mut bands, overlay, RANK_STROKE, at, clip)
+            let cix = intern_fb_clip(mut fb, clip, shown.clip_radii_at(i))
+            let caps = ui.CAP_ROUND | (if overlay { ui.canvas.STROKE_OVERLAY } else { 0u32 })
+            let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            let (x0, y0, x1, y1, x2, y2) = (at.x + d * 0.28, at.y + d * 0.52, at.x + d * 0.44, at.y + d * 0.68, at.x + d * 0.73, at.y + d * 0.34)
+            let half = std.f32.max(1.6, d * 0.11) / 2.0
+            for part in 0u32..2u32 {
+                let (ax, ay, bx, by) = if part == 0u32 { (x0, y0, x1, y1) } else { (x1, y1, x2, y2) }
+                let len = std.f32.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay))
+                fb.strokes.push(stroke_inst(ax, ay, (ax + bx) / 2.0, (ay + by) / 2.0, bx, by, half, len, 0.0, 1.0, 0.0, 0.0, 0u32, STROKE_LINE, caps, white, alpha, cix).with_band(band))
+            }
+            if overlay { bands.saw_ov_stroke = true } else if bands.saw_ov_stroke { bands.strokes_mixed = true }
+        } else {
+            let r = m.radius * zx
+            let (own, radii) = clip_rounded_to(clip, shown.clip_radii_at(i), at, [r, r, r, r])
+            let band = band_place_rect(mut bands, overlay, RANK_IMAGE, at, clip)
+            let flags: u32 = (if overlay { QUAD_OVERLAY } else { 0u32 }) | (band << IMAGE_DRAW_BAND_SHIFT)
+            fb.images.push(apply_image_clip(image_inst(at, own, m.image, flags, alpha), own, radii, mut fb))
+        }
+    }
+    k
+}
+
+// ------------------------------------------------------------------ the caret and the pointer
+
+@budget(max_heap_allocs: 0)
+fn field_rich<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<ui.RichText> {
+    let .Some(f) = current_field(w, field) else { return .None }
+    f.rich
+}
+
+@budget(max_heap_allocs: 0)
+fn rich_snap(t: ui.RichText, sel: ui.FieldSelection) -> ui.FieldSelection {
+    t.ask(sel, |s: ui.RichBook| -> ui.FieldSelection { ui.FieldSelection { anchor: s.snap(sel.anchor), caret: s.snap(sel.caret) } })
+}
+
+/// Tells the text where the scene has its selection, so that an edit by the app finds it.
+@budget(max_heap_allocs: 0)
+fn note_rich_selection<Msg>(w: ui.Scene<Msg>, field: ui.Id) {
+    let .Some(f) = current_field(w, field) else { return }
+    let .Some(t) = f.rich else { return }
+    let sel = input_selection(w, field, f)
+    t.tell(|mut s: ui.RichBook| { if s.sel.anchor != sel.anchor || s.sel.caret != sel.caret { s.sel = sel; s.typing = false } })
+}
+
+/// Puts the caret, or with `anchor` the selection's end, at `to`; `old` is where it was.
+@budget(max_heap_allocs: 0)
+priv fn put_rich_caret<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, t: ui.RichText, to: u64, old: u64, anchor: Option<u32>) -> bool {
+    let at = if anchor is .None { t.ask(to, |s: ui.RichBook| -> u64 { s.settle_caret(to, old) }) } else { to }
+    let moved = if anchor is .Some(a) && a.to_u64() != at { w.eph.select(field, a, field_u64_to_u32(at)) } else { w.eph.caret_to(field, field_u64_to_u32(at)) }
+    note_rich_selection(w, field)
+    moved
+}
+
+@budget(max_heap_allocs: 0)
+fn step_rich_caret<Msg>(mut w: ui.Scene<Msg>, f: FieldBinding, t: ui.RichText, unit: ui.CaretUnit, right: bool, shift: bool) -> FrameKind {
+    let sel = input_selection(w, f.id, f)
+    let whole = !shift && !sel.empty() && unit is .Grapheme
+    let to = if whole { if right { sel.end() } else { sel.start() } } else { t.ask(sel.caret, |s: ui.RichBook| -> u64 { s.step(sel.caret, right, unit) }) }
+    let anchor: Option<u32> = if shift { .Some(field_u64_to_u32(sel.anchor)) } else { .None }
+    if put_rich_caret(mut w, f.id, t, to, sel.caret, anchor) { .Paint } else { .Idle }
+}
+
+@budget(max_heap_allocs: 0)
+fn step_rich_row<Msg>(mut w: ui.Scene<Msg>, f: FieldBinding, t: ui.RichText, down: bool, shift: bool) {
+    let sel = input_selection(w, f.id, f)
+    let goal = w.eph.row_goal
+    let at = field_u64_to_u32(sel.caret)
+    let x = if goal.field == f.id.bits && goal.at == at { goal.x } else { t.ask(0.0, |s: ui.RichBook| -> f32 { s.place(sel.caret).x }) }
+    let to = t.ask(sel.caret, |s: ui.RichBook| -> u64 { s.step_row(sel.caret, down, x) })
+    let anchor: Option<u32> = if shift { .Some(field_u64_to_u32(sel.anchor)) } else { .None }
+    let _ = put_rich_caret(mut w, f.id, t, to, sel.caret, anchor)
+    let now = if w.eph.caret is .Some(c) { c.at } else { at }
+    w.eph.row_goal = RowGoal { field: f.id.bits, at: now, x }
+}
+
+/// A press at a point from the text's corner: the caret, the word at the second click, the line at the
+/// third.
+@budget(max_heap_allocs: 0)
+fn press_rich<Msg>(mut w: ui.Scene<Msg>, f: FieldBinding, t: ui.RichText, x: f32, y: f32, before: ui.FieldSelection) -> bool {
+    let press = w.eph.field_press
+    let to = t.ask(0u64, |s: ui.RichBook| -> u64 { s.hit(x, y) })
+    if press.clicks < 2u32 {
+        let anchor: Option<u32> = if press.shift { .Some(field_u64_to_u32(before.anchor)) } else { .None }
+        return put_rich_caret(mut w, f.id, t, to, before.caret, anchor)
+    }
+    let (lo, hi) = t.ask((to, to), |s: ui.RichBook| -> (u64, u64) {
+        let (i, start) = s.line_of(to)
+        let len = s.at[i].bytes.to_u64()
+        if press.clicks > 2u32 { return (start, start + len) }
+        let b: [u8] = s.text.view_of()
+        let body = ui.rich_body(b[start..start + len])
+        let (a, z) = ui.edit_run(b, start, body, to - start)
+        (start + a, start + z)
+    })
+    let moved = sync_field_eph(mut w, f.id, ui.FieldSelection { anchor: lo, caret: hi })
+    note_rich_selection(w, f.id)
+    moved
+}
+
+/// A plain first click on a box or a link of a rich editor: what it was on is kept in the text, and the
+/// change that is answered tells the app to look. The caret and the focus stay where they are.
+fn rich_tapped<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, y: f32) -> Option<PendingField> {
+    if id.is_none() || w.eph.field_press.clicks != 1u32 || w.eph.field_press.shift { return .None }
+    let f = current_field(w, id)?
+    let t = f.rich?
+    let route = w.pointer_field_route(id)?
+    let df = w.pointer_displayed_field(route.target)?
+    if route.text_rev != f.text_rev { return .None }
+    let tap = t.ask(Option<ui.RichTap>.None, |s: ui.RichBook| -> Option<ui.RichTap> { s.tap_at(x - df.text_rect.x, y - df.text_rect.y) })?
+    t.tell(|mut s: ui.RichBook| { s.tap = .Some(tap) })
+    .Some(field_change_at(w, id, .Select, "", f.selection, f.text_rev))
+}

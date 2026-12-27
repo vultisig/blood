@@ -993,6 +993,8 @@ pub struct Decl {
     tris: Vec<ui.engine.TriAt> = []
     /// Where `bytes` holds dots in place of a shown secret's characters.
     secrets: Vec<ui.engine.SecretRun> = []
+    /// Pictures and ticks in rich editors, by node.
+    rich_marks: Vec<ui.engine.RichMarkAt> = []
     keys: Vec<ui.engine.KeyBind>
     has_routes: bool = false
     /// Conservative latch: `true` once any `Style` with `overlay == true` is interned since `clear`.
@@ -1004,6 +1006,10 @@ pub struct Decl {
     /// Empty in trees with no controls.
     owner_gen: Vec<u64>
 }
+
+/// A picture, or with no image a tick in a round box, in node `node`; `at` is in its own points.
+@derive(Copy)
+pub struct RichMarkAt { node: u32, at: ui.Rect, image: ui.ImageId, radius: f32 = 0.0 }
 
 /// `len` bytes of `Decl.bytes` from `at` are dots that stand for the bytes of `text` from `from`.
 /// The window puts those in for the length of one `WindowHost.present_frame` and wipes them.
@@ -1194,6 +1200,7 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
     d.surfaces.clear()
     d.tris.clear()
     d.secrets.clear()
+    d.rich_marks.clear()
     d.keys.clear()
     d.has_routes = false
     d.has_overlay = false

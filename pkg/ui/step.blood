@@ -1368,6 +1368,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
     let layout = build || kind is ui.engine.FrameKind.Relayout
     let paint = !(kind is ui.engine.FrameKind.Idle)
     if layout {
+        ui.engine.settle_rich(mut w)
         if !build || w.motion.sizing || !w.slab.v.place_regions_with(text, mut w.slab.laid) {
             ui.engine.place_frame_with(w.slab.v.decl, w.slab.v.vw, w.slab.v.vh, text,
                 w.motion, w.now_ns, mut w.slab.sizes, mut w.slab.laid)
@@ -1433,12 +1434,14 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             if w.slab.shown.has_hover_effects && focus_changed {
                 sync_scene_hover_sidecars(mut w)
             }
+            ui.engine.ready_rich(mut w)
             ui.engine.ensure_field_text(w.slab.v.fields.view_of(), w.eph, mut w.slab.shown)
             ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, w.eph)
             let scrolled = w.scroll_moved || w.slab.shown.scrolling || w.slab.prev.scrolling
             w.scroll_moved = false
             if reveal_row_caret(mut w) { w.pending = w.pending.join(.Paint) }
             place_secret_rows(mut w)
+            ui.engine.place_rich(mut w)
             // Whatever moved on its own may have left the pointer, or come under it.
             let slid = w.slab.v.springs.show() && w.eph.pointer is .Hovers
             let repick = (scrolled || slid) && w.eph.pointer_x >= 0.0 && w.eph.pointer_y >= 0.0
@@ -4434,6 +4437,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             w.eph.pointer_y = y
             let picked = w.pick(.Control, x, y)
             let id = if picked is .Some(p) { ui.Id { bits: p.target.owner.key } } else { ui.Id.none() }
+            if ui.engine.rich_tapped(mut w, id, x, y) is .Some(tapped) { return .Ready { need: .Paint, action: .Edit { pending: move tapped } } }
             let keep = ui.engine.prior_field_sel(w, id)
             w.eph.grip = picked
             w.eph.grip_serial = serial
