@@ -602,11 +602,14 @@ priv fn a11y_node_rect(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64) -> 
     if !(decl.kind[i] is ui.engine.Kind.Text) || !std.f32.is_finite(raw.w) || !std.f32.is_finite(raw.h) {
         return raw
     }
-    let pad = shown.style[i].pad
-    let l = ui.nonneg_f32(pad.left)
-    let t = ui.nonneg_f32(pad.top)
-    let r = ui.nonneg_f32(pad.right)
-    let b = ui.nonneg_f32(pad.bottom)
+    // As large as the text is in the rect that is told, which a motion may not have reached yet.
+    let pad = decl.pad_of(i)
+    let was = if i < shown.laid.len() { shown.laid[i] } else { raw }
+    let (kx, ky): (f32, f32) = (if was.w > 0.0 { raw.w / was.w } else { 1.0 }, if was.h > 0.0 { raw.h / was.h } else { 1.0 })
+    let l = ui.nonneg_f32(pad.left * kx)
+    let t = ui.nonneg_f32(pad.top * ky)
+    let r = ui.nonneg_f32(pad.right * kx)
+    let b = ui.nonneg_f32(pad.bottom * ky)
     ui.Rect.new(raw.x + l, raw.y + t, ui.nonneg_f32(raw.w - l - r), ui.nonneg_f32(raw.h - t - b))
 }
 

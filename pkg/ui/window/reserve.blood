@@ -164,6 +164,11 @@ pub fn reserve_shown(mut s: ui.engine.Shown, cap: u64) {
     grow_vec(mut s.kind, rows)
     grow_vec(mut s.laid, rows)
     grow_vec(mut s.presented, rows)
+    // Swapped with the three beside them, so as large.
+    grow_vec(mut s.rest_at, rows)
+    grow_vec(mut s.rest_clip, rows)
+    grow_vec(mut s.rest_alpha, rows)
+    grow_vec(mut s.rest_scale, rows)
     grow_vec(mut s.scales, rows)
     grow_vec(mut s.scales_y, rows)
     grow_vec(mut s.clip, rows)

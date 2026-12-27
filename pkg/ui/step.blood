@@ -264,6 +264,11 @@ pub struct Scene<Msg> {
     priv drag_cleared_leave_target: Option<ui.engine.InputTarget> = .None
     /// `Scene.forget_drawn` was called and no frame has been drawn since.
     forgets: bool = false
+    swipe: Option<ui.engine.Swipe> = Option<ui.engine.Swipe>.None
+    swipe_axis: ui.engine.SwipeAxis = ui.engine.SwipeAxis.Other
+    /// How far the fingers went before it is known which way they go.
+    swipe_dx: f32 = 0.0
+    swipe_dy: f32 = 0.0
 }
 
 /// A window of `vw` by `vh` with room for `cap` live nodes (and `cap` simultaneous ghosts);
@@ -379,6 +384,7 @@ pub fn Scene.step_motion<Msg>(mut w: ui.Scene<Msg>, dt_ns: u64) -> u64 { w.clock
 @budget(max_heap_allocs: 0)
 pub fn Scene.wants_frame_now<Msg>(w: ui.Scene<Msg>) -> bool {
     !(w.pending is ui.engine.FrameKind.Idle) || moving(w)
+        || (match w.swipe { .Some(s) => !s.held, .None => false })
         || (!w.quit && w.eph.input_grip is .None && w.eph.drag is .None && w.input_pending_leave is .Some(_))
 }
 
@@ -410,6 +416,10 @@ pub fn Scene.invalidate<Msg>(mut w: ui.Scene<Msg>) {
     w.staged = false
     w.pending = w.pending.join(.Rebuild { cause: .Msg })
 }
+
+/// Internal to `pkg/ui`: the next `Paint` has more to it than another hover.
+@budget(max_heap_allocs: 0)
+fn Scene.paint_moved<Msg>(mut w: ui.Scene<Msg>) { w.hover_only_paint = false }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood):
 /// advances `trim_gen` when `Scene.trim` shrinks rotating sidecars.
@@ -1495,7 +1505,9 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
                     }
                 }
             }
+            w.slab.shown.swap_rest()
             w.a11y.sync(w.slab.v.decl, w.slab.shown, w.eph, layout)
+            w.slab.shown.swap_rest()
             let preserved_pose = quiescent_same_pose
                 && !w.surfaces_dirty
                 && !released_occluded
@@ -1563,6 +1575,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
         }
         w.slab.ran.push(ui.engine.Phase.Present)
         w.motion.sweep(w.now_ns)
+        if w.swipe is .Some(_) { ui.engine.end_swipe(mut w) }
         w.shown_ns = w.now_ns
     }
     w.frames = w.frames + 1
@@ -2870,6 +2883,17 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
     let has_any = !w.eph.input_ancestors.is_empty() || w.has_input_handlers() || w.eph.input_grip is .Some(_) || w.eph.input_hover is .Some(_)
         || w.eph.input_focused is .Some(_) || !(w.routing.displayed.inputs.is_empty())
         || w.routing.displayed.focused_input is .Some(_)
+    // Before any handler: a page that the fingers hold takes all of the scroll.
+    if ev is ui.Input.Wheel { x, y, dy, dx, precise: true, phase, momentum_phase }
+        && ui.engine.swipe_wheel(mut w, x, y, dx, dy, phase, momentum_phase) is .Some((need, leaves)) {
+        w.paint_moved()
+        let action = ui.InputAction<Msg>.Done
+        if leaves && w.swipe is .Some(s) {
+            for b in w.slab.v.backs { if b.page == s.page { action = .Send { msg: b.msg.clone() }; break } }
+        }
+        let p = apply_input_plan(mut d, mut w, .Ready { need, action: move action })
+        return (move d, move p)
+    }
     if !has_any {
         if ev is ui.Input.Down { .. } | ui.Input.Cancel {
             w.eph.input_clicks.reset()

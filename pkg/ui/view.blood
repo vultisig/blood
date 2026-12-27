@@ -28,6 +28,8 @@ pub struct View<Msg> {
     priv simple_fields: ui.engine.SimpleFieldBook = ui.engine.SimpleFieldBook {}
     /// The numbers `View.spring` keeps moving. Only one of a scene's two views holds any.
     springs: ui.engine.SpringBook = ui.engine.SpringBook {}
+    /// The pages of `View.pages_back` and what taking each back sends.
+    backs: Vec<ui.engine.Back<Msg>> = []
     msgs: Vec<Msg>
     fields: Vec<ui.engine.FieldBinding>
     field_stops: Vec<ui.authority.GlyphStop>
@@ -169,6 +171,7 @@ pub fn View.begin<Msg>(mut v: ui.View<Msg>) {
     v.springs.begin()
     v.decl.clear()
     v.msgs.clear()
+    v.backs.clear()
     v.fields.clear()
     v.field_stops.clear()
     v.drop_request()

@@ -507,3 +507,231 @@ test "a native view goes with its page, and not at all with a private one" {
         if !private { assert at[0].leaving && at[0].rect.x < 0.0 && at[0].alpha < 1.0 }
     }
 }
+
+@derive(Eq, Copy)
+enum Nav { In, Out, Beat }
+struct Way { depth: u64 = 1, solid: bool = false, deaf: bool = false, sheet: bool = false, wheels: u64 = 0, beats: u64 = 0 }
+
+fn draw_way(s: Way, mut v: ui.View<Nav>) {
+    let ground = v.style(ui.Style { bg: .Some(ui.Color.srgb(40, 40, 40, if s.solid { 1.0 } else { 0.5 })) })
+    v.stack("root", ui.Box.fill(), |mut v| {
+        if s.depth == 0 {
+            v.pages("main", "d0", ui.Page { style: ground }, |mut v| { v.text("t", "depth 0", ui.StyleId.none()) })
+        } else {
+            v.pages_back("main", "d${s.depth}", ui.Page { depth: s.depth.to_i32(), style: ground }, "d${s.depth - 1u64}", .Out, |mut v, under| {
+                v.text("t", if under { "beneath" } else { "on top" }, ui.StyleId.none())
+            })
+        }
+        v.sheet("sheet", if s.sheet { "s" } else { "" }, ui.Sheet { w: .Fixed(100.0), h: .Fixed(50.0) }, .None, |mut v| { v.text("t", "sheet", ui.StyleId.none()) })
+    })
+}
+
+fn on_way(mut s: Way, move m: Nav, move cmds: ui.Cmds<Nav>) -> ui.Cmds<Nav> {
+    match move m {
+        .In => s.depth += 1
+        .Out => { s.beats += 1; if !s.deaf { s.depth -= 1 } }
+        .Beat => s.wheels += 1
+    }
+    cmds
+}
+
+struct Trip { w: ui.Scene<Nav>, app: Way, sh: ui.FakeShell, now: u64 }
+fn trip(move app: Way) -> Trip {
+    let r = Trip { w: ui.Scene.open<Nav>(64, 400.0, 300.0), app: move app, sh: ui.FakeShell {}, now: 0 }
+    r.step()
+    r
+}
+fn Trip.step(mut r: Trip) {
+    r.now += FRAME
+    r.w.input_with(mut r.app, .Tick { now_ns: r.now }, draw_way, on_way)
+    let _ = r.w.step_with(r.app, mut r.sh, ui.OutlineText {}, draw_way)
+}
+fn Trip.settle(mut r: Trip) { for _ in 0u64..120u64 { if !r.w.wants_frame() { break }; r.step() } }
+/// Fingers that go `dx` points to the right and `dy` down.
+fn Trip.move_by(mut r: Trip, dx: f32, dy: f32, phase: ui.ScrollPhase) {
+    r.w.input_with(mut r.app, .Wheel { x: 200.0, y: 150.0, dy: 0.0 - dy, dx: 0.0 - dx, phase, precise: true }, draw_way, on_way)
+    r.step()
+}
+fn Trip.x(r: Trip, key: str) -> f32 { match r.w.slab.shown.find(ui.key("root").child("main").child(key)) { .Some(i) => r.w.slab.shown.presented[i].x, .None => -9999.0 } }
+fn Trip.alpha(r: Trip, key: str) -> f32 { match r.w.slab.shown.find(ui.key("root").child("main").child(key)) { .Some(i) => r.w.slab.shown.alpha[i], .None => -1.0 } }
+
+test "a page follows the fingers with the one before it, and goes when it is let go past half" {
+    let r = trip(Way { depth: 2 })
+    r.move_by(20.0, 1.0, .Began)
+    assert r.x("d2") == 20.0 && r.x("d1") == -95.0 && !r.w.wants_frame()
+    for _ in 0u64..5u64 { r.move_by(40.0, 3.0, .Changed) }
+    assert r.x("d2") == 220.0 && (r.x("d1") + 45.0).abs() < 0.01 && (r.alpha("d2") - 0.45).abs() < 0.01 && (r.alpha("d1") - 0.55).abs() < 0.01
+    // And back a bit.
+    r.move_by(-10.0, 0.0, .Changed)
+    assert r.x("d2") == 210.0 && r.app.beats == 0
+    r.move_by(0.0, 0.0, .Ended)
+    assert r.app.depth == 1 && r.app.beats == 1
+    assert r.w.slab.shown.leaves.len() == 1 && r.w.slab.shown.leaves[0].at.x >= 205.0
+    assert r.x("d1") > -60.0
+    // Out it goes, never back towards its old place.
+    let far = r.w.slab.shown.leaves[0].at.x
+    let n: u64 = 0
+    while r.w.slab.shown.leaves.len() == 1 && n < 60 {
+        assert r.w.slab.shown.leaves[0].at.x >= far
+        far = r.w.slab.shown.leaves[0].at.x
+        r.step()
+        n += 1
+    }
+    assert far > 260.0
+    r.settle()
+    assert r.x("d1") == 0.0 && r.alpha("d1") == 1.0 && r.x("d2") == -9999.0
+    assert r.w.motion.items.len() == 0 && r.w.swipe is .None && !r.w.wants_frame()
+}
+
+test "let go before half it returns, thrown it goes, and the app may refuse" {
+    let r = trip(Way { depth: 1 })
+    r.move_by(20.0, 0.0, .Began)
+    r.move_by(80.0, 0.0, .Changed)
+    for _ in 0u64..8u64 { r.step() }
+    r.move_by(0.0, 0.0, .Ended)
+    assert r.app.beats == 0 && r.x("d1") < 101.0 && r.x("d0") != -9999.0
+    r.settle()
+    assert r.x("d1") == 0.0 && r.alpha("d1") == 1.0 && r.x("d0") == -9999.0 && r.w.motion.items.len() == 0
+    // Fast enough: a third of the way at 2,400 points a second.
+    r.move_by(20.0, 0.0, .Began)
+    for _ in 0u64..3u64 { r.move_by(40.0, 0.0, .Changed) }
+    r.app.deaf = true
+    r.move_by(0.0, 0.0, .Ended)
+    assert r.app.beats == 1 && r.app.depth == 1
+    r.settle()
+    assert r.x("d1") == 0.0 && r.x("d0") == -9999.0 && r.w.motion.items.len() == 0 && !r.w.wants_frame()
+}
+
+test "a page is caught on its way back, and what rolls on after the fingers moves nothing" {
+    let r = trip(Way { depth: 1 })
+    r.move_by(20.0, 0.0, .Began)
+    r.move_by(100.0, 0.0, .Changed)
+    for _ in 0u64..8u64 { r.step() }
+    r.move_by(0.0, 0.0, .Ended)
+    r.w.input_with(mut r.app, .Wheel { x: 200.0, y: 150.0, dy: 0.0, dx: -50.0, momentum_phase: .Changed, precise: true }, draw_way, on_way)
+    r.step(); r.step()
+    let x = r.x("d1")
+    assert x > 0.0 && x < 120.0
+    r.move_by(10.0, 0.0, .Began)
+    assert (r.x("d1") - x - 10.0).abs() < 12.0 && r.x("d1") > 10.0
+    r.move_by(0.0, 0.0, .Cancelled)
+    r.settle()
+    assert r.x("d1") == 0.0 && r.app.beats == 0
+}
+
+test "up and down, to the left, on the first page, under a sheet and with a mouse nothing is taken back" {
+    for how in 0u64..5u64 {
+        let r = trip(Way { depth: if how == 2 { 0 } else { 1 }, sheet: how == 3 })
+        r.settle()
+        let (dx, dy): (f32, f32) = if how == 0 { (20.0, 30.0) } else if how == 1 { (-40.0, 0.0) } else { (40.0, 0.0) }
+        if how == 4 {
+            r.w.input_with(mut r.app, .Wheel { x: 200.0, y: 150.0, dy: 0.0, dx: -40.0 }, draw_way, on_way)
+        } else {
+            r.move_by(dx, dy, .Began)
+            // Once up and down, all of it is.
+            for _ in 0u64..8u64 { r.move_by(40.0, 0.0, .Changed) }
+            r.move_by(0.0, 0.0, .Ended)
+        }
+        assert r.w.swipe is .None && r.app.beats == 0
+    }
+}
+
+test "a page with a ground of its own covers the one beneath, and a message on the way changes nothing" {
+    let r = trip(Way { depth: 1, solid: true })
+    r.move_by(20.0, 0.0, .Began)
+    r.move_by(100.0, 0.0, .Changed)
+    assert r.alpha("d1") == 1.0 && r.alpha("d0") == 1.0
+    ui.dispatch_with(mut r.w, mut r.app, .Beat, draw_way, on_way)
+    r.step()
+    assert r.x("d1") == 120.0 && r.x("d0") == -70.0
+}
+
+struct Safe { page: u64 = 1, locked: bool = false, scrolled: u64 = 0 }
+fn draw_safe(s: Safe, mut v: ui.View<Nav>) {
+    if s.locked { v.pages("main", "shut", ui.Page {}, |mut v| { v.text("t", "Locked", ui.StyleId.none()) }); return }
+    if s.page == 0 { v.pages("main", "list", ui.Page { private: true }, |mut v| { v.text("t", "names", ui.StyleId.none()) }); return }
+    v.pages_back("main", "login", ui.Page { depth: 1, private: true }, "list", .Out, |mut v, under| {
+        v.col("in", ui.Box.fill(), |mut v| { v.text("t", if under { "names" } else { "a password" }, ui.StyleId.none()) })
+        if !under { v.on_input(|move _e| ui.Reply.Send(Nav.Beat)) }
+    })
+}
+fn on_safe(mut s: Safe, move m: Nav, move cmds: ui.Cmds<Nav>) -> ui.Cmds<Nav> {
+    match move m { .Beat => s.scrolled += 1, .Out => s.page = 0, .In => s.locked = true }
+    cmds
+}
+
+test "a window that locks while the fingers hold a page shows nothing of either, and lets go of it" {
+    let (app, sh, w) = (Safe {}, ui.FakeShell {}, ui.Scene.open<Nav>(64, 400.0, 300.0))
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_safe)
+    for i in 1u64..5u64 {
+        w.input_with(mut app, .Tick { now_ns: i * FRAME }, draw_safe, on_safe)
+        w.input_with(mut app, .Wheel { x: 200.0, y: 150.0, dy: 0.0, dx: -30.0, phase: if i == 1 { .Began } else { .Changed }, precise: true }, draw_safe, on_safe)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_safe)
+    }
+    // The page's own handler heard nothing of it.
+    assert w.swipe is .Some(_) && app.scrolled == 0
+    ui.dispatch_with(mut w, mut app, .In, draw_safe, on_safe)
+    w.input_with(mut app, .Tick { now_ns: 5u64 * FRAME }, draw_safe, on_safe)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_safe)
+    let s = w.slab.shown
+    assert w.swipe is .None
+    assert s.fade_texts.len() == s.ghost_texts_from.to_u64()
+    w.input_with(mut app, .Wheel { x: 200.0, y: 150.0, dy: 0.0, dx: 0.0, phase: .Ended, precise: true }, draw_safe, on_safe)
+    assert app.page == 1 && app.locked
+}
+
+test "a scroll up and down reaches the page's own handler" {
+    let (app, sh, w) = (Safe {}, ui.FakeShell {}, ui.Scene.open<Nav>(64, 400.0, 300.0))
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_safe)
+    for i in 0u64..4u64 {
+        w.input_with(mut app, .Wheel { x: 200.0, y: 150.0, dy: 10.0, dx: 2.0, phase: if i == 0 { .Began } else { .Changed }, precise: true }, draw_safe, on_safe)
+    }
+    assert app.scrolled == 4 && w.swipe is .None
+}
+
+test "a reader is told of the page beneath only when it is the page" {
+    let r = trip(Way { depth: 1 })
+    let (top, under) = (ui.key("root").child("main").child("d1"), ui.key("root").child("main").child("d0"))
+    r.move_by(20.0, 0.0, .Began)
+    for _ in 0u64..5u64 {
+        r.move_by(40.0, 0.0, .Changed)
+        assert r.w.a11y.node(top.child("t")) is .Some(_) && r.w.a11y.node(under.child("t")) is .None
+    }
+    r.move_by(0.0, 0.0, .Ended)
+    assert r.w.a11y.node(top.child("t")) is .None && r.w.a11y.node(under.child("t")) is .Some(_)
+}
+
+test "a reader hears nothing of fingers that push a page about" {
+    let r = trip(Way { depth: 1 })
+    r.move_by(20.0, 0.0, .Began)
+    for i in 0u64..8u64 {
+        r.move_by(if i < 5 { 60.0 } else { -40.0 }, 0.0, .Changed)
+        assert r.w.a11y.update.is_empty()
+    }
+    let .Some(n) = r.w.a11y.node(ui.key("root").child("main").child("d1").child("t")) else { assert false; return }
+    assert n.bounds.x == 0.0 && n.bounds.w > 0.0
+}
+
+fn draw_padded(open: bool, mut v: ui.View<Small>) {
+    v.stack("root", ui.Box.fill(), |mut v| {
+        let st = v.style(ui.Style { pad: ui.Insets.all(20.0) })
+        v.sheet("sheet", if open { "s" } else { "" }, ui.Sheet { w: .Fixed(200.0), h: .Fixed(100.0), scale: 0.5 }, .None, |mut v| { v.text("t", "padded", st) })
+    })
+}
+
+test "a text with a padding in a sheet that grows is told once, as large as it will be" {
+    let w = ui.Scene.open<Small>(64, 400.0, 300.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(false, mut sh, ui.OutlineText {}, draw_padded)
+    let id = ui.key("root").child("sheet").child("mid").child("s").child("t")
+    let first = ui.Rect.zero()
+    for i in 1u64..60u64 {
+        w.now_ns = i * FRAME
+        if i == 1 { w.invalidate() } else { w.pending = .Paint }
+        let _ = w.step_with(true, mut sh, ui.OutlineText {}, draw_padded)
+        let .Some(n) = w.a11y.node(id) else { assert false; return }
+        if i == 1 { first = n.bounds }
+        assert n.bounds == first
+    }
+    assert !w.slab.shown.moving && first.w > 0.0
+}

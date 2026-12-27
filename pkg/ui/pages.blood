@@ -61,6 +61,39 @@ pub fn View.pages<Msg>(mut v: ui.View<Msg>, name: str, key: str, p: ui.Page, bod
     })
 }
 
+/// [[View.pages]] for a page that two fingers going sideways take back. `under` is the key of the page
+/// that comes then, and `back` what is sent when the page is let go past half or thrown there: the app
+/// answers by showing that page, or does not, and the page returns. `body` is called with `true` for the
+/// page beneath, which is declared only while the fingers hold this one or it returns.
+///
+/// Give both a ground of their own (`Page.style`) if one is to cover the other; without it they fade into
+/// each other. Not inside [[View.scope]]: there nothing can be taken back.
+pub fn View.pages_back<Msg>(mut v: ui.View<Msg>, name: str, key: str, p: ui.Page, under: str, move back: Msg, body: |mut ui.View<Msg>, bool| -> ()) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack(name, ui.Box { style: clip, w: .Fill, h: .Fill }, |mut v| {
+        let place = v.scope_id()
+        let page = place.child(key)
+        let turn = ui.engine.Turn {
+            node: 0u32, place, depth: p.depth, dx: p.travel, scale: p.scale, sided: true, private: p.private
+            enter: .Curve(p.enter), leave: .Curve(p.leave)
+        }
+        // A memo would not see that a swipe begins.
+        v.memo.recording = .None
+        v.memo_poisoned = true
+        if v.springs.swiping == page && under != key {
+            v.col(under, ui.Box { style: p.style, w: .Fill, h: .Fill }, |mut v| {
+                v.turn(ui.engine.Turn { under: true, depth: p.depth - 1i32, ..turn })
+                body(mut v, true)
+            })
+        }
+        v.col(key, ui.Box { style: p.style, w: .Fill, h: .Fill }, |mut v| {
+            v.turn(turn)
+            body(mut v, false)
+        })
+        v.backs.push(ui.engine.Back { page, under: place.child(under), msg: move back })
+    })
+}
+
 /// The sheet `key` over all else, or none when `key` is empty: call it every frame, last in its parent.
 /// It rises and grows as the window dims; closing it, or opening another, turns that round. `on_dismiss`
 /// is sent by a click beside it.
@@ -76,6 +109,8 @@ pub fn View.sheet<Msg: std.Clone>(mut v: ui.View<Msg>, name: str, key: str, s: u
         })
         v.stack("dim", ui.Box { style: dim, w: .Fill, h: .Fill }, |mut v| {})
         if on_dismiss is .Some(m) { v.on_click(m.clone()) }
+        // For a screen reader the shade is nothing: it would be a button as large as the window, without a name.
+        v.decorative()
         // A click on the sheet stays with the sheet.
         let card = v.style(ui.Style { overlay: true, blocks_input: true, ..v.decl.styles[s.style.raw.to_u64()] })
         v.col("mid", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
@@ -84,6 +119,7 @@ pub fn View.sheet<Msg: std.Clone>(mut v: ui.View<Msg>, name: str, key: str, s: u
                     node: 0u32, place, dy: s.rise, scale: s.scale
                     enter: .Curve(s.enter), leave: .Curve(s.leave)
                 })
+                v.describe_dialog()
                 body(mut v)
             })
         })
@@ -141,8 +177,9 @@ pub fn View.swap<Msg>(mut v: ui.View<Msg>, name: str, key: str, s: ui.Swap, body
 }
 
 /// `text` in the font of `style`, of which each character that changes rolls over: a one-time code, a
-/// price. Use figures of one width. A screen reader is told the characters one by one: give the parent
-/// the whole with [[View.describe]].
+/// price. Use figures of one width. A screen reader is told the characters one by one, and one that
+/// rolls is missing at first: put it in a box of its own with [[View.describe_combined]] and the whole text in
+/// [[View.describe_name]].
 pub fn View.rolling<Msg>(mut v: ui.View<Msg>, name: str, text: str, style: ui.StyleId) {
     v.row(name, ui.Box { w: .Hug, h: .Hug }, |mut v| {
         for i in 0u64..text.len() {
