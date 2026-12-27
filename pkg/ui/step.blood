@@ -4600,7 +4600,9 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             if !is_escape { w.eph.pointer_focus = false }
             w.key_handled = false
             let (kn, act): (ui.engine.FrameKind, InputAction<Msg>) = if bound_key_slot(w, key, mods) is .Some((b, i)) {
-                (.Idle, .Send { msg: w.bindings[b].msgs[i.to_u64()].clone() })
+                // Return is the default button's: held down since it opened a sheet, it would press that one's too.
+                if w.key_repeats && key is ui.KeyIn.Enter && !(mods.cmd || mods.ctrl || mods.opt || mods.shift) { w.key_handled = true; (.Idle, .Done) }
+                else { (.Idle, .Send { msg: w.bindings[b].msgs[i.to_u64()].clone() }) }
             } else {
                 own_key(mut w, key, mods)
             }
