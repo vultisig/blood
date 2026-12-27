@@ -453,6 +453,10 @@ test "the desktop is told of each drag anew whether files may be dropped, and no
         assert said(mut r, ui.engine.DROP_OVER) == .Some(false) && said(mut r, ui.engine.DROP_OVER) is .None
         for ends in [ui.engine.DROP_LEAVE, ui.engine.DROP_FILES] {
             assert said(mut r, ends) is .None && said(mut r, ui.engine.DROP_OVER) == .Some(false)
+            // The last motion and the end in one turn, as a real drop gives them: the next drag is told too.
+            r.system.drag_over.push(1u64)
+            let _ = said(mut r, ends)
+            assert said(mut r, ui.engine.DROP_OVER) == .Some(false) && said(mut r, ui.engine.DROP_OVER) is .None
         }
     }
 }
