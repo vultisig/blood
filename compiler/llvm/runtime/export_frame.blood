@@ -627,7 +627,7 @@ priv fn write_mutex_unwind(mut out: str, link: str, target: LlvmTarget) {
             out.push("define internal void @__blood_futex_wake_all(i64 %a) cold noinline #0 {\nentry:\n  ret void\n}\n\n")
         }
         .Aarch64Linux | .Aarch64Android => push_futex_syscall_wake_all(mut out, target, "98")
-        .X86_64Linux => push_futex_syscall_wake_all(mut out, target, "202")
+        .X86_64Linux | .X86_64Android => push_futex_syscall_wake_all(mut out, target, "202")
     }
     let head_w = std.sync.TLS_HELD_MUTEX / 8u64
     let depth_w = std.sync.TLS_EXPORT_DEPTH / 8u64

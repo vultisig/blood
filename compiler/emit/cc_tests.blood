@@ -249,6 +249,10 @@ test "emit_cc_cpu_flag_for honors BLOOD_CPU overrides including generic, bare na
     assert emit_cc_cpu_flag_for("aarch64-linux-android28", "") is Option.None
     assert emit_cc_cpu_flag_for("aarch64-linux-android", "") is Option.None
     assert emit_cc_cpu_flag_for("aarch64-unknown-linux-android28", "cortex-a76") is Option.Some { value: "-mcpu=cortex-a76" }
+    for android in ["android-x64", "x86_64-unknown-linux-android28", "x86_64-linux-android34"] {
+        assert emit_cc_cpu_flag_for(android, "") is Option.Some { value: "-march=x86-64-v2" }
+    }
+    assert emit_cc_cpu_flag_for("x86_64-unknown-linux-android28", "generic") is Option.None
     assert emit_cc_cpu_flag_for("aarch64-unknown-linux-gnu", "-march=armv8-a+crypto") is Option.Some { value: "-march=armv8-a+crypto" }
     assert emit_cc_cpu_flag_for("arm64-apple-darwin", "") is Option.Some { value: "-mcpu=apple-m1" }
     assert emit_cc_cpu_flag_for("arm64-apple-darwin", "none") is Option.None

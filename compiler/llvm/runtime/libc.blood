@@ -41,7 +41,7 @@ pub fn target_errno_fn(t: LlvmTarget) -> str {
 /// 64-bit-inode `struct stat` (arm64 macOS exports only the unsuffixed names). Returns `None`
 /// when no rewrite applies (zero allocation on the hot path). // kaizen:allow-compat
 pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
-    if t is LlvmTarget.Aarch64Android && symbol == "__errno_location" {
+    if (t is LlvmTarget.Aarch64Android | LlvmTarget.X86_64Android) && symbol == "__errno_location" {
         return Option.Some("__errno")
     }
     if t is .X86_64MacOs {
@@ -94,7 +94,7 @@ pub fn is_linux_only(symbol: str) -> bool {
 
 /// Target-aware C ABI integer extension attribute for an outgoing scalar `s` (arguments passed to
 /// foreign code and returns from `@export`/`@c_fn` or callbacks), projected from `TARGET_PROFILES`:
-/// Darwin, x86-64 System V (`X86_64Linux`), and WebAssembly (`Wasm32Unknown`, `Wasm32Wasi`) keep
+/// Darwin, x86-64 System V (`X86_64Linux`, `X86_64Android`), and WebAssembly (`Wasm32Unknown`, `Wasm32Wasi`) keep
 /// `llvm_scalar_row(s).c_ext` (`signext`/`zeroext`); standard AAPCS64 (`Aarch64Linux`,
 /// `Aarch64Android`, `Aarch64Windows`) and Win64 (`X86_64Windows`) emit none.
 pub fn c_extension_for(t: LlvmTarget, s: BirScalar) -> str {

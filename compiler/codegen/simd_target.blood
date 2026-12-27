@@ -895,7 +895,7 @@ pub fn simd_isa_for(target: LlvmTarget, cc_flags: [str]) -> SimdIsa {
     }
     match target {
         LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64Windows => simd_isa_arm(cc_flags, ArmBaseline.Generic)
-        LlvmTarget.X86_64Linux | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => simd_isa_x86(cc_flags)
+        LlvmTarget.X86_64Linux | LlvmTarget.X86_64Android | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => simd_isa_x86(cc_flags)
         LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => simd_isa_wasm(cc_flags)
         _ => SimdIsa.Generic,
     }
@@ -970,7 +970,7 @@ pub fn x86_attrs_have_avx(attrs: TargetCpuAttrs) -> bool { x86_eval_attrs(attrs)
 pub fn x86_attrs_have_avx512(attrs: TargetCpuAttrs) -> bool { x86_eval_attrs(attrs).avx512f }
 
 pub fn is_x86_64_target(target: LlvmTarget) -> bool {
-    target is LlvmTarget.X86_64Linux || target is LlvmTarget.X86_64MacOs || target is LlvmTarget.X86_64Windows
+    target_profile(target).arch is .X86_64
 }
 
 @derive(Copy)
@@ -1155,7 +1155,7 @@ pub const TARGET_FEATURE_WORDS: [TargetFeatureWord; 4] = [
 /// bits 5-7 probe (`x86_cpu_features_probe_ir`) would cache a persistent false negative on capable
 /// hardware.
 pub fn x86_cpu_has_mask_allowed(target: LlvmTarget, attrs: TargetCpuAttrs, simd_isa: SimdIsa) -> u16 {
-    if !(target is LlvmTarget.X86_64Linux || target is LlvmTarget.X86_64Windows) { return 0u16 }
+    if !(target is LlvmTarget.X86_64Linux | LlvmTarget.X86_64Android | LlvmTarget.X86_64Windows) { return 0u16 }
     if !(simd_isa is SimdIsa.X86Avx2 || simd_isa is SimdIsa.X86Avx512Bw) { return 0u16 }
     let st = x86_cpu_init_state("znver4")
     x86_apply_attr_features(mut st, attrs.features)
