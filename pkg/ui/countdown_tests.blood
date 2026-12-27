@@ -20,6 +20,8 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                 if s.on { v.countdown("one", spec(s)); v.describe(0, "${s.left} seconds left") }
                 if s.second { v.countdown("two", ui.Countdown { left: 50u32, period: 60u32, ..spec(s) }) }
             }
+            // Far enough that a box cut short is not mended by what comes after it.
+            v.spacer("gap", .Fixed { pt: 30.0 }, .Fixed { pt: 1.0 })
             v.text("after", "Copy", ui.StyleId.none())
         }
         if s.over { v.rect("over", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 4.0 }, style: v.style(ui.Style { bg: .Some(INK) }) }) }
