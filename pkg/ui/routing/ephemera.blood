@@ -164,6 +164,9 @@ pub struct Ephemera {
     /// The live incarnation `focus` was last confirmed against, so a retired
     /// and reattached key cannot inherit focus while it is offscreen.
     focus_owner: Option<ui.authority.Owner> = .None
+    /// What had the focus when a sheet's shade came over it, the innermost sheet last. It gets the focus back
+    /// when the shade is gone, if nothing else has taken it (`uncover_focus`).
+    covered: [Option<ui.authority.Owner>; 4] = [Option<ui.authority.Owner>.None; 4]
     pointer_focus: bool = false
     /// The node the VoiceOver cursor is on: the a11y tree keeps it after it scrolls away.
     voice: ui.Id

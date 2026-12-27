@@ -1432,6 +1432,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             if released_occluded {
                 ui.engine.sync_focus_shown(w.slab.v.decl, w.eph, mut w.slab.shown)
             }
+            w.uncover_focus()
             let staged_focus = resolve_pending_focus(mut w)
             let focus_changed = released_occluded || w.eph.focus != focus_before || w.slab.shown.focus_visible != vis_before
             if w.slab.shown.has_hover_effects && focus_changed {

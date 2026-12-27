@@ -596,8 +596,20 @@ fn clear_focus_state(mut eph: Ephemera) {
 fn release_occluded_focus(d: Decl, s: Shown, mut eph: Ephemera) -> bool {
     let id = eph.focus
     if id.is_none() || !focus_occluded(d, s, id) { return false }
-    clear_focus_state(mut eph)
+    cover_focus(d, mut eph)
     true
+}
+
+/// Takes the focus from what a shade now covers, and keeps in mind whose it was. Not that of a button that
+/// was only clicked: on its return it would have a ring that it never had.
+@budget(max_heap_allocs: 0)
+fn cover_focus(d: Decl, mut eph: Ephemera) {
+    if focus_is_visible(d, eph) && eph.focus_owner is .Some(owner) {
+        let at: u64 = 0u64
+        while at < 3u64 && eph.covered[at] is .Some(_) { at += 1u64 }
+        eph.covered[at] = .Some(owner)
+    }
+    clear_focus_state(mut eph)
 }
 
 namespace ui
@@ -666,6 +678,24 @@ pub fn Scene.release_unmounted<Msg>(mut w: Scene<Msg>) -> bool {
 @budget(max_heap_allocs: 0)
 pub fn Scene.release_occluded<Msg>(mut w: Scene<Msg>) -> bool {
     ui.engine.release_occluded_focus(w.slab.v.decl, w.slab.shown, mut w.eph)
+}
+
+/// Gives the focus back to what had it before a shade came over it, once the shade is gone. Whatever has the
+/// focus by then, or is waiting for it, keeps it. Call after `commit` and `release_occluded`.
+@budget(max_heap_allocs: 0)
+fn Scene.uncover_focus<Msg>(mut w: Scene<Msg>) {
+    let at: u64 = 4u64
+    while at > 0u64 {
+        at -= 1u64
+        let .Some(owner) = w.eph.covered[at] else { continue }
+        let id = ui.Id { bits: owner.key }
+        if w.authority.right(owner.key) is .Some(r) && r.enabled && r.target.owner == owner {
+            if ui.engine.focus_occluded(w.slab.v.decl, w.slab.shown, id) { return }
+            if w.eph.focus.is_none() && w.pending_focus is .None && w.routing.staged.focus is .None { w.pending_focus = .Some(r.target) }
+        }
+        // Gone with its page, or another has the focus: nothing is owed any more.
+        w.eph.covered[at] = .None
+    }
 }
 
 /// Remove capture, hover and focus synchronously (unmounted/retired or occluded

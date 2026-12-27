@@ -1,0 +1,170 @@
+/// The focus that a sheet takes from what lies under it, and that comes back when the sheet has gone.
+namespace ui.focus_back_tests
+
+@derive(Eq, Copy)
+enum Msg { Sheet, Alert, Close, CloseFor(ui.Id), Page, Edit, None }
+
+struct App { sheet: bool = false, alert: bool = false, page: bool = false }
+
+fn shade(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.3)) })
+    let box = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack(key, ui.Box { style: st, w: .Fill, h: .Fill }, |mut v| { v.col("in", ui.Box { style: box, w: .Fixed(200.0), h: .Fixed(120.0) }, |mut v| { body(mut v) }) })
+}
+
+fn draw(s: App, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box.fill(), |mut v| {
+        v.col("under", ui.Box.fill(), |mut v| {
+            if s.page { v.text("t", "another page", ui.StyleId.none()) } else {
+                v.field("search", "Search", "abc", ui.FieldSpec {}, |move t| { let _ = t; Msg.Edit })
+                v.button("open", "Open", .Sheet)
+            }
+        })
+        if s.sheet { shade(mut v, "sheet", |mut v| { v.field("name", "Name", "", ui.FieldSpec {}, |move t| { let _ = t; Msg.Edit }); v.button("done", "Done", .Close) }) }
+        if s.alert { shade(mut v, "alert", |mut v| { v.button("no", "Cancel", .Close) }) }
+    })
+}
+
+fn on(mut s: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let c = move cmds
+    match m {
+        .Sheet => s.sheet = true
+        .Alert => s.alert = true
+        .Close => if s.alert { s.alert = false } else { s.sheet = false }
+        .CloseFor(id) => { s.sheet = false; c.focus(id) }
+        .Page => { s.page = true; s.sheet = false }
+        .Edit => ()
+        .None => ()
+    }
+    c
+}
+
+struct Rig { w: ui.Scene<Msg>, app: App, sh: ui.FakeShell, now: u64 }
+fn rig() -> Rig {
+    let r = Rig { w: ui.Scene.open<Msg>(64, 400.0, 300.0), app: App {}, sh: ui.FakeShell {}, now: 0 }
+    r.step()
+    r
+}
+fn Rig.step(mut r: Rig) {
+    r.now += 16_666_667u64
+    r.w.input_with(mut r.app, .Tick { now_ns: r.now }, draw, on)
+    let _ = r.w.step_with(r.app, mut r.sh, ui.OutlineText {}, draw)
+}
+fn Rig.tell(mut r: Rig, m: Msg) { ui.dispatch_with(mut r.w, mut r.app, m, draw, on); r.step(); r.step() }
+fn Rig.key(mut r: Rig, k: ui.KeyIn) { r.w.input_with(mut r.app, .Key { key: k }, draw, on); r.step() }
+fn Rig.focus(mut r: Rig, id: ui.Id) { r.w.input_with(mut r.app, .Focus { id }, draw, on); r.step() }
+
+fn search() -> ui.Id { ui.key("root").child("under").child("search") }
+fn open() -> ui.Id { ui.key("root").child("under").child("open") }
+fn name() -> ui.Id { ui.key("root").child("sheet").child("in").child("name") }
+
+test "a field gets the focus back when the sheet over it goes, and its caret" {
+    let r = rig()
+    r.focus(search())
+    assert r.w.eph.focus == search() && r.w.eph.caret is .Some(_)
+    r.tell(.Sheet)
+    assert r.w.eph.focus.is_none() && r.w.eph.caret is .None
+    r.key(.Tab)
+    assert r.w.eph.focus == name()
+    r.tell(.Close)
+    assert r.w.eph.focus == search() && r.w.eph.caret is .Some(_) && r.w.a11y.focus == search()
+    assert r.w.eph.covered[0] is .None
+}
+
+test "an alert over a sheet: each gives back what it took" {
+    let r = rig()
+    r.focus(search())
+    r.tell(.Sheet)
+    r.focus(name())
+    r.tell(.Alert)
+    assert r.w.eph.focus.is_none()
+    r.tell(.Close)
+    assert r.w.eph.focus == name()
+    r.tell(.Close)
+    assert r.w.eph.focus == search()
+}
+
+test "both gone at once: the lowest has it, and not what went with the sheet" {
+    let r = rig()
+    r.focus(search())
+    r.tell(.Sheet)
+    r.focus(name())
+    r.tell(.Alert)
+    r.app.sheet = false
+    r.app.alert = false
+    r.tell(.None)
+    assert r.w.eph.focus == search()
+}
+
+test "what the app asks for comes first, and nothing is owed after that" {
+    let r = rig()
+    r.focus(search())
+    r.tell(.Sheet)
+    r.tell(.CloseFor(open()))
+    assert r.w.eph.focus == open()
+    r.w.input_with(mut r.app, .Focus { id: ui.Id.none() }, draw, on)
+    r.step(); r.step()
+    assert r.w.eph.focus != search()
+}
+
+test "a page that went under the sheet gets nothing, nor when it comes again" {
+    let r = rig()
+    r.focus(search())
+    r.tell(.Sheet)
+    r.tell(.Page)
+    assert r.w.eph.focus.is_none()
+    r.app.page = false
+    r.tell(.None)
+    assert r.w.eph.focus.is_none()
+}
+
+test "a field that went and came again under the sheet is another one" {
+    let r = rig()
+    r.focus(search())
+    r.tell(.Sheet)
+    r.app.page = true
+    r.tell(.None)
+    r.app.page = false
+    r.tell(.None)
+    r.tell(.Close)
+    assert r.w.eph.focus.is_none()
+}
+
+test "a button that the keyboard pressed has the focus again, one that was clicked has no ring" {
+    let r = rig()
+    r.focus(open())
+    r.key(.Space)
+    r.step()
+    assert r.app.sheet && r.w.eph.focus.is_none()
+    r.tell(.Close)
+    assert r.w.eph.focus == open()
+    let q = rig()
+    let at = q.w.slab.shown.presented[q.w.slab.shown.find(open()) ?? 0u64]
+    q.w.input_with(mut q.app, .Down { x: at.x + 3.0, y: at.y + 3.0 }, draw, on)
+    q.w.input_with(mut q.app, .Up { x: at.x + 3.0, y: at.y + 3.0 }, draw, on)
+    q.step(); q.step()
+    assert q.app.sheet
+    q.tell(.Close)
+    assert !q.w.focus_visible()
+}
+
+test "with a host that says when a frame is shown it is the same" {
+    let r = rig()
+    r.w.auto_confirm = false
+    let fence = 1u64
+    let show = 0u64
+    r.focus(search())
+    assert r.w.eph.focus == search()
+    ui.dispatch_with(mut r.w, mut r.app, .Sheet, draw, on)
+    for _ in 0u64..4u64 { r.step(); shown(mut r, mut fence) }
+    assert r.w.eph.focus.is_none()
+    ui.dispatch_with(mut r.w, mut r.app, .Close, draw, on)
+    for _ in 0u64..4u64 { r.step(); shown(mut r, mut fence) }
+    assert r.w.eph.focus == search()
+}
+fn shown(mut r: Rig, mut fence: u64) {
+    let .Some(stamp) = r.w.prepared_stamp() else { return }
+    fence += 1u64
+    let receipt = ui.authority.Submission { stamp, device_gen: 0, fence }
+    if r.w.submit_present(receipt) { let _ = r.w.confirm_present(receipt, .Displayed) }
+}
