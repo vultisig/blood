@@ -136,7 +136,12 @@ static jint view_event(JNIEnv *env, jclass cls, jlong token, jint kind, jint mod
         if (s->retry) flags |= BLOOD_ANDROID_REQ_WANTS_FRAME;
         (void)blood_android_unpin(s);
     }
-    if (bytes) (*env)->ReleaseByteArrayElements(env, text, bytes, JNI_ABORT);
+    if (bytes) {
+        // What was typed: this copy, and through it the array that Java made for it.
+        volatile jbyte *typed = bytes;
+        for (jsize i = 0; i < len; i++) typed[i] = 0;
+        (*env)->ReleaseByteArrayElements(env, text, bytes, 0);
+    }
     return (jint)flags;
 }
 
@@ -185,6 +190,79 @@ static jobject view_typeface(JNIEnv *env, jclass cls, jlong token, jint face) {
     return (*env)->NewLocalRef(env, s->fonts.slots[face]->typeface);
 }
 
+// The clipboard, by BloodClipboard.java. On the thread of the event or frame that asks, which has the view's env.
+static jclass g_clip_class = NULL;
+static jmethodID g_clip_write, g_clip_forget, g_clip_read;
+
+static void view_wipe_bytes(JNIEnv *env, jbyteArray a, jsize len) {
+    static const jbyte zeros[256] = {0};
+    for (jsize at = 0; at < len; at += 256) (*env)->SetByteArrayRegion(env, a, at, len - at < 256 ? len - at : 256, zeros);
+}
+
+static uint64_t view_clip_write(uint64_t host, const uint8_t *text, uint64_t len, uint64_t ms) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (!s) return 0;
+    uint64_t ok = 0;
+    JNIEnv *env = s->view_env;
+    if (env && g_clip_class && len <= INT32_MAX && (text || !len)) {
+        jbyteArray bytes = (*env)->NewByteArray(env, (jsize)len);
+        if (bytes) {
+            if (len) (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)len, (const jbyte *)text);
+            ok = (*env)->CallStaticBooleanMethod(env, g_clip_class, g_clip_write, s->fonts.context, bytes, (jlong)ms) == JNI_TRUE;
+            if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok = 0; }
+            view_wipe_bytes(env, bytes, (jsize)len);
+            (*env)->DeleteLocalRef(env, bytes);
+        }
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+    (void)blood_android_unpin(s);
+    return ok;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t len) {
+    return view_clip_write(host, text, len, 0);
+}
+
+// 2: it is cleared for as long as the app runs; Android has nothing that would do it after that.
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_clipboard_write_secret(uint64_t host, const uint8_t *text, uint64_t len, uint64_t ms) {
+    return ms && ms <= INT64_MAX && len && view_clip_write(host, text, len, ms) ? 2 : 0;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_clipboard_forget(uint64_t host) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (!s) return 0;
+    uint64_t ok = 0;
+    JNIEnv *env = s->view_env;
+    if (env && g_clip_class) {
+        ok = (*env)->CallStaticBooleanMethod(env, g_clip_class, g_clip_forget, s->fonts.context) == JNI_TRUE;
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); ok = 0; }
+    }
+    (void)blood_android_unpin(s);
+    return ok;
+}
+
+// As the desktops: without `out`, how long it is; with it 0 unless there is room for all of it.
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (!s) return 0;
+    uint64_t len = 0;
+    JNIEnv *env = s->view_env;
+    if (env && g_clip_class) {
+        jbyteArray bytes = (*env)->CallStaticObjectMethod(env, g_clip_class, g_clip_read, s->fonts.context);
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); bytes = NULL; }
+        if (bytes) {
+            len = (uint64_t)(*env)->GetArrayLength(env, bytes);
+            jsize all = (jsize)len;
+            if (out && cap && len <= cap) (*env)->GetByteArrayRegion(env, bytes, 0, all, (jbyte *)out);
+            else if (out && cap) len = 0;
+            view_wipe_bytes(env, bytes, all);
+            (*env)->DeleteLocalRef(env, bytes);
+        }
+    }
+    (void)blood_android_unpin(s);
+    return len;
+}
+
 int32_t blood_android_register_view(uint64_t java_vm) {
     JavaVM *vm = (JavaVM *)(uintptr_t)java_vm;
     JNIEnv *env = NULL;
@@ -204,6 +282,13 @@ int32_t blood_android_register_view(uint64_t java_vm) {
     if ((*env)->RegisterNatives(env, cls, methods, sizeof(methods) / sizeof(methods[0])) != JNI_OK)
         return JNI_ERR;
     blood_android_symbols_bind(env, cls);
+    jclass clip = (*env)->FindClass(env, "org/bloodlang/ui/BloodClipboard");
+    if (!clip) return JNI_ERR;
+    g_clip_write = (*env)->GetStaticMethodID(env, clip, "write", "(Landroid/content/Context;[BJ)Z");
+    g_clip_forget = (*env)->GetStaticMethodID(env, clip, "forget", "(Landroid/content/Context;)Z");
+    g_clip_read = (*env)->GetStaticMethodID(env, clip, "read", "(Landroid/content/Context;)[B");
+    if (!g_clip_write || !g_clip_forget || !g_clip_read) return JNI_ERR;
+    g_clip_class = (*env)->NewGlobalRef(env, clip);
     blood_android_vulkan_set_jvm(vm);
     return JNI_VERSION_1_6;
 }

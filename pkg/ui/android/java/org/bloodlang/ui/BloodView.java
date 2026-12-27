@@ -541,6 +541,13 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         send(15, text.isEmpty() ? 0 : 1, text.length(), text.length(), System.nanoTime(), text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
+    /** The clipboard's text into the field that is typed into. */
+    private void paste() {
+        byte[] text = BloodClipboard.read(getContext());
+        if (typing == 0 || text == null || text.length == 0) return;
+        send(16, 0, 0, 0, System.nanoTime(), text);
+    }
+
     private void press(int key) {
         send(7, 0, key, 0, System.nanoTime(), null);
         send(18, 0, key, 0, System.nanoTime(), null);
@@ -584,6 +591,11 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 return true;
             }
             @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) { return deleteSurroundingText(before, after); }
+            @Override public boolean performContextMenuAction(int id) {
+                if (id != android.R.id.paste && id != android.R.id.pasteAsPlainText) return false;
+                paste();
+                return true;
+            }
             @Override public boolean performEditorAction(int action) {
                 finishComposingText();
                 press(13);

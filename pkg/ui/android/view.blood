@@ -117,3 +117,8 @@ pub fn route_text_with<A, Msg: std.Clone + std.Storable>(
     }
     route_with(mut w, mut app, ev, draw, on)
 }
+
+/// To the clipboard and from it: what a field or `Cmds.copy_secret` copied since the last time. After each event and frame.
+pub fn Surface.copied<Msg>(mut s: Surface<Msg>, handle: u64) needs { ui.WindowHost } {
+    ui.engine.sync_field_clipboard_out(mut s.inner.window, handle)
+}
