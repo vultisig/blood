@@ -131,3 +131,23 @@ test "Edges reads the bars and the keyboard, and the keyboard covers the home in
     assert open.keyboard == 336.5 && open.combined().bottom == 336.5 && open.combined().top == 59.0
     assert ui.ios.Edges.decode(data[0..19]) is .None
 }
+
+test "what an event copied is handed on once" {
+    provide { ui.WindowHost } {
+        let r = rig()
+        r.focus("name")
+        r.type("lamp")
+        r.at.window.input_with(mut r.s, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, on)
+        r.at.window.input_with(mut r.s, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, draw, on)
+        assert r.at.window.clipboard_dirty && r.at.window.clipboard == "lamp"
+        r.at.copied(0u64)
+        assert !r.at.window.clipboard_dirty
+        r.focus("pw")
+        r.type("hidden")
+        // Without a window nobody took it, and it is not asked again.
+        r.at.window.secret_out = .Some(.Copy { text: r.s.pw, ms: 60000u64 })
+        r.at.copied(0u64)
+        assert r.at.window.secret_out is .None && r.at.window.secret_copy == .Refused
+        r.s.store.close()
+    }
+}

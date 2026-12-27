@@ -558,6 +558,12 @@ pub fn Surface.show_typing<Msg>(mut s: Surface<Msg>, handle: u64) needs { ui.Win
     let _ = ui.WindowHost.a11y_update(handle, node, removed, s.window.slab.v.decl.bytes.view_of(), s.window.eph.focus.bits, 0)
 }
 
+/// After `route_text_with`, while the event is still under way: what the event copied goes to the system's
+/// clipboard. A secret (`Cmds.copy_secret`, or a part of a secret field) stays on this device and goes by itself.
+pub fn Surface.copied<Msg>(mut s: Surface<Msg>, handle: u64) needs { ui.WindowHost } {
+    ui.engine.sync_field_clipboard_out(mut s.window, handle)
+}
+
 /// `route_with` for an app whose fields Blood edits: text from the keyboard (EV_PREEDIT, EV_COMMIT) comes with
 /// its event and goes to the field that has the focus.
 @inline
