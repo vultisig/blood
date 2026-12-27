@@ -168,6 +168,12 @@ pub struct Ephemera {
     /// The live incarnation `focus` was last confirmed against, so a retired
     /// and reattached key cannot inherit focus while it is offscreen.
     focus_owner: Option<ui.authority.Owner> = .None
+    /// What had the focus when a sheet's shade came over it, the innermost sheet last. It gets the focus back
+    /// when the shade is gone, if nothing else has taken it (`uncover_focus`).
+    covered: [Option<ui.authority.Owner>; 4] = [Option<ui.authority.Owner>.None; 4]
+    /// The secret field that has the focus, or that lost it by going away or being covered, until something else
+    /// has it. The rest of a password may still be typed: no plain field is given the focus meanwhile.
+    secret_focus: ui.Id = ui.Id.none()
     pointer_focus: bool = false
     /// The node the VoiceOver cursor is on: the a11y tree keeps it after it scrolls away.
     voice: ui.Id
@@ -311,6 +317,7 @@ pub fn Ephemera.clear_input_state(mut e: ui.engine.Ephemera) {
 @budget(max_heap_allocs: 0)
 pub fn Ephemera.focus_to(mut e: ui.engine.Ephemera, id: ui.Id) -> bool {
     let moved = e.focus != id || e.pointer_focus
+    if e.focus != id || id.is_none() { e.secret_focus = ui.Id.none() }
     if e.focus != id {
         e.focus_owner = .None
         e.declared_selection = .None

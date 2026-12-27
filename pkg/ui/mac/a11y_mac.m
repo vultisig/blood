@@ -6,6 +6,7 @@
 #error "pkg/ui/mac requires -fobjc-arc"
 #endif
 #import <Cocoa/Cocoa.h>
+#import <objc/runtime.h>
 #include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -96,9 +97,15 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 // A list only: rows asked for while they were not built, by position from 1.
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, UiA11yElement *> *standIns;
 - (UiA11yNode)record;
+- (BOOL)takesSelection;
+- (void)settle;
 - (void)invalidateElement;
 - (void)wipeSecret;
 - (BOOL)takeSecret:(const uint8_t *)bytes length:(size_t)len;
+@end
+
+// A plain field that can be edited. No variables of its own: an element becomes one, and stops being one (settle).
+@interface UiA11yPlainField : UiA11yElement
 @end
 
 @interface UiA11yStore : NSObject
@@ -286,6 +293,7 @@ static UiTextSpan area_span(const UiTextArea *a, NSRange r) {
     [self wipeSecret];
     self.store = nil;
     self.flagsRaw = UI_A11Y_FLAG_DISABLED;
+    [self settle];
     [self.childList removeAllObjects];
     for (UiA11yElement *el in self.standIns.allValues) [el invalidateElement];
     self.standIns = nil;
@@ -333,19 +341,6 @@ static UiTextSpan area_span(const UiTextArea *a, NSRange r) {
 - (BOOL)takesSelection {
     return self.roleRaw == UI_A11Y_ROLE_TEXT_FIELD && [self takesActions]
         && (self.flagsRaw & (UI_A11Y_FLAG_READ_ONLY | UI_A11Y_FLAG_SECURE)) == 0u;
-}
-
-// Asks for it: the answer to accessibilitySelectedTextRange is the new one once the app has drawn.
-- (void)setAccessibilitySelectedTextRange:(NSRange)range {
-    UiA11yStore *st = self.store;
-    if (!st || ![self takesSelection] || range.location == (NSUInteger)NSNotFound) return;
-    uint64_t units = (uint64_t)[self accessibilityNumberOfCharacters];
-    if (range.location > units) return;
-    uint64_t left = units - range.location;
-    if (!self.isAccessibilityFocused) [st emitAction:UI_A11Y_ACT_FOCUS nodeId:self.nodeId];
-    [st emitAction:ui_ax_place_event(UI_A11Y_ACT_CARET, range.location, units) nodeId:self.nodeId];
-    if (range.length > 0u && left > 0u)
-        [st emitAction:ui_ax_place_event(UI_A11Y_ACT_SELECT_TO, range.location + (range.length < left ? range.length : left), units) nodeId:self.nodeId];
 }
 
 - (NSString *)accessibilitySelectedText {
@@ -574,6 +569,13 @@ static UiTextSpan area_span(const UiTextArea *a, NSRange r) {
 }
 #pragma clang diagnostic pop
 
+// What a selection can be set in. macOS 26.6 says "settable" of AXSelectedTextRange for every object whose class has
+// this setter, whatever isAccessibilitySelectorAllowed: answers (measured): a password would promise it too.
+- (void)settle {
+    Class c = [self takesSelection] ? [UiA11yPlainField class] : [UiA11yElement class];
+    if (object_getClass(self) != c) object_setClass(self, c);
+}
+
 - (id)accessibilityHitTest:(NSPoint)point {
     NSArray<UiA11yElement *> *kids = self.childList;
     for (NSInteger i = (NSInteger)kids.count - 1; i >= 0; i--) {
@@ -583,6 +585,22 @@ static UiTextSpan area_span(const UiTextArea *a, NSRange r) {
     }
     if (!NSPointInRect(point, [self accessibilityFrame])) return nil;
     return [self isAccessibilityElement] ? self : [self accessibilityParent];
+}
+
+@end
+
+@implementation UiA11yPlainField
+// Asks for it: the answer to accessibilitySelectedTextRange is the new one once the app has drawn.
+- (void)setAccessibilitySelectedTextRange:(NSRange)range {
+    UiA11yStore *st = self.store;
+    if (!st || ![self takesSelection] || range.location == (NSUInteger)NSNotFound) return;
+    uint64_t units = (uint64_t)[self accessibilityNumberOfCharacters];
+    if (range.location > units) return;
+    uint64_t left = units - range.location;
+    if (!self.isAccessibilityFocused) [st emitAction:UI_A11Y_ACT_FOCUS nodeId:self.nodeId];
+    [st emitAction:ui_ax_place_event(UI_A11Y_ACT_CARET, range.location, units) nodeId:self.nodeId];
+    if (range.length > 0u && left > 0u)
+        [st emitAction:ui_ax_place_event(UI_A11Y_ACT_SELECT_TO, range.location + (range.length < left ? range.length : left), units) nodeId:self.nodeId];
 }
 
 @end
@@ -791,6 +809,7 @@ static uint64_t next_update_seq(UiA11yStore *st) {
     el.listId = list.nodeId;
     el.nodeId = 0uLL;
     el.flagsRaw = 0u;
+    [el settle];
     el.actionBits = 0u;
     el.labelText = @"";
     el.valueText = @"";
@@ -1151,6 +1170,7 @@ bool ui_mac_a11y_update(
             el.parentId = n->parent;
             el.roleRaw = n->role;
             el.flagsRaw = n->flags;
+            [el settle];
             el.relX = n->x;
             el.relY = n->y;
             el.relW = n->w;
