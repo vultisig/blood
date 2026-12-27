@@ -868,9 +868,9 @@ pub fn hand_off(decl: ui.engine.Decl, t: ui.engine.Tracks, t_ns: u64, mut shown:
                 let to = shown.presented[i]
                 // Not after a page that is still on its way: that would lead it out over the edge first.
                 if in_turn(decl, i) && i < shown.rest_at.len() {
-                    let stands = shown.rest_at[i]
-                    to.x = stands.x + (to.x - stands.x) * p
-                    to.y = stands.y + (to.y - stands.y) * p
+                    // The page has arrived by the time that this has.
+                    to.x = shown.rest_at[i].x
+                    to.y = shown.rest_at[i].y
                 }
                 let nx = h.from.x + (to.x - h.from.x) * p
                 let ny = h.from.y + (to.y - h.from.y) * p

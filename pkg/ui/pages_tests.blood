@@ -797,7 +797,7 @@ test "a tile goes straight from one page to the other, in and back, and never ov
             if i == 0 { w.invalidate() } else { w.pending = .Paint }
             let _ = w.step_with(page, mut sh, ui.OutlineText {}, draw_edge)
             let .Some(t) = w.slab.shown.find(id) else { assert false; return }
-            assert (w.slab.shown.presented[t].x - 12.0).abs() <= (if page == 0 { 11.9f32 } else { 20.0 })
+            assert (w.slab.shown.presented[t].x - 12.0).abs() < 0.2
         }
         let .Some(t) = w.slab.shown.find(id) else { assert false; return }
         assert w.slab.shown.presented[t].x == 12.0 && w.motion.items.len() == 0
