@@ -38,6 +38,7 @@
 #include "ui_frame_sig.h"
 #include "../ui_queue_drain.h"
 #include "secret_text_mac.h"
+#include "start_mac.h"
 
 // C23 embeds the guarded types followed by the shaders as one NUL-terminated MSL string.
 #include "shaders_msl.h"
@@ -1122,6 +1123,7 @@ static CTFontRef get_font_locked(UiMetal *m, uint16_t size_milli, uint8_t face) 
         if (m->fonts[slot].font) CFRelease(m->fonts[slot].font);
     }
     m->fonts[slot] = (CachedFont){ size_milli, face, base, ++m->font_clock };
+    START_STEP("the first font");
     return base;
 }
 
@@ -5091,14 +5093,18 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
 static bool open_ui_pipelines(UiMetal *m, char *diag, size_t cap) {
     UiMetalPipelines *p = &m->pipelines;
 #if TARGET_OS_OSX
+    START_STEP("Metal: before the shaders");
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     _Static_assert(sizeof(ui_metallib_source_hash) == sizeof(digest) + 1, "Metal source digest size");
     CC_SHA256(ui_shaders_msl, sizeof(ui_shaders_msl) - 1, digest);
+    START_STEP("Metal: the shaders' hash");
     if (memcmp(digest, ui_metallib_source_hash, sizeof(digest)) == 0) {
         // Static bytes outlive the library; the empty destructor avoids a copy.
         dispatch_data_t data = dispatch_data_create(ui_metallib, sizeof(ui_metallib), NULL, ^{});
         if (data) p->library = [m->device newLibraryWithData:data error:NULL];
+        START_STEP("Metal: the shaders");
         if (p->library && build_pipeline(p, PIPE_QUAD, diag, cap)) {
+            START_STEP("Metal: the first pipeline");
 #ifdef UI_METAL_TEST
             m->used_metallib = true;
 #endif
@@ -5147,6 +5153,7 @@ static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, UiMeta
         }
         added = true;
     }
+    START_STEP("first frame: the other pipelines");
     if (added) {
         // The UI thread is the only lazy builder. A reload that finished while
         // Metal compiled owns the next frame; never publish over that library.
@@ -5533,8 +5540,10 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
 
     m->device = ui_default_device();
     if (!m->device) { ui_metal_destroy(m); return NULL; }
+    START_STEP("Metal: the device");
     m->queue = [m->device newCommandQueue];
     m->inflight = dispatch_semaphore_create(RING_COUNT);
+    START_STEP("Metal: the queue");
     if (!m->queue || !m->inflight) {
         fprintf(stderr, "ui metal: no command queue or frame semaphore\n");
         ui_metal_destroy(m);
@@ -6283,6 +6292,7 @@ uint64_t ui_metal_render_frame(
                 return 0;
             }
         }
+        if (!use_offscreen) START_STEP("first frame: laid out");
         const bool tracing = __builtin_expect(m->trace.enabled, 0);
         UiMetalTraceFrame tf = { 0 };
         uint64_t t_tr0 = 0uLL, t_tr_p = 0uLL, t_tr_up = 0uLL, t_tr_ic = 0uLL, t_tr_dr = 0uLL;
@@ -6704,6 +6714,7 @@ uint64_t ui_metal_render_frame(
             t_tr_p = t;
         }
 
+        if (!use_offscreen) START_STEP(m->glyph_budget_short ? "first frame: its letters, some left for the next" : "first frame: its letters");
         // Measure pure Metal encode + submit latency (matches ui target <= 50 us).
         uint64_t t_sub0 = now_ns(m);
         if (tracing) {
@@ -6726,6 +6737,7 @@ uint64_t ui_metal_render_frame(
         } else {
             m->layer.presentsWithTransaction = sync_transaction ? YES : NO;
             drawable = [m->layer nextDrawable];
+            START_STEP("first frame: a picture to draw into");
             waited = now_ns(m) - t_sub0 > 200000uLL;
             if (!drawable) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
@@ -7018,6 +7030,7 @@ uint64_t ui_metal_render_frame(
         } else {
             [cb commit];
         }
+        if (!use_offscreen) START_STEP("first frame: handed over");
         if (ov_drawable) m->overlay_dirty = has_overlay;
         m->ring_ix = (ri + 1) % RING_COUNT;
         uint64_t t_sub1 = now_ns(m);

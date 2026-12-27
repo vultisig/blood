@@ -175,6 +175,7 @@ static bool sys_perform_app_item(NSMenu *menu, NSEvent *e) {
 }
 
 static uint64_t sys_set_menu_bar(const uint8_t *data, uint64_t len) {
+    START_STEP("the app's own menus are asked for");
     ensure_app_initialized([[NSProcessInfo processInfo] processName]);
     g_edit_menu = nil;
     g_close_menu_item = nil;
@@ -340,9 +341,11 @@ static void sys_start(void) {
 }
 
 static bool ui_system_platform_look(uint32_t *bits_out) {
+    START_STEP("the app's first question");
     @autoreleasepool {
         *bits_out = sys_look_now();
     }
+    START_STEP("the system's look, asked by the app");
     return true;
 }
 
@@ -1615,6 +1618,7 @@ static uint64_t sys_frame_name(uint64_t host, const uint8_t *data, uint64_t len)
         if (s->ui_scale > 0.0f) k = (double)s->ui_scale;
     }
     (void)[win setFrameUsingName:name];
+    START_STEP("the window where it was left");
     if (![win setFrameAutosaveName:name]) return 0u;
     NSSize size = [win contentRectForFrameRect:win.frame].size;
     return (uint64_t)lround(size.width / k) << 32 | (uint64_t)lround(size.height / k);
