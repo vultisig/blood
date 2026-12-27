@@ -41,6 +41,15 @@ pub enum Play {
     /// Three letters every three seconds, 0.3 s and 60 ms apart, and nothing else at all: the display
     /// link stands and the graphics driver has let go of its memory when the first one comes.
     Pause
+    /// The list and a row's page take each other's place with `View.pages`, the row's badge growing into the
+    /// page's; every third time turned round after a tenth of a second.
+    Pages
+    /// A sheet rises over the dimmed list and goes, turned round as in `Pages`.
+    Sheet
+    /// Twelve rows change places, one comes and goes, six figures roll and a tick springs up, all at once.
+    Rows
+    /// An open store locks and opens again: its whole column shrinks away as one empty box.
+    Lock
     /// The list scrolled under a bar and a capsule, solid or of glass: what the material costs.
     Bars { glass: bool }
 }
@@ -50,6 +59,10 @@ pub fn Play.name(p: ui.frames.Play) -> str {
         .List { rows } => "list${rows}"
         .Wheel { rows } => "wheel${rows}"
         .Push => "push"
+        .Pages => "pages"
+        .Sheet => "sheet"
+        .Rows => "rows"
+        .Lock => "lock"
         .Ring => "ring"
         .Type => "type"
         .Pause => "pause"
@@ -61,8 +74,14 @@ pub fn Play.name(p: ui.frames.Play) -> str {
 }
 
 pub fn plays() -> Vec<ui.frames.Play> {
-    [.List { rows: 1_000u64 }, .List { rows: 10_000u64 }, .Wheel { rows: 1_000u64 }, .Push, .Ring, .Type, .Resize, .Busy, .Spin, .Bars { glass: false }, .Bars { glass: true }]
+    [.List { rows: 1_000u64 }, .List { rows: 10_000u64 }, .Wheel { rows: 1_000u64 }, .Push, .Pages, .Sheet, .Rows, .Lock, .Ring, .Type, .Resize, .Busy, .Spin, .Bars { glass: false }, .Bars { glass: true }]
 }
+
+/// Whether the scene is one of moves that follow from what is shown: it is told to turn, and draws once.
+pub fn Play.turns(p: ui.frames.Play) -> bool { p is .Pages | .Sheet | .Rows | .Lock }
+
+/// Until such a scene turns after its turn number `n`: two whole moves, then one that is interrupted.
+pub fn turn_ns(n: u64) -> u64 { if n % 3u64 == 2u64 { 100_000_000u64 } else { 700_000_000u64 } }
 
 /// Until the letter after number `n` (from 0) of `Play.Pause`.
 pub fn pause_ns(n: u64) -> u64 {
@@ -73,6 +92,7 @@ pub fn pause_ns(n: u64) -> u64 {
 pub enum Msg {
     Frame
     Letter
+    Turn
     Wheel { dy: f32 }
     Pick { row: u64 }
     Second
@@ -131,8 +151,10 @@ priv fn Bench.step(mut s: ui.frames.Bench, now_ns: u64) {
         }
         .Push => {
             // Two full slides, then one interrupted after a tenth of a second.
-            let wait: u64 = if (s.second % 3u64) == 2u64 { 100_000_000u64 } else { 700_000_000u64 }
-            if now_ns - s.flip_ns >= wait { s.flip_ns = now_ns; s.open = !s.open; s.second += 1u64 }
+            if now_ns - s.flip_ns >= turn_ns(s.second) { s.flip_ns = now_ns; s.open = !s.open; s.second += 1u64 }
+        }
+        .Pages | .Sheet | .Rows | .Lock => {
+            if now_ns - s.flip_ns >= turn_ns(s.second) { s.flip_ns = now_ns; s.open = !s.open; s.second += 1u64 }
         }
         .Type => {
             if now_ns - s.flip_ns >= 60_000_000u64 {
@@ -168,6 +190,11 @@ pub fn bench_on(mut s: ui.frames.Bench, move msg: ui.frames.Msg, mut cmds: ui.Cm
             cmds.after(std.time.Duration { ns: pause_ns(s.second).to_i64() }, .Letter)
             s.letter()
         }
+        .Turn => {
+            s.open = !s.open
+            s.second += 1u64
+            cmds.after(std.time.Duration { ns: turn_ns(s.second).to_i64() }, .Turn)
+        }
         .Second => {
             s.second += 1u64
             if s.play is .Busy { spin(50_000_000u64) }
@@ -183,6 +210,7 @@ priv fn draw_row(s: ui.frames.Bench, mut v: ui.View<ui.frames.Msg>, i: u64) {
     v.row_ix(i, ui.Box { style: row_st, h: .Fixed { pt: ROW_H }, gap: 12.0, align: .Center }) { mut v =>
         let badge = v.style(ui.Style { radius: 8.0, bg: .Some(accent()) })
         v.rect("badge", ui.Box { style: badge, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 } })
+        if s.play is .Pages && !s.open && i == 2u64 { v.shared("badge") }
         v.col("names", ui.Box { gap: 2.0 }) { mut v =>
             let title = v.style(ui.Style { color: .Some(ink(1.0)), font: ui.Font.sized(14.0, ui.FACE_MEDIUM) })
             v.text_box("title", s.rows[i].title, .Fill, .Fixed { pt: 18.0 }, title)
@@ -220,8 +248,34 @@ priv fn draw_ring(s: ui.frames.Bench, mut v: ui.View<ui.frames.Msg>) {
     }
 }
 
+priv fn draw_page(s: ui.frames.Bench, mut v: ui.View<ui.frames.Msg>) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2c2c2eu32, 1.0)), radius: 12.0, pad: ui.Insets.all(24.0) })
+    v.col("detail", ui.Box { style: st, w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        let badge = v.style(ui.Style { radius: 14.0, bg: .Some(accent()) })
+        v.rect("badge", ui.Box { style: badge, w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 64.0 } })
+        v.shared("badge")
+        for i in 0u64..9u64 { draw_row(s, mut v, i) }
+    }
+}
+
+priv fn draw_moves(s: ui.frames.Bench, mut v: ui.View<ui.frames.Msg>) {
+    let big = v.style(ui.Style { color: .Some(ink(1.0)), font: ui.Font.sized(28.0, ui.FACE_MEDIUM) })
+    v.row("code", ui.Box { h: .Fixed { pt: 40.0 }, gap: 16.0 }) { mut v =>
+        v.rolling("digits", "${104_729u64 + s.second * 7_919u64 % 800_000u64}", big)
+        v.swap("mark", if s.open { "tick" } else { "copy" }, ui.Swap.pop()) { mut v => v.text("m", if s.open { "+" } else { "=" }, big) }
+    }
+    let card = v.style(ui.Style { bg: .Some(ink(0.06)), radius: 8.0 }.moves())
+    for k in 0u64..12u64 {
+        // Every row has a new place; row 5 is there only every other time.
+        let i = if s.open { 11u64 - k } else { k }
+        if i == 5u64 && s.open { continue }
+        v.col_ix(i, ui.Box { style: card }) { mut v => draw_row(s, mut v, i) }
+    }
+}
+
 pub fn bench_draw(s: ui.frames.Bench, mut v: ui.View<ui.frames.Msg>) {
     let back = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1c1c1eu32, 1.0)), pad: ui.Insets.all(20.0) })
+    let door = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2c2c2eu32, 1.0)), radius: 12.0 })
     v.stack("root", ui.Box { style: back, w: .Fill, h: .Fill }) { mut v =>
         v.col("page", ui.Box { gap: 12.0 }) { mut v =>
             if (s.play is .Type) || (s.play is .Pause) {
@@ -233,7 +287,22 @@ pub fn bench_draw(s: ui.frames.Bench, mut v: ui.View<ui.frames.Msg>) {
             }
             if (s.play is .Ring) || (s.play is .Busy) || (s.play is .Wheel { .. }) { draw_ring(s, mut v) }
             if s.play is .Spin { ui.kit.spinner(mut v, "busy", 32.0, accent()) }
-            if s.has_list() { draw_list(s, mut v) }
+            match s.play {
+                .Pages => v.pages("main", if s.open { "row" } else { "list" }, ui.Page { depth: if s.open { 1 } else { 0 } }) { mut v =>
+                    if s.open { draw_page(s, mut v) } else { draw_list(s, mut v) }
+                }
+                .Lock => v.pages("door", if s.open { "locked" } else { "store" }, ui.Page { private: !s.open, travel: 0.0, scale: 0.96, style: door }) { mut v =>
+                    if s.open { v.label("Locked") } else { draw_list(s, mut v) }
+                }
+                .Rows => draw_moves(s, mut v)
+                _ => if s.has_list() { draw_list(s, mut v) }
+            }
+        }
+        if s.play is .Sheet {
+            let card = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2c2c2eu32, 1.0)), radius: 16.0, pad: ui.Insets.all(20.0) })
+            v.sheet("sheet", if s.open { "new" } else { "" }, ui.Sheet { style: card, w: .Fixed { pt: 460.0 }, h: .Fixed { pt: 420.0 } }, .None) { mut v =>
+                for i in 0u64..7u64 { draw_row(s, mut v, i) }
+            }
         }
         if s.play is .Bars { glass } {
             let b = ui.Backdrops.new(glass, ui.Appearance { dark: true })
@@ -287,7 +356,7 @@ pub fn windowless(play: ui.frames.Play, frames: u64, hz: u64) -> ui.FrameLog nee
         if !(play is .Ring) && !(play is .Busy) && !(play is .Spin) && !(play is .Wheel { .. }) {
             let was_w = s.w
             s.step(now)
-            if !(play is .Push) && !(play is .Type) || s.last_ns == s.flip_ns { w.invalidate() }
+            if !(play is .Push) && !(play is .Type) && !play.turns() || s.last_ns == s.flip_ns { w.invalidate() }
             if s.w != was_w { w.input_with(mut s, .Resize { width: s.w, height: s.h }, bench_draw, windowless_on) }
         }
         if play is .Wheel { .. } {
@@ -318,6 +387,7 @@ priv fn shell_of(s: ui.frames.Bench, mut sh: ui.app.Shell<ui.app.Main, ui.frames
         .Ring | .Busy | .Spin => sh.every("second", std.time.seconds(1i64), .Second)
         .Pause => if s.second == 0u64 { sh.every("first", std.time.seconds(1i64), .Letter) }
         .Wheel { .. } => ()
+        .Pages | .Sheet | .Rows | .Lock => if s.second == 0u64 { sh.every("first", std.time.seconds(1i64), .Turn) }
         _ => sh.each_frame(.Frame)
     }
 }

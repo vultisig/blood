@@ -376,9 +376,10 @@ pub fn ensure_sidecars(
     if turns > 0u64 || shown.leaves.len() > 0u64 {
         // Every frame's pages may leave while those before them still do.
         let ghosts = std.num.max<u64>(std.num.max<u64>(shown.ghost_cap, prev.ghost_cap), primary.len())
-        let leaves = shown.leaves.len() + turns
-        let images = primary.images.len() + shown.fade_images.len()
-        grow_vec(mut shown.turns, turns); grow_vec(mut prev.turns, turns)
+        let leaves = next_pow2_from(8u64, 2u64 * (shown.leaves.len() + turns))
+        let most_turns = next_pow2_from(8u64, turns)
+        let images = next_pow2_from(8u64, 2u64 * (primary.images.len() + shown.fade_images.len()))
+        grow_vec(mut shown.turns, most_turns); grow_vec(mut prev.turns, most_turns)
         grow_vec(mut shown.leaves, leaves); grow_vec(mut prev.leaves, leaves)
         grow_vec(mut shown.leaf, ghosts); grow_vec(mut prev.leaf, ghosts)
         grow_vec(mut shown.fade_images, images); grow_vec(mut prev.fade_images, images)
