@@ -3,6 +3,12 @@
 // requests answer 0, and the app draws them. The look (dark, less motion) is the settings portal's to
 // say; the program that listens there tells it by blood_linux_set_look.
 
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+
+extern char **environ;
+
 UI_LINUX_INTERNAL bool ui_linux_drop_wanted(const LinuxShell *s);
 UI_LINUX_INTERNAL void x11_accept_drops(LinuxShell *s);
 UI_LINUX_INTERNAL void x11_drop_verdict(LinuxShell *s);
@@ -65,6 +71,53 @@ uint64_t blood_linux_set_symbols(const uint8_t *path, uint64_t len) {
     memcpy(g_linux_symbols, path, (size_t)len);
     g_linux_symbols[len] = 0;
     return access(g_linux_symbols, R_OK) == 0 ? 1uLL : 0uLL;
+}
+
+// Gives a link or a path to the desktop's own opener. No shell, and never an option: what does not begin
+// as a link of these kinds or a whole path is refused. 1 when the opener was started. Any thread.
+uint64_t blood_linux_open_with_desktop(const uint8_t *what, uint64_t len) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static pid_t started[16]; // reaped at a later call
+    if (!what || len == 0uLL || len >= 65536uLL || memchr(what, 0, (size_t)len)) return 0uLL;
+    char *arg = malloc((size_t)len + 1u);
+    if (!arg) return 0uLL;
+    memcpy(arg, what, (size_t)len);
+    arg[len] = 0;
+    bool ok = arg[0] == '/' || strncasecmp(arg, "https://", 8u) == 0 || strncasecmp(arg, "http://", 7u) == 0 || strncasecmp(arg, "mailto:", 7u) == 0;
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t at;
+    pid_t pid = 0;
+    if (ok && posix_spawn_file_actions_init(&fa) == 0) {
+        if (posix_spawnattr_init(&at) == 0) {
+            sigset_t none, usual;
+            sigemptyset(&none);
+            sigemptyset(&usual);
+            sigaddset(&usual, SIGPIPE);
+            char name[] = "xdg-open";
+            char *argv[] = { name, arg, NULL };
+            // Its own session, so that it does not end with this program, and nothing of ours open but /dev/null.
+            ok = posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDWR, 0) == 0
+                && posix_spawn_file_actions_adddup2(&fa, 0, 1) == 0 && posix_spawn_file_actions_adddup2(&fa, 0, 2) == 0
+                && posix_spawn_file_actions_addclosefrom_np(&fa, 3) == 0
+                && posix_spawnattr_setsigmask(&at, &none) == 0 && posix_spawnattr_setsigdefault(&at, &usual) == 0
+                && posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF) == 0
+                && posix_spawnp(&pid, name, &fa, &at, argv, environ) == 0;
+            (void)posix_spawnattr_destroy(&at);
+        } else ok = false;
+        (void)posix_spawn_file_actions_destroy(&fa);
+    } else ok = false;
+    ui_linux_wipe(arg, (size_t)len);
+    free(arg);
+    if (!ok) return 0uLL;
+    pthread_mutex_lock(&mu);
+    uint32_t slot = 16u;
+    for (uint32_t k = 0u; k < 16u; k++) {
+        if (started[k] > 0 && waitpid(started[k], NULL, WNOHANG) != 0) started[k] = 0;
+        if (started[k] == 0 && slot == 16u) slot = k;
+    }
+    if (slot < 16u) started[slot] = pid;
+    pthread_mutex_unlock(&mu);
+    return 1uLL;
 }
 
 // bits: UI_LOOK_*. Any thread. 1 when it is news.

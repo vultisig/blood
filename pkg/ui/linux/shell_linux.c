@@ -3,8 +3,7 @@
 // coalescing event inbox, wake pipe, shared XKB key decoding, scale snapping, headless runner,
 // and public blood_linux_* / blood_ui_* entry points; delegates protocol specifics to
 // wayland_linux.c (Wayland xdg-shell + text-input-v3) and x11_linux.c (XCB + RandR).
-#define _DEFAULT_SOURCE 1 // strncasecmp, gethostname, CLOCK_BOOTTIME
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE 1 // posix_spawn_file_actions_addclosefrom_np, POSIX_SPAWN_SETSID, strncasecmp, gethostname, CLOCK_BOOTTIME
 #include "ui_linux.h"
 #if UI_LINUX_HAS_SHELL
 static uint64_t linux_forget_texts(uint64_t host);
@@ -2835,6 +2834,7 @@ uint64_t blood_ui_clipboard_write_secret(uint64_t host, const uint8_t *text, uin
 }
 uint64_t blood_ui_clipboard_forget(uint64_t host) { (void)host; return 0uLL; }
 uint64_t blood_linux_set_look(uint64_t bits) { (void)bits; return 0uLL; }
+uint64_t blood_linux_open_with_desktop(const uint8_t *what, uint64_t len) { (void)what; (void)len; return 0uLL; }
 uint64_t blood_linux_set_symbols(const uint8_t *path, uint64_t len) { (void)path; (void)len; return 0uLL; }
 #endif
 
