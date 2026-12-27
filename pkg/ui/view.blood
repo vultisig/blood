@@ -2776,8 +2776,8 @@ fn rich_editor_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.RichTe
     v.memo_poisoned = true
     let slot = resolve_style_slot(v.decl, spec.style)
     let inside = ui.engine.button_text_rect(ui.Rect.new(0.0, 0.0, 1000.0, 1000.0), v.decl.styles[slot.to_u64()].pad)
-    // The caret takes 1.5 points at the end of a full row.
-    let room = ui.nonneg_f32(spec.width - (1000.0 - inside.w) - 1.5)
+    // All of it, as a text view has it: the caret behind a full row stands in the padding.
+    let room = ui.nonneg_f32(spec.width - (1000.0 - inside.w))
     v.reads_measure = true
     let fonts = v.measure.handle ^ v.measure.font_epoch.wrapping_mul(std.hash.FNV_PRIME)
     let (rev, sel, len, h) = (0u64, ui.FieldSelection {}, 0u64, 0.0f32)

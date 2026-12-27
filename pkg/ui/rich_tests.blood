@@ -351,7 +351,7 @@ test "copy, cut and paste carry the plain text with its lines, and a wiped text 
     r.type_in("new")
     assert r.text() == "new" && rich_like_new(r.s.t)
     r.s.t.close()
-    assert !r.s.t.is_live() && r.s.t.len() == 0u64
+    assert !r.s.t.is_live() && r.s.t.len() == 0u64 && ui.RichText.none().len() == 0u64
     r.w.pending = r.w.pending.join(.Rebuild(.Msg)); r.step()
 }
 
@@ -378,8 +378,8 @@ test "a picture that comes late sets only its own line, and a box draws its tick
 test "a picture is fitted to the text and its limits, again when the text gets another width" {
     let r = rich_rig("big")
     let size = r.w.slab.v.decl.rich_marks[0u64].at
-    // 320 less the padding and the caret, less 10.
-    assert size.w == std.f32.round(320.0 - 20.0 - 1.5 - 10.0) && size.h == std.f32.round((320.0 - 31.5) * 2.0 / 3.0)
+    // 320 less the padding, less 10.
+    assert size.w == 290.0 && size.h == std.f32.round(290.0 * 2.0 / 3.0)
     r.s.w = 1400.0
     r.w.pending = r.w.pending.join(.Rebuild(.Msg)); r.step()
     let wide = r.w.slab.v.decl.rich_marks[0u64].at
@@ -445,12 +445,10 @@ test "a key, its frame and what a screen reader is told take less than a millise
     }
 }
 
-priv fn rich_run_c(argv: Vec<str>) -> (i32, str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+priv fn rich_run_c(argv: Vec<str>) -> (i32, str) needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(argv[0u64])
     for i in 1u64..argv.len() { std.sys.arg(mut cmd, argv[i]) }
-    let out = std.sys.Process.run(cmd)?
-    let code = match out.status { std.sys.Exit.Code { code } => code.to_i32(), _ => -1i32 }
-    (code, out.stdout.clone())
+    try { (0i32, std.sys.Process.run(cmd)?.stdout.clone()) } catch { std.sys.Nonzero { .. } => (1i32, ""), _ => ? }
 }
 
 /// All that the host is to be told now, each message behind its length.
@@ -517,6 +515,7 @@ test "a long text goes to the host in several messages, and one that lost the th
     assert sizes.len() == 3u64
     for n in sizes { assert n < ui.engine.SYS_MAX_BYTES }
     let next: Vec<u8> = []
+    r.select(0u64, 0u64)
     r.type_in("x")
     r.s.t.tell(|mut s: RichBook| { let _ = s.tell_host(7u64, mut next) })
     assert next.len() < 20_000u64

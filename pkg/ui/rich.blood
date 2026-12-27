@@ -887,6 +887,9 @@ pub fn RichText.new(text: str, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) 
     ui.RichText { book: std.hot.box_new<RichBook>(move s) }
 }
 
+/// No text, for a place that has none yet: it reads as empty, and its editor takes no keys.
+pub fn RichText.none() -> ui.RichText { ui.RichText {} }
+
 /// Whether the text is still there.
 pub fn RichText.is_live(t: ui.RichText) -> bool { std.hot.try_with_box<RichBook, bool>(t.book, |_s: RichBook| -> bool { true }) ?? false }
 
