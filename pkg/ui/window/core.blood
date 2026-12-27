@@ -230,6 +230,8 @@ pub struct ShellCore {
     caret: ui.engine.CaretHand = ui.engine.CaretHand {}
     /// The host shows alerts of its own (`SYS_ALERT`).
     takes_alerts: bool = false
+    /// The system asks for less motion.
+    still: bool = false
     /// The item the app carries over this window; empty for none.
     carry: str = ""
     /// Reused bytes of the `SYS_SURFACES` message.

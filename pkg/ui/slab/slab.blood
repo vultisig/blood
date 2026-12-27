@@ -1283,12 +1283,12 @@ pub const FADE_TEXT_MULTILINE: u8 = 2u8
 pub const FADE_TEXT_BACKDROP: u8 = 4u8
 
 /// True when a `fade_exit` node of kind `k` may spawn an exit ghost.
-/// `Spacer` renders nothing; `Surface` is a native subview slot whose `SurfacePlacement` carries
-/// no alpha channel and must not stay pinned after unmount or slot reuse.
+/// `Spacer` renders nothing. A `Surface` does: its native view goes on in `Shown.surfaces`, marked as
+/// leaving, until the fade ends or the slot is declared anew.
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn is_ghostable_kind(k: ui.engine.Kind) -> bool {
-    !(k is ui.engine.Kind.Spacer | ui.engine.Kind.Surface { slot: _ })
+    !(k is ui.engine.Kind.Spacer)
 }
 
 /// Snapshotted text run payload carried by a live `fade_exit` row or exiting ghost row.

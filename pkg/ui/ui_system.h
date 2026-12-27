@@ -142,9 +142,10 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_LOOK_LESS_CLEAR      8u // reduce transparency
 
 // One placed slot: u32 slot, u32 flags, f32 x y w h, f32 radius, f32 clip x y w h, u32 0.
-#define UI_SYS_SURFACE_BYTES   48u
+#define UI_SYS_SURFACE_BYTES   52u
 #define UI_SYS_SURFACE_VISIBLE 1u
 #define UI_SYS_SURFACE_CLIPPED 2u
+#define UI_SYS_SURFACE_LEAVING 8u // fades out; seen only
 #define UI_SYS_SURFACE_OVERLAY 4u // inside a `Style.overlay` box: above what Blood draws as overlay
 #define UI_SYS_MAX_SURFACES    64u
 #define UI_SYS_MAX_SPINS       16u
@@ -200,6 +201,8 @@ typedef struct UiSysSurface {
     float    rect[4];
     float    radius;
     float    clip[4];
+    float    alpha;
+    float    scale; // `rect` is the view's own size times this
 } UiSysSurface;
 
 #define UI_SYS_TURNS    0u // an arc turns by `rate` radians a second, clockwise as seen
@@ -405,7 +408,9 @@ static inline bool ui_sys_surface(UiSysReader *r, UiSysSurface *out) {
     for (int i = 0; i < 4; i++) out->rect[i] = ui_sys_f32(r);
     out->radius = ui_sys_f32(r);
     for (int i = 0; i < 4; i++) out->clip[i] = ui_sys_f32(r);
-    if (ui_sys_u32(r) != 0u || out->flags > 7u || out->rect[2] < 0.0f || out->rect[3] < 0.0f ||
+    out->alpha = ui_sys_f32(r);
+    out->scale = ui_sys_f32(r);
+    if (out->flags > 15u || !(out->alpha >= 0.0f && out->alpha <= 1.0f) || !(out->scale > 0.0f) || out->rect[2] < 0.0f || out->rect[3] < 0.0f ||
         out->radius < 0.0f || out->clip[2] < 0.0f || out->clip[3] < 0.0f) r->bad = true;
     return !r->bad;
 }

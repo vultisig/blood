@@ -60,8 +60,8 @@ pub const SYS_MAX_ALERT_BUTTONS: u64 = 4u64
 
 namespace ui
 
-/// How the system asks apps to look. An app chooses what to follow: pass `theme()` and `motion()`
-/// on to `ui.app.WindowSpec`.
+/// How the system asks apps to look. An app chooses what to follow: pass `theme()` on to
+/// `ui.app.WindowSpec`. `reduce_motion` holds in every window without it.
 @derive(Copy, Eq, Show)
 pub struct Appearance {
     pub dark: bool = false
@@ -516,7 +516,7 @@ pub fn sys_encode_surfaces(places: [ui.engine.SurfacePlacement], mut m: Vec<u8>)
         count += 1u64
         let clipped = !ui.engine.is_no_clip(p.clip)
         sys_put_u32(mut m, p.slot_id)
-        sys_put_u32(mut m, (if p.visible { 1u32 } else { 0u32 }) | (if clipped { 2u32 } else { 0u32 }) | (if p.overlay { 4u32 } else { 0u32 }))
+        sys_put_u32(mut m, (if p.visible { 1u32 } else { 0u32 }) | (if clipped { 2u32 } else { 0u32 }) | (if p.overlay { 4u32 } else { 0u32 }) | (if p.leaving { 8u32 } else { 0u32 }))
         sys_put_f32(mut m, p.rect.x)
         sys_put_f32(mut m, p.rect.y)
         sys_put_f32(mut m, ui.nonneg_f32(p.rect.w))
@@ -526,7 +526,8 @@ pub fn sys_encode_surfaces(places: [ui.engine.SurfacePlacement], mut m: Vec<u8>)
         sys_put_f32(mut m, p.clip.y)
         sys_put_f32(mut m, ui.nonneg_f32(p.clip.w))
         sys_put_f32(mut m, ui.nonneg_f32(p.clip.h))
-        sys_put_u32(mut m, 0u32)
+        sys_put_f32(mut m, p.alpha)
+        sys_put_f32(mut m, p.scale)
     }
 }
 

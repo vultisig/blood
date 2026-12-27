@@ -113,6 +113,7 @@ typedef struct MacShell {
     bool               tabbed;
     bool               unified_toolbar;
     bool               entering_fullscreen;
+    bool               changing_fullscreen; // into or out of it: AppKit sets the size between events
     int32_t            launch_prev_pid;
     bool               changing_policy;
     bool               screen_share_private;
@@ -827,7 +828,7 @@ static bool dispatch_live_modal_event(MacShell **sp, HostEvent ev) {
     MacShell *s = sp ? *sp : NULL;
     if (!s) return false;
     if (tl_live_poll.active && tl_live_poll.fn && !tl_live_poll.in_callback &&
-        (s->in_live_resize || tl_live_poll.in_appkit_send)) {
+        (s->in_live_resize || tl_live_poll.in_appkit_send || (s->changing_fullscreen && ev.kind == 2u))) {
         uint64_t target_handle = s->handle;
         UiLiveEventFn cb = tl_live_poll.fn;
         uint64_t cb_ctx = tl_live_poll.ctx;
@@ -2272,6 +2273,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
         }
         s->sync_next_present = true;
         s->entering_fullscreen = false;
+        s->changing_fullscreen = false;
         if ((target.styleMask & NSWindowStyleMaskFullScreen) == 0) {
             s->shadow_dirty = true;
             (void)shell_restore_fullscreen_toolbar(s, target);
@@ -2300,6 +2302,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
         BORROW_SHELL(s, self.shellHandle);
         if (s && s->window == target) {
             s->entering_fullscreen = true;
+            s->changing_fullscreen = true;
             wake = shell_stash_fullscreen_toolbar(s, target) && !s->headless;
         }
     }
@@ -2313,10 +2316,15 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
         BORROW_SHELL(s, self.shellHandle);
         if (s && s->window == target) {
             s->entering_fullscreen = false;
+            s->changing_fullscreen = false;
             wake = shell_sync_fullscreen_toolbar(s, target) && !s->headless;
         }
     }
     if (wake) post_wakeup_event();
+}
+- (void)windowWillExitFullScreen:(NSNotification *)n {
+    BORROW_SHELL(s, self.shellHandle);
+    if (s && n && s->window == n.object) s->changing_fullscreen = true;
 }
 - (void)windowDidExitFullScreen:(NSNotification *)n {
     NSWindow *target = n ? (NSWindow *)n.object : nil;
@@ -2326,6 +2334,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
         BORROW_SHELL(s, self.shellHandle);
         if (s && s->window == target) {
             s->entering_fullscreen = false;
+            s->changing_fullscreen = false;
             wake = shell_sync_fullscreen_toolbar(s, target) && !s->headless;
         }
     }
@@ -2463,6 +2472,7 @@ static void detach_appkit(MacShell *s) {
     if ([s->overlay_metal_view isKindOfClass:[UiOverlayMetalView class]]) ((UiOverlayMetalView *)s->overlay_metal_view).shellHandle = 0uLL;
     s->fullscreen_toolbar = nil;
     s->entering_fullscreen = false;
+    s->changing_fullscreen = false;
     if (s->window) {
         if (s->tabbed || g_close_menu_tabbed || g_close_menu_desired) sync_close_menu_for_key_window(s->window);
         s->window.delegate = nil;

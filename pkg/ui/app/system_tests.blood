@@ -635,3 +635,37 @@ test "an alert crosses as the hosts read it, and an item meant for the point say
     // Coordinates, the item's tag and its id come before the flags.
     assert sh.system.popup.bytes[13u64] == 7u8
 }
+
+test "less motion holds in every window at once, for as long as the system asks, and never makes an app move more" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<SWin, SMsg>()
+        defer r.close()
+        let spec = ui.app.WindowSpec.standard(300.0, 200.0)
+        r.live.push(ui.app.WindowSlot<SWin, SMsg> {
+            id: .Main
+            seq: 1u64
+            sh: ui.Window.headless(spec.theme)
+            session: ui.Session.open_in<SMsg>(1u64, 32u64, 300.0, 200.0)
+            spec
+            pending_reveal: false
+            host_vis: .Visible
+            opened_this_turn: true
+        })
+        assert r.live[0u64].session.scene.motion.pref == .Full
+        take_system(mut r, .App { ev: .Appearance { look: ui.Appearance { reduce_motion: true } } })
+        assert r.live[0u64].session.scene.motion.pref == .Reduced && r.live[0u64].spec.motion == .Full
+        // As for a window that opens meanwhile.
+        r.live[0u64].session.set_motion(.Full)
+        apply_initial_props(mut r.live[0u64], ui.app.FontSet {})
+        assert r.live[0u64].session.scene.motion.pref == .Reduced
+        // The app wants none at all, and then as much as before.
+        for (was, want, now) in [(ui.MotionPref.Full, ui.MotionPref.Instant, ui.MotionPref.Instant), (ui.MotionPref.Instant, ui.MotionPref.Full, ui.MotionPref.Reduced)] {
+            r.live[0u64].spec.motion = was
+            diff_window_props(mut r.live[0u64], b"Notes", ui.app.WindowSpec { motion: want, ..spec }, false, true)
+            assert r.live[0u64].session.scene.motion.pref == now
+        }
+        r.live[0u64].spec.motion = .Full
+        take_system(mut r, .App { ev: .Appearance { look: ui.Appearance {} } })
+        assert r.live[0u64].session.scene.motion.pref == .Full
+    }
+}

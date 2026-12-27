@@ -708,7 +708,17 @@ fn take_system<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, move got
             }
         }
         .PopupClosed { rev } => { if rev == r.system.popup_rev { queue_popup_closed(mut r) } }
-        .App { ev } => r.system.queue.push(move ev)
+        .App { ev } => {
+            if ev is .Appearance { look } {
+                for i in 0u64..r.live.len() {
+                    if r.live[i].sh.core.still == look.reduce_motion { continue }
+                    r.live[i].sh.core.still = look.reduce_motion
+                    let want = r.live[i].spec.motion
+                    move_as_asked(mut r.live[i], want)
+                }
+            }
+            r.system.queue.push(move ev)
+        }
         .Alert { rev, button } => {
             if rev != r.system.alert_rev || r.system.alert_done || button.to_u64() >= r.system.alert_msgs.len() { return }
             r.system.alert_done = true

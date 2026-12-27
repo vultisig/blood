@@ -3327,6 +3327,8 @@ pub fn View.image_styled<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, imag
 ///
 /// Inside a `Style.overlay` box (a sheet) the native view lies above everything Blood draws,
 /// other overlays too: leave the slot out while a menu or an alert is to cover it.
+/// It moves, fades and grows with the boxes round it. In a box that fades out (`fade_exit`) it does so
+/// until the end, seen only, if the app leaves its view in the slot; take a view with a secret out at once.
 pub fn View.surface<Msg>(mut v: ui.View<Msg>, key: str, slot_id: u32, w: ui.Sizing, h: ui.Sizing) {
     v.surface_styled(key, slot_id, w, h, ui.StyleId.none())
 }

@@ -120,6 +120,8 @@ pub enum WindowKind {
 pub struct WindowSpec {
     pub kind: ui.app.WindowKind
     pub theme: ui.tokens.Theme = ui.tokens.Theme.Dark
+    /// The most the window moves. Where the system asks for less motion, `Full` is `Reduced`, at once
+    /// when it changes too.
     pub motion: ui.MotionPref = ui.MotionPref.Full
     pub screen_share_private: bool = false
     pub capacity: u64 = 256u64

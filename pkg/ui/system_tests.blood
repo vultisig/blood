@@ -264,3 +264,51 @@ test "a native view's slot anywhere inside an overlay box is placed as overlay" 
     assert w.surface(1u32) is .Some(p) && !p.overlay
     assert w.surface(2u32) is .Some(q) && q.overlay && q.visible
 }
+
+priv fn draw_leaving(s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        if s.show_inner {
+            let sheet = v.style(ui.Style { overlay: true, fade_enter: true, fade_exit: true, scale: 0.5 })
+            v.col("sheet", ui.Box { style: sheet, w: .Fixed(200.0), h: .Fixed(100.0) }, |mut v| { v.surface("note", 2u32, .Fixed(50.0), .Fixed(20.0)) })
+        }
+        if !s.outer_takes { v.surface("elsewhere", 2u32, .Fixed(60.0), .Fixed(30.0)) }
+    })
+}
+
+priv fn turn(mut w: ui.Scene<Msg>, s: App, t: u64, mut sh: ui.Window) {
+    w.now_ns = t
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_leaving)
+}
+
+test "a native view's slot fades in and out with its box, in its own size, and is the live one's once declared again" {
+    let w = ui.Scene.open<Msg>(32u64, 300.0, 200.0)
+    let sh = ui.Window.headless(.Dark)
+    let s = App { show_inner: false }
+    let t = 1_000_000_000u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_leaving)
+    turn(mut w, s, t, mut sh)
+    s.show_inner = true
+    turn(mut w, s, t + 8_000_000u64, mut sh)
+    turn(mut w, s, t + 40_000_000u64, mut sh)
+    assert w.surface(2u32) is .Some(p) && p.alpha > 0.0 && p.alpha < 1.0 && !p.leaving && p.scale == 0.5 && p.rect.w == 25.0
+    turn(mut w, s, t + 3_000_000_000u64, mut sh)
+    assert w.surface(2u32) is .Some(p) && p.alpha == 1.0
+    s.show_inner = false
+    turn(mut w, s, t + 3_008_000_000u64, mut sh)
+    turn(mut w, s, t + 3_050_000_000u64, mut sh)
+    assert w.surface(2u32) is .Some(p) && p.leaving && p.visible && p.alpha > 0.0 && p.alpha < 1.0 && p.scale == 0.5 && p.overlay
+    let before = w.surfaces()[0u64].alpha
+    // A frame that only paints keeps it too.
+    w.now_ns = t + 3_060_000_000u64
+    w.pending = .Paint
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_leaving)
+    assert w.surface(2u32) is .Some(q) && q.leaving && q.alpha < before
+    s.outer_takes = false
+    turn(mut w, s, t + 3_070_000_000u64, mut sh)
+    assert w.surfaces().len() == 1u64 && w.surface(2u32) is .Some(p) && !p.leaving && p.rect.w == 60.0
+    s.outer_takes = true
+    turn(mut w, s, t + 9_000_000_000u64, mut sh)
+    turn(mut w, s, t + 9_010_000_000u64, mut sh)
+    assert w.surfaces().is_empty()
+}

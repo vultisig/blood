@@ -259,8 +259,13 @@ priv fn apply_panel_origin<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, pt
     lw.applied_origin = if lw.sh.set_panel_origin(pt.x, pt.y) { .Some(pt) } else { .None }
 }
 
+/// How much the window moves: what the app wants, and no more than the system does.
+fn move_as_asked<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, want: ui.MotionPref) {
+    lw.session.set_motion(if lw.sh.core.still && want is .Full { ui.MotionPref.Reduced } else { want })
+}
+
 priv fn apply_initial_props<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, fonts: ui.app.FontSet) needs { ui.WindowHost } {
-    lw.session.set_motion(lw.spec.motion)
+    move_as_asked(mut lw, lw.spec.motion)
     lw.sh.core.sidebar_w = kind_sidebar_w(lw.spec.kind)
     if lw.spec.screen_share_private {
         let _ = lw.sh.set_screen_share_private(true)
@@ -315,7 +320,7 @@ priv fn diff_window_props<WinId, Msg>(
         lw.session.invalidate()
     }
     if !(lw.spec.motion == spec.motion) {
-        lw.session.set_motion(spec.motion)
+        move_as_asked(mut lw, spec.motion)
     }
     let old_sb = kind_sidebar_w(lw.spec.kind)
     let new_sb = kind_sidebar_w(spec.kind)

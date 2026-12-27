@@ -743,10 +743,14 @@ static uint64_t sys_drag_picture(uint64_t host, const uint8_t *data, uint64_t le
 @interface UiSurfaceBox : NSView
 @property(nonatomic, strong) NSView *content;
 @property(nonatomic) BOOL over; // its slot is in an overlay box: above Blood's overlay layer
+@property(nonatomic) BOOL leaving; // it fades out: no clicks, keys or screen reader
+@property(nonatomic) BOOL ends; // the host's own view, taken out once it is no longer seen
 @end
 
 @implementation UiSurfaceBox
 - (BOOL)isFlipped { return YES; }
+- (NSView *)hitTest:(NSPoint)point { return self.leaving ? nil : [super hitTest:point]; }
+- (BOOL)isAccessibilityHidden { return self.leaving; }
 @end
 
 // Holds the system's caret and lets clicks through.
@@ -800,6 +804,9 @@ static void sys_drop_keyboard(MacShell *s, NSView *leaving) {
 
 static void sys_place(MacShell *s, UiSurfaceBox *box, const UiSysSurface *sf) {
     box.over = (sf->flags & UI_SYS_SURFACE_OVERLAY) != 0u;
+    const BOOL leaving = (sf->flags & UI_SYS_SURFACE_LEAVING) != 0u;
+    if (leaving && !box.leaving) sys_drop_keyboard(s, box);
+    box.leaving = leaving;
     NSView *root = s->window.contentView;
     double k = s->ui_scale > 0.0f ? (double)s->ui_scale : 1.0;
     NSRect full = NSMakeRect(sf->rect[0] * k, sf->rect[1] * k, sf->rect[2] * k, sf->rect[3] * k);
@@ -818,11 +825,30 @@ static void sys_place(MacShell *s, UiSurfaceBox *box, const UiSysSurface *sf) {
     // Blood counts from the top, the window's content view from the bottom.
     NSRect outer = NSMakeRect(seen.origin.x, root.bounds.size.height - NSMaxY(seen), seen.size.width, seen.size.height);
     outer = [root backingAlignedRect:outer options:NSAlignAllEdgesNearest];
-    NSRect inner = NSMakeRect(full.origin.x - seen.origin.x, full.origin.y - seen.origin.y, full.size.width, full.size.height);
+    // Shown larger or smaller, the view keeps its own size and AppKit scales what it draws: laid out
+    // anew at each frame, its lines would break elsewhere.
+    const double z = (double)sf->scale;
+    NSRect inner = NSMakeRect((full.origin.x - seen.origin.x) / z, (full.origin.y - seen.origin.y) / z, full.size.width / z, full.size.height / z);
     if (!NSEqualRects(box.frame, outer)) box.frame = outer;
-    if (!NSEqualRects(box.content.frame, inner)) box.content.frame = inner;
+    NSSize room = NSMakeSize(outer.size.width / z, outer.size.height / z);
+    if (fabs(box.bounds.size.width - room.width) > 0.001 || fabs(box.bounds.size.height - room.height) > 0.001) [box setBoundsSize:room];
+    NSRect has = box.content.frame;
+    if (z != 1.0 && fabs(has.size.width - inner.size.width) < 0.05 && fabs(has.size.height - inner.size.height) < 0.05) inner.size = has.size;
+    if (!NSEqualRects(has, inner)) box.content.frame = inner;
+    if (fabs(box.alphaValue - (double)sf->alpha) > 0.0005) box.alphaValue = (double)sf->alpha;
     box.layer.cornerRadius = NSEqualRects(seen, full) ? (CGFloat)(sf->radius * k) : 0.0;
     if (box.isHidden) box.hidden = NO;
+}
+
+// Takes out what the host put into a slot itself and the app has withdrawn, once it is not seen.
+static void sys_take_out_ended(MacShell *s) {
+    for (NSNumber *slot in s->surface_boxes.allKeys) {
+        UiSurfaceBox *box = (UiSurfaceBox *)s->surface_boxes[slot];
+        if (!box.ends || (box.leaving && !box.isHidden)) continue;
+        sys_drop_keyboard(s, box);
+        [box removeFromSuperview];
+        [s->surface_boxes removeObjectForKey:slot];
+    }
 }
 
 // Runs just before the frame that moves the slots is presented, so both reach the screen in one
@@ -856,6 +882,7 @@ static uint64_t sys_set_surfaces(uint64_t host, const uint8_t *data, uint64_t le
     }
     sys_stack(s, s->window.contentView);
     [CATransaction commit];
+    sys_take_out_ended(s);
     return all;
 }
 
@@ -1514,10 +1541,27 @@ static uint64_t sys_date_field(uint64_t host, const uint8_t *data, uint64_t len)
         if (!s || s->headless || !s->surface_boxes) return 0u;
         NSView *content = ((UiSurfaceBox *)s->surface_boxes[@(slot)]).content;
         if ([content isKindOfClass:[UiSysDateView class]]) view = (UiSysDateView *)content;
+        if (view && len > 4u) ((UiSurfaceBox *)s->surface_boxes[@(slot)]).ends = NO;
         // A slot the app filled itself stays the app's.
         else if (content) return 0u;
     }
-    if (len == 4u) return view ? blood_mac_surface_attach(host, slot, NULL) : 0u;
+    if (len == 4u) {
+        if (!view) return 0u;
+        BORROW_SHELL(s, host);
+        UiSurfaceBox *box = s ? (UiSurfaceBox *)s->surface_boxes[@(slot)] : nil;
+        if (!box) return 0u;
+        // It may still fade out with the box round it; sys_set_surfaces takes it out then. No frame
+        // may come, as in a window that is covered: at the latest in a second.
+        box.ends = YES;
+        if (box.isHidden) sys_take_out_ended(s);
+        else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            BORROW_SHELL(now, host);
+            if (!now || !box.ends || now->surface_boxes[@(slot)] != box) return;
+            box.leaving = NO;
+            sys_take_out_ended(now);
+        });
+        return 1u;
+    }
     uint32_t year = ui_sys_u32(&r), month = ui_sys_u32(&r), day = ui_sys_u32(&r);
     NSString *label = sys_nsstring(ui_sys_str(&r));
     bool fresh = view == nil;

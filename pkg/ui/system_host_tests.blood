@@ -133,13 +133,32 @@ test "the Mac host stacks a slot in an overlay above Blood's overlay layer, and 
         assert inc.contains("box.over = (sf->flags & UI_SYS_SURFACE_OVERLAY) != 0u;")
         assert inc.contains("if (sys_over_overlay(view)) return 2u;")
         // When the slots move, and when a view comes into a slot that is placed already.
-        assert inc.contains("    sys_stack(s, s->window.contentView);\n    [CATransaction commit];\n    return all;")
+        assert inc.contains("    sys_stack(s, s->window.contentView);\n    [CATransaction commit];\n    sys_take_out_ended(s);\n    return all;")
         assert inc.contains("sys_place(s, box, &sf);\n            sys_stack(s, s->window.contentView);")
         let shell = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
         assert shell.contains("    }\n    sys_stack(s, root);\n    if (ov.layer) {")
         assert !shell.contains("[root addSubview:ov")
         assert shell.contains("|| sys_over_overlay(view)) return false;")
         assert shell.contains("bool has_sib = shell_has_sibling(s, true);") && shell.contains("bool has_sibling = shell_has_sibling(dst, false);")
+    }
+}
+
+test "the Mac host fades a slot with its box, lets nothing reach it while it leaves, and draws the new size while the window goes to full screen" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let inc = std.sys.Fs.read_text("pkg/ui/mac/system_mac.inc")?
+        assert inc.contains("box.alphaValue = (double)sf->alpha;") && inc.contains("[box setBoundsSize:room];")
+        assert inc.contains("return self.leaving ? nil : [super hitTest:point];")
+        assert inc.contains("if (leaving && !box.leaving) sys_drop_keyboard(s, box);")
+        assert inc.contains("if (!box.ends || (box.leaving && !box.isHidden)) continue;")
+        assert inc.contains("((UiSurfaceBox *)s->surface_boxes[@(slot)]).ends = NO;")
+        let shell = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        assert shell.contains("|| (s->changing_fullscreen && ev.kind == 2u)")
+        let (on, off) = (0u64, 0u64)
+        for line in shell.lines() {
+            if line.contains("s->changing_fullscreen = true;") { on += 1u64 }
+            if line.contains("s->changing_fullscreen = false;") { off += 1u64 }
+        }
+        assert on == 2u64 && off == 4u64
     }
 }
 
@@ -238,18 +257,25 @@ test "slots cross as the hosts read them: the first of two alike, unclipped or c
         }
         let m: Vec<u8> = []
         ui.engine.sys_encode_surfaces([one, one, ui.engine.SurfacePlacement { slot_id: 4u32, clip: ui.Rect.zero(), visible: false, ..one }], mut m)
-        assert m.len() == 96u64
+        assert m.len() == 104u64
         assert m[0u64] == 3u8 && m[4u64] == 3u8
-        assert m[48u64] == 4u8 && m[52u64] == 0u8
+        assert m[52u64] == 4u8 && m[56u64] == 0u8
         assert h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
         ui.engine.sys_encode_surfaces([ui.engine.SurfacePlacement { overlay: true, ..one }], mut m)
         assert m[4u64] == 7u8 && h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
-        m[4u64] = 8u8
+        ui.engine.sys_encode_surfaces([ui.engine.SurfacePlacement { leaving: true, alpha: 0.5, scale: 0.96, ..one }], mut m)
+        assert m[4u64] == 11u8 && m[47u64] == 63u8 && h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
+        ui.engine.sys_encode_surfaces([ui.engine.SurfacePlacement { alpha: 1.5, ..one }], mut m)
+        assert !h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
+        ui.engine.sys_encode_surfaces([ui.engine.SurfacePlacement { scale: 0.0, ..one }], mut m)
+        assert !h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
+        ui.engine.sys_encode_surfaces([one], mut m)
+        m[4u64] = 16u8
         assert !h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
         let many: Vec<ui.engine.SurfacePlacement> = []
         for i in 0u64..70u64 { many.push(ui.engine.SurfacePlacement { slot_id: i.to_u32(), ..one }) }
         ui.engine.sys_encode_surfaces(many.view_of(), mut m)
-        assert m.len() == 64u64 * 48u64
+        assert m.len() == 64u64 * 52u64
         assert h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
     }
 }
