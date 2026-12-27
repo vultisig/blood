@@ -704,6 +704,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             case KeyEvent.KEYCODE_DPAD_RIGHT: key = 63235; break;
             case KeyEvent.KEYCODE_DEL: key = 127; break;
             default:
+                if (typing != 0 && (code == KeyEvent.KEYCODE_PASTE || (code == KeyEvent.KEYCODE_V && e.isCtrlPressed()))) {
+                    if (e.getAction() == KeyEvent.ACTION_DOWN) paste();
+                    return true;
+                }
                 if (typing == 0 || e.isCtrlPressed() || e.isMetaPressed() || e.getUnicodeChar() == 0) return super.dispatchKeyEvent(e);
                 if (e.getAction() == KeyEvent.ACTION_DOWN) commit(new String(Character.toChars(e.getUnicodeChar())), false);
                 return true;
