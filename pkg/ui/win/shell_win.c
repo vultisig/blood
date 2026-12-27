@@ -4072,13 +4072,15 @@ void blood_ui_wait(uint64_t wait_ms) {
     pump_win_messages();
 }
 
-// Windows has no native caret map: pkg/ui/field_offsets.blood lays the line out in Blood
-// over blood_ui_measure_text when this returns 0.
+// For a line whose text must stay nowhere (UI_FACE_SECRET) the caret's places come from the shaper itself. For any other this answers 0, and Blood lays the
+// line out over blood_ui_measure_text, which caches what it measures.
 uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text, uint64_t len, float size,
                                 uint64_t face, const uint64_t *bytes, uint64_t count,
                                 float *out, uint64_t cap) {
-    (void)host; (void)text; (void)len; (void)size; (void)face; (void)bytes; (void)count; (void)out; (void)cap;
-    return 0uLL;
+    if ((face & UI_FACE_SECRET) == 0uLL) return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu) return 0uLL;
+    return ui_text_secret_offsets(ui_gpu_text(s->gpu), text, len, size, (uint32_t)(face & ~(uint64_t)UI_FACE_SECRET), bytes, count, out, cap);
 }
 
 uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {

@@ -71,11 +71,21 @@ static bool sys_visit_wake(void *ptr, void *ctx) {
 }
 static void ui_system_platform_wake(void) { (void)ui_host_table_for_each(&g_shells, sys_visit_wake, NULL); }
 
-// ---- Not on Windows yet ----
+// ---- At Lock: the words that the text caches hold, of every window ----
 
+static bool sys_visit_forget(void *ptr, void *ctx) {
+    (void)ctx;
+    WinShell *s = (WinShell *)ptr;
+    if (s->gpu) ui_text_forget(ui_gpu_text(s->gpu));
+    return false;
+}
+
+// Everything else is not on Windows yet.
 static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_t *data, uint64_t len) {
-    (void)host; (void)key; (void)data; (void)len;
-    return 0u;
+    (void)host; (void)data; (void)len;
+    if (key != UI_SYS_FORGET_TEXTS) return 0u;
+    (void)ui_host_table_for_each(&g_shells, sys_visit_forget, NULL);
+    return 1u;
 }
 static uint64_t ui_system_platform_frame_times(uint64_t host, uint8_t *out, uint64_t cap) { (void)host; (void)out; (void)cap; return 0u; }
 static bool ui_system_platform_date_size(uint32_t size_out[2]) { (void)size_out; return false; }

@@ -1212,6 +1212,76 @@ static bool test_watch_handle(void) {
     return ok;
 }
 
+// How often the text lies in this process's memory, in UTF-8 or UTF-16. It is made up byte by byte, so that the program itself holds none.
+static char secret_at(int i) { return (char)(33 + (i * 37 + 11) % 90); }
+enum { SECRET_LEN = 24 };
+static int copies_in_memory(int *on_stack) {
+    int found = 0;
+#if defined(__x86_64__)
+    // A copy of the text goes through these registers, and a system call may put them in memory (Wine does, above its own stack): no one's copy.
+    __asm__ volatile("pxor %%xmm0,%%xmm0; pxor %%xmm1,%%xmm1; pxor %%xmm2,%%xmm2; pxor %%xmm3,%%xmm3; pxor %%xmm4,%%xmm4; pxor %%xmm5,%%xmm5; pxor %%xmm6,%%xmm6; pxor %%xmm7,%%xmm7;"
+                     "pxor %%xmm8,%%xmm8; pxor %%xmm9,%%xmm9; pxor %%xmm10,%%xmm10; pxor %%xmm11,%%xmm11; pxor %%xmm12,%%xmm12; pxor %%xmm13,%%xmm13; pxor %%xmm14,%%xmm14; pxor %%xmm15,%%xmm15"
+                     ::: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+#endif
+    ULONG_PTR low, high;
+    GetCurrentThreadStackLimits(&low, &high);
+    *on_stack = 0;
+    MEMORY_BASIC_INFORMATION m;
+    for (uint8_t *p = NULL; VirtualQuery(p, &m, sizeof(m)) != 0u; p = (uint8_t *)m.BaseAddress + m.RegionSize) {
+        if (m.State != MEM_COMMIT || (m.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) == 0u || (m.Protect & PAGE_GUARD) != 0u) continue;
+        static uint8_t page[4096 + 64];   // a page and the start of the next
+        for (uint8_t *q = m.BaseAddress, *end = q + m.RegionSize; q < end; q += 4096) {
+            SIZE_T want = (SIZE_T)(end - q) < sizeof(page) ? (SIZE_T)(end - q) : sizeof(page), got = 0u;
+            if (q + 4096 > page && q < page + sizeof(page)) continue;
+            if (!ReadProcessMemory(GetCurrentProcess(), q, page, want, &got)) continue;
+            for (SIZE_T at = 0u; at < 4096u && at < got; at++) {
+                for (int step = 1; step <= 2; step++) {
+                    int i = 0;
+                    while (i < SECRET_LEN / 2 && at + (SIZE_T)(i * step) < got && page[at + (SIZE_T)(i * step)] == (uint8_t)secret_at(i)
+                           && (step == 1 || (at + (SIZE_T)(i * 2) + 1u < got && page[at + (SIZE_T)(i * 2) + 1u] == 0u))) i++;
+                    if (i != SECRET_LEN / 2) continue;
+                    if ((ULONG_PTR)q >= low && (ULONG_PTR)q < high) (*on_stack)++;
+                    else found++;
+                }
+            }
+        }
+        SecureZeroMemory(page, sizeof(page));
+    }
+    return found;
+}
+
+// A shown secret is drawn like any other text, and nothing of it stays: not when it is drawn, not when a caret is looked for in it. The control, the same
+// text as an ordinary run, must be found; and is gone when the texts are to be forgotten.
+static bool test_secret_text(void) {
+    UiText *t = ui_text_create(2.0f);
+    GlyphInst *g = calloc(256u, sizeof(*g)), *h = calloc(256u, sizeof(*h));
+    if (!t || !g || !h) return false;
+    uint8_t text[SECRET_LEN];
+    for (int i = 0; i < SECRET_LEN; i++) text[i] = (uint8_t)secret_at(i);
+    TextRun run = { .rect = { 4.0f, 4.0f, 600.0f, 20.0f }, .size_milli = 14u * 16u, .rgba = { 0u, 0u, 0u, 255u }, .byte_len = SECRET_LEN, .align = UI_RUN_SECRET };
+    ClipRect clips[8] = { 0 };
+    uint32_t cn = 0u, n = ui_text_shape(t, &run, 1u, text, SECRET_LEN, false, g, 0u, 256u, clips, &cn, 8u, 0u);
+    uint64_t at[4] = { 0uLL, 1uLL, 12uLL, SECRET_LEN };
+    float x[4] = { 9.0f, 9.0f, 9.0f, 9.0f };
+    bool stops = ui_text_secret_offsets(t, text, SECRET_LEN, 14.0f, 0u, at, 4uLL, x, 4uLL) == 4uLL && x[0] == 0.0f && x[1] > 0.0f && x[2] > x[1] && x[3] > x[2];
+    SecureZeroMemory(text, sizeof(text));
+    int dead = 0, dead2 = 0, dead3 = 0, left = copies_in_memory(&dead);
+    for (int i = 0; i < SECRET_LEN; i++) text[i] = (uint8_t)secret_at(i);
+    run.align = 0u; cn = 0u;
+    uint32_t plain = ui_text_shape(t, &run, 1u, text, SECRET_LEN, false, h, 0u, 256u, clips, &cn, 8u, 0u);
+    bool same = n == plain && n > 0u && memcmp(g, h, n * sizeof(*g)) == 0;
+    float all = ui_text_measure(t, 2.0f, text, SECRET_LEN, 14.0f, 0u, NULL, 0u);
+    bool width = fabsf(all - x[3]) < 0.01f;
+    SecureZeroMemory(text, sizeof(text));
+    int control = copies_in_memory(&dead2);
+    ui_text_forget(t);
+    int forgotten = copies_in_memory(&dead3);
+    ui_text_destroy(t); free(g); free(h);
+    bool ok = stops && left == 0 && same && width && control > 0 && forgotten == 0;
+    printf("smoke_shell_win[secret_text]: stops=%d left=%d (%d in dead frames) same=%d width=%d control=%d forgotten=%d -> %s\n", stops, left, dead, same, width, control, forgotten, ok ? "ok" : "FAILED");
+    return ok;
+}
+
 // -----------------------------------------------------------------------------
 // 5. Real hidden Win32 HWND + DirectComposition + DWM + Display Metrics + Handle Leak Check
 // -----------------------------------------------------------------------------
@@ -2096,6 +2166,7 @@ int main(void) {
     ok &= test_uia_provider_com();
     ok &= test_clipboard_utf8();
     ok &= test_secret_clipboard();
+    ok &= test_secret_text();
     ok &= test_watch_handle();
     ok &= test_live_hidden_win32_dcomp_and_leaks();
     ok &= test_set_logical_size_clamp();

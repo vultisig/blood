@@ -158,6 +158,7 @@ struct UiText {
     uint32_t               sc_text_used;
     uint64_t               shape_cache_hits;
     uint64_t               shape_cache_misses;
+    bool                   secret; // what is shaped now is a secret: never looked for in the cache, never put there
 };
 
 static DWRITE_FONT_WEIGHT map_weight(uint32_t w) {
@@ -187,6 +188,23 @@ static void clear_shape_cache(UiText *t) {
     t->sc_text_used = 0u;
 }
 
+// What shaping one text leaves in the buffers that every text shares. DirectWrite's own are not in reach.
+static void wipe_scratch(UiText *t) {
+    if (t->u16_buf) SecureZeroMemory(t->u16_buf, (size_t)t->u16_cap * sizeof(*t->u16_buf));
+    if (t->sh_cmap) SecureZeroMemory(t->sh_cmap, (size_t)t->sh_text_cap * sizeof(*t->sh_cmap));
+    if (t->sh_gids) SecureZeroMemory(t->sh_gids, (size_t)t->sh_glyph_cap * sizeof(*t->sh_gids));
+    if (t->sh_advs) SecureZeroMemory(t->sh_advs, (size_t)t->sh_glyph_cap * sizeof(*t->sh_advs));
+    SecureZeroMemory(t->shaped, sizeof(t->shaped));
+}
+
+void ui_text_forget(UiText *t) {
+    if (!t) return;
+    if (t->sc_text) SecureZeroMemory(t->sc_text, SHAPE_CACHE_TEXT_CAP);
+    if (t->sc_glyphs) SecureZeroMemory(t->sc_glyphs, SHAPE_CACHE_GLYPH_CAP * sizeof(*t->sc_glyphs));
+    clear_shape_cache(t);
+    wipe_scratch(t);
+}
+
 static bool ensure_u16_scratch(UiText *t, uint32_t need) {
     if (!t || need == 0u) return false;
     if (need <= t->u16_cap) return true;
@@ -197,6 +215,7 @@ static bool ensure_u16_scratch(UiText *t, uint32_t need) {
     }
     WCHAR *buf = malloc((size_t)cap * sizeof(WCHAR));
     if (!buf) return false;
+    if (t->u16_buf) SecureZeroMemory(t->u16_buf, (size_t)t->u16_cap * sizeof(WCHAR));
     free(t->u16_buf);
     t->u16_buf = buf;
     t->u16_cap = cap;
@@ -1221,7 +1240,7 @@ static uint32_t shape_cached(
     uint32_t home = shape_cache_home(face_slot, rev, em_q4, h);
 
     uint32_t empty_ix = SHAPE_CACHE_SLOTS;
-    for (uint32_t probe = 0u; probe < SHAPE_CACHE_PROBES; probe++) {
+    for (uint32_t probe = 0u; probe < SHAPE_CACHE_PROBES && !t->secret; probe++) {
         uint32_t ix = (home + probe) & (SHAPE_CACHE_SLOTS - 1u);
         const ShapeCacheEntry *e = &t->sc_entries[ix];
         if (!e->used) {
@@ -1250,7 +1269,7 @@ static uint32_t shape_cached(
     *out_width_px = tw;
     *out_glyphs = t->shaped;
 
-    if (all_interned && n <= SHAPE_CACHE_GLYPH_CAP && utf8_len <= SHAPE_CACHE_TEXT_CAP) {
+    if (!t->secret && all_interned && n <= SHAPE_CACHE_GLYPH_CAP && utf8_len <= SHAPE_CACHE_TEXT_CAP) {
         if (empty_ix == SHAPE_CACHE_SLOTS
             || t->sc_glyph_used + n > SHAPE_CACHE_GLYPH_CAP
             || t->sc_text_used + utf8_len > SHAPE_CACHE_TEXT_CAP) {
@@ -1568,11 +1587,14 @@ static uint32_t text_shape_impl(
         float em_px = size_pt * t->scale;
 
         const uint8_t *utf8 = text_bytes + tr->byte_off;
-        if ((tr->align & UI_RUN_TRIM_CAP) == 0u && tr->rect[3] > size_pt * 2.2f) {
+        // A secret has one line.
+        t->secret = (tr->align & 0x03u) == UI_RUN_SECRET;
+        if (!t->secret && (tr->align & UI_RUN_TRIM_CAP) == 0u && tr->rect[3] > size_pt * 2.2f) {
             emit_wrapped(t, &em, fslot, utf8, tr->byte_len, em_px, tr);
         } else {
             emit_line(t, &em, fslot, utf8, tr->byte_len, em_px, tr);
         }
+        if (t->secret) { wipe_scratch(t); t->secret = false; }
     }
     return em.n - start;
 }
@@ -1654,6 +1676,42 @@ float ui_text_measure(
         drop_slot(&temp_slot);
     }
     return width_px / sc;
+}
+
+// Hebrew, Arabic and what else runs from the right: the shaper above draws from the left alone.
+static bool runs_from_right(const WCHAR *w, uint32_t n) {
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t c = w[i];
+        if ((c >= 0x0590u && c <= 0x08FFu) || (c >= 0xFB1Du && c <= 0xFDFFu) || (c >= 0xFE70u && c <= 0xFEFEu) || (c >= 0xD802u && c <= 0xD803u) || (c >= 0xD83Au && c <= 0xD83Bu)) return true;
+    }
+    return false;
+}
+
+uint64_t ui_text_secret_offsets(UiText *t, const uint8_t *text, uint64_t len, float size_pt, uint32_t face, const uint64_t *bytes, uint64_t count, float *out, uint64_t cap) {
+    if (!t || !text || len == 0u || len > 0x100000u || !bytes || !out || count == 0u || count > cap || !isfinite(size_pt) || size_pt <= 0.0f) return 0u;
+    uint32_t slot = ui_win_sanitize_caller_face(face);
+    if (!t->slots[slot].set) slot = 0u;
+    if (!t->slots[slot].set || !ensure_u16_scratch(t, (uint32_t)len + 1u)) return 0u;
+    float em_px = (size_pt < 6.0f ? 6.0f : size_pt) * t->scale, width = 0.0f;
+    uint32_t wlen = 0u;
+    uint64_t done = 0u;
+    if (utf8_to_utf16_buf(text, len, t->u16_buf, t->u16_cap, &wlen) && wlen > 0u && !runs_from_right(t->u16_buf, wlen)) {
+        uint32_t n = shape_utf16(t, &t->slots[slot], t->u16_buf, wlen, em_px, false, &width, NULL);
+        uint64_t at = 0u;    // of the UTF-8
+        uint32_t unit = 0u;  // the same place in UTF-16
+        for (; done < count; done++) {
+            if (bytes[done] < at || bytes[done] > len) { done = 0u; break; }
+            for (; at < bytes[done]; at++) {
+                uint8_t b = text[at];
+                if ((b & 0xC0u) != 0x80u) unit += b >= 0xF0u ? 2u : 1u;
+            }
+            float x = 0.0f;
+            for (uint32_t g = 0u; g < n; g++) if ((t->shaped[g].u16_cluster & ~UI_CLUSTER_SPACE) < unit) x += t->shaped[g].adv;
+            out[done] = x / t->scale;
+        }
+    }
+    wipe_scratch(t);
+    return done == count ? done : 0u;
 }
 
 bool ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]) {

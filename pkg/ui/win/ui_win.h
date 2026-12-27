@@ -103,6 +103,10 @@ void           ui_text_set_scale(UiText *t, float scale);
 void           ui_text_begin_frame(UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 bool           ui_text_has_icon_face(const UiText *t);
+// Empties and wipes what the text caches and buffers hold.
+void           ui_text_forget(UiText *t);
+// Where the caret goes in a line at each of `bytes`, rising, as it is drawn, in points; nothing of the line is kept. 0: no answer (it runs from the right).
+uint64_t       ui_text_secret_offsets(UiText *t, const uint8_t *text, uint64_t len, float size_pt, uint32_t face, const uint64_t *bytes, uint64_t count, float *out, uint64_t cap);
 // The code of the symbol of that name in the app's own font (UI_FACE_SYMBOLS); 0: it has none.
 uint32_t       ui_text_symbol_code(const UiText *t, const uint8_t *name, uint32_t len);
 // Returns DWRITE_FONT_STYLE (0 normal, 1 oblique, 2 italic) for a registered slot, or UINT32_MAX if unset.
