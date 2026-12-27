@@ -634,6 +634,12 @@ fn take_system<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, move got
                 r.system.queue.push(.DatePicked { slot, day })
             }
         }
+        .Caret { host, rev } => {
+            for i in 0u64..r.live.len() {
+                if r.live[i].sh.host_handle() != host || !r.live[i].sh.core.caret_taken(rev) { continue }
+                r.live[i].session.scene.pending = r.live[i].session.scene.pending.join(.Paint)
+            }
+        }
         .Quit => { let _ = handle_quit_request(mut r, .App) }
     }
 }

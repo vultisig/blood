@@ -746,7 +746,18 @@ static uint64_t sys_drag_picture(uint64_t host, const uint8_t *data, uint64_t le
 - (BOOL)isFlipped { return YES; }
 @end
 
+// Holds the system's caret and lets clicks through.
+@interface UiCaretBox : NSView
+@end
+
+@implementation UiCaretBox
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)isAccessibilityElement { return NO; }
+@end
+
 static bool sys_over_overlay(NSView *view) {
+    // Beside the metal view only the caret of a field in an overlay lies; others are inside it.
+    if ([view isKindOfClass:[UiCaretBox class]]) return true;
     return [view isKindOfClass:[UiSurfaceBox class]] && ((UiSurfaceBox *)view).over;
 }
 
@@ -1095,6 +1106,81 @@ static uint64_t sys_set_countdowns(uint64_t host, const uint8_t *data, uint64_t 
     if (!s || s->headless || !s->window || !s->metal_view) return 0u;
     s->countdowns_told = len > 0u ? [NSData dataWithBytes:data length:len] : nil;
     sys_make_countdowns(s);
+    return 1u;
+}
+
+// ---- The caret at rest ----
+
+static void sys_caret_key(MacShell *s, bool key) {
+    // As a text field of the system's: none in a window that does not get the keys.
+    s->caret.displayMode = key ? NSTextInsertionIndicatorDisplayModeAutomatic : NSTextInsertionIndicatorDisplayModeHidden;
+}
+
+// Shows it where the last message says, if it is shown at all: for another zoom or display too.
+static void sys_put_caret(MacShell *s) {
+    [s->caret_view removeFromSuperview];
+    s->caret_view = nil;
+    s->caret = nil;
+    if (!s->caret_told || !s->window || !s->metal_view) return;
+    UiSysReader r = ui_sys_reader(s->caret_told.bytes, s->caret_told.length);
+    UiSysCaret ct;
+    if (!ui_sys_caret(&r, &ct)) return;
+    const CGFloat k = s->ui_scale > 0.0f ? (CGFloat)s->ui_scale : 1.0;
+    NSRect at = NSMakeRect((CGFloat)ct.rect[0] * k, (CGFloat)ct.rect[1] * k, (CGFloat)ct.rect[2] * k, (CGFloat)ct.rect[3] * k);
+    NSView *root = s->window.contentView;
+    if (ct.overlay == 1u) at = [root convertRect:at fromView:s->metal_view];
+    UiCaretBox *v = [[UiCaretBox alloc] initWithFrame:at];
+    v.wantsLayer = YES;
+    NSTextInsertionIndicator *caret = [[NSTextInsertionIndicator alloc] initWithFrame:v.bounds];
+    CGColorRef ink = sys_ink(ct.ink);
+    NSColor *color = ink ? [NSColor colorWithCGColor:ink] : nil;
+    if (color) caret.color = color;
+    CGColorRelease(ink);
+    [v addSubview:caret];
+    if (ct.overlay == 1u) {
+        // Above Blood's overlay layer, which lies over what is in the metal view.
+        v.autoresizingMask = NSViewMinYMargin;
+        [root addSubview:v positioned:NSWindowAbove relativeTo:nil];
+        sys_stack(s, root);
+    } else {
+        [s->metal_view addSubview:v];
+    }
+    s->caret_view = v;
+    s->caret = caret;
+    sys_caret_key(s, s->window.isKeyWindow);
+}
+
+static void sys_make_caret(MacShell *s) {
+    if (s->caret_view) sys_put_caret(s);
+}
+
+static uint64_t sys_set_caret(uint64_t host, const uint8_t *data, uint64_t len) {
+    uint32_t rev = 0u;
+    {
+        BORROW_SHELL(s, host);
+        if (!s || s->headless || !s->window || !s->metal_view) return 0u;
+        [s->caret_view removeFromSuperview];
+        s->caret_view = nil;
+        s->caret = nil;
+        s->caret_told = len > 0u ? [NSData dataWithBytes:data length:len] : nil;
+        if (len == 0u) return 1u;
+        UiSysReader r = ui_sys_reader(data, len);
+        rev = ui_sys_u32(&r);
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)UI_SYS_CARET_REST_NS), dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            {
+                BORROW_SHELL(s, host);
+                if (!s || !s->caret_told || s->caret_view) return;
+                UiSysReader r = ui_sys_reader(s->caret_told.bytes, s->caret_told.length);
+                if (ui_sys_u32(&r) != rev) return;
+                sys_put_caret(s);
+                if (!s->caret_view) return;
+            }
+            // Over Blood's own, which goes with its next frame.
+            (void)ui_system_emit_caret(host, rev);
+        }
+    });
     return 1u;
 }
 
@@ -1470,6 +1556,7 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
             case UI_SYS_SURFACES:      return sys_set_surfaces(host, data, len);
             case UI_SYS_SPINS:         return sys_set_spins(host, data, len);
             case UI_SYS_COUNTDOWNS:    return sys_set_countdowns(host, data, len);
+            case UI_SYS_CARET:         return sys_set_caret(host, data, len);
             case UI_SYS_FRAME_NAME:    return sys_frame_name(host, data, len);
             case UI_SYS_FOCUS_SURFACE: return sys_focus_surface(host, data, len);
             case UI_SYS_DRAG_FILE:     return len > 0u ? sys_drag_file(host, data, len) : 0u;

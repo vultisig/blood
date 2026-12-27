@@ -162,6 +162,10 @@ typedef struct MacShell {
     // The same of UI_SYS_COUNTDOWNS.
     NSMutableArray<NSView *> *countdowns;
     NSData *countdowns_told;
+    // The system's caret where Blood's stands still (UI_SYS_CARET), in a view that takes no clicks.
+    NSView *caret_view;
+    NSTextInsertionIndicator *caret;
+    NSData *caret_told;
     // Native glass and frost behind the whole window, made the first time blood_ui_set_glass asks
     // for them; glass_native says glass_view is an NSGlassEffectView rather than its fallback.
     NSView            *glass_view;
@@ -256,6 +260,8 @@ static NSString       *g_app_title = nil;
 static void sys_start(void);
 static void sys_make_spins(MacShell *s);
 static void sys_make_countdowns(MacShell *s);
+static void sys_make_caret(MacShell *s);
+static void sys_caret_key(MacShell *s, bool key);
 static void sys_note_input(NSEvent *e);
 static void sys_unwatch_surfaces(MacShell *s);
 static void sys_rescaled(MacShell *s);
@@ -1709,6 +1715,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     if (fabsf(scale - prev_scale) > 0.001f) {
         sys_make_spins(s);
         sys_make_countdowns(s);
+        sys_make_caret(s);
         s->sync_next_present = true;
         float ui_sc = (s->ui_scale > 0.0f) ? s->ui_scale : 1.0f;
         NSSize sz = self.bounds.size;
@@ -2340,6 +2347,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
             shell_clear_pointer_latch(s);
             win = s->window;
             resync = s->tabbed || g_close_menu_tabbed || g_close_menu_desired;
+            sys_caret_key(s, false);
             inbox_push(s, (HostEvent){ .kind = UI_EV_BLUR, .t_ns = shell_now_ns(s) });
             post_wakeup_event();
         }
@@ -2356,6 +2364,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
             have = true;
             tabbed = s->tabbed;
             (void)shell_sync_fullscreen_toolbar(s, s->window);
+            sys_caret_key(s, true);
             inbox_push(s, (HostEvent){ .kind = UI_EV_FOCUS, .t_ns = shell_now_ns(s) });
             post_wakeup_event();
         }
@@ -2472,6 +2481,9 @@ static void detach_appkit(MacShell *s) {
     s->spins_told = nil;
     s->countdowns = nil;
     s->countdowns_told = nil;
+    s->caret_view = nil;
+    s->caret = nil;
+    s->caret_told = nil;
     ui_system_forget_host(s->handle);
     s->metal_view = nil;
     s->vibrancy = nil;
@@ -4639,6 +4651,7 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     @autoreleasepool {
         sys_make_spins(s);
         sys_make_countdowns(s);
+        sys_make_caret(s);
         sys_rescaled(s);
         if (!s->is_panel && s->metal_view) {
             // Reuse the live resize path for logical bounds, hit testing and

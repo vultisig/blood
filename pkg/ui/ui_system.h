@@ -30,8 +30,8 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 //   Keys    1..31  system: 1..14 set, 16..21 get; 15 and 22..31 are free
 //           32..63 accessibility and input: 32, 33
 //           64..95 frame recorder: 64..67
-//           96..127 motion that the host carries out: 96, 97
-//   Records (UI_SYS_EV_*) 1..10
+//           96..127 motion that the host carries out: 96..98
+//   Records (UI_SYS_EV_*) 1..11
 //   Events of the inbox (ui_host_abi.h, ui_inbox.h, window/core.blood) 1..21 and 256; 22 is set
 //           aside for accessibility, 23 for secure text; the runner's own 0x4002
 // system_host_test.c does not compile when two keys are the same.
@@ -71,6 +71,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_FRAME_TIMES 66u
 #define UI_SYS_SPINS        96u // strokes that move by themselves, UiSysSpin each; without data: none, and answers whether the host can
 #define UI_SYS_COUNTDOWNS   97u // seconds left that run by themselves, UiSysCountdown each; without data: none, and answers whether the host can
+#define UI_SYS_CARET        98u // UiSysCaret, or nothing: none. Without data too it answers whether the host can
 #define UI_SYS_FRAME_WANTED 67u // 1 when BLOOD_UI_FRAMES names a file
 #define UI_SYS_FRAME_TIME_BYTES 24u // u64 frame number, u64 ns when shown (0: not known, all ones: never, one less: UI_FRAME_UNCHANGED), u64 ns on the GPU
 #define UI_SYS_PICTURE_BYTES 20u // key | token << 32: taken once copied
@@ -129,6 +130,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_EV_REOPEN       8u // u8 1 when a window is showing (Dock click, second launch)
 #define UI_SYS_EV_QUIT         9u // the app is asked to quit and no window is open
 #define UI_SYS_EV_DATE         10u // u32 slot, u32 year, u32 month, u32 day, u32 u32 host low, high
+#define UI_SYS_EV_CARET        11u // u32 rev, u32 u32 host low, high: the host shows the caret of place `rev`
 
 #define UI_LOOK_DARK            1u
 #define UI_LOOK_REDUCE_MOTION   2u
@@ -218,6 +220,15 @@ typedef struct UiSysCountdown {
     float x, y, radius, half_w, size, ink[4], late[4], text[4];
     uint32_t period, last;
 } UiSysCountdown;
+
+// Where the caret stands, in points of the window. After UI_SYS_CARET_REST_NS without another one the
+// host may show its own there, and says so with UI_SYS_EV_CARET. `ink` linear sRGB, premultiplied.
+#define UI_SYS_CARET_BYTES   40u
+#define UI_SYS_CARET_REST_NS 500000000uLL
+typedef struct UiSysCaret {
+    uint32_t rev, overlay; // 1: in a `Style.overlay` box
+    float    rect[4], ink[4];
+} UiSysCaret;
 
 // Supplied by the host. `set` sees only messages ui_system_check accepted; `wake` makes the
 // app's event wait return, after an event was queued.
@@ -418,6 +429,17 @@ static inline bool ui_sys_countdown(UiSysReader *r, UiSysCountdown *out) {
     return !r->bad;
 }
 
+static inline bool ui_sys_caret(UiSysReader *r, UiSysCaret *out) {
+    out->rev = ui_sys_u32(r);
+    out->overlay = ui_sys_u32(r);
+    for (int i = 0; i < 4; i++) out->rect[i] = ui_sys_f32(r);
+    for (int i = 0; i < 4; i++) out->ink[i] = ui_sys_f32(r);
+    bool ok = out->overlay <= 1u && out->rect[2] > 0.0f && out->rect[3] > 0.0f;
+    for (int i = 0; i < 4; i++) ok = ok && out->ink[i] >= 0.0f && out->ink[i] <= 1.0f;
+    if (!ok) r->bad = true;
+    return !r->bad;
+}
+
 // The arc's way through one period: how much of it is seen (`level`, 1 all round) at each `at`, 0 to 1
 // of the period, and in a straight line between. Returns how many, UI_SYS_COUNTDOWN_KEYS at most.
 static inline uint32_t ui_sys_countdown_keys(uint32_t period, float *at, float *level) {
@@ -467,7 +489,7 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
     if (key == UI_SYS_FIELD_TEXT) return len <= UI_SYS_FIELD_TEXT_MAX;
     if (key == UI_SYS_CARET_MOVED || key == UI_SYS_FORGET_TEXTS) return len == 0u;
     if (key == UI_SYS_TEXT_AREA) return len == 8u || len >= 32u; // The area itself checks the rest, against the text it has.
-    if (len == 0u) return (key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE) || key == UI_SYS_FRAME_LOG || key == UI_SYS_SPINS || key == UI_SYS_COUNTDOWNS;
+    if (len == 0u) return (key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE) || key == UI_SYS_FRAME_LOG || key == UI_SYS_SPINS || key == UI_SYS_COUNTDOWNS || key == UI_SYS_CARET;
     // A name for the user's settings: letters, digits, '.', '-' and '_'.
     if (key == UI_SYS_FRAME_NAME) {
         UiSysStr name = ui_sys_str(&r);
@@ -516,6 +538,10 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
             uint32_t n = 0u;
             while (ui_sys_spin(&r, &sp)) if (++n > UI_SYS_MAX_SPINS) return false;
             return !r.bad;
+        }
+        case UI_SYS_CARET: {
+            UiSysCaret ct;
+            return ui_sys_caret(&r, &ct) && r.at == r.end;
         }
         case UI_SYS_COUNTDOWNS: {
             UiSysCountdown cd;
@@ -642,6 +668,12 @@ static inline bool ui_system_emit_date(uint64_t host, uint32_t slot, uint32_t ye
     uint8_t *at = sys_put_u32(sys_put_u32(head + 1, slot), year);
     at = sys_put_u32(sys_put_u32(at, month), day);
     sys_put_u32(sys_put_u32(at, (uint32_t)host), (uint32_t)(host >> 32));
+    return sys_emit(head, sizeof(head), NULL, 0u, false);
+}
+
+static inline bool ui_system_emit_caret(uint64_t host, uint32_t rev) {
+    uint8_t head[13] = { UI_SYS_EV_CARET };
+    sys_put_u32(sys_put_u32(sys_put_u32(head + 1, rev), (uint32_t)host), (uint32_t)(host >> 32));
     return sys_emit(head, sizeof(head), NULL, 0u, false);
 }
 

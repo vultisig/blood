@@ -151,6 +151,31 @@ test "a countdown crosses as the hosts read it" {
     }
 }
 
+test "a caret crosses as the hosts read it, and their word on it as Blood does" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if std.os.target_os() == 2u8 { return }
+        let td = std.r#test.TempDir.with_prefix("ui_system_caret")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bin: str = td.join("system_host_test")?
+        let dir: str = td.join(".")?
+        assert h_code(h_run(["clang", "-std=c23", "-O1", "-Ipkg/ui", "pkg/ui/system_host_test.c", "-o", bin.clone()])?) == 0i32
+        let m: Vec<u8> = []
+        ui.engine.sys_encode_caret(.Some(ui.engine.HostCaret { x: 10.0, y: 20.0, w: 1.5, h: 14.0, ink: [0.1, 0.1, 0.1, 0.9], overlay: true }), 0x01020304u32, mut m)
+        assert m.len() == 40u64 && m[0u64] == 4u8 && m[3u64] == 1u8 && m[4u64] == 1u8
+        assert h_accepts(bin, dir, ui.engine.SYS_CARET, m)?
+        ui.engine.sys_encode_caret(.None, 5u32, mut m)
+        assert m.is_empty()
+        let taken: [u8; 13] = [11u8, 9u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+        assert ui.engine.sys_decode(taken) == .Some(.Caret { host: 0x0000000100000005u64, rev: 9u32 })
+        assert ui.engine.sys_decode(taken[0u64..12u64]) is .None
+        let inc = std.sys.Fs.read_text("pkg/ui/mac/system_mac.inc")?
+        // Half a second on, only if no other place came meanwhile; and first shown, then said.
+        assert inc.contains("                if (ui_sys_u32(&r) != rev) return;\n                sys_put_caret(s);")
+        let shell = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        assert shell.contains("sys_caret_key(s, false);") && shell.contains("sys_caret_key(s, true);") && shell.contains("        sys_make_caret(s);\n        sys_rescaled(s);")
+    }
+}
+
 test "the Mac makes a countdown again when the zoom, the display or the clock changes" {
     provide { std.sys.FsSys, std.sys.SystemFs } {
         let shell = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
