@@ -1,3 +1,5 @@
+// memset_s is there only for who asks for it, before the first header.
+#define __STDC_WANT_LIB_EXT1__ 1
 #import "BloodView.h"
 #import "BloodApp.h"
 #import "../mac/ui_abi.h"
