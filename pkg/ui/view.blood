@@ -1662,6 +1662,9 @@ pub struct DragEvent {
     pub dx: f32
     pub dy: f32
     pub rect: ui.Rect
+    /// The pointer was more than 4 pt from its press at some time, or let go when the control was no
+    /// longer under it. An `End` without it is what would have been a click (`View.on_pull`).
+    pub pulled: bool = false
 }
 
 /// Horizontal pointer position normalized to `[0.0, 1.0]` across `ev.rect.w`.
@@ -1692,7 +1695,9 @@ pub fn DragEvent.ratio_y(ev: ui.DragEvent) -> f32 {
 /// While pressed, `send` receives `Start`, `Move` (even outside the control), `End`, and `Cancel`
 /// events carrying logical coordinates and the control's presented rect at press time. Returning
 /// `.Some(msg)` dispatches `msg`; returning `.None` leaves app state untouched. Releasing a
-/// dragged control suppresses its pointer click message (keyboard `Activate` still fires it).
+/// dragged control suppresses its pointer click message, even if the pointer never moved (keyboard
+/// `Activate` still fires it): a slider's press has already set its value. For a control that is
+/// clicked and can also be dragged away, use `View.on_pull`.
 /// If called more than once on the same node, the first handler wins (unlike `View.on_click`).
 /// Pair drag-only nodes with `on_click` or `key` bindings for keyboard accessibility.
 /// During scratch drag probes, container `body` closures outside this target's ancestor path
@@ -1703,6 +1708,24 @@ pub fn View.on_drag<Msg>(mut v: ui.View<Msg>, send: |ui.DragEvent| -> Option<Msg
     if ui.engine.mark_draggable_last(mut v) {
         if ui.engine.take_drag_event(mut v) is .Some(ev) {
             if send(ev) is .Some(msg) { v.reply = .Some(move msg) }
+        }
+    }
+}
+
+/// As `View.on_drag`, for a control that is clicked and can also be pulled away, such as a file's row.
+/// Until the pointer is more than 4 pt from where it was pressed, `send` hears nothing; released
+/// there, on the control, the control's own message is sent, as by a click without a drag handler.
+/// After that `send` hears `Move`, `End` and `Cancel`, never `Start`, and no click follows. Call it
+/// after the button or `View.on_click` whose message it keeps. A control without a message sends none.
+@inline
+pub fn View.on_pull<Msg: std.Clone>(mut v: ui.View<Msg>, send: |ui.DragEvent| -> Option<Msg>) {
+    if ui.engine.mark_draggable_last(mut v) {
+        if ui.engine.take_drag_event(mut v) is .Some(ev) {
+            if ev.pulled {
+                if send(ev) is .Some(msg) { v.reply = .Some(move msg) }
+            } else if ev.kind is .End {
+                v.reply = ui.engine.last_scoped_msg(v)
+            }
         }
     }
 }
@@ -2028,6 +2051,13 @@ pub fn mark_draggable_last<Msg>(mut v: ui.View<Msg>) -> bool {
     v.decl.has_routes = true
     v.memo_edit(ix)
     true
+}
+
+/// The click message of the target scoped node in `v`.
+pub fn last_scoped_msg<Msg: std.Clone>(v: ui.View<Msg>) -> Option<Msg> {
+    let .Some(node) = ui.last_scoped_node(v) else { return .None }
+    let .Some(at) = v.decl.msg[node.to_u64()] else { return .None }
+    .Some(v.msgs[at.to_u64()].clone())
 }
 
 /// Consumes `v.drag_request` if it targets the current scoped node in `v`.
