@@ -474,11 +474,12 @@ priv fn meter_on(mut s: Meter, move msg: f32, move cmds: ui.Cmds<f32>) -> ui.Cmd
     cmds
 }
 
-fn aligned(w: ui.Scene<f32>, sh: ui.Window, id: ui.Id, y: f32) {
+/// Drawn, picked and ringed at `y`; a reader is told `told`, where it will stand.
+fn aligned(w: ui.Scene<f32>, sh: ui.Window, id: ui.Id, y: f32, told: f32) {
     let .Some(i) = w.slab.shown.find(id) else { assert false; return }
     let pose = w.slab.shown.presented[i]
     let .Some(node) = w.a11y.node(id) else { assert false; return }
-    assert pose == ui.Rect.new(0.0, y, 55.0, 20.0) && node.bounds == pose
+    assert pose == ui.Rect.new(0.0, y, 55.0, 20.0) && node.bounds == ui.Rect.new(0.0, told, 55.0, 20.0)
     assert w.slab.out.hits.len() == 1 && w.slab.out.hits[0].at == pose
     assert w.pick(.Control, 45.0, y + 1.0) == w.control(id)
     assert w.slab.shown.focus_anchor == i.to_u32() && sh.core.fb.quads.len() == 2
@@ -488,7 +489,7 @@ fn aligned(w: ui.Scene<f32>, sh: ui.Window, id: ui.Id, y: f32) {
     assert rect[0] == pose.x && rect[1] == pose.y && rect[2] == pose.w && rect[3] == pose.h
 }
 
-test "paint-only value, checked and settled position invalidate Access against the same sealed pose" {
+test "paint-only value and checked invalidate Access, and a move tells it once where it ends" {
     let w = ui.Scene.open<f32>(16, 150.0, 100.0)
     let sh = ui.Window.headless(.Dark)
     let app = Meter {}
@@ -498,7 +499,7 @@ test "paint-only value, checked and settled position invalidate Access against t
     w.input_with(mut app, .Focus(id), meter_draw, meter_on)
     assert w.step_with(app, mut sh, text, meter_draw) is .Paint
     assert w.a11y.diffs == 1
-    aligned(w, sh, id, 0.0)
+    aligned(w, sh, id, 0.0, 0.0)
     let at = w.slab.v.decl.marks[0].value_at.to_u64()
     w.slab.v.decl.bytes[at] = 50u8
     w.pending = .Paint
@@ -511,7 +512,9 @@ test "paint-only value, checked and settled position invalidate Access against t
     ui.dispatch_with(mut w, mut app, 30.0, meter_draw, meter_on)
     let _ = w.step_with(app, mut sh, text, meter_draw)
     assert w.slab.shown.moving
-    aligned(w, sh, id, 0.0)
+    // In the first frame, once for all of the way.
+    aligned(w, sh, id, 0.0, 30.0)
+    assert w.a11y.update.nodes.len() == 1
     let updates = sh.core.a11y_updates
     let diffs = w.a11y.diffs
     w.input_with(mut app, .Tick { now_ns: 16_666_667 }, meter_draw, meter_on)
@@ -519,13 +522,14 @@ test "paint-only value, checked and settled position invalidate Access against t
     w.input_with(mut app, .Tick { now_ns: 2_000_000_000 }, meter_draw, meter_on)
     assert w.step_with(app, mut sh, text, meter_draw) is .Paint && w.slab.ran.len() == 2
     assert !w.slab.shown.moving && w.a11y.diffs == diffs + 1
-    assert w.a11y.update.nodes.len() == 1 && sh.core.a11y_updates == updates + 1
-    aligned(w, sh, id, 30.0)
+    // It stands where it was said to: nothing new.
+    assert w.a11y.update.is_empty() && sh.core.a11y_updates == updates
+    aligned(w, sh, id, 30.0, 30.0)
     w.pending = .Paint
     let _ = w.step_with(app, mut sh, text, meter_draw)
     assert w.a11y.update.is_empty() && w.a11y.diffs == diffs + 1
 }
-test "a settled translation reaches Access even while another track is busy" {
+test "a translation reaches Access as it starts, whatever other track is busy" {
     let w = ui.Scene.open<f32>(16, 150.0, 100.0)
     let sh = ui.Window.headless(.Dark)
     let app = Meter {}
@@ -535,13 +539,13 @@ test "a settled translation reaches Access even while another track is busy" {
     ui.dispatch_with(mut w, mut app, 30.0, meter_draw, meter_on)
     let _ = w.step_with(app, mut sh, text, meter_draw)
     let .Some(start) = w.a11y.node(id) else { assert false; return }
-    assert start.bounds.y == 0.0
+    assert start.bounds.y == 30.0
     // A later independent fade is still waiting for its start.
     w.motion.to(ui.key("root"), .Alpha, ui.motion.Pose { x: 1.0, v: 0.0 }, 0.7, 3_000_000_000)
     w.input_with(mut app, .Tick { now_ns: 2_000_000_000 }, meter_draw, meter_on)
     assert w.step_with(app, mut sh, text, meter_draw) is .Paint && w.slab.shown.moving
     let .Some(rest) = w.a11y.node(id) else { assert false; return }
-    assert rest.bounds.y == 30.0 && w.a11y.update.nodes.len() == 1
+    assert rest.bounds.y == 30.0 && w.a11y.update.is_empty()
 }
 
 const COLUMNS: [str; 5] = ["A", "B", "C", "D", "E"]
