@@ -349,6 +349,46 @@ priv fn resolve_hover_node(decl: ui.engine.Decl, eph: ui.engine.Ephemera, st: ui
     (node_state, p_alpha * st.opacity_window.apply(eff_op), has_fx)
 }
 
+/// Row `i` as it is once nothing moves any more: the same as the loop of `commit` does, without tracks.
+@budget(max_heap_allocs: 0)
+priv fn push_rest(decl: ui.engine.Decl, eph: ui.engine.Ephemera, i: u64, l: ui.Rect, state: u8, show_focus: bool, t_ns: u64, mut shown: ui.engine.Shown) {
+    let st = decl.style_of(i)
+    let r = l
+    let clip = ui.Rect.zero()
+    let alpha: f32 = 1.0
+    let by: [f32; 2] = [1.0, 1.0]
+    let p_node = decl.parent[i]
+    if p_node != ui.NO_NODE {
+        let p = p_node.to_u64()
+        let (at, was) = (shown.rest_at[p], shown.laid[p])
+        by = shown.rest_scale[p]
+        alpha = shown.rest_alpha[p]
+        clip = shown.rest_clip[p]
+        let scrolls = decl.kind[p] is ui.engine.Kind.Scroll
+        let lists = decl.kind[p] is ui.engine.Kind.List { at: _ }
+        let dy: f32 = if scrolls { eph.scroll_at(decl.id[p], t_ns).x } else { 0.0 }
+        if decl.clips_children(p) || scrolls || lists {
+            let (inner, _) = inner_clip_box(shown.style[p], at)
+            clip = clip_to(clip, inner)
+        }
+        r.x = at.x + (l.x - was.x) * by[0]
+        r.y = at.y + (l.y - was.y - dy) * by[1]
+    }
+    r.x += l.w * by[0] * (1.0 - st.scale) * st.anchor_x
+    r.y += l.h * by[1] * (1.0 - st.scale) * st.anchor_y
+    by = [by[0] * st.scale, by[1] * st.scale]
+    r.w = l.w * by[0]
+    r.h = l.h * by[1]
+    let op = ui.clamp01(st.opacity)
+    if st.hover_opacity is .Some(_) || st.pressed_opacity is .Some(_) { op = pick_state_opacity(st, paint_state(state, show_focus), op) }
+    // The page that a swipe shows beneath another is not there yet for a reader.
+    for u in decl.turns { if u.under && u.node.to_u64() == i { op = 0.0 } }
+    shown.rest_at.push(r)
+    shown.rest_clip.push(clip)
+    shown.rest_alpha.push(alpha * st.opacity_window.apply(op))
+    shown.rest_scale.push(by)
+}
+
 /// How far `id` is pressed in, on its way there when that has just changed.
 @budget(max_heap_allocs: 0)
 priv fn pressed_in(id: ui.Id, pressed: ui.Id, was: ui.Id, mut motion: ui.engine.Tracks, t_ns: u64) -> f32 {
@@ -589,6 +629,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
         if has_fx { any_hover_fx = true }
         shown.alpha.push(alpha)
         shown.state.push(node_state)
+        if tracked { push_rest(decl, eph, i, l, node_state, show_focus, t_ns, mut shown) }
         if show_focus && alpha > 0.0 && shown.style[i].focus_for == eph.focus {
             shown.focus_anchor = i.to_u32()
         }
@@ -939,16 +980,18 @@ fn ring_visible(d: Decl, s: Shown, focus: ui.Id) -> bool {
     !button_covered(d, s, i, at)
 }
 
-/// Returns `Some(node)` when `focus` is a live, enabled, unclipped, non-occluded focusable node
-/// currently hidden only by zero alpha (for example on the first frame of `fade_enter`).
+/// Returns `Some(node)` when `focus` is a live, enabled, non-occluded focusable node hidden only by zero
+/// alpha (as on the first frame of `fade_enter`) or by lying outside its clip (as a page that comes from
+/// the side). The caller asks whether it is on its way in.
 @budget(max_heap_allocs: 0)
 fn focus_zero_alpha_node(d: Decl, s: Shown, focus: ui.Id) -> Option<u64> {
     let .Some(node) = d.find(focus) else { return .None }
     let i = node.to_u64()
-    if !is_clickable(d, i, d.kind[i]) || s.alpha[i] != 0.0 { return .None }
+    if !is_clickable(d, i, d.kind[i]) { return .None }
     if has_any_disabled(d) && is_disabled_node(d, i) { return .None }
     let at = clip_to(s.clip[i], s.presented[i])
-    if !(at.w > 0.0 && at.h > 0.0) || button_covered(d, s, i, at) { return .None }
+    if !(at.w > 0.0 && at.h > 0.0) { return .Some(i) }
+    if s.alpha[i] != 0.0 || button_covered(d, s, i, at) { return .None }
     .Some(i)
 }
 

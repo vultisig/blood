@@ -1505,7 +1505,9 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
                     }
                 }
             }
+            w.slab.shown.swap_rest()
             w.a11y.sync(w.slab.v.decl, w.slab.shown, w.eph, layout)
+            w.slab.shown.swap_rest()
             let preserved_pose = quiescent_same_pose
                 && !w.surfaces_dirty
                 && !released_occluded

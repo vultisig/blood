@@ -1351,6 +1351,12 @@ pub struct Shown {
     kind: Vec<ui.engine.Kind>
     laid: Vec<ui.Rect>
     presented: Vec<ui.Rect>
+    /// While something moves, where the live rows will be when nothing does: `presented`, `clip` and
+    /// `alpha` without the tracks. Empty at rest. It is what a screen reader is told (`Shown.swap_rest`).
+    rest_at: Vec<ui.Rect> = []
+    rest_clip: Vec<ui.Rect> = []
+    rest_alpha: Vec<f32> = []
+    rest_scale: Vec<[f32; 2]> = []
     scales: Vec<f32>
     /// Total vertical presentation scale per row (includes ancestor `Overscroll.Stretch`), parallel to `scales`.
     priv scales_y: Vec<f32>
@@ -1445,6 +1451,10 @@ pub fn Shown.new(cap: u64) -> ui.engine.Shown {
         kind: Vec.with_capacity<ui.engine.Kind>(rows_cap)
         laid: Vec.with_capacity<ui.Rect>(rows_cap)
         presented: Vec.with_capacity<ui.Rect>(rows_cap)
+        rest_at: Vec.with_capacity<ui.Rect>(rows_cap)
+        rest_clip: Vec.with_capacity<ui.Rect>(rows_cap)
+        rest_alpha: Vec.with_capacity<f32>(rows_cap)
+        rest_scale: Vec.with_capacity<[f32; 2]>(rows_cap)
         scales: Vec.with_capacity<f32>(rows_cap)
         scales_y: Vec.with_capacity<f32>(rows_cap)
         clip: Vec.with_capacity<ui.Rect>(rows_cap)
@@ -1476,6 +1486,10 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.kind.clear()
     s.laid.clear()
     s.presented.clear()
+    s.rest_at.clear()
+    s.rest_clip.clear()
+    s.rest_alpha.clear()
+    s.rest_scale.clear()
     s.scales.clear()
     s.scales_y.clear()
     s.clip.clear()
@@ -1520,6 +1534,21 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.cell_medium = false
     s.exiting_from = 0u32
     s.fade_exit_count = 0u64
+}
+
+/// Puts where things end in the place of where they are, and with a second call back. Nothing at rest.
+@budget(max_heap_allocs: 0)
+fn Shown.swap_rest(mut s: ui.engine.Shown) {
+    if s.rest_at.len() == 0u64 { return }
+    let at = move s.presented
+    s.presented = move s.rest_at
+    s.rest_at = move at
+    let clip = move s.clip
+    s.clip = move s.rest_clip
+    s.rest_clip = move clip
+    let alpha = move s.alpha
+    s.alpha = move s.rest_alpha
+    s.rest_alpha = move alpha
 }
 
 /// Appends `src[at..at + len]` to `s.fade_bytes` when in bounds and representable as `u32`,

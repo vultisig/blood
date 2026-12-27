@@ -678,3 +678,15 @@ test "a scroll up and down reaches the page's own handler" {
     }
     assert app.scrolled == 4 && w.swipe is .None
 }
+
+test "a reader is told of the page beneath only when it is the page" {
+    let r = trip(Way { depth: 1 })
+    let (top, under) = (ui.key("root").child("main").child("d1"), ui.key("root").child("main").child("d0"))
+    r.move_by(20.0, 0.0, .Began)
+    for _ in 0u64..5u64 {
+        r.move_by(40.0, 0.0, .Changed)
+        assert r.w.a11y.node(top.child("t")) is .Some(_) && r.w.a11y.node(under.child("t")) is .None
+    }
+    r.move_by(0.0, 0.0, .Ended)
+    assert r.w.a11y.node(top.child("t")) is .None && r.w.a11y.node(under.child("t")) is .Some(_)
+}

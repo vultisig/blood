@@ -109,6 +109,8 @@ pub fn View.sheet<Msg: std.Clone>(mut v: ui.View<Msg>, name: str, key: str, s: u
         })
         v.stack("dim", ui.Box { style: dim, w: .Fill, h: .Fill }, |mut v| {})
         if on_dismiss is .Some(m) { v.on_click(m.clone()) }
+        // For a screen reader the shade is nothing: it would be a button as large as the window, without a name.
+        v.decorative()
         // A click on the sheet stays with the sheet.
         let card = v.style(ui.Style { overlay: true, blocks_input: true, ..v.decl.styles[s.style.raw.to_u64()] })
         v.col("mid", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
@@ -117,6 +119,7 @@ pub fn View.sheet<Msg: std.Clone>(mut v: ui.View<Msg>, name: str, key: str, s: u
                     node: 0u32, place, dy: s.rise, scale: s.scale
                     enter: .Curve(s.enter), leave: .Curve(s.leave)
                 })
+                v.describe_dialog()
                 body(mut v)
             })
         })
@@ -174,8 +177,9 @@ pub fn View.swap<Msg>(mut v: ui.View<Msg>, name: str, key: str, s: ui.Swap, body
 }
 
 /// `text` in the font of `style`, of which each character that changes rolls over: a one-time code, a
-/// price. Use figures of one width. A screen reader is told the characters one by one: give the parent
-/// the whole with [[View.describe]].
+/// price. Use figures of one width. A screen reader is told the characters one by one, and one that
+/// rolls is missing at first: put it in a box of its own with [[View.describe_combined]] and the whole text in
+/// [[View.describe_name]].
 pub fn View.rolling<Msg>(mut v: ui.View<Msg>, name: str, text: str, style: ui.StyleId) {
     v.row(name, ui.Box { w: .Hug, h: .Hug }, |mut v| {
         for i in 0u64..text.len() {
