@@ -255,6 +255,7 @@ static int fuzz(void) {
 static bool is_key(uint64_t key) {
     switch (key) {
         case UI_SYS_SPINS:
+        case UI_SYS_COUNTDOWNS:
         case UI_SYS_MENU_BAR:
         case UI_SYS_STATUS_ITEM:
         case UI_SYS_POPUP_MENU:
@@ -287,6 +288,41 @@ static bool is_key(uint64_t key) {
         default:
             return false;
     }
+}
+
+static int countdown_checks(void) {
+    struct { float v[17]; uint32_t period, last; } cd[17], was;
+    for (int i = 0; i < 17; i++) {
+        cd[i].period = 30u; cd[i].last = 5u;
+        memcpy(cd[i].v, (float[]){ 20, 20, 13, 1.5f, 10, 0.1f, 0.2f, 0.3f, 1, 0.5f, 0, 0, 1, 0.4f, 0.4f, 0.4f, 0.8f }, sizeof cd[i].v);
+    }
+    const uint8_t *raw = (const uint8_t *)cd;
+    CHECK(sizeof cd[0] == 76u && ui_system_check(UI_SYS_COUNTDOWNS, NULL, 0u) && ui_system_check(UI_SYS_COUNTDOWNS, raw, 16u * 76u));
+    CHECK(!ui_system_check(UI_SYS_COUNTDOWNS, raw, 17u * 76u) && !ui_system_check(UI_SYS_COUNTDOWNS, raw, 75u));
+    UiSysReader r = ui_sys_reader(raw, 76u);
+    UiSysCountdown got;
+    CHECK(ui_sys_countdown(&r, &got) && got.size == 10.0f && got.late[0] == 0.5f && got.text[3] == 0.8f && got.period == 30u && got.last == 5u);
+    was = cd[0];
+    static const struct { int at; float to; } wrong[] = { { 0, NAN }, { 2, 0 }, { 3, -1 }, { 4, 0 }, { 4, 101 }, { 5, 2 }, { 12, -1 }, { 16, 1.5f } };
+    for (size_t i = 0; i < sizeof wrong / sizeof wrong[0]; i++) {
+        cd[0].v[wrong[i].at] = wrong[i].to;
+        CHECK(!ui_system_check(UI_SYS_COUNTDOWNS, raw, 76u));
+        cd[0] = was;
+    }
+    static const struct { uint32_t period, last; bool ok; } times[] = { { 2u, 0u, true }, { 120u, 119u, true }, { 1u, 0u, false }, { 121u, 5u, false }, { 30u, 30u, false }, { 0u, 0u, false } };
+    for (size_t i = 0; i < sizeof times / sizeof times[0]; i++) {
+        cd[0].period = times[i].period; cd[0].last = times[i].last;
+        CHECK(ui_system_check(UI_SYS_COUNTDOWNS, raw, 76u) == times[i].ok);
+    }
+    float at[UI_SYS_COUNTDOWN_KEYS], level[UI_SYS_COUNTDOWN_KEYS];
+    for (uint32_t p = 2u; p <= UI_SYS_COUNTDOWN_MAX_S; p++) {
+        uint32_t n = ui_sys_countdown_keys(p, at, level);
+        CHECK(n == 2u * p + 1u && n <= UI_SYS_COUNTDOWN_KEYS && at[0] == 0.0f && at[n - 1u] == 1.0f && level[0] == level[n - 1u]);
+        for (uint32_t i = 1u; i < n; i++) CHECK(at[i] > at[i - 1u] && level[i] > 0.0f && level[i] <= 1.0f);
+        // A quarter of a second into second k all p - k are seen, and it stays so to the second's end.
+        for (uint32_t k = 0u; k < p; k++) CHECK(level[2u * k + 1u] == (float)(p - k) / (float)p && level[2u * k + 2u] == level[2u * k + 1u]);
+    }
+    return 0;
 }
 
 static int frame_checks(void) {
@@ -365,5 +401,5 @@ int main(int argc, char **argv) {
         fclose(f);
         return ui_system_check(strtoull(argv[1], NULL, 10), data, n) ? 0 : 3;
     }
-    return frame_checks() || queue_checks() || drop_checks() || picture_checks() || wipe_checks() || key_checks() || refuse_checks() || fuzz();
+    return frame_checks() || countdown_checks() || queue_checks() || drop_checks() || picture_checks() || wipe_checks() || key_checks() || refuse_checks() || fuzz();
 }

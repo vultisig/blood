@@ -30,7 +30,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 //   Keys    1..31  system: 1..14 set, 16..21 get; 15 and 22..31 are free
 //           32..63 accessibility and input: 32, 33
 //           64..95 frame recorder: 64..67
-//           96..127 motion that the host carries out: 96
+//           96..127 motion that the host carries out: 96, 97
 //   Records (UI_SYS_EV_*) 1..10
 //   Events of the inbox (ui_host_abi.h, ui_inbox.h, window/core.blood) 1..21 and 256; 22 is set
 //           aside for accessibility, 23 for secure text; the runner's own 0x4002
@@ -70,6 +70,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 // `cap`, and the bytes copied are returned.
 #define UI_SYS_FRAME_TIMES 66u
 #define UI_SYS_SPINS        96u // arcs that turn by themselves, UiSysSpin each; without data: none, and answers whether the host can
+#define UI_SYS_COUNTDOWNS   97u // seconds left that run by themselves, UiSysCountdown each; without data: none, and answers whether the host can
 #define UI_SYS_FRAME_WANTED 67u // 1 when BLOOD_UI_FRAMES names a file
 #define UI_SYS_FRAME_TIME_BYTES 24u // u64 frame number, u64 ns when shown (0: not known, all ones: never, one less: UI_FRAME_UNCHANGED), u64 ns on the GPU
 #define UI_SYS_PICTURE_BYTES 20u // key | token << 32: taken once copied
@@ -143,6 +144,10 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_MAX_SPINS       16u
 #define UI_SYS_FILL_MIN_NS     50000000uLL
 #define UI_SYS_FILL_MAX_NS     3600000000000uLL
+#define UI_SYS_MAX_COUNTDOWNS  16u
+#define UI_SYS_COUNTDOWN_MAX_S 120u // the host keeps a picture of each number
+#define UI_SYS_COUNTDOWN_KEYS  (2u * UI_SYS_COUNTDOWN_MAX_S + 1u)
+#define UI_SYS_COUNTDOWN_MOVE  0.25f // of a second: how long the arc takes to its new place
 
 #define UI_SYS_MAX_BYTES   (1u << 20) // one message or payload
 #define UI_SYS_MAX_QUEUED  256u       // events not yet read
@@ -198,6 +203,15 @@ typedef struct UiSysSpin {
     float x, y, radius, half_w, a0, a1, rad_per_s, ink[4];
     uint64_t fill_ns;
 } UiSysSpin;
+
+// The seconds left of a period that starts at every multiple of `period` in Unix time, as those of
+// one-time codes do: an arc that runs back from the top, round once at the full period, and the number
+// at its centre. Both are in `late` for the last `last` seconds, the arc before in `ink` and the number
+// always in `text`. Points of the window; inks linear sRGB, premultiplied.
+typedef struct UiSysCountdown {
+    float x, y, radius, half_w, size, ink[4], late[4], text[4];
+    uint32_t period, last;
+} UiSysCountdown;
 
 // Supplied by the host. `set` sees only messages ui_system_check accepted; `wake` makes the
 // app's event wait return, after an event was queued.
@@ -375,6 +389,37 @@ static inline bool ui_sys_spin(UiSysReader *r, UiSysSpin *out) {
     return ok;
 }
 
+static inline bool ui_sys_countdown(UiSysReader *r, UiSysCountdown *out) {
+    if (r->bad || r->at == r->end) return false;
+    float v[17];
+    bool ok = true;
+    for (int i = 0; i < 17; i++) v[i] = ui_sys_f32(r);
+    *out = (UiSysCountdown){ v[0], v[1], v[2], v[3], v[4], { v[5], v[6], v[7], v[8] }, { v[9], v[10], v[11], v[12] }, { v[13], v[14], v[15], v[16] }, 0u, 0u };
+    out->period = ui_sys_u32(r);
+    out->last = ui_sys_u32(r);
+    for (int i = 5; i < 17; i++) ok = ok && v[i] >= 0.0f && v[i] <= 1.0f;
+    ok = ok && out->radius > 0.0f && out->half_w > 0.0f && out->size > 0.0f && out->size <= 100.0f &&
+         out->period >= 2u && out->period <= UI_SYS_COUNTDOWN_MAX_S && out->last < out->period;
+    if (!ok) r->bad = true;
+    return !r->bad;
+}
+
+// The arc's way through one period: how much of it is seen (`level`, 1 all round) at each `at`, 0 to 1
+// of the period, and in a straight line between. Returns how many, UI_SYS_COUNTDOWN_KEYS at most.
+static inline uint32_t ui_sys_countdown_keys(uint32_t period, float *at, float *level) {
+    uint32_t n = 0u;
+    const float p = (float)period;
+    for (uint32_t k = 0u; k < period; k++) {
+        at[n] = (float)k / p;
+        level[n++] = k == 0u ? 1.0f / p : (float)(period - k + 1u) / p;
+        at[n] = ((float)k + UI_SYS_COUNTDOWN_MOVE) / p;
+        level[n++] = (float)(period - k) / p;
+    }
+    at[n] = 1.0f;
+    level[n++] = 1.0f / p;
+    return n;
+}
+
 // The name becomes one component of a path the receiver chose.
 static inline bool sys_file_name_ok(UiSysStr name) {
     return name.len > 0u && name.len <= 255u && !memchr(name.ptr, '/', name.len) &&
@@ -408,7 +453,7 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
     if (key == UI_SYS_FIELD_TEXT) return len <= UI_SYS_FIELD_TEXT_MAX;
     if (key == UI_SYS_CARET_MOVED || key == UI_SYS_FORGET_TEXTS) return len == 0u;
     if (key == UI_SYS_TEXT_AREA) return len >= 32u; // The area itself checks the rest, against the text it has.
-    if (len == 0u) return (key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE) || key == UI_SYS_FRAME_LOG || key == UI_SYS_SPINS;
+    if (len == 0u) return (key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE) || key == UI_SYS_FRAME_LOG || key == UI_SYS_SPINS || key == UI_SYS_COUNTDOWNS;
     // A name for the user's settings: letters, digits, '.', '-' and '_'.
     if (key == UI_SYS_FRAME_NAME) {
         UiSysStr name = ui_sys_str(&r);
@@ -456,6 +501,12 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
             UiSysSpin sp;
             uint32_t n = 0u;
             while (ui_sys_spin(&r, &sp)) if (++n > UI_SYS_MAX_SPINS) return false;
+            return !r.bad;
+        }
+        case UI_SYS_COUNTDOWNS: {
+            UiSysCountdown cd;
+            uint32_t n = 0u;
+            while (ui_sys_countdown(&r, &cd)) if (++n > UI_SYS_MAX_COUNTDOWNS) return false;
             return !r.bad;
         }
         case UI_SYS_FOCUS_SURFACE:
