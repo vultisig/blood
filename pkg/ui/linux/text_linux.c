@@ -143,11 +143,12 @@ static bool name_matches(FcPattern *m, const char *object, const char *want) {
 // The file Fontconfig answers for 'name' (a family, or a PostScript name when 'object' is
 // FC_POSTSCRIPT_NAME) at 'weight'. With 'exact', only a face whose own name is 'name' counts:
 // Fontconfig always answers something, so a substitute would otherwise pass for the family asked.
-static bool fc_find(const char *object, const char *name, int weight, bool exact, FaceFile *out) {
+static bool fc_find_slant(const char *object, const char *name, int weight, int slant, bool exact, FaceFile *out) {
     FcPattern *pat = FcPatternCreate();
     if (!pat) return false;
     FcPatternAddString(pat, object, (const FcChar8 *)name);
     FcPatternAddInteger(pat, FC_WEIGHT, weight);
+    if (slant != FC_SLANT_ROMAN) FcPatternAddInteger(pat, FC_SLANT, slant);
     FcConfigSubstitute(NULL, pat, FcMatchPattern);
     FcDefaultSubstitute(pat);
     FcResult res = FcResultNoMatch;
@@ -168,6 +169,10 @@ static bool fc_find(const char *object, const char *name, int weight, bool exact
     }
     FcPatternDestroy(pat);
     return ok;
+}
+
+static bool fc_find(const char *object, const char *name, int weight, bool exact, FaceFile *out) {
+    return fc_find_slant(object, name, weight, FC_SLANT_ROMAN, exact, out);
 }
 
 static void forget_glyphs(UiText *t) {
@@ -220,6 +225,12 @@ UiText *ui_text_create(float scale) {
     fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &t->faces[UI_FACE_MONO]);
     fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, &t->faces[UI_FACE_LIGHT]);
     fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &t->faces[UI_FACE_TABULAR_MONO]);
+    fc_find_slant(FC_FAMILY, "sans-serif", FC_WEIGHT_REGULAR, FC_SLANT_ITALIC, false, &t->faces[UI_FACE_ITALIC]);
+    fc_find_slant(FC_FAMILY, "sans-serif", fc_weight(2u), FC_SLANT_ITALIC, false, &t->faces[UI_FACE_SEMIBOLD_ITALIC]);
+    fc_find_slant(FC_FAMILY, "sans-serif", fc_weight(3u), FC_SLANT_ITALIC, false, &t->faces[UI_FACE_BOLD_ITALIC]);
+    fc_find(FC_FAMILY, "monospace", fc_weight(3u), false, &t->faces[UI_FACE_MONO_BOLD]);
+    fc_find_slant(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, FC_SLANT_ITALIC, false, &t->faces[UI_FACE_MONO_ITALIC]);
+    fc_find_slant(FC_FAMILY, "monospace", fc_weight(3u), FC_SLANT_ITALIC, false, &t->faces[UI_FACE_MONO_BOLD_ITALIC]);
     if (!fc_find(FC_FAMILY, "DejaVu Sans", FC_WEIGHT_REGULAR, true, &t->fallback) &&
         !fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &t->fallback)) {
         t->fallback = t->faces[0];

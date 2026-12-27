@@ -863,7 +863,12 @@ fn field_selection_text<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<str> {
     if f.rich is .Some(t) {
         let at = rich_snap(t, sel)
         if at.empty() { return .None }
-        return t.with_bytes(|b: [u8]| -> str { std.text.from_utf8_lossy(b[at.start()..at.end()]) })
+        return t.with_bytes(|b: [u8]| -> str {
+            // Into a block of its size: one that grows leaves pieces behind.
+            let out = std.text.with_capacity(at.end() - at.start() + 1u64)
+            for c in b[at.start()..at.end()] { out.push_byte(c) }
+            out
+        })
     }
     let .Some(span) = current_span(w, field) else { return .None }
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
@@ -929,6 +934,7 @@ fn host_write_selection<Msg>(mut w: ui.Scene<Msg>, host: u64, id: ui.Id) -> ui.H
     if !(r.kind is .SingleLine) { return .Rejected }
     let .Some(sel_text) = field_selection_text(w, id) else { return .Rejected }
     if !host_clipboard_write(host, sel_text) { return .Rejected }
+    std.text.zeroize(mut w.clipboard)
     w.clipboard = move sel_text
     w.clipboard_dirty = false
     .Wrote
@@ -1008,7 +1014,7 @@ pub fn sync_field_clipboard_in<Msg>(mut w: ui.Scene<Msg>, host: u64, ev: ui.engi
             }
             w.clipboard_dirty = false
             match host_clipboard_read(host) {
-                .Some(sys_text) => { w.clipboard = move sys_text; w.host_clip = .Read }
+                .Some(sys_text) => { std.text.zeroize(mut w.clipboard); w.clipboard = move sys_text; w.host_clip = .Read }
                 .None => { w.clipboard = ""; w.host_clip = .Rejected }
             }
         }
@@ -1055,6 +1061,7 @@ fn field_copy<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> bool {
     if gate is .Rejected { return false }
     let _ = flush_deferred_selection(mut w)
     let .Some(text) = field_selection_text(w, field) else { return false }
+    std.text.zeroize(mut w.clipboard)
     w.clipboard = move text
     w.clipboard_dirty = true
     true
@@ -1067,6 +1074,7 @@ fn field_cut<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField> {
     if !(gate is .Wrote) {
         let _ = flush_deferred_selection(mut w)
         let .Some(text) = field_selection_text(w, field) else { return .None }
+        std.text.zeroize(mut w.clipboard)
         w.clipboard = move text
         w.clipboard_dirty = true
     }

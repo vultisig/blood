@@ -94,10 +94,17 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define CTFRAME_CACHE_SIZE 128
 // Image ids are 1..MAX_IMAGES; 0 names none.
 #define MAX_IMAGES       256
-// TextRun.face slots 0..6 are the system faces; from FACE_USER on an app registers its own.
+// TextRun.face slots 0..6 and 8..13 are the system faces; from FACE_USER on an app registers its own.
 #define FACE_MONO         4
 #define FACE_LIGHT        5
 #define FACE_TABULAR_MONO 6
+// 7 is the Windows host's icon font.
+#define FACE_ITALIC           8
+#define FACE_SEMIBOLD_ITALIC  9
+#define FACE_BOLD_ITALIC      10
+#define FACE_MONO_BOLD        11
+#define FACE_MONO_ITALIC      12
+#define FACE_MONO_BOLD_ITALIC 13
 #define FACE_USER         16
 #define FACE_SLOTS        256
 // Overlay quads flagged QUAD_FROST that get a frosted backdrop in one frame; the rest draw unfrosted.
@@ -868,6 +875,28 @@ static CTFontRef with_weight(CTFontRef base, CGFloat pt, uint8_t w) {
     return base;
 }
 
+// `base` slanted: its own italic, never one made by shearing. `base` itself when it has none.
+static CTFontRef with_italic(CTFontRef base, CGFloat pt) {
+    if (!base) return NULL;
+    CTFontRef slanted = CTFontCreateCopyWithSymbolicTraits(base, pt, NULL, kCTFontTraitItalic, kCTFontTraitItalic);
+    if (slanted) { CFRelease(base); return slanted; }
+    return base;
+}
+
+// The system's monospaced face, SF Mono, or NULL.
+static CTFontRef system_mono(CGFloat pt, bool bold) {
+    CTFontRef base = NULL;
+    @autoreleasepool {
+#if TARGET_OS_IOS
+        UIFont *mono = [UIFont monospacedSystemFontOfSize:pt weight:bold ? UIFontWeightBold : UIFontWeightRegular];
+#else
+        NSFont *mono = [NSFont monospacedSystemFontOfSize:pt weight:bold ? NSFontWeightBold : NSFontWeightRegular];
+#endif
+        if (mono) base = (__bridge_retained CTFontRef)mono;
+    }
+    return base;
+}
+
 // Applies monospaced / tabular lining figures (kNumberSpacingType, kMonospacedNumbersSelector)
 // and case-sensitive layout (kCaseSensitiveLayoutType, kCaseSensitiveLayoutOnSelector) so numeric
 // counters and timers never jitter horizontally and ':' sits at digit height instead of dropping.
@@ -960,17 +989,19 @@ static CTFontRef get_font_locked(UiMetal *m, uint16_t size_milli, uint8_t face) 
         // CoreText's fixed-pitch UI font resolves to Menlo on macOS, so use it only as a fallback.
         // CTFontCreateWithName never answers NULL for a name it lacks: it substitutes another face.
         system_face = true;
-        @autoreleasepool {
-#if TARGET_OS_IOS
-            UIFont *mono = [UIFont monospacedSystemFontOfSize:pt weight:UIFontWeightRegular];
-            if (mono) base = (__bridge_retained CTFontRef)mono;
-#else
-            NSFont *mono = [NSFont monospacedSystemFontOfSize:pt weight:NSFontWeightRegular];
-            if (mono) base = (__bridge_retained CTFontRef)mono;
-#endif
-        }
+        base = system_mono(pt, false);
         if (!base) base = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, pt, NULL);
         if (!base) base = CTFontCreateWithName(CFSTR("Menlo-Regular"), pt, NULL);
+    } else if (face >= FACE_MONO_BOLD && face <= FACE_MONO_BOLD_ITALIC) {
+        system_face = true;
+        base = system_mono(pt, face != FACE_MONO_ITALIC);
+        if (!base) base = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, pt, NULL);
+        if (face != FACE_MONO_BOLD) base = with_italic(base, pt);
+    } else if (face >= FACE_ITALIC && face <= FACE_BOLD_ITALIC) {
+        system_face = true;
+        base = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, pt, NULL);
+        base = with_weight(base, pt, face == FACE_ITALIC ? 0 : face == FACE_SEMIBOLD_ITALIC ? 2 : 3);
+        base = with_italic(base, pt);
     } else if (face == FACE_LIGHT) {
         system_face = true;
         base = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, pt, NULL);

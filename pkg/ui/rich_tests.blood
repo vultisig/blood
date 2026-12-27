@@ -62,7 +62,7 @@ priv fn rich_draw(s: RichApp, mut v: ui.View<RichMsg>) {
 priv fn rich_on(mut s: RichApp, move msg: RichMsg, move cmds: ui.Cmds<RichMsg>) -> ui.Cmds<RichMsg> {
     match move msg {
         .Edit { change } => {
-            let did = s.t.apply_change(change, rich_test_looks, rich_test_enter, rich_test_back)
+            let did = s.t.apply_change(move change, rich_test_looks, rich_test_enter, rich_test_back)
             if did.text { s.texts += 1u64 }
             if did.tapped is .Some(_) { s.tapped = did.tapped }
         }

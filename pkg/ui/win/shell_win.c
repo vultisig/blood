@@ -3486,7 +3486,7 @@ uint64_t blood_ui_present_frame(
     if (eff_runs == runs && runs && eff_rn > 0u) {
         bool dirty_face = false;
         for (uint32_t i = 0u; i < eff_rn; i++) {
-            if (runs[i].face > UI_FACE_TABULAR_MONO && runs[i].face < UI_FACE_USER) { dirty_face = true; break; }
+            if (ui_win_sanitize_caller_face(runs[i].face) != runs[i].face) { dirty_face = true; break; }
         }
         if (dirty_face) {
             TextRun *nr = (TextRun *)win_ensure_buf(s->icon_runs, &s->icon_runs_cap, (size_t)eff_rn, sizeof(TextRun));

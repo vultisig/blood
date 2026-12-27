@@ -706,10 +706,11 @@ priv fn rich_lend<R>(text: [u8], f: |[u16]| -> R from { f }) -> R {
     f(u.view_of())
 }
 
-priv fn RichBook.app_edit(mut s: RichBook, e: ui.RichEdit, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) -> bool {
+priv fn RichBook.app_edit(mut s: RichBook, move e: ui.RichEdit, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) -> bool {
     let was = s.sel.caret
     let (lo, hi) = (s.byte_of(e.at), s.byte_of(e.at + e.len))
     let add = rich_from_units(e.with.view_of())
+    rich_wipe_units(mut e.with)
     s.typing = false
     s.compose([], 0u64, 0u64)
     let done = s.put(lo, hi, move add, .Some((e.sel, e.sel_len)), false, looks)
@@ -748,10 +749,10 @@ pub fn RichText.is_live(t: ui.RichText) -> bool { std.hot.try_with_box<RichBook,
 
 /// Applies what [[View.rich_editor]] sent. `enter` and `back` may answer Return and Backspace, at a
 /// unit of the text, with an edit of their own; `.None` leaves the key as it is. They, and `looks`, must
-/// not use this text.
-pub fn RichText.apply_change(t: ui.RichText, change: ui.FieldChange, looks: |[u16], mut u32, mut Vec<ui.Look>| -> (),
+/// not use this text. The change is wiped.
+pub fn RichText.apply_change(t: ui.RichText, move change: ui.FieldChange, looks: |[u16], mut u32, mut Vec<ui.Look>| -> (),
     enter: |[u16], u64| -> Option<ui.RichEdit>, back: |[u16], u64| -> Option<ui.RichEdit>) -> ui.RichDid {
-    std.hot.try_with_box_mut<RichBook, ui.RichDid>(t.book, |mut s: RichBook| -> ui.RichDid {
+    let did = std.hot.try_with_box_mut<RichBook, ui.RichDid>(t.book, |mut s: RichBook| -> ui.RichDid {
         let tapped = s.tap
         s.tap = .None
         if tapped is .Some(_) { return ui.RichDid { tapped } }
@@ -770,7 +771,7 @@ pub fn RichText.apply_change(t: ui.RichText, change: ui.FieldChange, looks: |[u1
             .Type | .Commit | .Paste => {
                 let own: Option<ui.RichEdit> = if plain && change.operation is .Type && change.text == "\n" { rich_lend(s.text.view_of(), |u: [u16]| -> Option<ui.RichEdit> { enter(u, s.unit_of(lo)) }) } else { .None }
                 match move own {
-                    .Some(e) => s.app_edit(e, looks)
+                    .Some(e) => s.app_edit(move e, looks)
                     .None => {
                         let add = rich_clean(std.bytes.of_str(change.text).view_of())
                         let one = change.operation is .Type && change.text != "\n"
@@ -782,7 +783,7 @@ pub fn RichText.apply_change(t: ui.RichText, change: ui.FieldChange, looks: |[u1
                 let left = change.operation is .Backspace
                 let own: Option<ui.RichEdit> = if plain && left && lo > 0u64 { rich_lend(s.text.view_of(), |u: [u16]| -> Option<ui.RichEdit> { back(u, s.unit_of(lo)) }) } else { .None }
                 match move own {
-                    .Some(e) => s.app_edit(e, looks)
+                    .Some(e) => s.app_edit(move e, looks)
                     .None => {
                         let to = if plain { s.step(lo, !left, .Grapheme) } else { hi }
                         s.typing = false
@@ -794,11 +795,13 @@ pub fn RichText.apply_change(t: ui.RichText, change: ui.FieldChange, looks: |[u1
         if text { s.keep_caret_out(was) }
         ui.RichDid { text }
     }) ?? ui.RichDid {}
+    std.text.zeroize(mut change.text)
+    did
 }
 
-/// An edit of the app's own, as one step of undo. `false`: the text is as it was.
-pub fn RichText.edit(t: ui.RichText, e: ui.RichEdit, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) -> bool {
-    std.hot.try_with_box_mut<RichBook, bool>(t.book, |mut s: RichBook| -> bool { s.app_edit(e, looks) }) ?? false
+/// An edit of the app's own, as one step of undo. Its letters are wiped. `false`: the text is as it was.
+pub fn RichText.edit(t: ui.RichText, move e: ui.RichEdit, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) -> bool {
+    std.hot.try_with_box_mut<RichBook, bool>(t.book, |mut s: RichBook| -> bool { s.app_edit(move e, looks) }) ?? false
 }
 
 /// Asks for the looks again, after other colors or when something they speak of has changed: of every
