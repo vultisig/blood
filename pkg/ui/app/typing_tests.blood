@@ -58,6 +58,8 @@ priv struct Desk {
     out: Vec<u64> = []
     ticked: u64 = 0u64
     got: Typed = Typed {}
+    /// Nobody takes the frames, as without a display.
+    alone: bool = false
 }
 
 priv fn desk(paced: bool, secret: bool, hop: bool) -> Desk {
@@ -141,7 +143,7 @@ priv fn Desk.hand_over(mut d: Desk) {
     // What `flush_spins` does where there is a host.
     if !d.r.live[0u64].sh.core.spins_unsent && d.r.live[0u64].sh.core.spins_told { d.r.live[0u64].sh.core.spins_beside += 1u32 }
     d.r.live[0u64].sh.core.spins_unsent = false
-    d.r.live[0u64].sh.core.clear_submit(0u64)
+    if !d.alone { d.r.live[0u64].sh.core.clear_submit(0u64) }
     d.got.frames += 1u64
     let vsync = (d.now / HZ120 + 1u64) * HZ120
     let last = if d.out.len() > 0u64 { d.out[d.out.len() - 1u64] } else { 0u64 }
@@ -398,5 +400,18 @@ test "a spinner that the host turns costs no frame, and one that Blood draws cos
             for _ in 0u64..1_000u64 { d.turn(0u64) }
             assert d.got.frames == 2u64 && !d.r.live[0u64].sh.core.spins_told && !slot_link(d.r.live[0u64], 0u64, pace_of(d.r))
         }
+    }
+}
+
+test "a frame for the window's transaction that nobody takes does not keep the app busy" {
+    provide { ui.WindowHost } {
+        let d = desk(true, false, false)
+        defer { d.s.store.close(); d.r.close() }
+        d.begin()
+        d.alone = true
+        d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
+        d.r.live[0u64].sh.core.pending_onscreen.sync_surfaces = true
+        for _ in 0u64..100u64 { d.turn(0u64) }
+        assert d.r.live[0u64].sh.core.pending_onscreen.sync_surfaces && !d.r.live[0u64].session.has_work()
     }
 }

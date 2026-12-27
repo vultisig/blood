@@ -1447,10 +1447,7 @@ priv fn flush_spins(mut sh: ui.Window) needs { ui.WindowHost } {
 priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool, animating: bool, req_flags: u64) -> u64 needs { ui.WindowHost } {
     if sh.core.host_handle() == 0u64 {
         // No display, but a runner without a host still learns what it asked for.
-        if (req_flags & ui.PRESENT_OFFSCREEN) == 0u64 {
-            sh.last_onscreen_active = active
-            sh.core.pending_onscreen.sync_surfaces = false
-        }
+        if (req_flags & ui.PRESENT_OFFSCREEN) == 0u64 { sh.last_onscreen_active = active }
         return 0u64
     }
     if sh.core.fullscreen {
