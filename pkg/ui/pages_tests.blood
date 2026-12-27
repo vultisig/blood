@@ -485,7 +485,7 @@ test "pages that are kept from one draw to the next still turn, wherever they li
 struct Hosted { page: u64, private: bool }
 fn draw_hosted(s: Hosted, mut v: ui.View<Small>) {
     v.pages("main", "p${s.page}", ui.Page { depth: s.page.to_i32(), private: s.private }, |mut v| {
-        if s.page == 0 { v.surface("view", 5u32, ui.Box { w: .Fixed(80.0), h: .Fixed(40.0) }) }
+        if s.page == 0 { v.surface("view", 5u32, .Fixed(80.0), .Fixed(40.0)) }
     })
 }
 
