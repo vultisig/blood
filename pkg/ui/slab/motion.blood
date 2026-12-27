@@ -203,6 +203,8 @@ pub struct Tracks {
     /// Set for a frame that forgets the last one: `pref` is `Instant` then, and a page may still leave as
     /// an empty box, moving by this.
     turn_pref: Option<ui.MotionPref> = Option<ui.MotionPref>.None
+    /// The page that fingers hold: a reader is told where it stands when they let it.
+    held: ui.Id = ui.Id { bits: 0u64 }
     /// The page that a swipe takes away: it goes on to the edge.
     swiped: ui.Id = ui.Id { bits: 0u64 }
     /// What was pressed in the last frame.

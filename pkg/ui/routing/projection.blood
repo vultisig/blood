@@ -354,7 +354,8 @@ priv fn resolve_hover_node(decl: ui.engine.Decl, eph: ui.engine.Ephemera, st: ui
 @budget(max_heap_allocs: 0)
 priv fn push_rest(decl: ui.engine.Decl, eph: ui.engine.Ephemera, motion: ui.engine.Tracks, i: u64, l: ui.Rect, state: u8, show_focus: bool, t_ns: u64, mut shown: ui.engine.Shown) {
     let st = decl.style_of(i)
-    let id = decl.id[i]
+    // For the page that fingers hold: nothing moves it by itself.
+    let id = if decl.id[i] == motion.held { ui.Id.none() } else { decl.id[i] }
     let scale = ui.nonneg_f32(motion.end_of(id, .Scale, st.scale))
     let r = l
     let clip = ui.Rect.zero()

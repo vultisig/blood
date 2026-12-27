@@ -43,6 +43,7 @@ priv fn hold(mut t: Tracks, id: ui.Id, prop: ui.Prop, x: f32, t_ns: u64) {
 /// Both pages where `s.x` has them.
 @budget(max_heap_allocs: 0)
 priv fn Swipe.pose(s: Swipe, mut t: Tracks, t_ns: u64) {
+    t.held = s.page
     let p = ui.clamp01(s.x / s.width)
     hold(mut t, s.page, .X, s.x, t_ns)
     hold(mut t, s.under, .X, (p - 1.0) * s.travel, t_ns)
@@ -55,6 +56,7 @@ priv fn Swipe.pose(s: Swipe, mut t: Tracks, t_ns: u64) {
 /// Sends both back to where they were. The one beneath keeps its pinned end until it is no longer declared.
 @budget(max_heap_allocs: 0)
 priv fn Swipe.back(s: Swipe, mut t: Tracks, t_ns: u64) {
+    t.held = ui.Id.none()
     let p = ui.clamp01(s.x / s.width)
     t.transition(s.page, .X, ui.motion.Pose { x: s.x, v: s.v }, 0.0, t_ns, s.enter)
     t.animate(s.under, .X, ui.motion.Pose { x: (p - 1.0) * s.travel, v: s.v * s.travel / s.width }, 0.0 - s.travel, t_ns, s.enter)
@@ -173,6 +175,7 @@ fn end_swipe<Msg>(mut w: ui.Scene<Msg>) {
     if !gone && (s.held || w.motion.has_track(s.page, .X) || w.motion.has_track(s.page, .Alpha)) { return }
     w.swipe = .None
     w.motion.swiped = ui.Id.none()
+    w.motion.held = ui.Id.none()
     note_swipe(mut w)
     if !gone { w.pending = w.pending.join(FrameKind.Rebuild { cause: Cause.Motion }) }
 }
