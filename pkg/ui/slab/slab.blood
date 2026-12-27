@@ -969,6 +969,8 @@ pub struct Decl {
     tracks: Vec<ui.GridTrack>
     lists: Vec<ui.ListAt>
     shares: Vec<ui.engine.Share>
+    /// The pages of this frame's `View.pages` and `View.sheet`, in node order.
+    turns: Vec<ui.engine.Turn> = []
     marks: Vec<ui.engine.Mark>
     slides: Vec<ui.engine.TextSlide>
     live_boxes: Vec<ui.engine.LiveAt> = []
@@ -1041,7 +1043,7 @@ pub struct ImageAt { node: u32, image: ui.ImageId }
 
 /// Node `node` carries shared tag `tag`: the node that takes the tag next grows out of its rect.
 @derive(Eq, Copy)
-pub struct Share { node: u32, tag: ui.Id }
+pub struct Share { node: u32, tag: ui.Id, end: u32 = 0u32 }
 
 @budget(max_heap_allocs: 0)
 pub fn sub_cap(cap: u64, floor: u64, scaled: u64) -> u64 {
@@ -1190,6 +1192,7 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
     d.tracks.clear()
     d.lists.clear()
     d.shares.clear()
+    d.turns.clear()
     d.marks.clear()
     d.slides.clear()
     d.live_boxes.clear()
@@ -1386,6 +1389,14 @@ pub struct Shown {
     /// Per-ghost index into `fade_texts` (`Text`/`Button`) or `fade_icons` (`Icon`), parallel to
     /// rows `exiting_from..` when any `fade_exit` text/icon payload existed; `ui.NO_NODE` for none.
     ghost_payload: Vec<u32> = []
+    /// Pictures on pages that could leave, then from `ghost_images_from` on those that do.
+    fade_images: Vec<ui.engine.ImageAt> = []
+    ghost_images_from: u32 = 0u32
+    turns: Vec<ui.engine.Turn> = []
+    /// Pages on their way out, and per ghost (rows `exiting_from..`) its part of one. `leaf` is empty
+    /// while no page leaves.
+    leaves: Vec<ui.engine.Leave> = []
+    leaf: Vec<ui.engine.Leaf> = []
     ghost_texts_from: u32 = 0u32
     ghost_icons_from: u32 = 0u32
     ghost_bytes_from: u32 = 0u32
@@ -1458,6 +1469,11 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.state.clear()
     s.style.clear()
     s.tags.clear()
+    s.turns.clear()
+    s.leaves.clear()
+    s.leaf.clear()
+    s.fade_images.clear()
+    s.ghost_images_from = 0u32
     s.clips.clear()
     s.clip_slot_radii.clear()
     s.live.clear()

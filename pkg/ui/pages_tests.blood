@@ -1,0 +1,311 @@
+/// Pages and sheets that turn into one another: where they end, what an interruption does, and what a
+/// locked window still shows.
+namespace ui.pages_tests
+
+const FRAME: u64 = 16_666_667
+
+@derive(Eq, Copy)
+enum Msg { Open(u64), Back, Lock, Unlock, Sheet, Close, Beat }
+
+struct App {
+    page: u64 = 0
+    locked: bool = false
+    sheet: bool = false
+    beats: u64 = 0
+    travel: f32 = 0.25
+    hits: u64 = 0
+}
+
+fn draw(s: App, mut v: ui.View<Msg>) {
+    let shut = v.style(ui.Style { bg: .Some(ui.Color.srgb(30, 30, 30, 1.0)) })
+    v.stack("root", ui.Box.fill(), |mut v| {
+        v.pages("door", if s.locked { "shut" } else { "open" }, ui.Page { private: !s.locked, travel: 0.0, scale: 0.96, style: shut }, |mut v| {
+            if s.locked { v.text("title", "Locked", ui.StyleId.none()) } else {
+                let key = if s.page == 0 { "list" } else { "page${s.page}" }
+                v.pages("main", key, ui.Page { depth: if s.page == 0 { 0 } else { 1 }, travel: s.travel }, |mut v| {
+                    if s.page == 0 {
+                        for i in 1u64..4u64 { row(mut v, i) }
+                    } else {
+                        tile(mut v, s.page, 60.0)
+                        v.text("name", "page of ${s.page}", ui.StyleId.none())
+                    }
+                })
+            }
+        })
+        let card = v.style(ui.Style { bg: .Some(ui.Color.srgb(90, 90, 90, 1.0)) })
+        v.sheet("sheet", if s.sheet { "new" } else { "" }, ui.Sheet { style: card, w: .Fixed(200.0), h: .Fixed(100.0) }, .Some(Msg.Close), |mut v| {
+            v.text("title", "New login", ui.StyleId.none())
+        })
+    })
+}
+
+fn row(mut v: ui.View<Msg>, i: u64) {
+    v.row("row${i}", ui.Box { h: .Fixed(40.0) }, |mut v| {
+        tile(mut v, i, 24.0)
+        v.text("label", "login ${i}", ui.StyleId.none())
+        v.image("logo", ui.Size { w: 16.0, h: 16.0 }, ui.ImageId { raw: 7u32 })
+    })
+}
+
+fn tile(mut v: ui.View<Msg>, i: u64, size: f32) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.srgb(10, 90, 200, 1.0)), radius: 6.0 })
+    v.col("tile", ui.Box { style: st, w: .Fixed(size), h: .Fixed(size) }, |mut v| { v.text("letter", "L", ui.StyleId.none()) })
+    v.shared("tile:${i}")
+}
+
+fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Open(i) => s.page = i
+        .Back => s.page = 0
+        .Lock => { s.locked = true; s.sheet = false }
+        .Unlock => s.locked = false
+        .Sheet => s.sheet = true
+        .Close => { s.sheet = false; s.hits += 1 }
+        .Beat => s.beats += 1
+    }
+    cmds
+}
+
+struct Rig { w: ui.Scene<Msg>, app: App, sh: ui.FakeShell, now: u64 }
+
+fn rig(move app: App) -> Rig {
+    let r = Rig { w: ui.Scene.open<Msg>(64, 400.0, 300.0), app: move app, sh: ui.FakeShell {}, now: 0 }
+    r.step()
+    r
+}
+
+fn Rig.step(mut r: Rig) {
+    r.now += FRAME
+    r.w.input_with(mut r.app, .Tick { now_ns: r.now }, draw, on)
+    let _ = r.w.step_with(r.app, mut r.sh, ui.OutlineText {}, draw)
+}
+
+fn Rig.tell(mut r: Rig, m: Msg) {
+    ui.dispatch_with(mut r.w, mut r.app, m, draw, on)
+    r.step()
+}
+
+/// Steps until nothing moves, at most two seconds.
+fn Rig.settle(mut r: Rig) {
+    for _ in 0u64..120u64 { if !r.w.wants_frame() { break }; r.step() }
+}
+
+fn click(mut r: Rig, x: f32, y: f32) {
+    r.w.input_with(mut r.app, .Down { x, y }, draw, on)
+    r.w.input_with(mut r.app, .Up { x, y }, draw, on)
+    r.step()
+}
+
+fn main_id() -> ui.Id { ui.key("root").child("door").child("open").child("main") }
+
+fn Rig.at(r: Rig, id: ui.Id) -> Option<ui.Rect> {
+    let .Some(i) = r.w.slab.shown.find(id) else { return .None }
+    .Some(r.w.slab.shown.presented[i])
+}
+
+fn Rig.x(r: Rig, id: ui.Id) -> f32 { (r.at(id) ?? ui.Rect.zero()).x }
+fn Rig.alpha(r: Rig, id: ui.Id) -> f32 {
+    let .Some(i) = r.w.slab.shown.find(id) else { return -1.0 }
+    r.w.slab.shown.alpha[i]
+}
+fn Rig.ghosts(r: Rig) -> u64 { r.w.slab.shown.id.len() - r.w.slab.shown.exiting_from.to_u64() }
+
+test "a page comes in from its side as the one before it leaves to the other, and only it is left" {
+    let r = rig(App {})
+    assert r.x(main_id().child("list")) == 0.0 && r.alpha(main_id().child("list")) == 1.0 && !r.w.wants_frame()
+    r.tell(.Open(2))
+    let page = main_id().child("page2")
+    let label = main_id().child("list").child("row2").child("label")
+    let stood = r.x(label)
+    assert r.x(page) == 100.0 && r.alpha(page) == 0.0
+    assert r.ghosts() > 0
+    r.step()
+    r.step()
+    let was = stood
+    for _ in 0u64..6u64 {
+        let (x, l) = (r.x(page), r.x(label))
+        assert x > 0.0 && x < 100.0 && l < was
+        was = l
+        r.step()
+    }
+    r.settle()
+    assert r.x(page) == 0.0 && r.alpha(page) == 1.0
+    assert r.ghosts() == 0 && r.w.motion.items.len() == 0
+    // Back goes the other way.
+    r.tell(.Back)
+    assert r.x(main_id().child("list")) == -100.0
+    r.step()
+    r.step()
+    assert r.x(page.child("name")) > 0.0
+    r.settle()
+    assert r.x(main_id().child("list")) == 0.0 && r.ghosts() == 0 && r.w.motion.items.len() == 0
+}
+
+test "a page asked back on its way out turns round where it is" {
+    let r = rig(App {})
+    let list = main_id().child("list")
+    r.tell(.Open(1))
+    for _ in 0u64..5u64 { r.step() }
+    let label = list.child("row3").child("label")
+    let (x, a) = (r.x(label), r.alpha(label))
+    let page = r.x(main_id().child("page1"))
+    r.tell(.Back)
+    // One frame on: no jump in place or in strength, though the row is live again.
+    assert (r.x(label) - x).abs() < 14.0
+    assert (r.alpha(label) - a).abs() < 0.2
+    assert (r.x(main_id().child("page1").child("name")) - page).abs() < 14.0
+    r.settle()
+    assert r.x(list) == 0.0 && r.alpha(list) == 1.0 && r.ghosts() == 0 && r.w.motion.items.len() == 0
+}
+
+test "a message on the way neither stops a page nor starts it again" {
+    let r = rig(App {})
+    r.tell(.Open(1))
+    for _ in 0u64..4u64 { r.step() }
+    let page = main_id().child("page1")
+    let x = r.x(page)
+    r.tell(.Beat)
+    assert r.x(page) < x && r.x(page) > 0.0
+    r.settle()
+    assert r.x(page) == 0.0
+}
+
+test "a row's tile grows into its page's and is not seen twice" {
+    let r = rig(App {})
+    let from = r.at(main_id().child("list").child("row2").child("tile")) ?? ui.Rect.zero()
+    r.tell(.Open(2))
+    let to = main_id().child("page2").child("tile")
+    let first = r.at(to) ?? ui.Rect.zero()
+    assert first.w == from.w && first.y == from.y
+    assert r.alpha(to) == 1.0
+    assert r.at(main_id().child("list").child("row2").child("tile")) is .None
+    assert r.at(main_id().child("list").child("row2").child("tile").child("letter")) is .None
+    r.settle()
+    assert (r.at(to) ?? ui.Rect.zero()).w == 60.0
+}
+
+test "what leaves keeps its words and pictures, but no canvas and nothing to press" {
+    let r = rig(App {})
+    r.tell(.Open(2))
+    r.step()
+    let s = r.w.slab.shown
+    assert s.fade_images.len() - s.ghost_images_from.to_u64() == 3
+    assert s.fade_texts.len() > s.ghost_texts_from.to_u64()
+    let fb = ui.engine.FrameBuffers.new()
+    ui.engine.encode_gpu(r.w.slab.v.decl, s, ui.tokens.Theme.Dark, mut fb)
+    assert fb.images.len() == 3
+    let words = 0u64
+    for t in s.fade_texts { if t.node != ui.NO_NODE && t.node.to_u64() >= s.exiting_from.to_u64() { words += 1 } }
+    // Three labels, and the letters of the two tiles that did not go along.
+    assert words == 5
+}
+
+test "a locked window shows one empty shape of what was open, with and without the app's forgetting" {
+    for forgets in [false, true] {
+        let r = rig(App {})
+        r.tell(.Open(2))
+        r.step()
+        r.app.locked = true
+        if forgets { r.w.forget_drawn() }
+        r.tell(.Lock)
+        let s = r.w.slab.shown
+        assert r.ghosts() == 1
+        assert s.id[s.exiting_from.to_u64()] == ui.key("root").child("door").child("open")
+        assert s.fade_texts.len() == s.ghost_texts_from.to_u64()
+        assert s.fade_images.len() == s.ghost_images_from.to_u64()
+        r.step()
+        r.step()
+        let at = r.at(ui.key("root").child("door").child("open")) ?? ui.Rect.zero()
+        assert at.w < 400.0 && at.w >= 384.0
+        r.settle()
+        assert r.ghosts() == 0 && r.w.motion.items.len() == 0
+        r.tell(.Unlock)
+        assert r.alpha(ui.key("root").child("door").child("open")) == 0.0
+        r.settle()
+        assert r.alpha(ui.key("root").child("door").child("open")) == 1.0
+    }
+}
+
+test "with less motion a page fades where it stands, and with none it is just there" {
+    let r = rig(App {})
+    r.w.motion.pref = .Reduced
+    r.tell(.Open(1))
+    r.step()
+    let page = main_id().child("page1")
+    assert r.x(page) == 0.0 && r.alpha(page) < 1.0 && r.ghosts() > 0
+    r.settle()
+    r.w.motion.pref = .Instant
+    r.tell(.Back)
+    assert r.alpha(main_id().child("list")) == 1.0 && r.ghosts() == 0 && !r.w.wants_frame()
+}
+
+test "a sheet rises as the window dims, and goes the way it came" {
+    let r = rig(App {})
+    let sheet = ui.key("root").child("sheet")
+    r.tell(.Sheet)
+    let card = sheet.child("mid").child("new")
+    let first = r.at(card) ?? ui.Rect.zero()
+    assert first.y > 100.0 && first.w < 200.0
+    assert r.alpha(sheet.child("dim")) == 0.0
+    r.settle()
+    let up = r.at(card) ?? ui.Rect.zero()
+    assert up.y == 100.0 && up.w == 200.0 && r.alpha(sheet.child("dim")) == 1.0
+    r.tell(.Close)
+    r.step()
+    r.step()
+    assert (r.at(card) ?? ui.Rect.zero()).y > 100.0 && r.alpha(card.child("title")) < 1.0
+    r.settle()
+    assert r.at(card) is .None && r.at(sheet.child("dim")) is .None && r.w.motion.items.len() == 0
+}
+
+test "at a full width two pages stand side by side" {
+    let r = rig(App { travel: 1.0 })
+    r.tell(.Open(1))
+    for _ in 0u64..5u64 { r.step() }
+    let page = r.x(main_id().child("page1"))
+    let row = r.x(main_id().child("list").child("row3").child("tile"))
+    assert (page - row - 400.0).abs() < 0.5
+}
+
+test "a click beside the sheet closes it, one on it does not, and one on its way out does nothing" {
+    let r = rig(App {})
+    r.tell(.Sheet)
+    r.settle()
+    click(mut r, 200.0, 150.0)
+    assert r.app.sheet
+    click(mut r, 20.0, 20.0)
+    assert !r.app.sheet && r.app.hits == 1
+    r.step()
+    click(mut r, 20.0, 20.0)
+    assert r.app.hits == 1
+}
+
+test "a sheet opened again on its way out comes back from where it is" {
+    let r = rig(App {})
+    let card = ui.key("root").child("sheet").child("mid").child("new")
+    r.tell(.Sheet)
+    r.settle()
+    r.tell(.Close)
+    for _ in 0u64..4u64 { r.step() }
+    let y = (r.at(card.child("title")) ?? ui.Rect.zero()).y
+    let rest = 100.0
+    assert y > rest
+    r.tell(.Sheet)
+    assert ((r.at(card.child("title")) ?? ui.Rect.zero()).y - y).abs() < 3.0
+    r.settle()
+    assert (r.at(card) ?? ui.Rect.zero()).y == rest && r.ghosts() == 0
+}
+
+test "three pages in a row: each leaves by itself, and all are gone in the end" {
+    let r = rig(App {})
+    r.tell(.Open(1))
+    for _ in 0u64..3u64 { r.step() }
+    r.tell(.Open(2))
+    for _ in 0u64..3u64 { r.step() }
+    assert r.w.slab.shown.leaves.len() == 2
+    r.tell(.Open(3))
+    assert r.w.slab.shown.leaves.len() == 3
+    r.settle()
+    assert r.ghosts() == 0 && r.w.slab.shown.leaves.len() == 0 && r.w.motion.items.len() == 0
+    assert r.x(main_id().child("page3")) == 0.0
+}

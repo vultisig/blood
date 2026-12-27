@@ -34,7 +34,7 @@ priv const FILL_MAX_NS: u64 = 3_600_000_000_000u64
 /// Whether `st` could show anything. Asked the safe way round: what is named here is known to show
 /// nothing by itself, and all else counts as seen, a field added to `Style` later too.
 @budget(max_heap_allocs: 0)
-priv fn style_shows(st: ui.Style) -> bool {
+fn style_shows(st: ui.Style) -> bool {
     let d = ui.Style {}
     ui.Style {
         direction: d.direction, pad: d.pad, radius: d.radius, radii: d.radii, squircle: d.squircle, corners: d.corners

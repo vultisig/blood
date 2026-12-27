@@ -328,7 +328,7 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
     }
     ui.engine.grow_vec(mut fb.icons, decl.icons.len() + ghost_icons)
     ui.engine.grow_vec(mut fb.tris, std.num.max<u64>(decl.tris.len(), shown.tris.len()))
-    ui.engine.grow_vec(mut fb.images, decl.images.len() + decl.rich_marks.len())
+    ui.engine.grow_vec(mut fb.images, decl.images.len() + decl.rich_marks.len() + shown.fade_images.len() - shown.ghost_images_from.to_u64())
     ui.engine.grow_vec(mut fb.strokes, std.num.max<u64>(decl.strokes.len(), shown.live.len()) + 2u64 * decl.rich_marks.len())
     let ml_fields: u64 = 0
     for mk in decl.marks { if mk.multiline_field { ml_fields += 1 } }
@@ -536,6 +536,7 @@ pub struct DrawBands {
     base: LayerBand = LayerBand {}
     ov: LayerBand = LayerBand {}
     img_cur: u64 = 0u64
+    ghost_img_cur: u64 = 0u64
     icon_cur: u64 = 0u64
     ghost_icon_cur: u64 = 0u64
     tri_cur: u64 = 0u64
@@ -799,11 +800,14 @@ priv fn emit_tris_before(shown: ui.engine.Shown, limit_node: u64, mut bands: Dra
 @budget(max_heap_allocs: 0)
 priv fn emit_images_before(decl: ui.engine.Decl, shown: ui.engine.Shown, limit_node: u64, mut bands: DrawBands, mut fb: FrameBuffers) {
     let n = shown.presented.len()
-    while bands.img_cur < decl.images.len() {
-        let im = decl.images[bands.img_cur]
+    let live = decl.images.len()
+    let gone = shown.ghost_images_from.to_u64()
+    while bands.img_cur < live || gone + bands.ghost_img_cur < shown.fade_images.len() {
+        let is_live = bands.img_cur < live
+        let im = if is_live { decl.images[bands.img_cur] } else { shown.fade_images[gone + bands.ghost_img_cur] }
         let node = im.node.to_u64()
-        if node >= limit_node { break }
-        bands.img_cur += 1u64
+        if node >= limit_node && im.node != ui.NO_NODE { break }
+        if is_live { bands.img_cur += 1u64 } else { bands.ghost_img_cur += 1u64 }
         if node < n && !im.image.is_none() {
             let clip = safe_clip(shown.clip[node])
             if touches_clip(shown.presented[node], clip, 0.0) {
@@ -1137,6 +1141,13 @@ priv fn emit_sidecars_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme
         if bands.img_cur < decl.images.len() {
             let nd = decl.images[bands.img_cur].node.to_u64()
             if nd < next { next = nd }
+        } else {
+            let from = shown.ghost_images_from.to_u64()
+            while from + bands.ghost_img_cur < shown.fade_images.len() && shown.fade_images[from + bands.ghost_img_cur].node == ui.NO_NODE { bands.ghost_img_cur += 1u64 }
+            if from + bands.ghost_img_cur < shown.fade_images.len() {
+                let nd = shown.fade_images[from + bands.ghost_img_cur].node.to_u64()
+                if nd < next { next = nd }
+            }
         }
         if bands.icon_cur < decl.icons.len() {
             let nd = decl.icons[bands.icon_cur].node.to_u64()
