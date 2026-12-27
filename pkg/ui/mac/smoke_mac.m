@@ -4655,6 +4655,18 @@ static bool verify_overlay_layer_lifecycle(int *out_allocated) {
     NSView *second = (__bridge NSView *)p;
     ok = ok && second != first && second.layer != first.layer && second.superview == root
         && root.subviews.lastObject == second && second.shellHandle == h;
+    // A slot in an overlay box lies above Blood's overlay, whoever was put on top last.
+    Class box_class = NSClassFromString(@"UiSurfaceBox");
+    NSView *over = [[box_class alloc] initWithFrame:NSMakeRect(0, 0, 40, 40)];
+    NSView *under = [[box_class alloc] initWithFrame:NSMakeRect(0, 0, 40, 40)];
+    [over setValue:@YES forKey:@"over"];
+    [root addSubview:over positioned:NSWindowAbove relativeTo:mv];
+    [root addSubview:under positioned:NSWindowAbove relativeTo:second];
+    NSArray *stack = @[ mv, sib, under, second, over ];
+    ok = ok && !ui_shell_test_sync_overlay(h, (__bridge void *)root, (__bridge void *)mv, true, &p) && [root.subviews isEqualToArray:stack];
+    ok = ok && !ui_shell_test_sync_overlay(h, (__bridge void *)root, (__bridge void *)mv, true, &p) && [root.subviews isEqualToArray:stack];
+    [over setValue:@NO forKey:@"over"];
+    ok = ok && !ui_shell_test_sync_overlay(h, (__bridge void *)root, (__bridge void *)mv, true, &p) && root.subviews.lastObject == second;
     bool dismissed = ui_shell_test_sync_overlay(h, (__bridge void *)root, (__bridge void *)mv, false, &p);
     ok = ok && dismissed && p == NULL;
     blood_ui_close(h);

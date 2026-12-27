@@ -485,7 +485,7 @@ pub fn sys_encode_surfaces(places: [ui.engine.SurfacePlacement], mut m: Vec<u8>)
         count += 1u64
         let clipped = !ui.engine.is_no_clip(p.clip)
         sys_put_u32(mut m, p.slot_id)
-        sys_put_u32(mut m, (if p.visible { 1u32 } else { 0u32 }) | (if clipped { 2u32 } else { 0u32 }))
+        sys_put_u32(mut m, (if p.visible { 1u32 } else { 0u32 }) | (if clipped { 2u32 } else { 0u32 }) | (if p.overlay { 4u32 } else { 0u32 }))
         sys_put_f32(mut m, p.rect.x)
         sys_put_f32(mut m, p.rect.y)
         sys_put_f32(mut m, ui.nonneg_f32(p.rect.w))

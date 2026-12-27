@@ -245,3 +245,22 @@ test "sys_wipe leaves no byte behind" {
     ui.engine.sys_wipe(mut m)
     assert m.is_empty()
 }
+
+priv fn draw_sheet(_s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        v.surface("page", 1u32, .Fixed(50.0), .Fixed(20.0))
+        let sheet = v.style(ui.Style { overlay: true, blocks_input: true })
+        v.col("sheet", ui.Box { style: sheet, w: .Fixed(200.0), h: .Fixed(100.0) }, |mut v| {
+            v.col("body", ui.Box { w: .Fill, h: .Fill }, |mut v| { v.surface("camera", 2u32, .Fixed(50.0), .Fixed(20.0)) })
+        })
+    })
+}
+
+test "a native view's slot anywhere inside an overlay box is placed as overlay" {
+    let w = ui.Scene.open<Msg>(32u64, 300.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(App {}, mut sh, ui.OutlineText {}, draw_sheet)
+    assert w.surface(1u32) is .Some(p) && !p.overlay
+    assert w.surface(2u32) is .Some(q) && q.overlay && q.visible
+}

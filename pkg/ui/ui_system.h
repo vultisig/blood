@@ -135,6 +135,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_SURFACE_BYTES   48u
 #define UI_SYS_SURFACE_VISIBLE 1u
 #define UI_SYS_SURFACE_CLIPPED 2u
+#define UI_SYS_SURFACE_OVERLAY 4u // inside a `Style.overlay` box: above what Blood draws as overlay
 #define UI_SYS_MAX_SURFACES    64u
 
 #define UI_SYS_MAX_BYTES   (1u << 20) // one message or payload
@@ -339,7 +340,7 @@ static inline bool ui_sys_surface(UiSysReader *r, UiSysSurface *out) {
     for (int i = 0; i < 4; i++) out->rect[i] = ui_sys_f32(r);
     out->radius = ui_sys_f32(r);
     for (int i = 0; i < 4; i++) out->clip[i] = ui_sys_f32(r);
-    if (ui_sys_u32(r) != 0u || out->flags > 3u || out->rect[2] < 0.0f || out->rect[3] < 0.0f ||
+    if (ui_sys_u32(r) != 0u || out->flags > 7u || out->rect[2] < 0.0f || out->rect[3] < 0.0f ||
         out->radius < 0.0f || out->clip[2] < 0.0f || out->clip[3] < 0.0f) r->bad = true;
     return !r->bad;
 }
