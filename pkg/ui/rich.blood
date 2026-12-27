@@ -14,6 +14,8 @@ pub const RICH_CAP: u64 = 16_777_216u64
 /// Undo keeps this many bytes of what was taken out and put in.
 const RICH_UNDO_BYTES: u64 = 1_048_576u64
 const RICH_UNDO_STEPS: u64 = 1000u64
+/// Above this many lines whose letters' places are known, those out of view give them up.
+const RICH_LAID: u64 = 400u64
 
 /// `len` units at `at` become `with`; then `sel_len` units at `sel` are selected, counted in the text
 /// after the edit.
@@ -32,9 +34,9 @@ pub struct RichDid {
 @derive(Copy, Eq, Show)
 pub struct RichTap { tag: u32, at: u64 }
 
-/// One line with its line break. The last one has none and may be empty.
+/// One line with its line break. The last one has none and may be empty. `known`: its height was measured.
 @derive(Copy)
-struct RichLineAt { bytes: u32, units: u32, h: f32, carry: u32 }
+struct RichLineAt { bytes: u32, units: u32, h: f32, carry: u32, known: bool = false }
 
 /// What only a line that is looked at needs. The places in `looks` are bytes of the line.
 struct RichMore { looks: Vec<Look> = [], laid: RichLaid = RichLaid {} }
@@ -334,6 +336,7 @@ fn RichBook.splice(mut s: RichBook, lo: u64, hi: u64, add: [u8], looks: |[u16], 
             s.at[first + k] = at[k]
             s.more[first + k].looks = std.mem.replace(mut more[k].looks, [])
             s.more[first + k].laid.ok = false
+            s.at[first + k].known = false
         }
     } else {
         let all: Vec<RichLineAt> = Vec.with_capacity<RichLineAt>(n + count)
@@ -361,6 +364,7 @@ fn RichBook.splice(mut s: RichBook, lo: u64, hi: u64, add: [u8], looks: |[u16], 
         carry = rich_look(s.text.view_of()[p..p + len], carry, mut mine, looks)
         s.more[i].looks = move mine
         s.more[i].laid.ok = false
+        s.at[i].known = false
         p += len
         i += 1u64
     }
@@ -381,6 +385,7 @@ priv fn RichBook.relook(mut s: RichBook, tag: Option<u32>, looks: |[u16], mut u3
             carry = rich_look(s.text.view_of()[p..p + len], s.at[i].carry, mut mine, looks)
             s.more[i].looks = move mine
             s.more[i].laid.ok = false
+            s.at[i].known = false
         }
         p += len
     }
@@ -552,11 +557,13 @@ fn RichBook.compose(mut s: RichBook, text: [u8], from: u64, to: u64) {
     if s.mark.text.len() == text.len && (text.len == 0u64 || (std.bytes.eq(s.mark.text, text) && s.mark.from == from && s.mark.to == to && s.mark.lo == lo && s.mark.hi == hi)) { return }
     let (was, _) = s.line_of(s.mark.lo)
     s.more[was].laid.ok = false
+    s.at[was].known = false
     std.crypto.Wipe.wipe_in_place(mut s.mark.text)
     s.mark = RichMark { text: [], lo, hi, from, to }
     s.mark.text.push_bytes(text)
     let (now, _) = s.line_of(lo)
     s.more[now].laid.ok = false
+    s.at[now].known = false
 }
 
 // ------------------------------------------------------------------ layout
@@ -590,6 +597,7 @@ fn RichBook.set_line(mut s: RichBook, i: u64, start: u64) -> f32 needs { RichMea
     s.set += 1u64
     let more = laid.h - s.at[i].h
     s.at[i].h = laid.h
+    s.at[i].known = true
     s.more[i].laid = move laid
     more
 }
@@ -602,8 +610,10 @@ fn RichBook.fit(mut s: RichBook, width: f32, base: RichBase, fonts: u64) {
     s.base = base
     s.fonts = fonts
     for i in 0u64..s.at.len() {
+        // One in view keeps its height until it is set again, so that nothing jumps.
         if !s.more[i].laid.ok { s.at[i].h = rich_guess(s.at[i].bytes.to_u64(), s.more[i].looks, base, width) }
         s.more[i].laid.ok = false
+        s.at[i].known = false
     }
 }
 
@@ -624,17 +634,32 @@ fn RichBook.set_between(mut s: RichBook, top: f32, bottom: f32) -> (f32, f32) ne
         start += s.at[i].bytes.to_u64()
         if y > bottom && i > caret { break }
     }
+    s.drop_far(top, bottom, caret)
     (all, before)
 }
 
-/// Sets lines that nobody has looked at yet, some `bytes` of them. `false`: there are none left.
+/// Where each letter stands takes some 30 bytes a letter: of many lines that are out of view only the
+/// height is kept.
+priv fn RichBook.drop_far(mut s: RichBook, top: f32, bottom: f32, caret: u64) {
+    let n = 0u64
+    for m in s.more { if m.laid.ok { n += 1u64 } }
+    if n <= RICH_LAID { return }
+    let (y, far) = (0.0f32, bottom - top + 1000.0)
+    for i in 0u64..s.at.len() {
+        if s.more[i].laid.ok && (y + s.at[i].h < top - far || y > bottom + far) && !(i + 1u64 >= caret && i <= caret + 1u64) { s.more[i].laid = RichLaid {} }
+        y += s.at[i].h
+    }
+}
+
+/// Measures lines that nobody has looked at yet, some `bytes` of them. `false`: there are none left.
 fn RichBook.set_some(mut s: RichBook, bytes: u64, top: f32) -> (bool, f32) needs { RichMeasure } {
     let (left, y, start, before) = (bytes, 0.0f32, 0u64, 0.0f32)
     for i in 0u64..s.at.len() {
         let len = s.at[i].bytes.to_u64()
-        if !s.more[i].laid.ok {
+        if !s.at[i].known {
             if left == 0u64 { return (true, before) }
             let more = s.set_line(i, start)
+            s.more[i].laid = RichLaid {}
             if y + s.at[i].h - more <= top { before += more }
             left = if left > len + 16u64 { left - len - 16u64 } else { 0u64 }
         }

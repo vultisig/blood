@@ -279,6 +279,12 @@ test "a key sets one line and draws the rows in view, however long the text is" 
         if b.contains("line 2999 of") { seen = true }
     }
     assert seen
+    // Only what is near the view knows where its letters stand; the height of all the others is measured.
+    r.s.t.ask((), |s: RichBook| {
+        let (laid, known) = (0u64, 0u64)
+        for i in 0u64..s.at.len() { if s.more[i].laid.ok { laid += 1u64 }; if s.at[i].known { known += 1u64 } }
+        assert laid <= RICH_LAID && known == s.at.len()
+    })
 }
 
 test "a composition stands in its line until it is accepted, and an input method's places count from what it was told" {
