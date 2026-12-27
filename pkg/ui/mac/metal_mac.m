@@ -715,6 +715,7 @@ struct UiMetal {
     bool                       frame_saw_color_glyph;
     bool                       immediate_wake_needed;
     uint8_t                    drop_retry_shift;
+    bool                       picture_lost; // by the frame that is being dropped
     uint32_t                   glyph_raster_n;
     uint64_t                   glyph_raster_ns;
     GlyphBlit                 *glyph_blits;
@@ -6114,6 +6115,8 @@ static inline uint64_t metal_frame_wait_ns(const UiMetal *m) {
 // keep one retry wake armed (with bounded backoff) instead of stranding the window blank.
 static void finish_onscreen_drop(UiMetal *m, bool use_offscreen) {
     m->glyph_budget_active = false;
+    const bool lost_picture = m->picture_lost;
+    m->picture_lost = false;
     if (use_offscreen || !m->icon_mu_init) return;
     bool need_reset = atomic_load_explicit(&m->atlas_reset_bits, memory_order_acquire) != 0u ||
                       atomic_load_explicit(&m->icon_atlas_full, memory_order_acquire) ||
@@ -6125,7 +6128,7 @@ static void finish_onscreen_drop(UiMetal *m, bool use_offscreen) {
     }
     pthread_mutex_unlock(&m->icon_mu);
     bool has_immediate = m->immediate_wake_needed || need_reset || has_urgent_ready ||
-                         m->icon_stage_short || m->glyph_stage_short || m->glyph_budget_short;
+                         m->icon_stage_short || m->glyph_stage_short || m->glyph_budget_short || lost_picture;
     uint64_t rem_ns = m->atlas_overflowed ? atlas_reset_remaining_ns(m) : 0uLL;
     if (m->atlas_overflowed && rem_ns == 0uLL) has_immediate = true;
     if (has_immediate) {
@@ -6260,6 +6263,8 @@ static uint64_t drop_frame(UiMetal *m) {
     m->icon_stage_dst = NULL;
     m->glyph_stage_dst = NULL;
     m->dropped_frames++;
+    // What it showed is not on the display, and Blood thinks it is: it comes again by itself.
+    m->picture_lost = !m->frame_offscreen;
     finish_onscreen_drop(m, m->frame_offscreen);
     dispatch_semaphore_signal(m->inflight);
     wake_for_frame_atlas_reset(m);
@@ -6424,6 +6429,7 @@ uint64_t ui_metal_render_frame(
             if (held < RING_COUNT) {
                 m->dropped_frames++;
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr0, 0uLL, TRACE_PH_PERMIT, 0u, &tf);
+                m->picture_lost = !use_offscreen;
                 finish_onscreen_drop(m, use_offscreen);
                 recover_icon_grow_drain_timeout(m, async_fail, use_offscreen);
                 return 0;
@@ -6472,6 +6478,7 @@ uint64_t ui_metal_render_frame(
         if (dispatch_semaphore_wait(m->inflight, dispatch_time(DISPATCH_TIME_NOW, (int64_t)FRAME_WAIT_NS)) != 0) {
             m->dropped_frames++;
             if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr0, 0uLL, TRACE_PH_PERMIT, 0u, &tf);
+            m->picture_lost = !use_offscreen;
             finish_onscreen_drop(m, use_offscreen);
             wake_for_frame_atlas_reset(m);
             return 0;
