@@ -36,6 +36,7 @@
 #include "../ui_clips.h"
 #include "../ui_frame_same.h"
 #include "ui_frame_sig.h"
+#include "glyph_weight.h"
 #include "../ui_queue_drain.h"
 #include "secret_text_mac.h"
 #include "start_mac.h"
@@ -79,6 +80,7 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define GLYPH_FALLBACK      (LARGE_GLYPH_CAP + 1)
 #define GLYPH_COLOR_BIT     0x8000u
 #define COLOR_GLYPH_KEY_BIT (1uLL << 50)
+#define GLYPH_WEIGHT_SHIFT  51u
 #define ICON_ATLAS_INIT_SIZE 1024u
 #define ICON_ATLAS_MAX_SIZE  2048u
 #define GLYPH_HASH_SIZE   32768
@@ -727,6 +729,9 @@ struct UiMetal {
     // One persistent DeviceGray bitmap context for R8 glyph rasterization; regrown only when a
     // glyph exceeds it, so steady-state misses allocate no color space, context or backing store.
     CGColorSpaceRef            txb_gray_space;
+    // Glyphs are thickened as AppKit's are (glyph_weight.h), and the weight of the run being shaped.
+    bool                       font_smoothing;
+    uint8_t                    ink_weight;
     CGContextRef               txb_raster_ctx;
     uint8_t                   *txb_raster_buf;
     uint32_t                   txb_raster_w;
@@ -2374,6 +2379,8 @@ uint64_t ui_metal_test_label_builds(UiMetal *m) { return m->label_builds; }
 uint64_t ui_metal_test_label_trunc_builds(UiMetal *m) { return m->label_trunc_builds; }
 uint32_t ui_metal_test_last_clip_count(UiMetal *m) { return m->last_clip_count; }
 void ui_metal_test_set_cp_fast_path(UiMetal *m, bool enabled) { m->disable_cp_fast_path = !enabled; }
+// Before the first glyph only: the atlas keeps what it has.
+void ui_metal_test_set_font_smoothing(UiMetal *m, bool on) { m->font_smoothing = on; }
 uint64_t ui_metal_test_raster_grows(UiMetal *m) { return m->txb_raster_grows; }
 uint64_t ui_metal_test_cp_ctline_builds(UiMetal *m) { return m->cp_ctline_builds; }
 uint32_t ui_metal_test_last_emitted_glyphs(UiMetal *m) { return m->last_emitted_glyphs; }
@@ -2799,8 +2806,9 @@ static bool glyph_stage_reserve(UiMetal *m, uint16_t w, uint16_t h, uint32_t bpp
     return true;
 }
 
-// Ensures the persistent DeviceGray bitmap context can hold a gw x gh glyph. Allocates its
-// color space, context and backing store once; a larger glyph regrows them, smaller glyphs reuse.
+// Ensures the persistent coverage bitmap context can hold a gw x gh glyph. Allocates its color
+// space, context and backing store once; a larger glyph regrows them, smaller glyphs reuse. It keeps
+// alpha only, so that a glyph's coverage is whole whatever gray it is filled with.
 static bool txb_ensure_raster_scratch(UiMetal *m, uint32_t gw, uint32_t gh) {
     if (m->txb_raster_ctx && m->txb_raster_buf && m->txb_raster_w >= gw && m->txb_raster_h >= gh) return true;
     if (!m->txb_gray_space) {
@@ -2812,7 +2820,7 @@ static bool txb_ensure_raster_scratch(UiMetal *m, uint32_t gw, uint32_t gh) {
     if (nw == 0 || nh == 0) return false;
     uint8_t *buf = malloc((size_t)nw * (size_t)nh);
     if (!buf) return false;
-    CGContextRef ctx = CGBitmapContextCreate(buf, (size_t)nw, (size_t)nh, 8, (size_t)nw, m->txb_gray_space, (CGBitmapInfo)kCGImageAlphaNone);
+    CGContextRef ctx = CGBitmapContextCreate(buf, (size_t)nw, (size_t)nh, 8, (size_t)nw, m->txb_gray_space, (CGBitmapInfo)kCGImageAlphaOnly);
     if (!ctx) { free(buf); return false; }
     if (m->txb_raster_ctx) CGContextRelease(m->txb_raster_ctx);
     free(m->txb_raster_buf);
@@ -2891,8 +2899,9 @@ static const AtlasEntry *atlas_lookup_or_raster(
 ) {
     if (!is_color && !m->atlas_tex) return NULL;
     if (font_id == 0u) return glyph_fallback(m);
-    // Exact collision-free 51-bit key: color (1) | monotonic font_id (32) | CGGlyph (16) | subpixel bin (2).
-    uint64_t key = (is_color ? COLOR_GLYPH_KEY_BIT : 0uLL) |
+    // Exact collision-free 53-bit key: weight (2) | color (1) | monotonic font_id (32) | CGGlyph (16) | subpixel bin (2).
+    const uint32_t weight = is_color ? 0u : (uint32_t)m->ink_weight;
+    uint64_t key = ((uint64_t)weight << GLYPH_WEIGHT_SHIFT) | (is_color ? COLOR_GLYPH_KEY_BIT : 0uLL) |
                    ((uint64_t)font_id << 18) | ((uint64_t)glyph << 2) | (uint64_t)(subbin & 3u);
     uint64_t h = key;
     h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9uLL;
@@ -2922,9 +2931,10 @@ miss:;
     CGRect bb = CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, &glyph, NULL, 1);
     float sc = m->scale;
     float sub_off = (float)(subbin & 3u) * 0.25f;
-    // Color bitmap strikes (sbix) can anti-alias 1 px beyond their typographic bounding box;
+    // Color bitmap strikes (sbix) can anti-alias 1 px beyond their typographic bounding box, and
+    // font smoothing thickens a glyph beyond its outline;
     // outer exact-zero rows/cols are trimmed after rasterization so extra pad wastes no atlas space.
-    int pad = is_color ? 2 : 1;
+    int pad = is_color || m->font_smoothing ? 2 : 1;
     int max_dim = GLYPH_MAX_PX - (2 * pad + 1);
     // Check before float-to-int conversion, including pathological font metrics.
     if (!isfinite(bb.origin.x) || !isfinite(bb.origin.y) ||
@@ -3005,10 +3015,11 @@ miss:;
         CGContextSetAllowsFontSubpixelPositioning(ctx, true);
         CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
     } else {
-        CGContextSetAllowsFontSmoothing(ctx, false);
+        CGContextSetAllowsFontSmoothing(ctx, m->font_smoothing);
+        CGContextSetShouldSmoothFonts(ctx, m->font_smoothing);
         CGContextSetShouldSubpixelPositionFonts(ctx, true);
         CGContextSetAllowsFontSubpixelPositioning(ctx, true);
-        CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+        CGContextSetGrayFillColor(ctx, m->font_smoothing ? ui_weight_gray(weight) : 1.0, 1.0);
     }
     // The persistent bitmap can be taller than this glyph. Translate the glyph into its top
     // gh rows so packed rows match the old per-glyph context bit-for-bit.
@@ -3887,6 +3898,7 @@ static bool shape_runs_to_glyphs(
               want_clip.rect[2] < 1e9f && want_clip.rect[3] < 1e9f)) continue;
         uint32_t pol = (tr->align & UI_RUN_ON_LIGHT) ? 1u : ((tr->align & UI_RUN_ON_DARK) ? 2u : 0u);
         uint32_t clip_ix = 0u; // Stamped after emission via resolve_run_clip.
+        m->ink_weight = m->font_smoothing ? (uint8_t)ui_ink_weight(tr->rgba, pol) : 0u;
 
         float a = (float)tr->rgba[3] / 255.0f;
         _Float16 col[4] = {
@@ -3935,7 +3947,17 @@ static bool shape_runs_to_glyphs(
             const uint8_t *run_text = text_bytes + tr->byte_off;
             uint32_t run_len = tr->byte_len;
             double w_milli_d = round((double)tr->rect[2] * 1000.0);
-            double h_milli_d = round((double)tr->rect[3] * 1000.0);
+            // Match Blood layout's line box: ascent + descent + leading (1.0x metric
+            // height) with no paragraph spacing. CoreText's natural line height rounds up,
+            // which would drop trailing lines from an N-line box.
+            CGFloat line_h = CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font);
+            if (!(line_h > 0.0) || !isfinite(line_h)) line_h = (CGFloat)tr->size_milli / 16.0;
+            // The frame breaks the lines at that height and places the first; the run's own pitch
+            // (Font.line_height) places the others from it. So one frame serves every pitch, and of
+            // a pitch only the height it asks of the frame is in the cache's key.
+            const float pitch = ui_run_pitch(tr);
+            const float frame_h = ui_run_frame_height(tr, pitch, (float)line_h);
+            double h_milli_d = round((double)frame_h * 1000.0);
             uint64_t width_milli = w_milli_d > 1e13 ? 10000000000000ull : (uint64_t)w_milli_d;
             uint64_t height_milli = h_milli_d > 1e13 ? 10000000000000ull : (uint64_t)h_milli_d;
             CTFrameRef frame = txb_frame_cache_lookup(m, run_text, run_len, tr->size_milli, tr->face, width_milli, height_milli);
@@ -3944,11 +3966,6 @@ static bool shape_runs_to_glyphs(
                 // keeps its attributed string, so it needs an owning copy even on ASCII input.
                 CFStringRef str = mac_secret_string(run_text, run_len);
                 if (!str) continue;
-                // Match Blood layout's line box: ascent + descent + leading (1.0x metric
-                // height) with no paragraph spacing. CoreText's natural line height rounds up,
-                // which would drop trailing lines from an N-line box.
-                CGFloat line_h = CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font);
-                if (!(line_h > 0.0) || !isfinite(line_h)) line_h = (CGFloat)tr->size_milli / 16.0;
                 CGFloat line_mult = 1.0;
                 CGFloat para_space = 0.0;
                 CTParagraphStyleSetting psettings[4] = {
@@ -3971,7 +3988,7 @@ static bool shape_runs_to_glyphs(
                 if (fs) m->txb_frame_builds++;
 #endif
                 CGMutablePathRef path = fs ? CGPathCreateMutable() : NULL;
-                if (path) CGPathAddRect(path, NULL, CGRectMake(0, 0, tr->rect[2], tr->rect[3]));
+                if (path) CGPathAddRect(path, NULL, CGRectMake(0, 0, tr->rect[2], frame_h));
                 frame = (fs && path) ? CTFramesetterCreateFrame(fs, CFRangeMake(0, 0), path, NULL) : NULL;
                 if (frame && __builtin_expect(m->trace.enabled, 0)) {
                     m->trace.cur.line_builds++;
@@ -3988,17 +4005,20 @@ static bool shape_runs_to_glyphs(
                 // Every line the frame holds draws: origins come in 64-line chunks of stack
                 // scratch, so a long paragraph is never cut at an arbitrary line count.
                 CGPoint origins[64];
+                float first_y = 0.0f;
                 uint8_t al = tr->align & 0x03u;
                 for (CFIndex first = 0; ok && first < nlines; first += 64) {
                     CFIndex chunk = nlines - first < 64 ? nlines - first : 64;
                     CTFrameGetLineOrigins(frame, CFRangeMake(first, chunk), origins);
+                    if (first == 0) first_y = (float)origins[0].y;
                     for (CFIndex li = 0; li < chunk; li++) {
                         CTLineRef ln = (CTLineRef)CFArrayGetValueAtIndex(lines, first + li);
                         float bx = tr->rect[0] + (float)origins[li].x;
                         if (al == 1u || al == 2u) {
                             bx += (float)CTLineGetPenOffsetForFlush(ln, al == 1u ? 0.5 : 1.0, (double)tr->rect[2]);
                         }
-                        float by = tr->rect[1] + tr->rect[3] - (float)origins[li].y;
+                        float by = tr->rect[1] + frame_h - (float)origins[li].y;
+                        if (pitch > 0.0f) by = tr->rect[1] + frame_h - first_y + (float)(first + li) * pitch;
                         ok = emit_ct_line_glyphs(m, ln, tr->size_milli, tr->face, bx, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
                         if (!ok) break;
                     }
@@ -5586,6 +5606,17 @@ void ui_metal_begin_early(void) {
     s_early = e;
 }
 
+// AppKit thickens its glyphs unless the user has set AppleFontSmoothing to 0; UIKit never does.
+static bool system_smooths_fonts(void) {
+#if TARGET_OS_IOS
+    return false;
+#else
+    Boolean set = false;
+    CFIndex level = CFPreferencesGetAppIntegerValue(CFSTR("AppleFontSmoothing"), kCFPreferencesCurrentApplication, &set);
+    return !set || level != 0;
+#endif
+}
+
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless) {
     UiMetal *m = calloc(1, sizeof(UiMetal));
     if (!m) return NULL;
@@ -5598,6 +5629,7 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     m->height_pt = height_pt;
     m->scale = (isfinite(scale) && scale > 0.0f) ? scale : 2.0f;
     m->headless = headless;
+    m->font_smoothing = system_smooths_fonts();
     m->shelf_x = 1; m->shelf_y = 1; m->shelf_h = 0;
     m->color_shelf_x = 1; m->color_shelf_y = 1; m->color_shelf_h = 0;
     m->icon_shelf_x = 2; m->icon_shelf_y = 2; m->icon_shelf_h = 0;
