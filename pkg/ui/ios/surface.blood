@@ -508,7 +508,8 @@ pub fn Surface.requests<Msg>(s: Surface<Msg>, editor_bytes: u32, dirty: bool) ->
 }
 /// A message from outside the tree, for an app whose timers, jobs or system callbacks land between
 /// host events: runs `on`, then every `Cmds.send` it asked for, as `ui.app.Runner.send` does.
-/// `draw` does not run between chained messages. The next frame shows the result.
+/// `draw` does not run between chained messages. Call it right before `frame`: until then the tree is
+/// the one of before, and text that is typed into it would replace what was typed since.
 @inline
 pub fn Surface.send_with<A, Msg: std.Storable>(
     mut s: Surface<Msg>,
