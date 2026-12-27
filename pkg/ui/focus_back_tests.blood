@@ -358,3 +358,108 @@ test "after a secret field another secret one has the focus again, and a plain o
     q.tell(.Sheet(false))
     assert q.w.eph.focus == low("plain")
 }
+
+test "with no focus after a sheet, Tab goes to the first control and Shift+Tab to the last, and the reader knows" {
+    for back in [false, true] {
+        let r = desk()
+        r.focus(low("plain"))
+        r.tell(.Sheet(true))
+        r.focus(high("pw"))
+        assert r.w.a11y.focus == high("pw")
+        ui.dispatch_with(mut r.w, mut r.s, .Sheet(false), draw_desk, on_desk)
+        let _ = r.w.step_with(r.s, mut r.sh, ui.OutlineText {}, draw_desk)
+        // This frame tells it: the focus is nowhere, the sheet is gone.
+        assert r.w.a11y.update.focus is .Some(to) && to.is_none()
+        let gone = false
+        for id in r.w.a11y.update.removed { if id == high("pw") { gone = true } }
+        assert gone
+        r.step()
+        let named = 0u64
+        for n in r.w.a11y.curr.nodes { if n.id == low("plain") || n.id == low("press") || n.id == low("secret") { named += 1u64 } }
+        assert named == 3u64
+        r.w.input_with(mut r.s, .Key { key: .Tab, mods: ui.Mods { shift: back } }, draw_desk, on_desk)
+        r.step()
+        let to = if back { low("secret") } else { low("plain") }
+        assert r.w.eph.focus == to && r.w.a11y.focus == to && r.w.focus_visible()
+    }
+}
+
+struct Keys { store: ui.Secrets, note: ui.SecretText, text: str = "", steps: i64 = 0, row: i64 = 0, ok: u64 = 0u64, pressed: u64 = 0u64 }
+enum Do2 { Text(str), Note { change: ui.FieldChange }, Step(i64), Row(i64), Ok, Press }
+fn draw_keys(s: Keys, mut v: ui.View<Do2>) {
+    v.col("root", ui.Box.fill(), |mut v| {
+        v.field("text", "Text", s.text, ui.FieldSpec {}, |move t| Do2.Text(t))
+        v.button("step", "Amount", .Press)
+        v.on_key(.Up, ui.Mods {}, .Step(1))
+        v.secret_editor("note", "Note", s.note, ui.SecretEditorSpec { width: 200.0 }, |move c| Do2.Note { change: move c })
+        v.key(.Down, ui.Mods {}, .Row(1))
+        v.key(.Enter, ui.Mods { cmd: true }, .Ok)
+    })
+}
+fn on_keys(mut s: Keys, move m: Do2, move cmds: ui.Cmds<Do2>) -> ui.Cmds<Do2> {
+    match move m {
+        .Text(t) => s.text = t
+        .Note { change } => { let _ = s.note.apply_change(change) }
+        .Step(n) => s.steps += n
+        .Row(n) => s.row += n
+        .Ok => s.ok += 1u64
+        .Press => s.pressed += 1u64
+    }
+    move cmds
+}
+/// The key goes down and stays there: once, and `more` times again.
+fn hold(mut w: ui.Scene<Do2>, mut s: Keys, mut sh: ui.FakeShell, key: ui.KeyIn, mods: ui.Mods, more: u64) {
+    for n in 0u64..more + 1u64 {
+        let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut w, .Key { key, mods }, 0u64, ui.engine.InputMeta { mods, repeat: n > 0u64 })
+        let pump = first
+        loop {
+            match move pump {
+                .Done => break
+                .Draw => { draw_keys(s, mut w.draft); pump = drv.after_draw(mut w) }
+                .On { msg } => {
+                    let sink = ui.dispatch_prepare(mut w)
+                    let back = on_keys(mut s, move msg, move sink)
+                    ui.dispatch_commit(mut w, move back)
+                    pump = .Draw
+                }
+            }
+        }
+        for _ in 0u64..2u64 { let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_keys) }
+    }
+}
+
+fn key_at(k: str) -> ui.Id { ui.key("root").child(k) }
+
+test "a held key still types, deletes, steps and moves: only the press of a button is once" {
+    let store = ui.Secrets.new()
+    let s = Keys { store, note: store.text() }
+    let (w, sh) = (ui.Scene.open<Do2>(64, 400.0, 300.0), ui.FakeShell {})
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_keys)
+    let none = ui.Mods {}
+    w.input_with(mut s, .Focus { id: key_at("text") }, draw_keys, on_keys)
+    hold(mut w, mut s, mut sh, .Char { ch: 97u32 }, none, 3u64)
+    assert s.text == "aaaa"
+    hold(mut w, mut s, mut sh, .Space, none, 1u64)
+    assert s.text == "aaaa  "
+    hold(mut w, mut s, mut sh, .Backspace, none, 2u64)
+    assert s.text == "aaa"
+    hold(mut w, mut s, mut sh, .Left, none, 1u64)
+    hold(mut w, mut s, mut sh, .Delete, none, 1u64)
+    assert s.text == "a"
+    w.input_with(mut s, .Focus { id: key_at("step") }, draw_keys, on_keys)
+    hold(mut w, mut s, mut sh, .Up, none, 4u64)
+    assert s.steps == 5
+    hold(mut w, mut s, mut sh, .Down, none, 2u64)
+    assert s.row == 3
+    hold(mut w, mut s, mut sh, .Enter, ui.Mods { cmd: true }, 1u64)
+    assert s.ok == 2u64 && s.pressed == 0u64
+    hold(mut w, mut s, mut sh, .Enter, none, 4u64)
+    hold(mut w, mut s, mut sh, .Space, none, 4u64)
+    assert s.pressed == 2u64
+    // Return in an editor of many lines is a new line each time.
+    w.input_with(mut s, .Focus { id: key_at("note") }, draw_keys, on_keys)
+    hold(mut w, mut s, mut sh, .Enter, none, 2u64)
+    assert s.note.len() == 3u64
+    hold(mut w, mut s, mut sh, .Tab, none, 1u64)
+    assert w.eph.focus == key_at("step")
+}
