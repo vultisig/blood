@@ -1,0 +1,133 @@
+/// What a window that locks still shows, and what memory still holds, of what was there a frame ago. Words
+/// are plain texts, as a user name or a note is; the password is a `SecretText`.
+namespace ui
+
+struct LockApp { word: str, pw: ui.SecretText, locked: bool = false, page: u64 = 0u64, how: LockWay = .Door, sheet: bool = false, less: bool = false }
+enum LockMsg { Go }
+
+/// How the locked window comes about. `Door`: another page in the place of the private one, as the app does it. `NoPlace`: the locked window
+/// has no pages at all. `Inside`: the private page lies in an ordinary one, and that goes. `SameKey`: the page only stops being private.
+@derive(Copy) enum LockWay { Door, NoPlace, Inside, SameKey }
+
+priv fn lock_inside(s: LockApp, mut v: ui.View<LockMsg>) {
+    let fades = v.style(ui.Style { fade_exit: true })
+    v.text("w", s.word, ui.StyleId.none())
+    if !s.less {
+        v.text("fw", s.word, fades)
+        // A native view in a box that fades: where the toolkit lets it fade along, it is a ghost too.
+        v.col("box", ui.Box { style: fades, w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 20.0 } }) { mut v => v.surface("view", 5u32, .Fixed { pt: 40.0 }, .Fixed { pt: 20.0 }) }
+    }
+    v.button("b", s.word, LockMsg.Go)
+    v.icon("sym", "🔥", ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { kind: ui.IconKind.Emoji, tint: ui.IconTint.Native {} })
+    v.image("img", ui.Size { w: 16.0, h: 16.0 }, ui.ImageId { raw: 7u32 })
+    v.swap("pw", if s.page == 0u64 { "letters" } else { "dots" }, ui.Swap.fade()) { mut v => v.secret_text("pw", "Password", s.pw, ui.SecretTextSpec {}) }
+    v.rolling("code", s.word, ui.StyleId.none())
+}
+
+priv fn lock_draw(s: LockApp, mut v: ui.View<LockMsg>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        if s.locked && s.how is .NoPlace { v.text("l", "Locked", ui.StyleId.none()); return }
+        if s.how is .Inside {
+            v.pages("outer", if s.locked { "shut" } else { "open" }, ui.Page {}) { mut v =>
+                if s.locked { v.text("l", "Locked", ui.StyleId.none()) } else { v.pages("inner", "a", ui.Page { private: true }) { mut v => lock_inside(s, mut v) } }
+            }
+            return
+        }
+        v.pages("door", if s.locked && !(s.how is .SameKey) { "shut" } else { "open" }, ui.Page { private: !s.locked }) { mut v =>
+            if s.locked { v.text("l", "Locked", ui.StyleId.none()) } else { v.pages("main", "p${s.page}", ui.Page { depth: s.page.to_i32() }) { mut v => lock_inside(s, mut v) } }
+        }
+        v.sheet("sheet", if s.sheet { "new" } else { "" }, ui.Sheet {}, .None) { mut v => v.text("w", s.word, ui.StyleId.none()); v.secret_text("pw", "Password", s.pw, ui.SecretTextSpec {}) }
+    }
+}
+
+struct LockRig { s: LockApp, w: ui.Scene<LockMsg>, sh: ui.Window, t: u64 = 1_000_000_000u64 }
+priv fn LockRig.frame(mut r: LockRig, kind: ui.engine.FrameKind, on: u64) {
+    r.w.now_ns = r.t
+    r.w.pending = r.w.pending.join(kind)
+    let _ = r.w.step_with(r.s, mut r.sh, ui.OutlineText {}, lock_draw)
+    r.t += on
+}
+
+/// Open and at rest; or a page has just come and the one before it still goes; or a sheet is closing; or a row fades out.
+priv fn lock_rig(move word: str, how: LockWay, busy: u64) -> LockRig {
+    let store = ui.Secrets.new()
+    let r = LockRig { s: LockApp { word: move word, pw: store.text(), how, sheet: busy == 2u64 }, w: ui.Scene.new<LockMsg>(400.0, 300.0), sh: ui.Window.headless(ui.tokens.Theme.Dark) }
+    let _ = try { r.s.pw.set("hunter-7431")? } catch { _ => () }
+    for _ in 0u64..3u64 { r.frame(.Rebuild(.Msg), 1_000_000_000u64) }
+    if busy > 0u64 {
+        if busy == 1u64 { r.s.page = 1u64 } else if busy == 2u64 { r.s.sheet = false } else { r.s.less = true }
+        r.frame(.Rebuild(.Msg), 16_000_000u64)
+        for _ in 0u64..2u64 { r.frame(.Paint, 16_000_000u64) }
+    }
+    r
+}
+
+/// What the frame has of rows that are gone: texts, symbols, pictures, and native views.
+priv fn lock_left(r: LockRig) -> str {
+    let s = r.w.slab.shown
+    "${s.fade_texts.len() - s.ghost_texts_from.to_u64()}/${s.fade_icons.len() - s.ghost_icons_from.to_u64()}/${s.fade_images.len() - s.ghost_images_from.to_u64()}/${s.surfaces.len()}"
+}
+
+priv fn lock_story(how: LockWay, busy: u64, forget: bool, kind: ui.engine.FrameKind) -> str {
+    let r = lock_rig("someword", how, busy)
+    r.s.locked = true
+    if forget { r.w.forget_drawn() }
+    let said = ""
+    // The first locked frame, and those while the empty box still goes.
+    if forget { r.frame(kind, 16_000_000u64) } else { r.w.pending = .Idle; r.frame(kind, 16_000_000u64) }
+    for _ in 0u64..4u64 { let one = lock_left(r); if one != "0/0/0/0" { said = move one }; r.frame(.Paint, 16_000_000u64) }
+    said
+}
+
+const ALL_WAYS: [LockWay; 4] = [LockWay.Door, LockWay.NoPlace, LockWay.Inside, LockWay.SameKey]
+
+test "a window that locks and forgets shows nothing of what was open, however it was drawn" {
+    for how in ALL_WAYS { for busy in 0u64..4u64 { for kind in [ui.engine.Cause.Msg, ui.engine.Cause.Viewport, ui.engine.Cause.Open] {
+        assert lock_story(how, busy, true, .Rebuild(kind)) == ""
+    } } }
+}
+
+test "a window that locks without forgetting shows nothing of what was open either" {
+    for how in ALL_WAYS { for busy in 0u64..4u64 { assert lock_story(how, busy, false, .Rebuild(.Msg)) == "" } }
+}
+
+test "nor does it when the frame that locks was not a message's" {
+    for busy in 0u64..4u64 { for kind in [ui.engine.Cause.Viewport, ui.engine.Cause.Open] { assert lock_story(.Door, busy, false, .Rebuild(kind)) == "" } }
+}
+
+test "after a lock with forget_drawn and one frame no word is left in memory, also with a page or a sheet on its way" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.FsSys, std.sys.SystemFs } {
+        for busy in 0u64..4u64 {
+            let r = lock_rig(hidden_text(), .Door, busy)
+            assert search_self()?.0 > 5u64 * COPY
+            std.text.zeroize(mut r.s.word)
+            r.s.locked = true
+            r.w.forget_drawn()
+            r.frame(.Rebuild(.Msg), 0u64)
+            assert "$busy ${search_self()?.0}" == "$busy 0"
+        }
+    }
+}
+
+test "pages, sheets and swaps that go hold dots for a secret, never its letters" {
+    for busy in 1u64..3u64 {
+        let r = lock_rig("someword", .Door, busy)
+        let kept = std.text.from_utf8_lossy(r.w.slab.shown.fade_bytes.view_of())
+        assert r.w.slab.shown.leaves.len() > 0u64 && !kept.contains("hunt") && !kept.contains("7431") && kept.contains("*")
+    }
+}
+
+/// A size of its own for each frame would set each letter of a password anew, in its order, into the atlas of glyphs.
+test "a secret on a sheet that grows is drawn in one size" {
+    let r = lock_rig("someword", .Door, 0u64)
+    r.s.sheet = true
+    r.frame(.Rebuild(.Msg), 16_000_000u64)
+    let (least, most, grew) = (65535u16, 0u16, false)
+    for _ in 0u64..12u64 {
+        r.frame(.Paint, 16_000_000u64)
+        for a in r.w.slab.shown.scales { if a != 1.0 { grew = true } }
+        for x in r.sh.core.fb.runs { least = std.num.min<u16>(least, x.size_milli); most = std.num.max<u16>(most, x.size_milli) }
+    }
+    assert grew && least == most
+}

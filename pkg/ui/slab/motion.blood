@@ -1103,7 +1103,7 @@ pub fn keep_ghosts(decl: ui.engine.Decl, prev: ui.engine.Shown, mut t: ui.engine
         && prev.field_text.len() > 0u64
     let track_payload = has_prev_ghost_payload
         || (animate && (prev.fade_texts.len() > 0u64 || prev.fade_icons.len() > 0u64 || prev_preedit_live))
-    let bare = turned && leaves_bare(decl, prev, t)
+    let bare = prev.turns.len() > 0u64 && leaves_bare(decl, prev, t)
     if prev.leaves.len() > 0u64 && !bare && !t.morph.pending { carry_leaves(decl, prev, t, t_ns, mut shown) }
     for j in prev_live..prev.id.len() {
         if bare { break }

@@ -1323,7 +1323,7 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
                 let (own, own_r) = ui.engine.clip_rounded_to(clip, clip_r, at, resolve_corner_radii(shown.style[i], at))
                 ui.engine.clip_rounded_to(own, own_r, tr, [0.0, 0.0, 0.0, 0.0])
             } else { (clip, clip_r) }
-            let base_align: u8 = if wide_field { 0u8 } else { align_code(al_enum) }
+            let base_align: u8 = if live && shows_secret(decl, i) { RUN_SECRET } else if wide_field { 0u8 } else { align_code(al_enum) }
             let bg_lin = if live {
                 resolve_backdrop_lin_y(decl, shown, theme, i, is_btn)
             } else if (ghost_ft.flags & FADE_TEXT_BACKDROP) != 0u8 {
@@ -1400,6 +1400,16 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
             fb.runs.push(shown_run)
         }
     }
+}
+
+/// Whether text node `i` is a character of a [[View.secret_text]], for which the host puts in the real one:
+/// it must keep it in no cache and count it into no number that tells frames apart.
+@budget(max_heap_allocs: 0)
+priv fn shows_secret(decl: ui.engine.Decl, i: u64) -> bool {
+    if decl.secrets.len() == 0u64 || !(decl.kind[i] is .Text) { return false }
+    let (from, end) = (decl.text_at[i], decl.text_at[i] + decl.text_len[i])
+    for s in decl.secrets { if s.at >= from && s.at < end { return true } }
+    false
 }
 
 /// Puts the runs of a revealed secret field, one or one for each character, in the place of `run`,

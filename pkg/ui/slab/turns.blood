@@ -159,12 +159,16 @@ pub fn start_turns(decl: Decl, laid: Laid, prev: Shown, mut t: Tracks, t_ns: u64
     t.pref = pref
 }
 
-/// Whether this frame may keep nothing of the last one but empty boxes.
+/// Whether this frame may keep nothing of the last one but empty boxes: a private page went, whatever became
+/// of the place it was in, or it is private no more. Asked in every frame, not only for a message's.
 @budget(max_heap_allocs: 0)
 fn leaves_bare(decl: Decl, prev: Shown, t: Tracks) -> bool {
     if t.turn_pref is .Some(_) { return true }
     for o in prev.turns {
-        if o.private && t.now.find(decl.id, o.place) is .Some(_) && t.now.find(decl.id, prev.id[o.node.to_u64()]) is .None { return true }
+        if !o.private { continue }
+        let still = false
+        for n in decl.turns { if n.private && decl.id[n.node.to_u64()] == prev.id[o.node.to_u64()] { still = true } }
+        if !still { return true }
     }
     false
 }
