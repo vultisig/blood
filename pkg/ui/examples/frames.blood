@@ -8,6 +8,8 @@
 ///   app and the toolkit for a frame, on any machine, and nothing of the display or the GPU.
 /// - `ui-frames --read FILE` sums up what any program wrote with `BLOOD_UI_FRAMES=FILE`, by window.
 /// - `ui-frames --seconds 10 ...` plays each scene for that long instead of six seconds.
+/// - `ui-frames pause` (not in `all`, half a minute) tells whether the first letter after a rest comes
+///   later than the next ones.
 /// The first half second of a scene, in which glyphs are drawn for the first time, is left out.
 namespace ui.frames
 
@@ -36,6 +38,9 @@ pub enum Play {
     Spin
     /// The ring turns while `update` is busy for 50 ms once a second.
     Busy
+    /// Three letters every three seconds, 0.3 s and 60 ms apart, and nothing else at all: the display
+    /// link stands and the graphics driver has let go of its memory when the first one comes.
+    Pause
     /// The list scrolled under a bar and a capsule, solid or of glass: what the material costs.
     Bars { glass: bool }
 }
@@ -47,6 +52,7 @@ pub fn Play.name(p: ui.frames.Play) -> str {
         .Push => "push"
         .Ring => "ring"
         .Type => "type"
+        .Pause => "pause"
         .Resize => "resize"
         .Busy => "busy"
         .Spin => "spin"
@@ -58,9 +64,15 @@ pub fn plays() -> Vec<ui.frames.Play> {
     [.List { rows: 1_000u64 }, .List { rows: 10_000u64 }, .Wheel { rows: 1_000u64 }, .Push, .Ring, .Type, .Resize, .Busy, .Spin, .Bars { glass: false }, .Bars { glass: true }]
 }
 
+/// Until the letter after number `n` (from 0) of `Play.Pause`.
+pub fn pause_ns(n: u64) -> u64 {
+    match n % 3u64 { 0u64 => 300_000_000u64, 1u64 => 60_000_000u64, _ => 2_640_000_000u64 }
+}
+
 @derive(Eq, Show, Copy)
 pub enum Msg {
     Frame
+    Letter
     Wheel { dy: f32 }
     Pick { row: u64 }
     Second
@@ -125,9 +137,7 @@ priv fn Bench.step(mut s: ui.frames.Bench, now_ns: u64) {
         .Type => {
             if now_ns - s.flip_ns >= 60_000_000u64 {
                 s.flip_ns = now_ns
-                if s.typed.len() >= 40u64 { s.typed = "" }
-                s.typed.push("abcdefghijklmnopqrstuvwxyz"[(s.second % 26u64)..(s.second % 26u64 + 1u64)])
-                s.second += 1u64
+                s.letter()
             }
         }
         .Resize => {
@@ -136,6 +146,12 @@ priv fn Bench.step(mut s: ui.frames.Bench, now_ns: u64) {
         }
         _ => ()
     }
+}
+
+priv fn Bench.letter(mut s: ui.frames.Bench) {
+    if s.typed.len() >= 40u64 { s.typed = "" }
+    s.typed.push("abcdefghijklmnopqrstuvwxyz"[(s.second % 26u64)..(s.second % 26u64 + 1u64)])
+    s.second += 1u64
 }
 
 priv fn spin(ns: u64) {
@@ -148,6 +164,10 @@ pub fn bench_on(mut s: ui.frames.Bench, move msg: ui.frames.Msg, mut cmds: ui.Cm
         .Frame => s.step(cmds.now_ns())
         .Wheel { dy } => { let _ = s.list.scroll_by(dy) }
         .Pick { row } => { s.second = row }
+        .Letter => {
+            cmds.after(std.time.Duration { ns: pause_ns(s.second).to_i64() }, .Letter)
+            s.letter()
+        }
         .Second => {
             s.second += 1u64
             if s.play is .Busy { spin(50_000_000u64) }
@@ -204,7 +224,7 @@ pub fn bench_draw(s: ui.frames.Bench, mut v: ui.View<ui.frames.Msg>) {
     let back = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1c1c1eu32, 1.0)), pad: ui.Insets.all(20.0) })
     v.stack("root", ui.Box { style: back, w: .Fill, h: .Fill }) { mut v =>
         v.col("page", ui.Box { gap: 12.0 }) { mut v =>
-            if s.play is .Type {
+            if (s.play is .Type) || (s.play is .Pause) {
                 let f = v.style(ui.Style { radius: 8.0, bg: .Some(ink(0.08)), color: .Some(ink(1.0)), pad: ui.Insets.xy(10.0, 0.0) })
                 v.row("field", ui.Box { style: f, h: .Fixed { pt: 34.0 }, align: .Center }) { mut v =>
                     let st = v.style(ui.Style { color: .Some(ink(1.0)), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
@@ -296,9 +316,34 @@ priv fn shell_of(s: ui.frames.Bench, mut sh: ui.app.Shell<ui.app.Main, ui.frames
     sh.window(ui.app.MAIN, "ui frames", W, H)
     match s.play {
         .Ring | .Busy | .Spin => sh.every("second", std.time.seconds(1i64), .Second)
+        .Pause => if s.second == 0u64 { sh.every("first", std.time.seconds(1i64), .Letter) }
         .Wheel { .. } => ()
         _ => sh.each_frame(.Frame)
     }
+}
+
+/// How long a letter's frame took to the display, by the time since the one before: `Play.Pause`.
+pub fn pauses(l: ui.FrameLog) -> str {
+    let out = ""
+    for (name, least, most) in [("after-rest", 2_000_000_000u64, 4_000_000_000u64), ("after-0.3s", 200_000_000u64, 400_000_000u64), ("after-60ms", 1u64, 100_000_000u64)] {
+        let (late, work, gpu): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+        let was: u64 = 0u64
+        for i in 0u64..l.len() {
+            let s = l.at(i)
+            // A frame without anything new is no letter.
+            if s.shown_ns == ui.FRAME_UNCHANGED || s.shown_ns == 0u64 { continue }
+            let gap = if was == 0u64 { 0u64 } else { s.submit_ns - was }
+            was = s.submit_ns
+            if gap < least || gap > most || s.shown_ns == ui.FRAME_NEVER_SHOWN || s.shown_ns < s.submit_ns { continue }
+            late.push(s.shown_ns - s.submit_ns)
+            work.push(s.work_ns())
+            gpu.push(s.gpu_ns.to_u64())
+        }
+        let n = late.len()
+        let (a, b, c) = (ui.Spread.of(mut late), ui.Spread.of(mut work), ui.Spread.of(mut gpu))
+        out.push("${name} letters ${n} latency ${ui.frame_ms(a.median)} ${ui.frame_ms(a.p99)} ${ui.frame_ms(a.most)} work ${ui.frame_ms(b.median)} gpu ${ui.frame_ms(c.median)}\n")
+    }
+    out
 }
 
 /// Plays `play` in a window for `seconds`; `false` when it cannot open one.
@@ -334,7 +379,7 @@ priv fn live(play: ui.frames.Play, seconds: u64, paced: bool) -> bool needs { ui
         if now - begun >= seconds * 1_000_000_000u64 {
             let _ = r.with_window(ui.app.MAIN) { mut sh =>
                 sh.read_frame_times()
-                text = sh.frames.summary(sh.frames.len() / (seconds * 2u64)).text()
+                text = if play is .Pause { pauses(sh.frames) } else { sh.frames.summary(sh.frames.len() / (seconds * 2u64)).text() }
             }
             r.request_quit()
         }
@@ -395,11 +440,14 @@ pub fn main() -> u8 {
             i += 1u64
         }
         let failed = false
-        for p in ui.frames.plays() {
+        let all = ui.frames.plays()
+        // Half a minute of almost nothing: only when asked for.
+        if window && names.contains("pause") { all.push(.Pause) }
+        for p in all {
             let name = p.name()
             if names.len() > 0u64 && !names.contains(name) && !names.contains("all") { continue }
             if window {
-                if !live(p, seconds, paced) { failed = true }
+                if !live(p, if p is .Pause { std.num.max(seconds, 32u64) } else { seconds }, paced) { failed = true }
             } else {
                 let log = ui.frames.windowless(p, seconds * 120u64, 120u64)
                 std.sys.Stdio.write_out("== ${name} (windowless)\n${log.summary(60u64).text()}") ?? ()

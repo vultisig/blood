@@ -190,7 +190,7 @@ test "the Mac makes a countdown again when the zoom, the display or the clock ch
         assert inc.contains("selector:@selector(clockMoved:) name:NSSystemClockDidChangeNotification")
         assert inc.contains("    sys_make_countdowns((MacShell *)ptr);\n")
         // Texts that only a screen reader gets are no part of what a frame shows.
-        let metal = std.sys.Fs.read_text("pkg/ui/mac/metal_mac.m")?
+        let metal = std.sys.Fs.read_text("pkg/ui/mac/ui_frame_sig.h")?
         assert !metal.contains("ui_sig_mix(h, text_bytes, ") && metal.contains("        TextRun r = runs[i];\n        r.byte_off = 0u;")
     }
 }
