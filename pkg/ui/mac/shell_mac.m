@@ -3585,16 +3585,27 @@ static uint64_t blood_ui_poll_impl(
                         }
                         bool by_ime = false;
                         if (dst && !by_menu && (mods & (1u | 8u)) == 0 && shell_takes_secret(dst)) {
+                            uint8_t typed[MAC_KEY_UTF8];
+                            size_t typed_len = 0u;
+                            int32_t meant = 0;
+                            if (mac_secure_key_has_text(e, named) && (meant = mac_secure_text_key(e)) == 0) {
+                                mac_secure_dead_reset();
+                                for (NSUInteger at = 0u; mac_secure_own_text(e, &at, typed, &typed_len);) {
+                                    if (typed_len > 0u) inbox_push_secret(dst, typed, typed_len, e.isARepeat == YES, ts);
+                                }
+                                by_ime = true;
+                            } else if (meant != 0) {
+                                mac_secure_dead_reset();
+                                named = meant;
                             // A space after a dead key is text (the accent alone), else a named key.
-                            if (named == 0 || (named == UI_KEY_SPACE && g_secure_dead != 0u)) {
-                                uint8_t typed[32];
-                                size_t typed_len = mac_secure_key_utf8(e, typed);
+                            } else if (named == 0 || (named == UI_KEY_SPACE && g_secure_dead != 0u)) {
+                                typed_len = mac_secure_key_utf8(e, typed);
                                 if (typed_len > 0u) inbox_push_secret(dst, typed, typed_len, e.isARepeat == YES, ts);
-                                ui_secret_wipe(typed, sizeof typed);
                                 by_ime = true;
                             } else {
                                 mac_secure_dead_reset();
                             }
+                            ui_secret_wipe(typed, sizeof typed);
                         } else if (dst && !by_menu && (mods & (1u | 8u)) == 0 && dst->metal_view) {
                             pthread_mutex_lock(&dst->mu);
                             bool ime_on = dst->ime_cursor.active == 1u && (named == 0 || dst->ime_preedit_len > 0u);
