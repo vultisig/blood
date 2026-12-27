@@ -1161,7 +1161,11 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
     if (![NSThread isMainThread]) return 0u;
     if (key == UI_SYS_FORGET_TEXTS) {
         BORROW_SHELL(s, host);
-        if (!s || !s->metal) return 0u;
+        if (!s) return 0u;
+        pthread_mutex_lock(&s->a11y_mu);
+        if (s->a11y) ui_mac_a11y_forget_texts(s->a11y);
+        pthread_mutex_unlock(&s->a11y_mu);
+        if (!s->metal) return 0u;
         ui_metal_forget_texts(s->metal);
         return 1u;
     }

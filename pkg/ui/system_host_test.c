@@ -288,6 +288,8 @@ static bool is_key(uint64_t key) {
 
 static int frame_checks(void) {
     CHECK(is_key(UI_SYS_FRAME_LOG) && !is_key(0u));
+    const uint8_t area[32] = { 0 };
+    CHECK(ui_system_check(UI_SYS_TEXT_AREA, area, 32u) && ui_system_check(UI_SYS_TEXT_AREA, area, 8u) && !ui_system_check(UI_SYS_TEXT_AREA, area, 9u) && !ui_system_check(UI_SYS_TEXT_AREA, area, 0u));
     const uint8_t one = 1u, two = 2u;
     const char *head = "window,kind,after,clock_ns,submit_ns,shown_ns,gpu_ns,update_ns,draw_ns,layout_ns,encode_ns,submit_work_ns,allocs\n";
     uint8_t out[64], frames[2u * UI_SYS_FRAME_NUMBERS * 8u] = { 0 };
