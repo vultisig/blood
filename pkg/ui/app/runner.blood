@@ -1371,6 +1371,7 @@ priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
     let pace = pace_of(r)
     let i: u64 = 0u64
     while i < r.live.len() {
+        if pace.on && r.live[i].pace.leads() { return 0u64 }
         if r.live[i].session.has_work() || r.live[i].sh.has_pending_submit() {
             if !slot_holds(r.live[i], pace) || slot_hurries(r.live[i]) { return 0u64 }
             let hold = r.live[i].pace.hold_ms(pace.now_ns)
@@ -2343,15 +2344,18 @@ priv fn note_ticks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, polled_n: u64, 
         k += 1u64
     }
     // Covered, a window gets no refreshes: an arc that the host has been told of would stay in Blood's
-    // last frame under the host's own. One frame without it is drawn all the same.
+    // last frame under the host's own. One frame without it is drawn all the same, and goes with the
+    // window's transaction: of a covered window the window server takes that, and no picture from the queue.
     let j: u64 = 0u64
     while j < r.live.len() {
         if r.live[j].sh.core.spins_beside_still() && r.live[j].pace.silent(r.live[j].sh.link_on(), now) {
             r.live[j].sh.core.spins_beside = ui.engine.SPINS_BESIDE
+            r.live[j].sh.core.pending_onscreen.sync_surfaces = true
             r.live[j].session.scene.pending = r.live[j].session.scene.pending.join(.Paint)
         }
         if r.live[j].sh.core.counts.beside_still() && r.live[j].pace.silent(r.live[j].sh.link_on(), now) {
             r.live[j].sh.core.counts.beside = ui.engine.SPINS_BESIDE
+            r.live[j].sh.core.pending_onscreen.sync_surfaces = true
             r.live[j].session.scene.pending = r.live[j].session.scene.pending.join(.Paint)
         }
         j += 1u64
@@ -2374,6 +2378,18 @@ priv fn queue_each_frame<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>
     r.each_ns = now
     let msg = r.sh.msgs[m].clone()
     r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .None, msg: move msg })
+}
+
+/// Ticks made up for windows whose motion has just begun (`FramePacer.leads`).
+@budget(max_heap_allocs: 0)
+priv fn queue_lead_ticks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    for i in 0u64..r.live.len() {
+        if !r.paced || !r.live[i].pace.leads() || r.ev_n >= r.ev_buf.len() { continue }
+        let at = r.live[i].pace.lead(r.live[i].session.now_ns())
+        r.ev_buf.set(r.ev_n, ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0i32, b: 0i32, t_ns: at })
+        r.ev_win.push(r.live[i].seq)
+        r.ev_n += 1u64
+    }
 }
 
 priv fn queue_due_timer_ticks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, host_now: u64, polled_n: u64, include_hostless: bool) {
@@ -2515,6 +2531,7 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
         let polled_n = r.ev_n
         let post_now = sample_host_clock(mut r)
         note_ticks(mut r, polled_n, post_now)
+        queue_lead_ticks(mut r)
         queue_due_timer_ticks(mut r, post_now, polled_n, false)
     }
     r.phase = .Routing

@@ -11,7 +11,7 @@ priv enum One { Main }
 
 priv enum KMsg { Plain { change: ui.FieldChange }, Secret { change: ui.FieldChange }, Slide { x: f32 } }
 
-priv struct Form { store: ui.Secrets, name: ui.TextField, pw: ui.SecretText, secret: bool, hop: bool, slides: bool = false, waits: bool = false, left: u32 = 0u32, x: f32 = 0.0 }
+priv struct Form { store: ui.Secrets, name: ui.TextField, pw: ui.SecretText, secret: bool, hop: bool, slides: bool = false, waits: bool = false, left: u32 = 0u32, x: f32 = 0.0, glides: bool = false }
 
 priv fn form(secret: bool, hop: bool) -> Form {
     let store = ui.Secrets.new()
@@ -24,6 +24,10 @@ priv fn draw_form(_w: One, s: Form, mut v: ui.View<KMsg>) {
         if s.left > 0u32 {
             let ink = ui.Color.srgb(232u8, 184u8, 64u8, 1.0)
             v.countdown("left", ui.Countdown { left: s.left, period: 30u32, ink, late: ink, track: ink, text: ink })
+        }
+        if s.glides {
+            v.spacer("push", .Fixed(10.0), .Fixed(s.x))
+            v.rect("box", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style {}.moves()) })
         }
         if s.slides {
             v.rect("handle", ui.Box { w: .Fixed(400.0), h: .Fixed(30.0) })
@@ -66,6 +70,12 @@ priv struct Desk {
     alone: bool = false
     /// Others cover the window: the display asks for nothing.
     covered: bool = false
+    /// The frames that went with the window's transaction, and the time each frame shows.
+    synced: u64 = 0u64
+    clocks: Vec<u64> = []
+    /// Switched on, the link ticks first with the refresh after that, as on a Mac.
+    late_link: bool = false
+    shown_at: Vec<u64> = []
 }
 
 priv fn desk(paced: bool, secret: bool, hop: bool) -> Desk {
@@ -103,7 +113,9 @@ priv fn Desk.turn_with(mut d: Desk, keys: u64, named: i32, pointer: Vec<(u32, i3
     d.r.ev_n = 0u64
     d.r.ev_win.clear()
     while d.next_tick + HZ120 <= d.now { d.next_tick += HZ120 }
-    if !d.covered && d.r.live[0u64].sh.link_on() && d.next_tick > d.ticked {
+    if d.late_link && !d.r.live[0u64].sh.link_on() { d.ticked = d.next_tick }
+    let ticks = !d.covered && d.r.live[0u64].sh.link_on() && d.next_tick > d.ticked
+    if ticks {
         d.ticked = d.next_tick
         d.push(ui.engine.EV_TICK, 0i32, 0i32, 0u32, d.next_tick + HZ120)
     }
@@ -112,6 +124,8 @@ priv fn Desk.turn_with(mut d: Desk, keys: u64, named: i32, pointer: Vec<(u32, i3
     if named != 0i32 { d.push(ui.engine.EV_KEY, named, 0i32, 0u32, d.now) }
     for (kind, x, at) in pointer { d.push(kind, x, 160i32, 0u32, at) }
     let polled = d.r.ev_n
+    // The real poll notes a tick first, and then has no need to make one up.
+    if !ticks { queue_lead_ticks(mut d.r) }
     let was = d.r.live[0u64].pace
     d.pump(d.r.begin_step())
     d.pump(d.r.poll_and_begin_route())
@@ -153,6 +167,8 @@ priv fn Desk.hand_over(mut d: Desk) {
     if d.r.live[0u64].sh.core.counts.beside_still() { d.r.live[0u64].sh.core.counts.beside += 1u32 }
     d.r.live[0u64].sh.core.counts.unsent = false
     d.r.live[0u64].sh.core.caret.unsent = false
+    if d.r.live[0u64].sh.core.pending_onscreen.sync_surfaces { d.synced += 1u64 }
+    d.clocks.push(d.r.live[0u64].session.now_ns())
     if !d.alone { d.r.live[0u64].sh.core.clear_submit(0u64) }
     d.got.frames += 1u64
     let vsync = (d.now / HZ120 + 1u64) * HZ120
@@ -160,6 +176,7 @@ priv fn Desk.hand_over(mut d: Desk) {
     // Shown at `at`, one frame for each refresh, and on the display for one refresh at least.
     let at = if vsync > last { vsync } else { last }
     d.out.push(at + HZ120)
+    d.shown_at.push(at)
     while d.out.len() > 0u64 && d.out[0u64] <= d.now { let _ = d.out.remove(0u64) ?? 0u64 }
     while d.out.len() > 3u64 {
         let free = d.out.remove(0u64) ?? d.now
@@ -426,11 +443,14 @@ test "a window that gets covered while a spinner changes hands ends with one arc
         assert turns < 1_000u64
         d.covered = true
         d.got = Typed {}
+        d.synced = 0u64
         // Ticks that are merely late are waited for.
         for _ in 0u64..200u64 { d.turn(0u64) }
         assert !d.r.live[0u64].sh.core.spins_out
-        for _ in 0u64..300u64 { d.turn(0u64) }
-        assert d.r.live[0u64].sh.core.spins_out && d.got.frames <= 2u64
+        for _ in 0u64..700u64 { d.turn(0u64) }
+        assert d.r.live[0u64].sh.core.spins_out && d.got.frames <= 3u64
+        // A covered window's queue is not looked at: the frame without the arc went another way.
+        assert d.synced == 1u64
         assert !slot_link(d.r.live[0u64], 0u64, pace_of(d.r)) && !d.r.live[0u64].session.has_work()
     }
 }
@@ -464,7 +484,7 @@ test "a countdown that the host runs costs no refresh, and goes over in a covere
             while !d.r.live[0u64].sh.core.counts.beside_still() && turns < 1_000u64 { d.turn(0u64); turns += 1u64 }
             assert turns < 1_000u64
             d.covered = true
-            for _ in 0u64..600u64 { d.turn(0u64) }
+            for _ in 0u64..1_000u64 { d.turn(0u64) }
             assert d.r.live[0u64].sh.core.counts.out && !slot_link(d.r.live[0u64], 0u64, pace_of(d.r)) && !d.r.live[0u64].session.has_work()
         }
     }
@@ -508,5 +528,47 @@ test "a frame for the window's transaction that nobody takes does not keep the a
         d.r.live[0u64].sh.core.pending_onscreen.sync_surfaces = true
         for _ in 0u64..100u64 { d.turn(0u64) }
         assert d.r.live[0u64].sh.core.pending_onscreen.sync_surfaces && !d.r.live[0u64].session.has_work()
+    }
+}
+
+test "a motion after a rest begins with two frames, half a refresh apart, and then has one for each refresh" {
+    provide { ui.WindowHost } {
+        let d = desk(true, false, false)
+        defer { d.s.store.close(); d.r.close() }
+        d.s.glides = true
+        d.late_link = true
+        d.begin()
+        for round in 0u64..3u64 {
+            // At rest for a fifth of a second.
+            for _ in 0u64..1_500u64 { d.turn(0u64) }
+            for _ in 0u64..670u64 { d.turn(0u64) }
+            d.got = Typed {}
+            d.clocks.clear()
+            d.shown_at.clear()
+            d.s.x = if d.s.x > 0.0 { 0.0 } else { 100.0 }
+            d.r.live[0u64].session.scene.invalidate()
+            let began = d.now
+            while d.now < began + 10u64 * HZ120 { d.turn(0u64) }
+            // The first time the display's rhythm is not known yet.
+            if round == 0u64 { continue }
+            assert d.got.frames >= 11u64 && d.got.frames <= 12u64 && d.got.blocked_ns == 0u64
+            assert d.clocks[1u64] - d.clocks[0u64] == HZ120 / 2u64
+            for i in 1u64..d.clocks.len() { assert d.clocks[i] > d.clocks[i - 1u64] && d.clocks[i] - d.clocks[i - 1u64] < HZ120 * 3u64 / 2u64 }
+            for i in 1u64..d.shown_at.len() { assert d.shown_at[i] - d.shown_at[i - 1u64] == HZ120 }
+        }
+    }
+}
+
+test "a single frame after a rest has none beside it" {
+    provide { ui.WindowHost } {
+        let d = desk(true, false, false)
+        defer { d.s.store.close(); d.r.close() }
+        d.begin()
+        d.turn(1u64)
+        for _ in 0u64..1_500u64 { d.turn(0u64) }
+        d.got = Typed {}
+        d.turn(1u64)
+        for _ in 0u64..300u64 { d.turn(0u64) }
+        assert d.got.frames == 1u64
     }
 }

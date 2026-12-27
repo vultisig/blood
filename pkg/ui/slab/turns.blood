@@ -45,6 +45,8 @@ pub struct Leave {
     x: f32
     y: f32
     scale: f32
+    /// Taken away by a swipe, and hides what is beneath: it does not fade, it goes out at the edge.
+    solid: bool = false
     from: u32 = ui.NO_NODE
     at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     s: f32 = 1.0
@@ -100,6 +102,15 @@ fn lifted_alpha(decl: Decl, t: Tracks, shown: Shown, i: u64, alpha: f32) -> f32 
     for n in shown.turns {
         if i > n.node.to_u64() && i < n.end.to_u64() { out = shown.alpha[decl.parent[n.node.to_u64()].to_u64()] }
     }
+    out
+}
+
+/// Its clip, too: only that of the place, not that of the page it comes to rest in.
+@budget(max_heap_allocs: 0)
+fn lifted_clip(decl: Decl, t: Tracks, shown: Shown, i: u64, clip: ui.Rect) -> ui.Rect {
+    if !t.has_track(decl.id[i], .Shared) { return clip }
+    let out = clip
+    for n in shown.turns { if i > n.node.to_u64() && i < n.end.to_u64() { out = shown.clip[n.node.to_u64()] } }
     out
 }
 
@@ -192,8 +203,9 @@ priv fn unposed(r: ui.Rect, base: ui.Rect, at: ui.Rect, s: f32) -> ui.Rect {
 /// `l` where it is at `t_ns`; none when it has faded.
 @budget(max_heap_allocs: 0)
 priv fn pose_leave(l: Leave, t: Tracks, t_ns: u64) -> Option<Leave> {
-    if !t.has_track(l.id, .Alpha) { return .None }
-    let alpha = ui.clamp01(t.at(l.id, .Alpha, t_ns).x)
+    // Out at the edge, this frame is the one without it.
+    if if l.solid { !t.under_way(l.id, .X, t_ns) } else { !t.has_track(l.id, .Alpha) } { return .None }
+    let alpha = if l.solid { 1.0f32 } else { ui.clamp01(t.at(l.id, .Alpha, t_ns).x) }
     if !(alpha > 0.0) { return .None }
     let s = ui.nonneg_f32(leave_pose(l, t, .Scale, t_ns).x)
     let x = l.base.x + leave_pose(l, t, .X, t_ns).x * l.dir + l.base.w * (1.0 - s) * l.anchor_x
@@ -301,6 +313,7 @@ fn leave_turns(decl: Decl, prev: Shown, mut t: Tracks, bare: bool, payload: bool
         let s0 = shown_at.w / laid.w
         let base = ui.Rect { x: place.x + laid.x - prev.laid[pp].x, y: place.y + laid.y - prev.laid[pp].y, w: laid.w, h: laid.h }
         let l = Leave {
+            solid: id == t.swiped && (match st.bg { .Some(c) => c.a >= 1.0, .None => false })
             id, base, anchor_x: st.anchor_x, anchor_y: st.anchor_y, dir: st.direction.horizontal(1.0), clip: prev.clip[r]
             x: if id == t.swiped { laid.w } else { o.dx * laid.w * way }, y: o.dy * laid.h * way, scale: o.scale
         }
@@ -308,7 +321,7 @@ fn leave_turns(decl: Decl, prev: Shown, mut t: Tracks, bare: bool, payload: bool
         send(mut t, id, .X, t.at(id, .X, t_ns), l.x, t_ns, o.enter)
         send(mut t, id, .Y, t.at(id, .Y, t_ns), l.y, t_ns, o.enter)
         send(mut t, id, .Scale, t.at(id, .Scale, t_ns), l.scale, t_ns, o.enter)
-        t.transition(id, .Alpha, a, 0.0, t_ns, o.leave)
+        if l.solid { t.drop(id, .Alpha) } else { t.transition(id, .Alpha, a, 0.0, t_ns, o.leave) }
         let .Some(now) = pose_leave(l, t, t_ns) else { continue }
         let g = shown.leaves.len().to_u32()
         shown.leaves.push(now)

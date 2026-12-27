@@ -2181,10 +2181,35 @@ static bool verify_glyph_budget_and_atlas_wake(void) {
             ui_metal_set_icon_ready_cb(mf, NULL, NULL);
             ui_metal_destroy(mf);
         }
-        // A text drop burst through SmokeNilDrawableLayer leaves glyph_blit_n > 0, so every
-        // dropped frame converts it to ATLAS_RESET_OTHER before nextDrawable returns nil.
-        // The pre-commit reset must neither cancel the armed wake nor advance the backoff;
-        // the later committing frame resets shift and cancels the wake once.
+        // A frame that has nothing new but its picture, and gets no drawable, comes again by itself:
+        // what it said is not on the display.
+        bool lost_picture_ok = false;
+        {
+            SmokeNilDrawableLayer *lost_layer = [SmokeNilDrawableLayer layer];
+            UiMetal *mp = ui_metal_create((__bridge void *)lost_layer, 64, 32, 1.0f, false);
+            if (mp) {
+                GlyphBudgetWakeProbe pprobe;
+                atomic_init(&pprobe.count, 0);
+                pprobe.sem = nil;
+                ui_metal_set_icon_ready_cb(mp, glyph_budget_wake_cb, &pprobe);
+                ui_metal_test_set_drop_retry_base_ns(mp, 10000uLL * 1000000uLL);
+                QuadInst one = quad(4, 4, 20, 20, 1, 0, 0);
+                bool dropped = ui_metal_render(mp, &one, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0.0f) == 0u;
+                bool comes_again = dropped && ui_metal_test_atlas_wake_armed(mp);
+                lost_layer.allowDrawable = YES;
+                bool shown = ui_metal_render(mp, &one, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0.0f) > 0u;
+                lost_picture_ok = comes_again && shown && !ui_metal_test_atlas_wake_armed(mp);
+                if (!lost_picture_ok) {
+                    fprintf(stderr, "glyph_budget failed: lost picture dropped=%d again=%d shown=%d\n",
+                            dropped ? 1 : 0, comes_again ? 1 : 0, shown ? 1 : 0);
+                }
+                ui_metal_set_icon_ready_cb(mp, NULL, NULL);
+                ui_metal_destroy(mp);
+            }
+        }
+        // A text drop burst through SmokeNilDrawableLayer: each frame gets no drawable. The drops after the
+        // first must neither cancel the armed wake nor advance the backoff; the later committing
+        // frame resets shift and cancels the wake once.
         bool burst_drop_ok = false;
         {
             SmokeNilDrawableLayer *burst_layer = [SmokeNilDrawableLayer layer];
@@ -2230,7 +2255,7 @@ static bool verify_glyph_budget_and_atlas_wake(void) {
                                  ui_metal_test_atlas_wake_gen(mb) == gb_first + 1u &&
                                  ui_metal_test_drop_retry_shift(mb) == 0u &&
                                  atomic_load_explicit(&bprobe.count, memory_order_acquire) == 0;
-                burst_drop_ok = first_ok && burst_drops_ok && commit_ok;
+                burst_drop_ok = first_ok && burst_drops_ok && commit_ok && lost_picture_ok;
                 if (!burst_drop_ok) {
                     fprintf(stderr, "glyph_budget failed: burst drop first=%d/%d drops=%d commit=%d armed=%d shift=%u gen=%llu/%llu count=%d\n",
                             first_drop ? 1 : 0, first_ok ? 1 : 0, burst_drops_ok ? 1 : 0,

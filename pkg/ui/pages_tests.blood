@@ -735,3 +735,31 @@ test "a text with a padding in a sheet that grows is told once, as large as it w
     }
     assert !w.slab.shown.moving && first.w > 0.0
 }
+
+test "a page with a ground of its own goes out at the edge as solid as it was, and leaves no gap" {
+    let r = trip(Way { depth: 1, solid: true })
+    r.move_by(20.0, 0.0, .Began)
+    for _ in 0u64..5u64 { r.move_by(40.0, 0.0, .Changed) }
+    r.move_by(0.0, 0.0, .Ended)
+    let n: u64 = 0
+    while r.w.slab.shown.leaves.len() == 1 && n < 90 {
+        let l = r.w.slab.shown.leaves[0]
+        assert l.alpha == 1.0
+        // What comes reaches at least to where the other one begins.
+        assert r.x("d0") + 400.0 >= l.at.x - 0.5
+        r.step()
+        n += 1
+    }
+    assert n > 10 && n < 90
+    r.settle()
+    assert r.x("d0") == 0.0 && r.x("d1") == -9999.0 && r.w.motion.items.len() == 0
+}
+
+test "a tile on its way into a page is not cut off by the page it goes to" {
+    let r = rig(App {})
+    r.tell(.Open(2))
+    let id = main_id().child("page2").child("tile")
+    let .Some(i) = r.w.slab.shown.find(id) else { assert false; return }
+    let .Some(place) = r.w.slab.shown.find(main_id()) else { assert false; return }
+    assert r.w.slab.shown.clip[i] == r.w.slab.shown.presented[place]
+}

@@ -30,8 +30,16 @@ test "the letters after a rest are told from those that follow one another" {
     }
     let text = ui.frames.pauses(l)
     // The very first follows nothing.
-    assert text.contains("after-rest letters 2 latency 33.000 33.000 33.000")
-    assert text.contains("after-0.3s letters 3 latency 24.000 24.000 24.000") && text.contains("after-60ms letters 3 latency 24.000")
+    assert text.contains("after-rest letters 2, of which 0 without a time of display; latency 33.000 33.000 33.000")
+    assert text.contains("after-0.3s letters 3, of which 0 without a time of display; latency 24.000 24.000 24.000") && text.contains("after-60ms letters 3, of which 0 without a time of display; latency 24.000")
+}
+
+test "a letter that the display names no time for is counted all the same" {
+    let l = ui.FrameLog.new()
+    l.start(4u64)
+    l.put(ui.FrameSample { seq: 1u64, kind: 3u8, submit_ns: 1_000_000_000u64, shown_ns: 1_020_000_000u64 })
+    l.put(ui.FrameSample { seq: 2u64, kind: 3u8, submit_ns: 3_640_000_000u64, shown_ns: ui.FRAME_NEVER_SHOWN })
+    assert ui.frames.pauses(l).contains("after-rest letters 1, of which 1 without a time of display")
 }
 
 test "letters come in threes, three seconds from one three to the next" {

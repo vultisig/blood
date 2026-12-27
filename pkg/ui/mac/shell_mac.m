@@ -188,6 +188,7 @@ typedef struct MacShell {
     bool               in_live_resize;
     bool               in_set_frame_size;
     atomic_bool        sync_next_present;
+    uint64_t           rest_since; // the last frame, for rest_trial
     bool               shadow_dirty;
     bool               resizing_programmatic;
     float              scale;
@@ -3901,6 +3902,28 @@ static _Thread_local bool tl_test_last_present_sync_tx = false;
 static _Thread_local uint32_t tl_test_present_seq = 0u;
 #endif
 
+// A trial, for measuring only: the first letter after some seconds of rest comes 5 to 9 ms later than one
+// typed in flow. BLOOD_UI_REST=tx hands the first frame after a second of rest over with the window's
+// transaction; BLOOD_UI_REST=keep has the layer keep its pictures while the window rests.
+typedef enum { REST_PLAIN, REST_TX, REST_KEEP } RestTrial;
+static RestTrial rest_trial(void) {
+    static RestTrial trial;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("BLOOD_UI_REST");
+        trial = v && strcmp(v, "tx") == 0 ? REST_TX : v && strcmp(v, "keep") == 0 ? REST_KEEP : REST_PLAIN;
+    });
+    return trial;
+}
+static void rest_keep(uint64_t host) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 700000000), dispatch_get_main_queue(), ^{
+        BORROW_SHELL(s, host);
+        if (!s || !s->metal || ui_shell_core_is_closing(&s->core)) return;
+        ui_metal_touch_drawables(s->metal);
+        rest_keep(host);
+    });
+}
+
 // Every slice is lent for this call only: ui_metal_render_frame copies them, and keeps no pointer.
 uint64_t blood_ui_present_frame(
     uint64_t host,
@@ -3966,6 +3989,12 @@ uint64_t blood_ui_present_frame(
     bool sync_tx = false;
     bool modal_cb = false;
     uint32_t sync_reason = 0u;
+    if (!offscreen_only && on_main && !s->headless && rest_trial() != REST_PLAIN) {
+        const uint64_t now = shell_now_ns(s);
+        if (rest_trial() == REST_TX && s->rest_since != 0uLL && now - s->rest_since > 1000000000uLL) s->sync_next_present = true;
+        if (rest_trial() == REST_KEEP && s->rest_since == 0uLL) rest_keep(host);
+        s->rest_since = now;
+    }
     if (!offscreen_only && on_main) {
         bool pre_show_sync = !s->headless && !ui_shell_core_is_visible(&s->core);
         bool appkit_resize_tx = s->in_live_resize || s->in_set_frame_size;

@@ -176,3 +176,28 @@ test "pacing: in the model a paced window never waits for a drawable and moves e
     assert paced.worst_step == 0u64
     assert paced.shown >= 235u64
 }
+
+test "pacing: only a motion that begins after a rest is led, once, and the lead lets no tick pass" {
+    let p = ui.FramePacer.new()
+    let t: u64 = 1_000u64 * MS
+    p.presented(false, true, t)
+    // The very first frame of a window, and a display whose rhythm is unknown.
+    assert !p.leads()
+    p.tick(t + HZ120, t); p.tick(t + 2u64 * HZ120, t + HZ120)
+    p.presented(true, true, t + HZ120 + MS)
+    assert !p.leads()
+    let later = t + 200u64 * MS
+    p.presented(false, false, later)
+    assert !p.leads()
+    let again = later + 200u64 * MS
+    p.presented(false, true, again)
+    assert p.leads() && p.lead(again) == again + HZ120 / 2u64 && !p.leads() && !p.holds(true, again + MS)
+    p.presented(true, true, again + MS)
+    assert !p.leads() && p.holds(true, again + 2u64 * MS)
+    p.tick(again + 2u64 * HZ120, again + HZ120)
+    assert !p.holds(true, again + HZ120 + 1u64)
+    // The display's own tick was faster.
+    p.presented(false, true, again + 300u64 * MS)
+    p.tick(again + 310u64 * MS, again + 301u64 * MS)
+    assert !p.leads()
+}
