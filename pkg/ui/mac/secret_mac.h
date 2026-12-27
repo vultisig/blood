@@ -25,10 +25,16 @@ static void mac_secure_input_set(bool on) {
 // autocorrection and the press-and-hold panel do not exist. With an input method chosen, the
 // layout is the one that method types with.
 static UInt32 g_secure_dead = 0u;
+// The first half of a character that a program posts in two events, until the second one comes.
+static UniChar g_secure_half = 0u;
 
-static void mac_secure_dead_reset(void) { g_secure_dead = 0u; }
+static void mac_secure_dead_reset(void) { g_secure_dead = 0u; g_secure_half = 0u; }
 
-enum { MAC_KEY_UNITS = 64, MAC_KEY_UTF8 = 3 * MAC_KEY_UNITS };
+// One more: a half that waited makes four bytes with a single unit.
+enum { MAC_KEY_UNITS = 64, MAC_KEY_UTF8 = 3 * MAC_KEY_UNITS + 1 };
+// Where AppKit has the arrows, F1 and what else types nothing (NSUpArrowFunctionKey to NSModeSwitchFunctionKey). The Apple sign,
+// U+F8FF, is text.
+#define MAC_IS_FUNCTION_KEY(c) ((c) >= 0xF700u && (c) <= 0xF747u)
 
 // What the layout types for the key of `e`, in UTF-16. `dead` NULL: the key by itself, without an accent before it.
 static UniCharCount mac_secure_translate(NSEvent *e, UInt32 *dead, UniChar out[8]) {
@@ -61,7 +67,7 @@ static bool mac_secure_key_has_text(NSEvent *e, int32_t named) {
     NSString *t = e.characters;
     if (t.length == 0u) return false;
     unichar first = [t characterAtIndex:0];
-    if (named != 0 && named != ' ') return first >= 32u && first != 127u && !(first >= 0xF700u && first <= 0xF8FFu);
+    if (named != 0 && named != ' ') return first >= 32u && first != 127u && !MAC_IS_FUNCTION_KEY(first);
     UniChar u[8] = { 0 };
     bool own = !mac_same_units(t, u, mac_secure_translate(e, NULL, u));
     ui_secret_wipe(u, sizeof u);
@@ -75,16 +81,21 @@ static int32_t mac_secure_text_key(NSEvent *e) {
     return c == 13u || c == 10u || c == 3u ? 13 : c == 9u ? 9 : c == 27u ? 27 : c == 127u || c == 8u ? 127 : 0;
 }
 
-// UTF-16 to UTF-8, without what is no text. Line breaks and tabs stay: the field knows whether it takes them.
+// UTF-16 to UTF-8, without what is no text. Line breaks and tabs stay: the field knows whether it takes them. A character left out
+// of a password locks its owner out, so nothing else is: a first half at the end waits for the next text, and only a half that
+// never finds its other one is lost.
 static size_t mac_units_utf8(const UniChar *u, UniCharCount got, uint8_t out[MAC_KEY_UTF8]) {
     size_t n = 0u;
     for (UniCharCount i = 0; i < got; i++) {
-        uint32_t c = u[i];
-        if (c >= 0xD800u && c <= 0xDBFFu && i + 1u < got && u[i + 1u] >= 0xDC00u && u[i + 1u] <= 0xDFFFu) {
-            c = 0x10000u + ((c - 0xD800u) << 10) + (u[++i] - 0xDC00u);
+        uint32_t c = u[i], half = g_secure_half;
+        g_secure_half = 0u;
+        if (c >= 0xD800u && c <= 0xDBFFu) { g_secure_half = (UniChar)c; continue; }
+        if (c >= 0xDC00u && c <= 0xDFFFu) {
+            if (half == 0u) continue;
+            c = 0x10000u + ((half - 0xD800u) << 10) + (c - 0xDC00u);
         }
         if (c == 13u) c = 10u;
-        if ((c < 32u && c != 9u && c != 10u) || c == 127u || (c >= 0xD800u && c <= 0xF8FFu)) continue;
+        if ((c < 32u && c != 9u && c != 10u) || c == 127u || MAC_IS_FUNCTION_KEY(c)) continue;
         if (c < 0x80u) { out[n++] = (uint8_t)c; }
         else if (c < 0x800u) { out[n++] = (uint8_t)(0xC0u | (c >> 6)); out[n++] = (uint8_t)(0x80u | (c & 63u)); }
         else if (c < 0x10000u) {
@@ -101,6 +112,7 @@ static size_t mac_units_utf8(const UniChar *u, UniCharCount got, uint8_t out[MAC
 // The text of a key press as UTF-8. 0 for a dead key, a function key or none.
 static size_t mac_secure_key_utf8(NSEvent *e, uint8_t out[MAC_KEY_UTF8]) {
     UniChar u[8] = { 0 };
+    g_secure_half = 0u;
     size_t n = mac_units_utf8(u, mac_secure_translate(e, &g_secure_dead, u), out);
     ui_secret_wipe(u, sizeof u);
     return n;
@@ -113,11 +125,20 @@ static bool mac_secure_own_text(NSEvent *e, NSUInteger *at, uint8_t out[MAC_KEY_
     NSUInteger n = t.length - *at < MAC_KEY_UNITS ? t.length - *at : MAC_KEY_UNITS;
     UniChar u[MAC_KEY_UNITS] = { 0 };
     for (NSUInteger i = 0; i < n; i++) u[i] = [t characterAtIndex:*at + i];
-    if (n > 1u && *at + n < t.length && u[n - 1u] >= 0xD800u && u[n - 1u] <= 0xDBFFu) n--; // Not through a pair.
     *len = mac_units_utf8(u, n, out);
     *at += n;
     ui_secret_wipe(u, sizeof u);
     return true;
+}
+
+// AppKit and Core Graphics read an event's text by way of buffers on the stack, below the frame that asked them, and leave it there:
+// found on a Mac 25 seconds after a lock. This overwrites the part of the stack that such calls reach. To be called from the frame
+// that took the event, or one above it.
+enum { MAC_STACK_WIPE = 64 * 1024 };
+__attribute__((noinline))
+static void mac_secure_wipe_stack(void) {
+    uint8_t below[MAC_STACK_WIPE];
+    ui_secret_wipe(below, sizeof below);
 }
 
 // --- Concealed copies ----------------------------------------------------------------------------

@@ -341,6 +341,7 @@ fn ShellCore.take_ime_text(mut c: ui.engine.ShellCore, text: [u8]) {
     if c.ime_text.view_of() == next { return }
     for i in 0..c.ime_text.len() { c.ime_text[i] = 0u8 }
     c.ime_text.clear()
+    std.crypto.reserve_wiping(mut c.ime_text, next.len)
     c.ime_text.push_bytes(next)
     c.ime_text_dirty = true
 }
@@ -853,6 +854,7 @@ priv fn route_start_dispatch<Msg: std.Clone>(move d: RouteDriver, sh: ui.Window,
         }
     }
     let (dispatched, idrv, pump) = begin_host_dispatch(mut w, d.ev, decoded)
+    wipe_input(move decoded)
     if dispatched {
         d.input = move idrv
         let next = route_finish_key_clipboard(mut d, sh, mut w, move pump)
