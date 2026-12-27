@@ -711,3 +711,27 @@ test "a reader hears nothing of fingers that push a page about" {
     let .Some(n) = r.w.a11y.node(ui.key("root").child("main").child("d1").child("t")) else { assert false; return }
     assert n.bounds.x == 0.0 && n.bounds.w > 0.0
 }
+
+fn draw_padded(open: bool, mut v: ui.View<Small>) {
+    v.stack("root", ui.Box.fill(), |mut v| {
+        let st = v.style(ui.Style { pad: ui.Insets.all(20.0) })
+        v.sheet("sheet", if open { "s" } else { "" }, ui.Sheet { w: .Fixed(200.0), h: .Fixed(100.0), scale: 0.5 }, .None, |mut v| { v.text("t", "padded", st) })
+    })
+}
+
+test "a text with a padding in a sheet that grows is told once, as large as it will be" {
+    let w = ui.Scene.open<Small>(64, 400.0, 300.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(false, mut sh, ui.OutlineText {}, draw_padded)
+    let id = ui.key("root").child("sheet").child("mid").child("s").child("t")
+    let first = ui.Rect.zero()
+    for i in 1u64..60u64 {
+        w.now_ns = i * FRAME
+        if i == 1 { w.invalidate() } else { w.pending = .Paint }
+        let _ = w.step_with(true, mut sh, ui.OutlineText {}, draw_padded)
+        let .Some(n) = w.a11y.node(id) else { assert false; return }
+        if i == 1 { first = n.bounds }
+        assert n.bounds == first
+    }
+    assert !w.slab.shown.moving && first.w > 0.0
+}
