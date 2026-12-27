@@ -1133,6 +1133,85 @@ static bool test_clipboard_utf8(void) {
     return match;
 }
 
+static void pump_for(uint64_t h, uint64_t ms) {
+    HostEvent evs[64];
+    for (ULONGLONG end = GetTickCount64() + ms, now; (now = GetTickCount64()) < end;) (void)blood_ui_poll(h, end - now, evs, 64uLL);
+}
+// A secret copy: marked, there, gone in time; not taken off when something else was copied since; refused without a text or a time.
+static bool test_secret_clipboard(void) {
+    static const uint8_t title[] = "Blood Secret Owner", secret[] = "s\xC3\xA9" "cret-1", other[] = "other";
+    uint64_t h = blood_ui_open(128uLL, 96uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+    uint8_t out[64] = { 0 };
+    bool refused = blood_ui_clipboard_write_secret(h, secret, 0uLL, 1000uLL) == 0uLL && blood_ui_clipboard_write_secret(h, secret, 9uLL, 0uLL) == 0uLL
+        && blood_ui_clipboard_write_secret(h, (const uint8_t *)"\xFF\xFE", 2uLL, 1000uLL) == 0uLL;
+    size_t n = sizeof(secret) - 1u;
+    bool put = blood_ui_clipboard_write_secret(h, secret, n, 400uLL) == 2uLL;
+    bool there = ui_win_clipboard_get_utf8(h, out, sizeof(out)) == n && memcmp(out, secret, n) == 0;
+    bool marks = IsClipboardFormatAvailable(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"))
+        && IsClipboardFormatAvailable(RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"))
+        && IsClipboardFormatAvailable(RegisterClipboardFormatW(L"CanUploadToCloudClipboard"));
+    pump_for(h, 1000uLL);
+    bool in_time = !IsClipboardFormatAvailable(CF_UNICODETEXT);
+    bool put2 = blood_ui_clipboard_write_secret(h, secret, n, 400uLL) == 2uLL && ui_win_clipboard_set_utf8(h, other, 5uLL);
+    pump_for(h, 1000uLL);
+    memset(out, 0, sizeof(out));
+    bool kept = put2 && ui_win_clipboard_get_utf8(h, out, sizeof(out)) == 5uLL && memcmp(out, other, 5u) == 0;
+    // The first copy's time must not end the second one.
+    bool twice = blood_ui_clipboard_write_secret(h, secret, n, 500uLL) == 2uLL && blood_ui_clipboard_write_secret(h, secret, n, 60000uLL) == 2uLL;
+    pump_for(h, 1000uLL);
+    twice = twice && IsClipboardFormatAvailable(CF_UNICODETEXT);
+    bool forgot = blood_ui_clipboard_forget(h) == 1uLL && !IsClipboardFormatAvailable(CF_UNICODETEXT) && blood_ui_clipboard_forget(h) == 0uLL;
+    (void)blood_ui_close(h);
+    bool ok = refused && put && there && marks && in_time && kept && twice && forgot;
+    printf("smoke_shell_win[secret]: refused=%d put=%d there=%d marks=%d in_time=%d kept=%d twice=%d forgot=%d -> %s\n",
+           refused, put, there, marks, in_time, kept, twice, forgot, ok ? "ok" : "FAILED");
+    return ok;
+}
+
+static DWORD WINAPI set_soon(LPVOID ev) { Sleep(150u); return (DWORD)SetEvent((HANDLE)ev); }
+static bool next_of_kind(uint64_t h, uint32_t kind, int32_t a, uint64_t ms) {
+    HostEvent evs[64];
+    for (ULONGLONG end = GetTickCount64() + ms;;) {
+        ULONGLONG now = GetTickCount64();
+        uint64_t n = blood_ui_poll(h, now < end ? end - now : 0uLL, evs, 64uLL);
+        for (uint64_t i = 0uLL; i < n; i++) if (evs[i].kind == kind && evs[i].a == a) return true;
+        if (now >= end) return false;
+    }
+}
+// An event of the kernel's wakes the window from another thread, once, until it is armed again; and no more when it is not watched.
+static bool test_watch_handle(void) {
+    static const uint8_t title[] = "Blood Watch";
+    uint64_t h = blood_ui_open(128uLL, 96uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    int32_t fd = (int32_t)(LONG_PTR)ev;
+    const uint32_t KIND = 0x7Bu;
+    bool refused = blood_ui_watch_fd(h, 0, KIND) == 0uLL && blood_ui_watch_fd(h, -1, KIND) == 0uLL && blood_ui_watch_fd(0uLL, fd, KIND) == 0uLL
+        && blood_ui_watch_fd(h, 0x7FFFFFF0, KIND) == 0uLL;
+    uint64_t w = blood_ui_watch_fd(h, fd, KIND);
+    bool quiet = w != 0uLL && !next_of_kind(h, KIND, fd, 200uLL);
+    HANDLE t = CreateThread(NULL, 0u, set_soon, ev, 0u, NULL);
+    ULONGLONG t0 = GetTickCount64();
+    bool woke = next_of_kind(h, KIND, fd, 1900uLL);
+    ULONGLONG took = GetTickCount64() - t0;
+    bool once = !next_of_kind(h, KIND, fd, 200uLL);              // still signalled, and it does not ring twice
+    bool level = blood_ui_rearm_fd(w) == 1uLL && next_of_kind(h, KIND, fd, 1000uLL);
+    ResetEvent(ev);
+    bool rearmed = blood_ui_rearm_fd(w) == 1uLL && !next_of_kind(h, KIND, fd, 200uLL) && SetEvent(ev) && next_of_kind(h, KIND, fd, 1000uLL);
+    ResetEvent(ev);
+    bool ended = blood_ui_rearm_fd(w) == 1uLL && blood_ui_unwatch_fd(w) == 1uLL && blood_ui_unwatch_fd(w) == 0uLL && blood_ui_rearm_fd(w) == 0uLL
+        && SetEvent(ev) && !next_of_kind(h, KIND, fd, 200uLL);
+    uint64_t many[300]; uint32_t got = 0u;
+    for (int i = 0; i < 300; i++) if ((many[got] = blood_ui_watch_fd(h, fd, KIND)) != 0uLL) got++;
+    bool full = got == 256u;
+    while (got > 0u) full &= blood_ui_unwatch_fd(many[--got]) == 1uLL;
+    WaitForSingleObject(t, INFINITE); CloseHandle(t); CloseHandle(ev);
+    (void)blood_ui_close(h);
+    bool ok = refused && quiet && woke && took < 1000u && once && level && rearmed && ended && full;
+    printf("smoke_shell_win[watch]: refused=%d quiet=%d woke=%d in %llu ms once=%d level=%d rearmed=%d ended=%d full=%d -> %s\n",
+           refused, quiet, woke, (unsigned long long)took, once, level, rearmed, ended, full, ok ? "ok" : "FAILED");
+    return ok;
+}
+
 // -----------------------------------------------------------------------------
 // 5. Real hidden Win32 HWND + DirectComposition + DWM + Display Metrics + Handle Leak Check
 // -----------------------------------------------------------------------------
@@ -2016,6 +2095,8 @@ int main(void) {
     ok &= test_clamp_rect_to_work();
     ok &= test_uia_provider_com();
     ok &= test_clipboard_utf8();
+    ok &= test_secret_clipboard();
+    ok &= test_watch_handle();
     ok &= test_live_hidden_win32_dcomp_and_leaks();
     ok &= test_set_logical_size_clamp();
     ok &= test_pointer_leave_and_wheel();

@@ -2469,8 +2469,11 @@ uint64_t blood_ui_close(uint64_t host) {
     return 0uLL;
 }
 
+static void retire_fd_watches(uint64_t host);
+
 // 3b. blood_ui_adopt
 uint64_t blood_ui_adopt(uint64_t host) {
+    retire_fd_watches(host);
     if (host == 0uLL || tl_win_live_fn != NULL || tl_win_in_live_cb) return 0uLL;
     BORROW_SHELL(s, host);
     if (!s || ui_shell_core_is_closing(&s->core)) return 0uLL;
@@ -3920,22 +3923,118 @@ uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
     return n;
 }
 
-// 44. blood_ui_watch_fd (unsupported on Windows; returns 0 cleanly)
+// 44. blood_ui_watch_fd: on Windows `fd` is a handle that can be waited on (an event, a semaphore, a process), cast to 32 bits, which loses
+// nothing: 64-bit Windows keeps the significant part of a kernel handle in its lower half. A socket is watched by an event of WSAEventSelect.
+// One thread of the system's pool waits for all of them; nothing here polls. As on the other systems a watch fires once, then waits for
+// blood_ui_rearm_fd, and is level-triggered: a handle that is still signalled fires again.
+#define UI_FD_WATCH_CAP 256u
+typedef struct {
+    uint64_t host;   // 0: the slot is free
+    uint64_t handle; // generation << 16 | slot + 1
+    HANDLE   object; // our own duplicate, so that the caller may close theirs
+    HANDLE   wait;
+    int32_t  original;
+    uint32_t kind;
+    bool     armed;
+} WinFdWatch;
+static SRWLOCK g_fd_mu = SRWLOCK_INIT;
+static WinFdWatch g_fd_watches[UI_FD_WATCH_CAP];
+
+static WinFdWatch *fd_watch_locked(uint64_t handle) {
+    uint32_t slot = (uint32_t)(handle & 0xFFFFuLL);
+    if (!slot || slot > UI_FD_WATCH_CAP) return NULL;
+    WinFdWatch *w = &g_fd_watches[slot - 1u];
+    return w->host && w->handle == handle ? w : NULL;
+}
+
+// On a thread of the pool. It is given a number and no pointer: the watch may be gone by now.
+static void CALLBACK fd_ready(PVOID arg, BOOLEAN timed_out) {
+    (void)timed_out;
+    uint64_t host = 0uLL;
+    HostEvent ev = { 0 };
+    AcquireSRWLockExclusive(&g_fd_mu);
+    WinFdWatch *w = fd_watch_locked((uint64_t)(uintptr_t)arg);
+    if (w && w->armed) {
+        w->armed = false;
+        host = w->host;
+        ev = (HostEvent){ .kind = w->kind, .a = w->original, .t_ns = mono_ns() };
+    }
+    ReleaseSRWLockExclusive(&g_fd_mu);
+    if (!host) return;
+    BORROW_SHELL(s, host);
+    if (!s || ui_shell_core_is_closing(&s->core)) return;
+    if (ev.kind) (void)push_event_shell(s, ev);
+    signal_wake(s);
+}
+
 uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {
-    (void)host; (void)fd; (void)event_kind;
-    return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || fd == 0 || fd == -1) return 0uLL;
+    if (s->headless && !s->custom_headless) return 0uLL;
+    HANDLE object = NULL, self = GetCurrentProcess();
+    if (!DuplicateHandle(self, (HANDLE)(LONG_PTR)fd, self, &object, 0u, FALSE, DUPLICATE_SAME_ACCESS)) return 0uLL;
+    uint64_t handle = 0uLL;
+    AcquireSRWLockExclusive(&g_fd_mu);
+    for (uint32_t i = 0u; i < UI_FD_WATCH_CAP; i++) {
+        WinFdWatch *w = &g_fd_watches[i];
+        if (w->host) continue;
+        uint32_t gen = (uint32_t)(w->handle >> 16) + 1u;
+        if (!gen) gen = 1u;
+        handle = ((uint64_t)gen << 16) | (i + 1u);
+        *w = (WinFdWatch){ .host = host, .handle = handle, .object = object, .original = fd, .kind = event_kind, .armed = true };
+        if (!RegisterWaitForSingleObject(&w->wait, object, fd_ready, (PVOID)(uintptr_t)handle, INFINITE, WT_EXECUTEONLYONCE)) {
+            w->host = 0uLL;
+            handle = 0uLL;
+        }
+        break;
+    }
+    ReleaseSRWLockExclusive(&g_fd_mu);
+    if (!handle) CloseHandle(object);
+    return handle;
 }
 
-// 45. blood_ui_rearm_fd (unsupported on Windows; returns 0 cleanly)
+// 45. blood_ui_rearm_fd
 uint64_t blood_ui_rearm_fd(uint64_t watch) {
-    (void)watch;
-    return 0uLL;
+    HANDLE spent = NULL;
+    uint64_t ok = 0uLL;
+    AcquireSRWLockExclusive(&g_fd_mu);
+    WinFdWatch *w = fd_watch_locked(watch);
+    if (w && w->armed) ok = 1uLL;
+    else if (w) {
+        // A wait that ran once is over, but its handle is kept until it is unregistered.
+        spent = w->wait;
+        w->wait = NULL;
+        w->armed = true;
+        if (RegisterWaitForSingleObject(&w->wait, w->object, fd_ready, (PVOID)(uintptr_t)watch, INFINITE, WT_EXECUTEONLYONCE)) ok = 1uLL;
+        else w->armed = false;
+    }
+    ReleaseSRWLockExclusive(&g_fd_mu);
+    if (spent) (void)UnregisterWait(spent);
+    return ok;
 }
 
-// 46. blood_ui_unwatch_fd (unsupported on Windows; returns 0 cleanly)
+// 46. blood_ui_unwatch_fd
 uint64_t blood_ui_unwatch_fd(uint64_t watch) {
-    (void)watch;
-    return 0uLL;
+    WinFdWatch old = { 0 };
+    AcquireSRWLockExclusive(&g_fd_mu);
+    WinFdWatch *w = fd_watch_locked(watch);
+    if (w) { old = *w; w->host = 0uLL; w->wait = NULL; w->object = NULL; }
+    ReleaseSRWLockExclusive(&g_fd_mu);
+    if (!old.host) return 0uLL;
+    // Waits for a callback under way: the object may be closed only after it.
+    if (old.wait) (void)UnregisterWaitEx(old.wait, INVALID_HANDLE_VALUE);
+    CloseHandle(old.object);
+    return 1uLL;
+}
+
+// A new owner on the same host handle, or none: the last one's watches end.
+static void retire_fd_watches(uint64_t host) {
+    for (uint32_t i = 0u; i < UI_FD_WATCH_CAP; i++) {
+        AcquireSRWLockShared(&g_fd_mu);
+        uint64_t handle = g_fd_watches[i].host == host ? g_fd_watches[i].handle : 0uLL;
+        ReleaseSRWLockShared(&g_fd_mu);
+        if (handle) (void)blood_ui_unwatch_fd(handle);
+    }
 }
 
 // 47. blood_ui_font_features (unsupported on Windows; returns 0 cleanly)
@@ -3968,9 +4067,123 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
     return ui_win_clipboard_set_utf8(host, text, len) ? 1 : 0;
 }
 
-// Not yet written for Windows: refuse, so that the app does not take a plain copy for a secret one.
-uint64_t blood_ui_clipboard_write_secret(uint64_t host, const uint8_t *text, uint64_t len, uint64_t ms) {
-    (void)host; (void)text; (void)len; (void)ms;
-    return 0uLL;
+// A secret on the clipboard: beside the text the three formats by which Windows' clipboard history (Win+V), its cloud clipboard and the monitors
+// that keep to the convention leave it alone (learn.microsoft.com, "Clipboard Formats", "Cloud Clipboard and Clipboard History Formats").
+static struct { SRWLOCK mu; DWORD seq; HANDLE text; size_t bytes; HANDLE timer; uint64_t turn; } g_secret_copy = { .mu = SRWLOCK_INIT };
+
+// Another program, or our own timer below, may have it open for a moment. While this thread waits it answers what is SENT to its windows: EmptyClipboard
+// on the other thread waits for this one's WM_DESTROYCLIPBOARD.
+static bool open_clipboard_soon(HWND hwnd) {
+    for (int i = 0; i < 10; i++) {
+        if (OpenClipboard(hwnd)) return true;
+        MSG msg;
+        (void)MsgWaitForMultipleObjectsEx(0u, NULL, 20u, QS_SENDMESSAGE, 0u);
+        (void)PeekMessageW(&msg, NULL, 0u, 0u, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    }
+    return false;
 }
-uint64_t blood_ui_clipboard_forget(uint64_t host) { (void)host; return 0uLL; }
+
+static bool put_clip_bytes(UINT format, const void *bytes, size_t n) {
+    if (!format) return false;
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, n);
+    void *to = mem ? GlobalLock(mem) : NULL;
+    if (to) { memcpy(to, bytes, n); GlobalUnlock(mem); }
+    if (!to || !SetClipboardData(format, mem)) { if (mem) GlobalFree(mem); return false; }
+    return true;
+}
+
+// Takes our secret off again, unless something else was copied since. `turn`: only that copy; 0: the last one, whichever it is.
+// The lock is never held while the clipboard is asked: that may wait for the window's thread, which may wait for the lock.
+static bool forget_secret_copy(uint64_t turn) {
+    AcquireSRWLockExclusive(&g_secret_copy.mu);
+    bool ours = g_secret_copy.seq && (!turn || turn == g_secret_copy.turn);
+    DWORD seq = g_secret_copy.seq;
+    HANDLE text = g_secret_copy.text;
+    size_t bytes = g_secret_copy.bytes;
+    if (!turn) turn = g_secret_copy.turn;
+    ReleaseSRWLockExclusive(&g_secret_copy.mu);
+    if (!ours) return false;
+    bool gone = GetClipboardSequenceNumber() != seq;
+    if (!gone && open_clipboard_soon(NULL)) {
+        gone = GetClipboardSequenceNumber() != seq;
+        if (!gone) {
+            // Nobody can change the clipboard while it is open. The block goes back to the heap by EmptyClipboard, which does not wipe it.
+            void *p = GlobalLock(text);
+            if (p) { SecureZeroMemory(p, bytes); GlobalUnlock(text); }
+            gone = EmptyClipboard() != 0;
+        }
+        CloseClipboard();
+    }
+    if (gone) {
+        AcquireSRWLockExclusive(&g_secret_copy.mu);
+        if (turn == g_secret_copy.turn) { g_secret_copy.seq = 0u; g_secret_copy.text = NULL; g_secret_copy.bytes = 0u; }
+        ReleaseSRWLockExclusive(&g_secret_copy.mu);
+    }
+    return gone;
+}
+
+static void CALLBACK secret_copy_due(PVOID turn, BOOLEAN fired) { (void)fired; (void)forget_secret_copy((uint64_t)(uintptr_t)turn); }
+static void secret_copy_at_exit(void) { (void)forget_secret_copy(0uLL); }
+
+uint64_t blood_ui_clipboard_write_secret(uint64_t host, const uint8_t *text, uint64_t len, uint64_t ms) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->hwnd || !text || !len || len > 1048576uLL || !ms || ms > 3600000uLL) return 0uLL;
+    if (ui_utf8_clamp(text, (size_t)len, (size_t)len) != (size_t)len) return 0uLL;
+    int wide = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)text, (int)len, NULL, 0);
+    if (wide <= 0) return 0uLL;
+    // It goes straight into the block that the clipboard takes over: no other copy is made here.
+    size_t bytes = ((size_t)wide + 1u) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    wchar_t *to = mem ? (wchar_t *)GlobalLock(mem) : NULL;
+    if (!to) { if (mem) GlobalFree(mem); return 0uLL; }
+    int got = MultiByteToWideChar(CP_UTF8, 0u, (const char *)text, (int)len, to, wide);
+    to[wide] = L'\0';
+    GlobalUnlock(mem);
+    bool ok = false, marked = false;
+    uint64_t turn = 0uLL;
+    HANDLE old = NULL;
+    DWORD seq = 0u;
+    if (got == wide && open_clipboard_soon(s->hwnd)) {
+        if (EmptyClipboard()) {
+            // The marks go first: a monitor told of the change never sees the text without them.
+            const DWORD no = 0u;
+            marked = put_clip_bytes(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"), &no, sizeof no)
+                  && put_clip_bytes(RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"), &no, sizeof no)
+                  && put_clip_bytes(RegisterClipboardFormatW(L"CanUploadToCloudClipboard"), &no, sizeof no);
+            ok = marked && SetClipboardData(CF_UNICODETEXT, mem) != NULL;
+            if (!ok) (void)EmptyClipboard();
+        }
+        CloseClipboard();
+    }
+    if (ok) {
+        // Read, and only then asked whose it is: a copy made by another program in between must never be taken for ours.
+        seq = GetClipboardSequenceNumber();
+        if (GetClipboardOwner() != s->hwnd) seq = 0u;
+        static bool at_exit = false;
+        if (!at_exit) at_exit = atexit(secret_copy_at_exit) == 0;
+        AcquireSRWLockExclusive(&g_secret_copy.mu);
+        g_secret_copy.seq = seq;
+        g_secret_copy.text = mem;
+        g_secret_copy.bytes = bytes;
+        turn = ++g_secret_copy.turn;
+        old = g_secret_copy.timer;
+        g_secret_copy.timer = NULL;
+        if (!CreateTimerQueueTimer(&g_secret_copy.timer, NULL, secret_copy_due, (PVOID)(uintptr_t)turn, (DWORD)ms, 0u, WT_EXECUTEONLYONCE)) turn = 0uLL;
+        ReleaseSRWLockExclusive(&g_secret_copy.mu);
+    }
+    if (old) (void)DeleteTimerQueueTimer(NULL, old, NULL);
+    if (!ok) {
+        void *p = GlobalLock(mem);
+        if (p) { SecureZeroMemory(p, bytes); GlobalUnlock(mem); }
+        GlobalFree(mem);
+        return 0uLL;
+    }
+    // Without a clock nothing would take it off again.
+    if (!turn) { (void)forget_secret_copy(0uLL); return 0uLL; }
+    return 2uLL; // while this program runs, and when it ends by itself; not when it is killed
+}
+
+uint64_t blood_ui_clipboard_forget(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s && forget_secret_copy(0uLL) ? 1uLL : 0uLL;
+}
