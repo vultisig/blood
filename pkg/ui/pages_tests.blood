@@ -755,11 +755,27 @@ test "a page with a ground of its own goes out at the edge as solid as it was, a
     assert r.x("d0") == 0.0 && r.x("d1") == -9999.0 && r.w.motion.items.len() == 0
 }
 
-test "a tile on its way into a page is not cut off by the page it goes to" {
-    let r = rig(App {})
-    r.tell(.Open(2))
-    let id = main_id().child("page2").child("tile")
-    let .Some(i) = r.w.slab.shown.find(id) else { assert false; return }
-    let .Some(place) = r.w.slab.shown.find(main_id()) else { assert false; return }
-    assert r.w.slab.shown.clip[i] == r.w.slab.shown.presented[place]
+fn draw_listed(page: u64, mut v: ui.View<Msg>) {
+    v.pages("main", "p${page}", ui.Page { depth: page.to_i32() }, |mut v| {
+        if page == 0 { v.scroll("all", ui.Box { h: .Fixed(100.0) }, |mut v| { tile(mut v, 1, 24.0) }) } else { tile(mut v, 1, 60.0) }
+    })
+}
+
+test "a tile on its way back into a list is not cut off by the list, which moves too" {
+    let w = ui.Scene.open<Msg>(64, 400.0, 300.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(1u64, mut sh, ui.OutlineText {}, draw_listed)
+    w.now_ns = FRAME
+    w.invalidate()
+    let _ = w.step_with(0u64, mut sh, ui.OutlineText {}, draw_listed)
+    let place = ui.key("main")
+    let list = place.child("p0").child("all")
+    let s = w.slab.shown
+    let (Option.Some(t), Option.Some(l), Option.Some(p)) = (s.find(list.child("tile")), s.find(list), s.find(place)) else { assert false; return }
+    assert s.presented[l].x == -100.0 && s.clip[t] == s.presented[p]
+    for _ in 0u64..90u64 { w.now_ns += FRAME; w.pending = .Paint; let _ = w.step_with(0u64, mut sh, ui.OutlineText {}, draw_listed) }
+    let s = w.slab.shown
+    let .Some(t) = s.find(list.child("tile")) else { assert false; return }
+    // At rest the list cuts it off again.
+    assert s.clip[t].h == 100.0
 }
