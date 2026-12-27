@@ -272,6 +272,7 @@ static bool is_key(uint64_t key) {
         case UI_SYS_FIELD_TEXT:
         case UI_SYS_CARET_MOVED:
         case UI_SYS_FORGET_TEXTS:
+        case UI_SYS_TEXT_AREA:
         case UI_SYS_NEXT_EVENT:
         case UI_SYS_APPEARANCE:
         case UI_SYS_DROP_PATHS:

@@ -137,6 +137,8 @@ fn place_rich<Msg>(mut w: ui.Scene<Msg>) needs { HostTextOps } {
                 t.tell(|mut s: ui.RichBook| {
                     s.top = std.f32.max(lo, 0.0)
                     s.bottom = std.f32.max(hi, 0.0)
+                    s.ox = tr.x
+                    s.zoom = zoom
                     if focused { s.sel = sel }
                     if hi > lo {
                         let (more, above) = s.set_between(lo, hi)
@@ -144,6 +146,7 @@ fn place_rich<Msg>(mut w: ui.Scene<Msg>) needs { HostTextOps } {
                         before = above
                         s.draw(lo + before, hi + before, tr.x - at.x, tr.y - at.y - before, if focused { .Some(s.selection_ink ?? selection_color) } else { .None }, mut bytes, mut out)
                     }
+                    s.oy = tr.y - before * zoom
                     let (some, above) = s.set_some(RICH_AHEAD, lo + before)
                     left = some
                     before += above

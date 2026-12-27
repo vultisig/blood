@@ -410,13 +410,13 @@ priv fn RichLaid.put_row(mut l: RichLaid, at: u64, to: u64, x0: f32, y: f32, lea
 
 /// The caret on one side of a cell of piece `p`.
 @budget(max_heap_allocs: 0)
-priv fn RichLaid.edge(l: RichLaid, p: RichPiece, cell: u64, after: bool) -> f32 {
+fn RichLaid.edge(l: RichLaid, p: RichPiece, cell: u64, after: bool) -> f32 {
     let c = l.cells[cell]
     p.x + c.left + (if after != c.rtl { c.w } else { 0.0 })
 }
 
 @budget(max_heap_allocs: 0)
-priv fn RichLaid.piece_of(l: RichLaid, r: RichRow, cell: u64) -> RichPiece {
+fn RichLaid.piece_of(l: RichLaid, r: RichRow, cell: u64) -> RichPiece {
     let i = r.piece.to_u64()
     while i + 1u64 < (r.piece + r.pieces).to_u64() && (l.pieces[i].first + l.pieces[i].count).to_u64() <= cell { i += 1u64 }
     l.pieces[i]

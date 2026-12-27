@@ -1130,6 +1130,14 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
         ui_metal_forget_texts(s->metal);
         return 1u;
     }
+    if (key == UI_SYS_TEXT_AREA) {
+        BORROW_SHELL(s, host);
+        if (!s) return 0u;
+        pthread_mutex_lock(&s->a11y_mu);
+        bool taken = s->a11y && ui_mac_a11y_text_area(s->a11y, data, len);
+        pthread_mutex_unlock(&s->a11y_mu);
+        return taken ? 1u : 0u;
+    }
     if (key == UI_SYS_CARET_MOVED) {
         BORROW_SHELL(s, host);
         if (!s) return 0u;

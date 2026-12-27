@@ -2796,6 +2796,7 @@ fn rich_editor_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.RichTe
         "", sel, rev, .SingleLine, f.read_only, .Scene)
     let last = v.fields.len() - 1u64
     v.fields[last].rich = .Some(t)
+    v.decl.areas.push(ui.engine.RichArea { id: v.fields[last].id, text: t })
     v.fields[last].value_len = len.to_u32()
     v.fields[last].row_h = std.f32.ceil(spec.base.size * 1.2)
     v.fields[last].cell = spec.min_h

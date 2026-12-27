@@ -71,6 +71,16 @@ struct RichBook {
     ime: u64 = 0u64
     /// How many lines were set since the text began.
     set: u64 = 0u64
+    /// The host's copy for a screen reader: whether it has one, how long it is, and how many bytes from its
+    /// beginning and its end are still these.
+    told: bool = false
+    told_len: u64 = 0u64
+    told_a: u64 = 0u64
+    told_z: u64 = 0u64
+    /// Where the last frame had the text's corner in the window, and how large it drew a point.
+    ox: f32 = 0.0
+    oy: f32 = 0.0
+    zoom: f32 = 1.0
 }
 
 /// A handle to one text. Copying it copies no text. Belongs to the thread that made it.
@@ -312,6 +322,8 @@ fn RichBook.splice(mut s: RichBook, lo: u64, hi: u64, add: [u8], looks: |[u16], 
     while past < n && (past == first || end <= hi) { end += s.at[past].bytes.to_u64(); past += 1u64 }
     let used = s.text.len()
     let next = used - (hi - lo) + add.len
+    s.told_a = std.num.min<u64>(s.told_a, lo)
+    s.told_z = std.num.min<u64>(s.told_z, used - hi)
     if add.len > hi - lo { std.crypto.reserve_wiping(mut s.text, add.len - (hi - lo)) }
     for _ in used..next { s.text.push(0u8) }
     if used - hi > 0u64 && add.len != hi - lo { s.text.copy_within(lo + add.len, hi, used - hi) }
@@ -667,6 +679,103 @@ fn RichBook.set_some(mut s: RichBook, bytes: u64, top: f32) -> (bool, f32) needs
         start += len
     }
     (false, before)
+}
+
+// ------------------------------------------------------------------ the host's copy
+
+fn rich_u32(mut out: Vec<u8>, v: u32) { for k in 0u32..4u32 { out.push(((v >> (k * 8u32)) & 255u32).to_u8()) } }
+
+/// One message takes at most this many bytes of the text; a longer change goes in several.
+priv const RICH_TOLD: u64 = 524_288u64
+
+/// Writes into `out` what the host does not know yet of the text (ui_text_area.h): the piece that
+/// changed, the selection, and the rows in view with the place of each letter. Answers whether more is
+/// to come, and in the second place whether the text is another one.
+fn RichBook.tell_host(mut s: RichBook, id: u64, mut out: Vec<u8>) -> (bool, bool) {
+    let n = s.text.len()
+    let a = if s.told { std.num.min<u64>(s.told_a, std.num.min<u64>(n, s.told_len)) } else { 0u64 }
+    let z = if s.told { std.num.min<u64>(s.told_z, std.num.min<u64>(n, s.told_len) - a) } else { 0u64 }
+    let gone = if s.told { s.told_len - a - z } else { 0xFFFF_FFFFu64 }
+    let add = std.num.min<u64>(n - a - z, RICH_TOLD)
+    let more = a + add + z < n
+    let changed = !s.told || gone > 0u64 || add > 0u64
+    std.crypto.Wipe.wipe_in_place(mut out)
+    std.crypto.reserve_wiping(mut out, 32u64 + add + 8192u64)
+    out.clear()
+    rich_u32(mut out, (id & 0xFFFF_FFFFu64).to_u32())
+    rich_u32(mut out, (id >> 32u64).to_u32())
+    rich_u32(mut out, a.to_u32())
+    rich_u32(mut out, gone.to_u32())
+    rich_u32(mut out, add.to_u32())
+    rich_u32(mut out, s.unit_of(s.sel.start()).to_u32())
+    rich_u32(mut out, s.unit_of(s.sel.end()).to_u32())
+    rich_u32(mut out, 0u32)
+    // The rows speak of the whole text, so they come with the last piece of it.
+    if !more {
+        let count = s.tell_rows(mut out)
+        for k in 0u64..4u64 { out[28u64 + k] = ((count >> (k.to_u32() * 8u32)) & 255u32).to_u8() }
+    }
+    std.crypto.reserve_wiping(mut out, add)
+    out.push_bytes(s.text.view_of()[a..a + add])
+    s.told = true
+    s.told_len = a + add + z
+    s.told_a = if more { a + add } else { n }
+    s.told_z = if more { z } else { n }
+    (more, changed)
+}
+
+priv fn RichBook.tell_rows(s: RichBook, mut out: Vec<u8>) -> u32 {
+    let (count, y, start, unit) = (0u32, 0.0f32, 0u64, 0u32)
+    for i in 0u64..s.at.len() {
+        if y > s.bottom { break }
+        let len = s.at[i].bytes.to_u64()
+        let l: view RichLaid = s.more[i].laid
+        // While something is composed its line is another one than the text's.
+        if y + s.at[i].h >= s.top && l.ok && !s.mark_in(start, len) {
+            let line: [u8] = s.text.view_of()[start..start + len]
+            let at = 0u64
+            let u = unit
+            for r in 0u64..l.rows.len() {
+                let row = l.rows[r]
+                let end = if r + 1u64 < l.rows.len() { l.rows[r + 1u64].from.to_u64() } else { len }
+                let units = rich_count_units(line[at..end]).to_u32()
+                if y + row.y + row.h > s.top && y + row.y < s.bottom {
+                    std.crypto.reserve_wiping(mut out, 20u64 + 4u64 * units.to_u64())
+                    rich_u32(mut out, u)
+                    rich_u32(mut out, units)
+                    rich_u32(mut out, std.f32.to_bits(s.oy + (y + row.y) * s.zoom))
+                    rich_u32(mut out, std.f32.to_bits(row.h * s.zoom))
+                    s.tell_row(l, r, line, at, end, mut out)
+                    count += 1u32
+                }
+                u += units
+                at = end
+            }
+        }
+        y += s.at[i].h
+        start += len
+        unit += s.at[i].units
+    }
+    count
+}
+
+/// The caret before each unit of row `r`, which has bytes `at..end` of `line`, and the one behind the last.
+priv fn RichBook.tell_row(s: RichBook, l: RichLaid, r: u64, line: [u8], at: u64, end: u64, mut out: Vec<u8>) {
+    let row = l.rows[r]
+    let k = row.first.to_u64()
+    let last = (row.first + row.count).to_u64()
+    let p = at
+    let x = row.x
+    while p < end {
+        while k < last && l.cells[k].to.to_u64() <= p { k += 1u64 }
+        if k < last { x = l.edge(l.piece_of(row, k), k, false) } else if last > row.first.to_u64() { x = l.edge(l.piece_of(row, last - 1u64), last - 1u64, true) }
+        let c = line[p]
+        rich_u32(mut out, std.f32.to_bits(s.ox + x * s.zoom))
+        if c >= 0xF0u8 { rich_u32(mut out, std.f32.to_bits(s.ox + x * s.zoom)) }
+        p += if c < 0x80u8 { 1u64 } else if c < 0xE0u8 { 2u64 } else if c < 0xF0u8 { 3u64 } else { 4u64 }
+    }
+    if last > row.first.to_u64() { x = l.edge(l.piece_of(row, last - 1u64), last - 1u64, true) }
+    rich_u32(mut out, std.f32.to_bits(s.ox + x * s.zoom))
 }
 
 // ------------------------------------------------------------------ edits

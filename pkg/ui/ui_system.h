@@ -57,6 +57,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_FIELD_TEXT    32u // UTF-8: the focused field's text, for the input method; never a secure field's
 #define UI_SYS_FIELD_TEXT_MAX 4096u
 #define UI_SYS_FORGET_TEXTS  34u // no data: drop the words that the text caches hold
+#define UI_SYS_TEXT_AREA     35u // ui_text_area.h: what changed in the text of an editor of many lines, for a screen reader; never a secret one's
 #define UI_SYS_CARET_MOVED   33u // no data: caret or selection of the focused field moved, for a screen reader; never a secret field's
 
 // Keys of blood_ui_system_get: returns the full length, and copies only when `cap` holds it all.
@@ -376,6 +377,7 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
     if (r.bad) return false;
     if (key == UI_SYS_FIELD_TEXT) return len <= UI_SYS_FIELD_TEXT_MAX;
     if (key == UI_SYS_CARET_MOVED || key == UI_SYS_FORGET_TEXTS) return len == 0u;
+    if (key == UI_SYS_TEXT_AREA) return len >= 32u; // The area itself checks the rest, against the text it has.
     if (len == 0u) return (key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE) || key == UI_SYS_FRAME_LOG;
     // A name for the user's settings: letters, digits, '.', '-' and '_'.
     if (key == UI_SYS_FRAME_NAME) {
