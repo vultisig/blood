@@ -72,6 +72,8 @@ bool       ui_mac_a11y_update(
 bool       ui_mac_a11y_caret_moved(UiMacA11y *a);
 // A message of UI_SYS_TEXT_AREA (../ui_text_area.h). False: send the whole text.
 bool       ui_mac_a11y_text_area(UiMacA11y *a, const uint8_t *msg, uint64_t len);
+// Overwrites and drops the texts of all editors.
+void       ui_mac_a11y_forget_texts(UiMacA11y *a);
 bool       ui_mac_a11y_announce(UiMacA11y *a, const uint8_t *text, uint64_t text_len, bool polite);
 void       ui_mac_a11y_reset_cursor_rects(UiMacA11y *a);
 void       ui_mac_a11y_set_cursor_override(UiMacA11y *a, bool active);
@@ -105,6 +107,8 @@ uint64_t ui_metal_gpu_fence(UiMetal *m, uint64_t token);
 #define UI_METAL_FRAME_SYNC            (1u << 0)
 #define UI_METAL_FRAME_OFFSCREEN       (1u << 1)
 #define UI_METAL_FRAME_NO_GLYPH_BUDGET (1u << 2)
+// The shown secrets are those of the last frame, by what Blood knows of them without their text.
+#define UI_METAL_FRAME_SECRETS_SAME    (1u << 3)
 // The full frame: clip slots 0..clip_count are the frame's clips, the ones StrokeInst.meta[0] and
 // TriInst.meta[0] name; shaped text and icon clips take the slots after them.
 uint64_t ui_metal_render_frame(
@@ -142,6 +146,8 @@ void     ui_metal_frame_times_start(UiMetal *m, bool on);
 void     ui_metal_note_tick(UiMetal *m, double at_s, double period_s);
 // Whether this tick should pass without a frame, to empty the display's queue (ui_queue_drain.h).
 bool     ui_metal_should_let_tick_pass(UiMetal *m);
+// How much later than the time a frame is drawn for the display shows it, in seconds.
+double   ui_metal_behind_s(UiMetal *m);
 uint64_t ui_metal_frame_times_take(UiMetal *m, uint8_t *out, uint64_t cap);
 uint64_t ui_metal_dropped_quads(UiMetal *m);
 bool     ui_metal_trace_enabled(const UiMetal *m);

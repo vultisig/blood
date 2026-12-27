@@ -69,7 +69,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 // UI_SYS_FRAME_TIME_BYTES a frame, oldest first, taken once copied: as many whole ones as fit in
 // `cap`, and the bytes copied are returned.
 #define UI_SYS_FRAME_TIMES 66u
-#define UI_SYS_SPINS        96u // arcs that turn by themselves, UiSysSpin each; without data: none, and answers whether the host can
+#define UI_SYS_SPINS        96u // strokes that move by themselves, UiSysSpin each; without data: none, and answers whether the host can
 #define UI_SYS_COUNTDOWNS   97u // seconds left that run by themselves, UiSysCountdown each; without data: none, and answers whether the host can
 #define UI_SYS_FRAME_WANTED 67u // 1 when BLOOD_UI_FRAMES names a file
 #define UI_SYS_FRAME_TIME_BYTES 24u // u64 frame number, u64 ns when shown (0: not known, all ones: never, one less: UI_FRAME_UNCHANGED), u64 ns on the GPU
@@ -196,18 +196,24 @@ typedef struct UiSysSurface {
     float    clip[4];
 } UiSysSurface;
 
-// In points of the window from its top left, and radians, clockwise as seen. It turns from `a0` to `a1`
-// at time 0 of blood_ui_now_ns, or if `fill_ns` is not 0 fills up from `a0` to `a1` once in each such
-// time, counted from 0 too. `ink` is linear sRGB, premultiplied.
+#define UI_SYS_TURNS    0u // an arc turns by `rate` radians a second, clockwise as seen
+#define UI_SYS_FILLS    1u // an arc fills up from its first angle once every `period_ns`
+#define UI_SYS_RUNS_ARC 2u // a window of an arc, `part` of its length, runs along it and off its end
+#define UI_SYS_RUNS     3u // the same along a line or a quadratic curve
+
+// In points of the window from its top left, and radians. `at`: centre, radius, first and last angle
+// of an arc, or the three points of a curve. Angles are those at time 0 of blood_ui_now_ns, periods
+// count from there, and a window has come `gone` of its way then. `ink` is linear sRGB, premultiplied.
 typedef struct UiSysSpin {
-    float x, y, radius, half_w, a0, a1, rad_per_s, ink[4];
-    uint64_t fill_ns;
+    uint32_t kind;
+    float at[6], half_w, ink[4], rate, part, gone;
+    uint64_t period_ns;
 } UiSysSpin;
 
 // The seconds left of a period that starts at every multiple of `period` in Unix time, as those of
 // one-time codes do: an arc that runs back from the top, round once at the full period, and the number
-// at its centre. Both are in `late` for the last `last` seconds, the arc before in `ink` and the number
-// always in `text`. Points of the window; inks linear sRGB, premultiplied.
+// at its centre. The arc is in `late` for the last `last` seconds and in `ink` before, the number always
+// in `text`. Points of the window; inks linear sRGB, premultiplied.
 typedef struct UiSysCountdown {
     float x, y, radius, half_w, size, ink[4], late[4], text[4];
     uint32_t period, last;
@@ -375,15 +381,23 @@ static inline bool ui_sys_surface(UiSysReader *r, UiSysSurface *out) {
 
 static inline bool ui_sys_spin(UiSysReader *r, UiSysSpin *out) {
     if (r->bad || r->at == r->end) return false;
-    float v[11];
-    for (int i = 0; i < 11; i++) v[i] = ui_sys_f32(r);
-    uint64_t fill_ns = ui_sys_u32(r);
-    fill_ns |= (uint64_t)ui_sys_u32(r) << 32;
+    out->kind = ui_sys_u32(r);
+    for (int i = 0; i < 6; i++) out->at[i] = ui_sys_f32(r);
+    out->half_w = ui_sys_f32(r);
+    for (int i = 0; i < 4; i++) out->ink[i] = ui_sys_f32(r);
+    out->rate = ui_sys_f32(r);
+    out->part = ui_sys_f32(r);
+    out->gone = ui_sys_f32(r);
+    out->period_ns = ui_sys_u32(r);
+    out->period_ns |= (uint64_t)ui_sys_u32(r) << 32;
     if (r->bad) return false;
-    *out = (UiSysSpin){ v[0], v[1], v[2], v[3], v[4], v[5], v[6], { v[7], v[8], v[9], v[10] }, fill_ns };
-    float speed = out->rad_per_s < 0.0f ? -out->rad_per_s : out->rad_per_s;
-    bool ok = out->radius > 0.0f && out->half_w > 0.0f && out->a1 > out->a0 &&
-              (fill_ns == 0u ? speed >= 0.1f && speed <= 100.0f : speed == 0.0f && fill_ns >= UI_SYS_FILL_MIN_NS && fill_ns <= UI_SYS_FILL_MAX_NS);
+    const float speed = out->rate < 0.0f ? -out->rate : out->rate;
+    const bool runs = out->kind == UI_SYS_RUNS || out->kind == UI_SYS_RUNS_ARC;
+    bool ok = out->kind <= UI_SYS_RUNS && out->half_w > 0.0f;
+    if (out->kind != UI_SYS_RUNS) ok = ok && out->at[2] > 0.0f && out->at[4] > out->at[3];
+    if (out->kind == UI_SYS_TURNS) ok = ok && speed >= 0.1f && speed <= 100.0f && out->period_ns == 0u;
+    else ok = ok && speed == 0.0f && out->period_ns >= UI_SYS_FILL_MIN_NS && out->period_ns <= UI_SYS_FILL_MAX_NS;
+    ok = ok && (runs ? out->part > 0.0f && out->part <= 1.0f && out->gone >= 0.0f && out->gone <= 1.0f : out->part == 0.0f && out->gone == 0.0f);
     for (int i = 0; i < 4; i++) ok = ok && out->ink[i] >= 0.0f && out->ink[i] <= 1.0f;
     if (!ok) r->bad = true;
     return ok;
@@ -452,7 +466,7 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
     if (r.bad) return false;
     if (key == UI_SYS_FIELD_TEXT) return len <= UI_SYS_FIELD_TEXT_MAX;
     if (key == UI_SYS_CARET_MOVED || key == UI_SYS_FORGET_TEXTS) return len == 0u;
-    if (key == UI_SYS_TEXT_AREA) return len >= 32u; // The area itself checks the rest, against the text it has.
+    if (key == UI_SYS_TEXT_AREA) return len == 8u || len >= 32u; // The area itself checks the rest, against the text it has.
     if (len == 0u) return (key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE) || key == UI_SYS_FRAME_LOG || key == UI_SYS_SPINS || key == UI_SYS_COUNTDOWNS;
     // A name for the user's settings: letters, digits, '.', '-' and '_'.
     if (key == UI_SYS_FRAME_NAME) {

@@ -327,28 +327,38 @@ static int countdown_checks(void) {
 
 static int frame_checks(void) {
     CHECK(is_key(UI_SYS_FRAME_LOG) && !is_key(0u));
-    float spin[13 * 17];
-    for (int i = 0; i < 17; i++) memcpy(spin + 13 * i, (float[]){ 20, 20, 8, 1, 0, 4.7f, 3, 0.1f, 0.2f, 0.3f, 1, 0, 0 }, 52u);
+    const uint8_t area[32] = { 0 };
+    CHECK(ui_system_check(UI_SYS_TEXT_AREA, area, 32u) && ui_system_check(UI_SYS_TEXT_AREA, area, 8u) && !ui_system_check(UI_SYS_TEXT_AREA, area, 9u) && !ui_system_check(UI_SYS_TEXT_AREA, area, 0u));
+    enum { WORDS = 17, BYTES = 4 * WORDS };
+    static float spin[WORDS * 17]; // the kind and the period are whole numbers in it
+    for (int i = 0; i < 17; i++) memcpy(spin + WORDS * i, (float[WORDS]){ 0, 20, 20, 8, 0, 4.7f, 0, 1, 0.1f, 0.2f, 0.3f, 1, 3, 0, 0, 0, 0 }, BYTES);
     const uint8_t *raw = (const uint8_t *)spin;
-    CHECK(ui_system_check(UI_SYS_SPINS, NULL, 0u) && ui_system_check(UI_SYS_SPINS, raw, 16u * 52u));
-    CHECK(!ui_system_check(UI_SYS_SPINS, raw, 17u * 52u) && !ui_system_check(UI_SYS_SPINS, raw, 53u));
-    static const struct { int at; float to; } wrong[] = { { 2, 0 }, { 2, NAN }, { 3, -1 }, { 5, 0 }, { 6, 0 }, { 6, 101 }, { 7, 2 }, { 10, -1 } };
+    CHECK(ui_system_check(UI_SYS_SPINS, NULL, 0u) && ui_system_check(UI_SYS_SPINS, raw, 16u * BYTES));
+    CHECK(!ui_system_check(UI_SYS_SPINS, raw, 17u * BYTES) && !ui_system_check(UI_SYS_SPINS, raw, BYTES + 1u));
+    static const struct { int at; float to; } wrong[] = { { 0, 1 }, { 3, 0 }, { 3, NAN }, { 5, 0 }, { 7, -1 }, { 8, 2 }, { 11, -1 }, { 12, 0 }, { 12, 101 }, { 13, 0.5f }, { 14, 0.5f } };
     for (size_t i = 0; i < sizeof wrong / sizeof wrong[0]; i++) {
         float was = spin[wrong[i].at];
         spin[wrong[i].at] = wrong[i].to;
-        CHECK(!ui_system_check(UI_SYS_SPINS, raw, 52u));
+        CHECK(!ui_system_check(UI_SYS_SPINS, raw, BYTES));
         spin[wrong[i].at] = was;
     }
-    // One that fills does not turn as well, and takes a time that can be told.
-    static const struct { uint64_t ns; float turns; bool ok; } fills[] = { { 30000000000uLL, 0, true }, { 30000000000uLL, 3, false }, { 1u, 0, false }, { UINT64_MAX, 0, false } };
-    for (size_t i = 0; i < sizeof fills / sizeof fills[0]; i++) {
-        spin[6] = fills[i].turns;
-        memcpy(spin + 11, &fills[i].ns, 8u);
-        CHECK(ui_system_check(UI_SYS_SPINS, raw, 52u) == fills[i].ok);
-        if (!fills[i].ok) continue;
-        UiSysReader r = ui_sys_reader(raw, 52u);
+    // One that fills or runs does not turn as well, and takes a time that can be told; only a window has a length.
+    const uint64_t half_minute = 30000000000uLL;
+    const struct { uint32_t kind; uint64_t ns; float rate, part, gone; bool ok; } moves[] = {
+        { UI_SYS_FILLS, half_minute, 0, 0, 0, true }, { UI_SYS_FILLS, half_minute, 3, 0, 0, false }, { UI_SYS_FILLS, 1u, 0, 0, 0, false },
+        { UI_SYS_FILLS, UINT64_MAX, 0, 0, 0, false }, { UI_SYS_FILLS, half_minute, 0, 0.5f, 0, false }, { UI_SYS_TURNS, half_minute, 3, 0, 0, false },
+        { UI_SYS_RUNS, half_minute, 0, 0.01f, 0.6f, true }, { UI_SYS_RUNS_ARC, half_minute, 0, 1, 0, true }, { UI_SYS_RUNS, half_minute, 0, 0, 0, false },
+        { UI_SYS_RUNS, half_minute, 0, 1.1f, 0, false }, { UI_SYS_RUNS, half_minute, 0, 0.1f, -0.1f, false }, { 4u, half_minute, 0, 0.1f, 0, false },
+    };
+    for (size_t i = 0; i < sizeof moves / sizeof moves[0]; i++) {
+        memcpy(spin, &moves[i].kind, 4u);
+        memcpy(spin + 12, &moves[i].rate, 12u);
+        memcpy(spin + 15, &moves[i].ns, 8u);
+        CHECK(ui_system_check(UI_SYS_SPINS, raw, BYTES) == moves[i].ok);
+        if (!moves[i].ok) continue;
+        UiSysReader r = ui_sys_reader(raw, BYTES);
         UiSysSpin sp;
-        CHECK(ui_sys_spin(&r, &sp) && sp.fill_ns == fills[i].ns && sp.ink[3] == 1.0f);
+        CHECK(ui_sys_spin(&r, &sp) && sp.kind == moves[i].kind && sp.period_ns == moves[i].ns && sp.gone == moves[i].gone && sp.ink[3] == 1.0f && sp.at[4] == 4.7f);
     }
     const uint8_t one = 1u, two = 2u;
     const char *head = "window,kind,after,clock_ns,submit_ns,shown_ns,gpu_ns,update_ns,draw_ns,layout_ns,encode_ns,submit_work_ns,allocs\n";

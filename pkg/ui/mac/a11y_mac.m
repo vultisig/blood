@@ -633,12 +633,18 @@ static uint64_t next_update_seq(UiA11yStore *st) {
 }
 
 - (BOOL)takeArea:(const uint8_t *)msg length:(uint64_t)len {
-    if (!msg || len < UI_TEXT_AREA_HEAD || len > SIZE_MAX) return NO;
+    if (!msg || (len != 8uLL && len < UI_TEXT_AREA_HEAD) || len > SIZE_MAX) return NO;
     uint64_t nodeId = ui_text_id(msg);
+    if (nodeId == 0uLL) return NO;
+    if (len == 8uLL) { [self dropArea:nodeId]; return YES; }
+    // A text goes when its node does, so one without a node would stay.
+    UiA11yElement *el = self.byId[@(nodeId)];
+    if (el.roleRaw != UI_A11Y_ROLE_TEXT_FIELD) return NO;
     UiTextArea *a = [self areaOf:nodeId];
     BOOL fresh = a == NULL;
     if (fresh) {
-        if (nodeId == 0uLL || !(a = calloc(1u, sizeof *a))) return NO;
+        // A piece, also one at place 0, is not the whole.
+        if (ui_text_u32(msg + 12) != UI_TEXT_AREA_ALL || !(a = calloc(1u, sizeof *a))) return NO;
         a->id = nodeId;
     }
     bool changed = false;
@@ -647,8 +653,7 @@ static uint64_t next_update_seq(UiA11yStore *st) {
         return NO;
     }
     if (fresh) { a->next = self.areas; self.areas = a; }
-    UiA11yElement *el = self.byId[@(nodeId)];
-    if (changed && el.roleRaw == UI_A11Y_ROLE_TEXT_FIELD && self.hostView.window)
+    if (changed && self.hostView.window)
         NSAccessibilityPostNotification(el, NSAccessibilityValueChangedNotification);
     return YES;
 }
@@ -1005,9 +1010,9 @@ bool ui_mac_a11y_update(
         for (uint64_t i = 0; i < removed_count; i++) {
             NSNumber *key = @(removed[i]);
             UiA11yElement *el = st.byId[key];
+            if (removed[i] != 0uLL) [st dropArea:removed[i]];
             if (el) {
                 if (is_field_role(el.roleRaw)) {
-                    [st dropArea:el.nodeId];
                     field_bounds_changed = true;
                     [st.textFields removeObject:el];
                 } else {
@@ -1119,6 +1124,7 @@ bool ui_mac_a11y_update(
             } else if (is_new || el.parentId != n->parent || el.relX != n->x || el.relY != n->y) {
                 ancestor_geometry_changed = true;
             }
+            if (was_field && n->role != UI_A11Y_ROLE_TEXT_FIELD) [st dropArea:n->id];
             el.parentId = n->parent;
             el.roleRaw = n->role;
             el.flagsRaw = n->flags;
@@ -1254,6 +1260,10 @@ bool ui_mac_a11y_text_area(UiMacA11y *a, const uint8_t *msg, uint64_t len) {
     bool taken = false;
     @autoreleasepool { taken = st && [st takeArea:msg length:len]; }
     return taken;
+}
+
+void ui_mac_a11y_forget_texts(UiMacA11y *a) {
+    @autoreleasepool { [store_of(a) dropArea:0uLL]; }
 }
 
 bool ui_mac_a11y_caret_moved(UiMacA11y *a) {

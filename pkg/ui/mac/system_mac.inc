@@ -857,25 +857,73 @@ static uint64_t sys_set_surfaces(uint64_t host, const uint8_t *data, uint64_t le
 - (BOOL)isAccessibilityElement { return NO; }
 @end
 
+// The stroke's path within a box whose top left is at `x`, `y` in points; `way` -1 where the layer counts upwards.
+static CGPathRef sys_spin_path(const UiSysSpin *sp, double x, double y, double h, double way, double k) {
+    CGMutablePathRef path = CGPathCreateMutable();
+    double p[6];
+    for (int i = 0; i < 6; i += 2) {
+        p[i] = ((double)sp->at[i] - x) * k;
+        p[i + 1] = ((double)sp->at[i + 1] - y) * k;
+        if (way < 0.0) p[i + 1] = h - p[i + 1];
+    }
+    if (sp->kind == UI_SYS_RUNS) {
+        CGPathMoveToPoint(path, NULL, p[0], p[1]);
+        CGPathAddQuadCurveToPoint(path, NULL, p[2], p[3], p[4], p[5]);
+        return path;
+    }
+    // Blood's angles run clockwise, as y does downwards; in a layer that counts upwards they are mirrored.
+    const double r = (double)sp->at[2] * k, a0 = (double)sp->at[3], a1 = (double)sp->at[4];
+    // From where it starts, by an angle that may be all round: two angles would not tell that from none.
+    if (sp->kind == UI_SYS_TURNS) CGPathAddArc(path, NULL, p[0], p[1], r, a0 * way, a1 * way, way < 0.0);
+    else CGPathAddRelativeArc(path, NULL, p[0], p[1], r, a0 * way, fmin(a1 - a0, 2.0 * M_PI) * way);
+    return path;
+}
+
+// One round of its motion, without when it begins.
+static CAAnimation *sys_spin_motion(const UiSysSpin *sp, double way) {
+    if (sp->kind == UI_SYS_TURNS || sp->kind == UI_SYS_FILLS) {
+        const bool fills = sp->kind == UI_SYS_FILLS;
+        CABasicAnimation *turn = [CABasicAnimation animationWithKeyPath:fills ? @"strokeEnd" : @"transform.rotation.z"];
+        turn.fromValue = @0.0;
+        turn.toValue = fills ? @1.0 : @((sp->rate < 0.0f ? -2.0 : 2.0) * M_PI * way);
+        // Each picture costs the window server alike. Sixty a second are twice what AppKit's own spinner has.
+        if (!fills) turn.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, 60.0f, 60.0f);
+        return turn;
+    }
+    // Its head comes in at the beginning and stays at the end until the tail is there too.
+    const double part = (double)sp->part, whole = 1.0 + part;
+    CAKeyframeAnimation *head = [CAKeyframeAnimation animationWithKeyPath:@"strokeEnd"], *tail = [CAKeyframeAnimation animationWithKeyPath:@"strokeStart"];
+    head.values = @[ @0.0, @1.0, @1.0 ];
+    head.keyTimes = @[ @0.0, @(1.0 / whole), @1.0 ];
+    tail.values = @[ @0.0, @0.0, @1.0 ];
+    tail.keyTimes = @[ @0.0, @(part / whole), @1.0 ];
+    head.duration = tail.duration = (double)sp->period_ns / 1e9;
+    CAAnimationGroup *both = [CAAnimationGroup animation];
+    both.animations = @[ head, tail ];
+    return both;
+}
+
 static UiSpinView *sys_spin_view(MacShell *s, const UiSysSpin *sp) {
-    const CGFloat k = s->ui_scale > 0.0f ? (CGFloat)s->ui_scale : 1.0;
-    const CGFloat half = ((CGFloat)sp->radius + (CGFloat)sp->half_w + 1.0) * k;
-    UiSpinView *v = [[UiSpinView alloc] initWithFrame:NSMakeRect((CGFloat)sp->x * k - half, (CGFloat)sp->y * k - half, half * 2.0, half * 2.0)];
+    const double k = s->ui_scale > 0.0f ? (double)s->ui_scale : 1.0, edge = (double)sp->half_w + 1.0;
+    double x0 = (double)sp->at[0], y0 = (double)sp->at[1], x1 = x0, y1 = y0;
+    if (sp->kind == UI_SYS_RUNS) {
+        for (int i = 2; i < 6; i += 2) {
+            x0 = fmin(x0, (double)sp->at[i]); x1 = fmax(x1, (double)sp->at[i]);
+            y0 = fmin(y0, (double)sp->at[i + 1]); y1 = fmax(y1, (double)sp->at[i + 1]);
+        }
+    } else {
+        const double r = (double)sp->at[2];
+        x0 -= r; y0 -= r; x1 += r; y1 += r;
+    }
+    x0 -= edge; y0 -= edge; x1 += edge; y1 += edge;
+    UiSpinView *v = [[UiSpinView alloc] initWithFrame:NSMakeRect(x0 * k, y0 * k, (x1 - x0) * k, (y1 - y0) * k)];
     v.wantsLayer = YES;
     [s->metal_view addSubview:v];
     CAShapeLayer *arc = [CAShapeLayer layer];
-    arc.frame = NSMakeRect(0.0, 0.0, half * 2.0, half * 2.0);
+    arc.frame = NSMakeRect(0.0, 0.0, (x1 - x0) * k, (y1 - y0) * k);
     arc.contentsScale = s->window.backingScaleFactor;
-    // Blood's angles run clockwise, as y does downwards; in a layer that counts upwards they are mirrored.
-    const CGFloat way = [v.layer contentsAreFlipped] ? 1.0 : -1.0;
-    CGMutablePathRef path = CGPathCreateMutable();
-    if (sp->fill_ns == 0u) {
-        CGPathAddArc(path, NULL, half, half, (CGFloat)sp->radius * k, (CGFloat)sp->a0 * way, (CGFloat)sp->a1 * way, way < 0.0);
-    } else {
-        // From where it starts, by an angle that may be all round: two angles would not tell that from none.
-        const CGFloat sweep = fmin((CGFloat)sp->a1 - (CGFloat)sp->a0, 2.0 * M_PI);
-        CGPathAddRelativeArc(path, NULL, half, half, (CGFloat)sp->radius * k, (CGFloat)sp->a0 * way, sweep * way);
-    }
+    const double way = [v.layer contentsAreFlipped] ? 1.0 : -1.0;
+    CGPathRef path = sys_spin_path(sp, x0, y0, (y1 - y0) * k, way, k);
     arc.path = path;
     CGPathRelease(path);
     arc.fillColor = NULL;
@@ -887,18 +935,19 @@ static UiSpinView *sys_spin_view(MacShell *s, const UiSysSpin *sp) {
     arc.strokeColor = ink;
     CGColorRelease(ink);
     CGColorSpaceRelease(linear);
-    // At the angle Blood drew it: whole turns are counted from time 0 of the same clock.
-    const bool fills = sp->fill_ns != 0u;
-    CABasicAnimation *turn = [CABasicAnimation animationWithKeyPath:fills ? @"strokeEnd" : @"transform.rotation.z"];
-    const double whole = fills ? (double)sp->fill_ns / 1e9 : 2.0 * M_PI / fabs((double)sp->rad_per_s);
-    turn.fromValue = @0.0;
-    turn.toValue = fills ? @1.0 : @((sp->rad_per_s < 0.0f ? -2.0 : 2.0) * M_PI * (double)way);
-    turn.duration = whole;
-    turn.repeatCount = HUGE_VALF;
-    turn.removedOnCompletion = NO;
-    turn.beginTime = [arc convertTime:floor(CACurrentMediaTime() / whole) * whole fromLayer:nil];
+    // Where Blood drew it: whole rounds are counted from time 0 of the same clock.
+    CAAnimation *moves = sys_spin_motion(sp, way);
+    const double whole = sp->kind == UI_SYS_TURNS ? 2.0 * M_PI / fabs((double)sp->rate) : (double)sp->period_ns / 1e9;
+    moves.duration = whole;
+    moves.repeatCount = HUGE_VALF;
+    moves.removedOnCompletion = NO;
+    // Blood's frames reach the display some refreshes after the time they are drawn for. As late as they
+    // are, this lies on Blood's while both show, and nothing jumps when one of them goes. The last
+    // beginning that has passed: before its beginning a ring would be whole.
+    const double from = ui_metal_behind_s(s->metal) - whole * (double)sp->gone / (1.0 + (double)sp->part);
+    moves.beginTime = [arc convertTime:floor((CACurrentMediaTime() - from) / whole) * whole + from fromLayer:nil];
     [v.layer addSublayer:arc];
-    [arc addAnimation:turn forKey:@"turn"];
+    [arc addAnimation:moves forKey:@"moves"];
     return v;
 }
 
@@ -1378,7 +1427,11 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
     if (![NSThread isMainThread]) return 0u;
     if (key == UI_SYS_FORGET_TEXTS) {
         BORROW_SHELL(s, host);
-        if (!s || !s->metal) return 0u;
+        if (!s) return 0u;
+        pthread_mutex_lock(&s->a11y_mu);
+        if (s->a11y) ui_mac_a11y_forget_texts(s->a11y);
+        pthread_mutex_unlock(&s->a11y_mu);
+        if (!s->metal) return 0u;
         ui_metal_forget_texts(s->metal);
         return 1u;
     }

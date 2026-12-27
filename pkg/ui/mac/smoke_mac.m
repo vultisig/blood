@@ -1839,13 +1839,16 @@ static bool verify_glyph_atlas_clear(void) {
     tr.size_milli = 13u * 16u;
     tr.rgba[0] = tr.rgba[1] = tr.rgba[2] = tr.rgba[3] = 255u;
 
-    // First text frame with no rasterized glyphs still clears the newly created private atlas.
+    // First text frame with no rasterized glyphs still clears the newly created atlas, which the CPU
+    // writes where it can.
+    const id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    const uint32_t want_storage = (uint32_t)(dev.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModePrivate);
     tr.byte_len = 1u;
     ok = ok && ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)" ", 1, NULL, 0, NULL, 0, false, 0) > 0;
     const uint32_t want_usage = (uint32_t)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
     ok = ok && ui_metal_test_atlas_state(m, &usage, &storage, &needs_clear, &nz) &&
          (usage & want_usage) == want_usage &&
-         storage == (uint32_t)MTLStorageModePrivate &&
+         storage == want_storage &&
          !needs_clear && nz == 0uLL;
 
     // Populate atlas texels, then trigger an atlas reset via backing-scale change.

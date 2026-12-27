@@ -3937,7 +3937,8 @@ uint64_t blood_ui_present_frame(
 
     uint32_t frame_flags = (sync_tx ? UI_METAL_FRAME_SYNC : 0u) |
                            (offscreen_only ? UI_METAL_FRAME_OFFSCREEN : 0u) |
-                           (modal_cb ? UI_METAL_FRAME_NO_GLYPH_BUDGET : 0u);
+                           (modal_cb ? UI_METAL_FRAME_NO_GLYPH_BUDGET : 0u) |
+                           ((flags & UI_PRESENT_SECRETS_SAME) != 0uLL ? UI_METAL_FRAME_SECRETS_SAME : 0u);
 #ifdef UI_METAL_TEST
     tl_test_last_present_flags = frame_flags;
     tl_test_last_present_sync_tx = sync_tx;

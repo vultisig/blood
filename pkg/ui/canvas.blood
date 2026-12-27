@@ -177,7 +177,8 @@ pub fn sample_stops(stops: [ui.canvas.Stop], t: f32) -> f32 {
 pub enum Drift {
     Still
     /// The visible window runs along the stroke and off its end, then starts over, every `period_ns`:
-    /// a pulse travelling down a wire.
+    /// a pulse travelling down a wire. `s0` is how far it has come at time 0, so that several follow one
+    /// another: three dots begin at 0, a third and two thirds.
     Slide { period_ns: u64 }
     /// An arc turns about its centre at `rad_per_s` (negative turns the other way); a line or curve stays.
     Spin { rad_per_s: f32 }
@@ -772,7 +773,8 @@ pub fn drifted(st: ui.engine.StrokeInst, d: ui.canvas.Drift, t_ns: u64) -> ui.en
         ui.canvas.Drift.Still => st
         ui.canvas.Drift.Slide { period_ns } => {
             let w: f32 = ui.nonneg_f32(s1 - s0)
-            let at: f32 = cycle(t_ns, period_ns) * (1.0 + w) - w
+            let gone: f32 = cycle(t_ns, period_ns) + s0 / (1.0 + w)
+            let at: f32 = (gone - std.f32.floor(gone)) * (1.0 + w) - w
             with_window(st, ui.clamp01(at), ui.clamp01(at + w))
         }
         ui.canvas.Drift.Fill { period_ns } => {
