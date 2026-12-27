@@ -217,8 +217,11 @@ typedef struct IDWriteFontFaceVtbl {
     UINT16  (STDMETHODCALLTYPE *GetGlyphCount)(IDWriteFontFace *This);                                 // 9
     HRESULT (STDMETHODCALLTYPE *GetDesignGlyphMetrics)(IDWriteFontFace *This, const UINT16 *g, UINT32 n, DWRITE_GLYPH_METRICS *m, BOOL sideways); // 10
     HRESULT (STDMETHODCALLTYPE *GetGlyphIndices)(IDWriteFontFace *This, const UINT32 *cps, UINT32 n, UINT16 *out); // 11
+    HRESULT (STDMETHODCALLTYPE *TryGetFontTable)(IDWriteFontFace *This, UINT32 tag, const void **data, UINT32 *size, void **ctx, BOOL *exists); // 12
+    void    (STDMETHODCALLTYPE *ReleaseFontTable)(IDWriteFontFace *This, void *ctx);                   // 13
 } IDWriteFontFaceVtbl;
 struct IDWriteFontFace { const IDWriteFontFaceVtbl *lpVtbl; };
+_Static_assert(offsetof(IDWriteFontFaceVtbl, TryGetFontTable) == 12u * sizeof(void *), "IDWriteFontFace::TryGetFontTable slot");
 
 // IDWriteFont (CreateFontFace = slot 13).
 typedef struct IDWriteFontVtbl {

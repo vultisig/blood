@@ -115,6 +115,8 @@ typedef struct ScriptRun {
     DWRITE_SCRIPT_ANALYSIS sa;
 } ScriptRun;
 
+static void init_symbols(UiText *t);
+
 struct UiText {
     IDWriteFactory3       *factory;
     IDWriteFontCollection *sys_col;
@@ -123,6 +125,8 @@ struct UiText {
     float                  scale;
     FaceSlot               slots[UI_FACE_SLOTS];
     uint32_t               slot_rev[UI_FACE_SLOTS];
+    uint8_t               *symbols;   // UI_FACE_SYMBOLS: for each glyph from the second on, its name's length and its name
+    uint32_t               symbols_len;
     FaceCacheEntry         face_cache[FACE_ID_CAP];
     uint32_t               face_cache_n;
     uint16_t               next_face_id;
@@ -726,6 +730,7 @@ UiText *ui_text_create(float scale) {
     init_slot(t, UI_FACE_MONO_ITALIC, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STYLE_ITALIC);
     init_slot(t, UI_FACE_MONO_BOLD_ITALIC, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_ITALIC);
     init_default_slot(t, UI_FACE_ICON, L"Segoe Fluent Icons", L"Segoe MDL2 Assets", DWRITE_FONT_WEIGHT_REGULAR);
+    init_symbols(t);
 
     if (!t->slots[0].set) {
         // Ultimate fallback: first family in system font collection.
@@ -769,6 +774,7 @@ void ui_text_destroy(UiText *t) {
     DW_RELEASE(t->analyzer);
     DW_RELEASE(t->sys_col);
     DW_RELEASE(t->factory);
+    free(t->symbols);
     free(t->sc_text);
     free(t->sc_glyphs);
     free(t->sc_entries);
@@ -823,6 +829,68 @@ static bool spec_is_file_path(const uint8_t *spec, uint64_t len) {
         }
     }
     return false;
+}
+
+static uint16_t be16(const uint8_t *p) { return (uint16_t)((uint32_t)p[0] << 8 | p[1]); }
+
+// The names out of the font's table `post`, version 2.0: the glyphs' name numbers, then the names themselves, each with its length.
+static bool read_symbol_names(UiText *t, const uint8_t *post, uint32_t n) {
+    if (n < 34u || be16(post) != 2u || be16(post + 2) != 0u) return false;
+    uint32_t glyphs = be16(post + 32), at = 34u + 2u * glyphs, count = 0u;
+    if (glyphs < 2u || at >= n) return false;
+    uint32_t *start = calloc(glyphs, sizeof(*start));
+    uint8_t *out = malloc(n);
+    uint32_t used = 0u;
+    bool ok = start && out;
+    for (uint32_t i = at; ok && i < n && count < glyphs; i += 1u + post[i]) start[count++] = i;
+    for (uint32_t g = 1u; ok && g < glyphs; g++) {
+        uint32_t name = be16(post + 34u + 2u * g);   // 0 to 257 are the Macintosh's own names, which no symbol has
+        uint32_t from = name >= 258u && name - 258u < count ? start[name - 258u] : 0u;
+        uint32_t len = from && from + 1u + post[from] <= n ? post[from] : 0u;
+        if (used + 1u + len > n) { ok = false; break; }
+        out[used++] = (uint8_t)len;
+        memcpy(out + used, post + from + 1u, len);
+        used += len;
+    }
+    free(start);
+    if (!ok) { free(out); return false; }
+    t->symbols = out;
+    t->symbols_len = used;
+    return true;
+}
+
+static void init_symbols(UiText *t) {
+    WCHAR path[PATH_CAP];
+    DWORD n = GetModuleFileNameW(NULL, path, PATH_CAP);
+    if (n == 0u || n >= PATH_CAP) return;
+    while (n > 0u && path[n - 1u] != L'\\') n--;
+    static const WCHAR leaf[] = L"symbols.otf";
+    if (n + sizeof(leaf) / sizeof(leaf[0]) > PATH_CAP) return;
+    memcpy(path + n, leaf, sizeof(leaf));
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
+    FaceSlot found;
+    memset(&found, 0, sizeof(found));
+    if (!resolve_font_file(t, path, DWRITE_FONT_WEIGHT_REGULAR, &found)) return;
+    const void *post = NULL;
+    void *ctx = NULL;
+    UINT32 size = 0u;
+    BOOL there = FALSE;
+    bool named = false;
+    if (SUCCEEDED(found.face->lpVtbl->TryGetFontTable(found.face, 0x74736F70u /* post */, &post, &size, &ctx, &there)) && there && post) {
+        named = read_symbol_names(t, post, size);
+        found.face->lpVtbl->ReleaseFontTable(found.face, ctx);
+    }
+    if (named) t->slots[UI_FACE_SYMBOLS] = found;
+    else drop_slot(&found);
+}
+
+uint32_t ui_text_symbol_code(const UiText *t, const uint8_t *name, uint32_t len) {
+    if (!t || !t->slots[UI_FACE_SYMBOLS].set || len == 0u || len > 255u) return 0u;
+    uint32_t code = 0xE000u;
+    for (uint32_t i = 0u; i < t->symbols_len; i += 1u + t->symbols[i], code++) {
+        if (t->symbols[i] == len && memcmp(t->symbols + i + 1u, name, len) == 0) return code;
+    }
+    return 0u;
 }
 
 bool ui_text_has_icon_face(const UiText *t) {

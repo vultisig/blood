@@ -27,7 +27,9 @@
 #include <objbase.h>
 #include <dwmapi.h>
 #include <imm.h>
+#include <limits.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -39,6 +41,7 @@
 #include "../ui_shell_core.h"
 #include "../ui_ime.h"
 #include "../ui_inbox.h"
+#define UI_SYSTEM_HAS_PLATFORM 1
 #include "../ui_system.h"
 #include "../ui_clips.h"
 #include "ui_win.h"
@@ -619,6 +622,11 @@ static void on_a11y_action(void *ctx, uint32_t action, uint64_t node_id) {
     ReleaseSRWLockExclusive(&s->mu);
     if (ok) signal_wake_post_hwnd(s);
 }
+
+// -----------------------------------------------------------------------------
+// The system's half: look, idle time, the event wait
+// -----------------------------------------------------------------------------
+#include "system_win.inc"
 
 // -----------------------------------------------------------------------------
 // Keyboard, Modifier & Surrogate-Pair Decoding
@@ -1383,6 +1391,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         }
 
         case WM_SETTINGCHANGE:
+            sys_look_may_have_changed();
             if (lp != 0 && wcscmp((const wchar_t *)lp, L"ImmersiveColorSet") == 0) {
                 apply_dwm_attributes(s);
             }
@@ -2207,6 +2216,7 @@ UiWinSpaceAction ui_win_classify_space_key(uint32_t mods, bool altgr, bool kbd_o
 static void pump_win_messages(void) {
     MSG msg;
     while (PeekMessageW(&msg, NULL, 0u, 0u, PM_REMOVE)) {
+        sys_note_input(&msg);
         if (msg.message == WM_QUIT) break;
         bool skip_translate = false;
         bool skip_dispatch = false;
@@ -3306,6 +3316,7 @@ static void win_lower_icons(
 
         const uint8_t *name = text_bytes + ic->byte_off;
         const char *glyph = NULL;
+        char own_glyph[4];
         uint8_t face = 0u;
         bool passthrough = (base_kind == UI_ICON_EMOJI)
                         || (base_kind == UI_ICON_SYMBOL && ((name[0] & 0x80u) != 0u || win_is_ascii_keycap(name, ic->byte_len)));
@@ -3322,7 +3333,17 @@ static void win_lower_icons(
                 glyph = is_dir ? "\xE2\x96\xA0" : "\xE2\x96\xA1";
             }
         } else {
-            glyph = win_lookup_symbol(name, ic->byte_len, has_icon_face, &face);
+            uint32_t own = ui_text_symbol_code(ui_gpu_text(s->gpu), name, ic->byte_len);
+            if (own != 0u) {
+                own_glyph[0] = (char)(0xE0u | (own >> 12));
+                own_glyph[1] = (char)(0x80u | ((own >> 6) & 0x3Fu));
+                own_glyph[2] = (char)(0x80u | (own & 0x3Fu));
+                own_glyph[3] = 0;
+                glyph = own_glyph;
+                face = (uint8_t)UI_FACE_SYMBOLS;
+            } else {
+                glyph = win_lookup_symbol(name, ic->byte_len, has_icon_face, &face);
+            }
         }
         tr.face = face;
 

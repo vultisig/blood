@@ -25,6 +25,8 @@ extern "C" {
 #define UI_FACE_MONO_BOLD        11u
 #define UI_FACE_MONO_ITALIC      12u
 #define UI_FACE_MONO_BOLD_ITALIC 13u
+// The app's own symbols: `symbols.otf` beside the program, its glyphs named as the symbols are.
+#define UI_FACE_SYMBOLS      14u
 #define UI_FACE_USER         16u
 #define UI_FACE_SLOTS        256u
 static inline uint32_t ui_win_sanitize_caller_face(uint32_t face) {
@@ -101,6 +103,8 @@ void           ui_text_set_scale(UiText *t, float scale);
 void           ui_text_begin_frame(UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 bool           ui_text_has_icon_face(const UiText *t);
+// The code of the symbol of that name in the app's own font (UI_FACE_SYMBOLS); 0: it has none.
+uint32_t       ui_text_symbol_code(const UiText *t, const uint8_t *name, uint32_t len);
 // Returns DWRITE_FONT_STYLE (0 normal, 1 oblique, 2 italic) for a registered slot, or UINT32_MAX if unset.
 uint32_t       ui_text_face_style(const UiText *t, uint32_t face);
 uint32_t       ui_text_shape(
