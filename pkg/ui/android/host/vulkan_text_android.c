@@ -712,6 +712,10 @@ BLOOD_VK_INTERNAL void blood_vk_text_commit_submit(BloodVkText *vt, bool had_upl
     }
 }
 
+BLOOD_VK_INTERNAL bool blood_vk_text_symbol(BloodVkText *vt, const uint8_t *name, uint64_t len) {
+    return vt != NULL && blood_android_symbol_known(vt->text, name, len);
+}
+
 BLOOD_VK_INTERNAL float blood_vk_text_measure(
     BloodVkText *vt, const uint8_t *p, uint64_t n, float pt,
     uint32_t weight, const uint8_t *family, uint64_t len) {

@@ -25,6 +25,8 @@ pub struct Surface<Msg> {
     priv revealed_focus: ui.Id = ui.Id.none()
     priv revealed_h: f32 = 0.0
     priv expanded_text: Vec<u8> = []
+    /// The frame's text with its revealed secrets, from one present's begin to its end. SECRET.
+    priv revealed: Vec<u8> = []
     priv expanded_runs: Vec<ui.engine.TextRun> = []
     /// Set by a step that drew something, until `show_single_line` presents it.
     priv unshown: bool = false
@@ -485,9 +487,13 @@ priv fn finish_frame<Msg>(mut s: Surface<Msg>, handle: u64, max_run_dp: f32, max
         ) }
     let text_out: [u8] = if use_expanded && s.expanded_text.len() > 0u64 { s.expanded_text.view_of() } else { frame_text }
     let runs_out: [ui.engine.TextRun] = if use_expanded { s.expanded_runs.view_of() } else { fb.runs.view_of() }
+    // A revealed secret is in the frame's text for the length of one present, in the place of its stand-ins, and wiped.
+    let shown_secrets = s.window.slab.v.decl.secrets.len() > 0u64
+    if shown_secrets { ui.put_secrets(s.window.slab.v.decl.secrets, text_out, mut s.revealed) }
     let _ = ui.WindowHost.present_frame(handle, fb.quads.view_of(), fb.tris.view_of(), fb.icons.view_of(),
-        runs_out, text_out, fb.strokes.view_of(), fb.images.view_of(),
+        runs_out, if shown_secrets { s.revealed.view_of() } else { text_out }, fb.strokes.view_of(), fb.images.view_of(),
         fb.clips.view_of(), 0, 0)
+    if shown_secrets { std.crypto.Wipe.wipe_in_place(mut s.revealed) }
     s.shell.core.restore_auto_loose()
 }
 
@@ -499,4 +505,22 @@ pub fn Surface.requests<Msg>(s: Surface<Msg>, editor_bytes: u32, dirty: bool) ->
     if dirty { flags = flags | REQ_SNAPSHOT }
     if s.window.is_dragging() { flags = flags | REQ_DRAGGING }
     flags
+}
+/// A message from outside the tree, for an app whose timers, jobs or system callbacks land between
+/// host events: runs `on`, then every `Cmds.send` it asked for, as `ui.app.Runner.send` does.
+/// `draw` does not run between chained messages. The next frame shows the result.
+@inline
+pub fn Surface.send_with<A, Msg: std.Storable>(
+    mut s: Surface<Msg>,
+    mut app: A,
+    move msg: Msg,
+    on: |mut A, move Msg, mut ui.Cmds<Msg>| -> () from { on },
+) {
+    let floor = s.window.cmd_pending.len()
+    let next: Option<Msg> = .Some(move msg)
+    while move next is .Some(cur) {
+        let sink = ui.dispatch_outside(mut s.window)
+        on(mut app, move cur, mut sink)
+        next = ui.queue_and_next(mut s.window, floor, move sink)
+    }
 }

@@ -107,6 +107,12 @@ BLOOD_ANDROID_EXPORT bool blood_android_text_rasterize(
     uint32_t ink,
     BloodAndroidTextBitmap *out);
 
+// Symbols the app has drawables for (`BloodView.hasSymbol`, `drawSymbol`). `measure` and `rasterize` take
+// one as the byte BLOOD_ANDROID_SYMBOL and its name: a square of `size_pt`, its middle where a capital's is.
+#define BLOOD_ANDROID_SYMBOL 1
+void blood_android_symbols_bind(JNIEnv *env, jclass view);
+bool blood_android_symbol_known(BloodAndroidText *t, const uint8_t *name, uint64_t len);
+
 // Free the pixels and zero `*bmp`. Safe to call with `NULL` or an empty bitmap.
 BLOOD_ANDROID_EXPORT void blood_android_text_free_bitmap(BloodAndroidTextBitmap *bmp);
 

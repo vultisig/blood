@@ -4,6 +4,8 @@
 #include "vulkan_android.h"
 
 // A trap invalidates the app. Preserve its diagnostic in Android's crash record.
+#include "text_android.h"
+
 static void view_check_trap(void) {
     if (!blood_last_trap_code()) return;
     const char *message = blood_last_trap_msg();
@@ -201,6 +203,7 @@ int32_t blood_android_register_view(uint64_t java_vm) {
     };
     if ((*env)->RegisterNatives(env, cls, methods, sizeof(methods) / sizeof(methods[0])) != JNI_OK)
         return JNI_ERR;
+    blood_android_symbols_bind(env, cls);
     blood_android_vulkan_set_jvm(vm);
     return JNI_VERSION_1_6;
 }

@@ -1236,6 +1236,25 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_image_release(uint64_t host, uint64_t id)
     return result;
 }
 
+// What the desktops tell of themselves (pkg/ui/system.blood): nothing here. The Activity knows it and the
+// View brings what a screen needs by events.
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_system_get(uint64_t host, uint64_t what, uint8_t *out, uint64_t cap) {
+    (void)host; (void)what; (void)out; (void)cap;
+    return 0uLL;
+}
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_system_set(uint64_t host, uint64_t what, const uint8_t *data, uint64_t len) {
+    (void)host; (void)what; (void)data; (void)len;
+    return 0uLL;
+}
+
+// No native caret map: pkg/ui/field_offsets.blood lays the line out over
+// blood_ui_measure_text when this returns 0, as on Linux.
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text, uint64_t len, float size,
+    uint64_t face, const uint64_t *bytes, uint64_t count, float *out, uint64_t cap) {
+    (void)host; (void)text; (void)len; (void)size; (void)face; (void)bytes; (void)count; (void)out; (void)cap;
+    return 0uLL;
+}
+
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_font_metrics(
     uint64_t host,
     float size_pt,

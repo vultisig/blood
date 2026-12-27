@@ -100,6 +100,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     public BloodView(Context context, Blending blending, SurfaceMode surfaceMode) {
         super(context);
+        symbols = context.getApplicationContext();
         this.blending = blending;
         this.surfaceMode = surfaceMode;
         config = ViewConfiguration.get(context);
@@ -178,7 +179,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             thread.start();
         }
         Handler owner = new Handler(thread.getLooper());
-        owner.post(() -> token = open(getContext(), restored,
+        owner.post(() -> token = open(getContext(), restored == null || restored.length == 0 ? initial : restored,
                 blending == Blending.SRGB, surfaceMode == SurfaceMode.TRANSLUCENT));
         worker = owner;
         reduced = !android.animation.ValueAnimator.areAnimatorsEnabled();
@@ -338,6 +339,38 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         send(focused ? FOCUS : BLUR, 0, 0, 0, System.nanoTime(), null);
     }
 
+    // Symbols that the app's screens name (View.system_symbol), as drawables of the app: `lock.fill` is
+    // R.drawable.symbol_lock_fill, drawn as a mask in the color the screen asks for.
+    private static volatile Context symbols;
+
+    private static int symbolId(String name) {
+        Context app = symbols;
+        return app == null ? 0 : app.getResources().getIdentifier("symbol_" + name.replace('.', '_'), "drawable", app.getPackageName());
+    }
+
+    private static boolean hasSymbol(String name) { return symbolId(name) != 0; }
+
+    private static byte[] drawSymbol(String name, int px) {
+        android.graphics.drawable.Drawable shape = symbols.getDrawable(symbolId(name)).mutate();
+        android.graphics.Bitmap map = android.graphics.Bitmap.createBitmap(px, px, android.graphics.Bitmap.Config.ARGB_8888);
+        shape.setBounds(0, 0, px, px);
+        shape.draw(new android.graphics.Canvas(map));
+        int[] all = new int[px * px];
+        map.getPixels(all, 0, px, 0, 0, px, px);
+        map.recycle();
+        byte[] mask = new byte[all.length];
+        for (int i = 0; i < all.length; i++) mask[i] = (byte)(all[i] >>> 24);
+        return mask;
+    }
+
+    private volatile byte[] initial;
+
+    /**
+     * What `blood_android_open` gets when Android restores no snapshot: where the
+     * app's files are, its language. Call before the View is attached.
+     */
+    public void setInitialSnapshot(byte[] state) { initial = state.clone(); }
+
     /** Read on the UI thread before handling an Activity shortcut. */
     public boolean isComposingText() {
         return editor.hasFocus() &&
@@ -478,6 +511,87 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         while (!changingFocus && !pendingKeys.isEmpty()) dispatchKeyEvent(pendingKeys.removeFirst());
     }
 
+    // A field that Blood draws and edits (ui.android.TYPING_*). This View is the
+    // keyboard's editor and keeps no text: each piece goes on as it comes.
+    private int typing;
+    private String composing = "";
+
+    private void typeInto(int kind) {
+        if (kind == typing) return;
+        boolean was = typing != 0;
+        typing = kind;
+        composing = "";
+        android.view.inputmethod.InputMethodManager ime = getContext().getSystemService(android.view.inputmethod.InputMethodManager.class);
+        if (kind == 0) {
+            if (editor.fieldId() == 0) ime.hideSoftInputFromWindow(getWindowToken(), 0);
+            ime.restartInput(this);
+            return;
+        }
+        requestFocus();
+        ime.restartInput(this);
+        if (!was) post(() -> { if (typing != 0) ime.showSoftInput(this, 0); });
+    }
+
+    private void commit(String text, boolean composed) {
+        send(16, composed ? 1 : 0, 0, 0, System.nanoTime(), text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private void compose(String text) {
+        composing = text;
+        send(15, text.isEmpty() ? 0 : 1, text.length(), text.length(), System.nanoTime(), text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private void press(int key) {
+        send(7, 0, key, 0, System.nanoTime(), null);
+        send(18, 0, key, 0, System.nanoTime(), null);
+    }
+
+    @Override public boolean onCheckIsTextEditor() { return typing != 0; }
+
+    @Override public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo info) {
+        if (typing == 0) return null;
+        info.inputType = android.text.InputType.TYPE_CLASS_TEXT | (typing == 2
+                ? android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                : android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        info.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE | android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN
+                | android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                | (typing == 2 ? android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0);
+        info.initialSelStart = info.initialSelEnd = 0;
+        return new android.view.inputmethod.BaseInputConnection(this, false) {
+            @Override public boolean commitText(CharSequence text, int caret) {
+                boolean composed = !composing.isEmpty();
+                composing = "";
+                String all = text.toString();
+                if (all.equals("\n")) press(13);
+                else commit(all, composed);
+                return true;
+            }
+            @Override public boolean setComposingText(CharSequence text, int caret) {
+                compose(text.toString());
+                return true;
+            }
+            // The keyboard asks for a composition over text it has been told nothing of.
+            @Override public boolean setComposingRegion(int start, int end) { return true; }
+            @Override public boolean finishComposingText() {
+                if (composing.isEmpty()) return true;
+                String all = composing;
+                composing = "";
+                commit(all, true);
+                return true;
+            }
+            @Override public boolean deleteSurroundingText(int before, int after) {
+                for (int i = 0; i < before; i++) press(127);
+                return true;
+            }
+            @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) { return deleteSurroundingText(before, after); }
+            @Override public boolean performEditorAction(int action) {
+                finishComposingText();
+                press(13);
+                return true;
+            }
+        };
+    }
+
     private int backMode;
     private int requestedBack;
     private boolean backDown;
@@ -576,8 +690,17 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             case KeyEvent.KEYCODE_DPAD_DOWN: key = 63233; break;
             case KeyEvent.KEYCODE_DPAD_LEFT: key = 63234; break;
             case KeyEvent.KEYCODE_DPAD_RIGHT: key = 63235; break;
-            default: return super.dispatchKeyEvent(e);
+            case KeyEvent.KEYCODE_DEL: key = 127; break;
+            default:
+                if (typing == 0 || e.isCtrlPressed() || e.isMetaPressed() || e.getUnicodeChar() == 0) return super.dispatchKeyEvent(e);
+                if (e.getAction() == KeyEvent.ACTION_DOWN) commit(new String(Character.toChars(e.getUnicodeChar())), false);
+                return true;
         }
+        if (typing != 0 && key == 32) {
+            if (e.getAction() == KeyEvent.ACTION_DOWN) commit(" ", false);
+            return true;
+        }
+        if (key == 127 && typing == 0) return super.dispatchKeyEvent(e);
         if (editor.hasFocus() && key != 9 && key != 27) return super.dispatchKeyEvent(e);
         int mods = (e.isMetaPressed() ? 1 : 0) | (e.isShiftPressed() ? 2 : 0)
                 | (e.isAltPressed() ? 4 : 0) | (e.isCtrlPressed() ? 8 : 0)
@@ -782,6 +905,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             if (velocity != null && !scrolling && (flags & CAPTURE) != 0) scrubbing = true;
             byte[] tree = reader.enabled && visible && ready ? readerState(token) : null;
             byte[] state = (flags & 2) != 0 ? editorState(token) : null;
+            int typing = (flags & 2) != 0 && (state == null || state.length == 0) ? flags >>> 8 : 0;
             android.graphics.Typeface font = state == null ? null : typeface(token, state[68] & 255);
             boolean hasSpans = state != null && state.length >= 96
                     && (state[92] | state[93] | state[94] | state[95]) != 0;
@@ -793,6 +917,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     animating = pending || (flags & FRAME) != 0 || imeAnimating;
                     updateRate();
                     editor.sync(state, density, font, mediumFont);
+                    typeInto(typing);
                     editorDocked = state != null && state.length >= 80 && (state[79] & 0x80) != 0;
                     editorBaseY = editor.getY();
                     editorImePx = frameImePx;
