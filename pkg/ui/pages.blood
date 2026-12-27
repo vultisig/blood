@@ -1,0 +1,163 @@
+/// Screens that turn into one another: `View.pages` for the pages of a window, `View.sheet` for what
+/// rises over them. The app says which page it shows; the move follows from that, and turns round when
+/// the app changes its mind on the way.
+namespace ui
+
+/// How a page of `View.pages` sits among the others.
+@derive(Copy)
+pub struct Page {
+    /// How far in it is. A deeper page comes from the trailing side, one less deep from the leading side,
+    /// and one as deep fades in where it stands.
+    depth: i32 = 0
+    /// Its words may not be seen after it has gone, as those of an open store: only its own box, with no
+    /// row of it, shrinks away. The app still calls [[Scene.forget_drawn]] for what memory holds.
+    private: bool = false
+    style: ui.StyleId = ui.StyleId.none()
+    /// How much of the width the pages move by. At 1 they stand side by side, as on a phone.
+    travel: f32 = ui.PAGE_TRAVEL
+    /// The size it starts from, and leaves for.
+    scale: f32 = 1.0
+    enter: ui.motion.Spring = ui.PAGE_ENTER
+    leave: ui.motion.Spring = ui.PAGE_LEAVE
+}
+
+pub const PAGE_TRAVEL: f32 = 0.25
+pub const PAGE_ENTER: ui.motion.Spring = ui.motion.Spring { duration: 0.34, bounce: 0.0 }
+pub const PAGE_LEAVE: ui.motion.Spring = ui.motion.Spring { duration: 0.24, bounce: 0.0 }
+
+/// What `View.sheet` shows over the window.
+@derive(Copy)
+pub struct Sheet {
+    style: ui.StyleId = ui.StyleId.none()
+    w: ui.Sizing = ui.Sizing.Hug
+    h: ui.Sizing = ui.Sizing.Hug
+    /// How dark the window gets behind it.
+    dim: f32 = 0.28
+    /// How much of its height it rises by.
+    rise: f32 = 0.12
+    scale: f32 = 0.96
+    enter: ui.motion.Spring = ui.motion.Spring { duration: 0.34, bounce: 0.16 }
+    leave: ui.motion.Spring = ui.motion.Spring { duration: 0.2, bounce: 0.0 }
+}
+
+/// The page `key` of the pages `name`, which fill the space there is. When `key` changes, the page before
+/// it leaves as this one comes in. All pages of a `name` are declared at one place, one a frame:
+///
+///     v.pages("main", page.key(), ui.Page { depth: page.depth() }, |mut v| { … })
+///
+/// A row grows into its page when both name the same [[View.shared]] tag.
+@inline
+pub fn View.pages<Msg>(mut v: ui.View<Msg>, name: str, key: str, p: ui.Page, body: |mut ui.View<Msg>| -> ()) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack(name, ui.Box { style: clip, w: .Fill, h: .Fill }, |mut v| {
+        let place = v.scope_id()
+        v.col(key, ui.Box { style: p.style, w: .Fill, h: .Fill }, |mut v| {
+            v.turn(ui.engine.Turn {
+                node: 0u32, place, depth: p.depth, dx: p.travel, scale: p.scale, sided: true, private: p.private
+                enter: .Curve(p.enter), leave: .Curve(p.leave)
+            })
+            body(mut v)
+        })
+    })
+}
+
+/// The sheet `key` over all else, or none when `key` is empty: call it every frame, last in its parent.
+/// It rises and grows as the window dims; closing it, or opening another, turns that round. `on_dismiss`
+/// is sent by a click beside it.
+@inline
+pub fn View.sheet<Msg: std.Clone>(mut v: ui.View<Msg>, name: str, key: str, s: ui.Sheet, on_dismiss: Option<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let over = v.style(ui.Style { overlay: key.len() > 0u64 })
+    v.stack(name, ui.Box { style: over, w: .Fill, h: .Fill }, |mut v| {
+        if key.len() == 0u64 { return }
+        let place = v.scope_id()
+        let dim = v.style(ui.Style {
+            bg: .Some(ui.Color.srgb(0, 0, 0, s.dim)), overlay: true, blocks_input: true
+            fade_enter: true, fade_exit: true, transition: .Curve(s.enter)
+        })
+        v.stack("dim", ui.Box { style: dim, w: .Fill, h: .Fill }, |mut v| {})
+        if on_dismiss is .Some(m) { v.on_click(m.clone()) }
+        // A click on the sheet stays with the sheet.
+        let card = v.style(ui.Style { overlay: true, blocks_input: true, ..v.decl.styles[s.style.raw.to_u64()] })
+        v.col("mid", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+            v.col(key, ui.Box { style: card, w: s.w, h: s.h }, |mut v| {
+                v.turn(ui.engine.Turn {
+                    node: 0u32, place, dy: s.rise, scale: s.scale
+                    enter: .Curve(s.enter), leave: .Curve(s.leave)
+                })
+                body(mut v)
+            })
+        })
+    })
+}
+
+/// Makes the box that is open a page of `t.place`.
+fn View.turn<Msg>(mut v: ui.View<Msg>, t: ui.engine.Turn) {
+    let node = v.decl.len().to_u32() - 1u32
+    v.decl.turns.push(ui.engine.Turn { node, ..t })
+    v.memo_edit(node.to_u64())
+}
+
+/// How what `View.swap` shows gives way to the next.
+@derive(Copy)
+pub struct Swap {
+    /// How much of its height the new one comes up by; the old one goes on by as much.
+    rise: f32 = 0.0
+    scale: f32 = 1.0
+    clip: bool = false
+    enter: ui.motion.Spring = ui.motion.Spring { duration: 0.24, bounce: 0.0 }
+    leave: ui.motion.Spring = ui.motion.Spring { duration: 0.16, bounce: 0.0 }
+}
+
+/// One fades into the other: letters for dots.
+pub fn Swap.fade() -> ui.Swap { ui.Swap {} }
+
+/// The old one shrinks away as the new one springs out of it: a tick for a copy symbol.
+pub fn Swap.pop() -> ui.Swap {
+    ui.Swap { scale: 0.5, enter: ui.motion.Spring { duration: 0.3, bounce: 0.3 }, leave: ui.motion.Spring { duration: 0.14, bounce: 0.0 } }
+}
+
+/// The new one rolls up as the old one rolls out at the top, both cut off by the line.
+pub fn Swap.roll() -> ui.Swap { ui.Swap { rise: 0.8, clip: true, enter: ui.motion.Spring { duration: 0.34, bounce: 0.0 }, leave: ui.motion.Spring { duration: 0.22, bounce: 0.0 } } }
+
+/// Shows what `key` stands for, in as much room as it takes, and turns into the next when `key` changes:
+///
+///     v.swap("copy", if copied { "tick" } else { "copy" }, ui.Swap.pop(), |mut v| { … })
+///
+/// The dots of a shown [[ui.SecretText]] turn into letters and back this way: what leaves is only ever
+/// the dots, so nothing of the secret is left on the way.
+@inline
+pub fn View.swap<Msg>(mut v: ui.View<Msg>, name: str, key: str, s: ui.Swap, body: |mut ui.View<Msg>| -> ()) {
+    let clip = v.style(ui.Style { clip_children: s.clip })
+    v.stack(name, ui.Box { style: clip, w: .Hug, h: .Hug }, |mut v| {
+        let place = v.scope_id()
+        v.col(key, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+            v.turn(ui.engine.Turn {
+                node: 0u32, place, dy: s.rise, scale: s.scale, through: true
+                enter: .Curve(s.enter), leave: .Curve(s.leave)
+            })
+            body(mut v)
+        })
+    })
+}
+
+/// `text` in the font of `style`, of which each character that changes rolls over: a one-time code, a
+/// price. Use figures of one width. A screen reader is told the characters one by one: give the parent
+/// the whole with [[View.describe]].
+pub fn View.rolling<Msg>(mut v: ui.View<Msg>, name: str, text: str, style: ui.StyleId) {
+    v.row(name, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+        for i in 0u64..text.len() {
+            let b = text.byte(i)
+            if b & 192u8 == 128u8 { continue }
+            let end = i + 1u64
+            while end < text.len() && text.byte(end) & 192u8 == 128u8 { end += 1u64 }
+            let c = text[i..end]
+            v.swap("${i}", c, ui.Swap.roll(), |mut v| { let _ = v.text("c", text[i..end], style) })
+        }
+    })
+}
+
+/// A row of a list that others come and go around: it slides to its new place, fades in when it is new
+/// and out when it is gone. Give each row a key that stays with what it shows.
+pub fn Style.moves(s: ui.Style) -> ui.Style {
+    ui.Style { animate: true, fade_enter: true, fade_exit: true, transition: .Curve(ui.motion.Spring { duration: 0.3, bounce: 0.0 }), ..s }
+}

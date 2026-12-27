@@ -34,7 +34,7 @@ priv const FILL_MAX_NS: u64 = 3_600_000_000_000u64
 /// Whether `st` could show anything. Asked the safe way round: what is named here is known to show
 /// nothing by itself, and all else counts as seen, a field added to `Style` later too.
 @budget(max_heap_allocs: 0)
-priv fn style_shows(st: ui.Style) -> bool {
+fn style_shows(st: ui.Style) -> bool {
     let d = ui.Style {}
     ui.Style {
         direction: d.direction, pad: d.pad, radius: d.radius, radii: d.radii, squircle: d.squircle, corners: d.corners
@@ -43,7 +43,7 @@ priv fn style_shows(st: ui.Style) -> bool {
         scale: d.scale, anchor_x: d.anchor_x, anchor_y: d.anchor_y
         opacity: d.opacity, hover_opacity: d.hover_opacity, pressed_opacity: d.pressed_opacity, inherit_hover: d.inherit_hover
         opacity_window: d.opacity_window, transition: d.transition, animate: d.animate, fade_enter: d.fade_enter, fade_exit: d.fade_exit
-        snap_children: d.snap_children, focus_for: d.focus_for, enter_dy: d.enter_dy, enter_scale: d.enter_scale
+        snap_children: d.snap_children, focus_for: d.focus_for, enter_dy: d.enter_dy, enter_scale: d.enter_scale, press: d.press
         clip_children: d.clip_children, overlay: d.overlay, blocks_input: d.blocks_input
         ..st
     } != d
@@ -86,6 +86,8 @@ priv fn in_hole(r: ui.Rect, x: f32, y: f32, hole: f32) -> bool {
 /// overlay lie only the overlays after it.
 @budget(max_heap_allocs: 0)
 fn stands_free(decl: ui.engine.Decl, shown: ui.engine.Shown, node: u64, box: ui.Rect, x: f32, y: f32, hole: f32) -> bool {
+    // A page on its way out lies over all of the next one, and that one still moves.
+    if shown.leaves.len() > 0u64 { return false }
     let over = shown.style[node].overlay
     for j in 0u64..decl.len() {
         if (if over { j > node && shown.style[j].overlay } else { j > node || shown.style[j].overlay }) && overlaps(shown.presented[j], box) && !in_hole(shown.presented[j], x, y, hole) && paints(decl, shown, j) { return false }

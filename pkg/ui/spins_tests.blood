@@ -6,7 +6,7 @@ enum Msg { None }
 @derive(Copy, Eq)
 enum Over { Nothing, Empty, Fill, Picture, Text, Glass, Gradient, Button, Mark, Triangle, Ring }
 
-struct App { x: f32 = 0.0, over: Over = .Nothing, menu: bool = false, fade: f32 = 1.0, code: bool = false, hole: f32 = 20.0, wire: bool = false, bent: bool = false, twin: bool = false, ring: bool = false, clip: f32 = 100.0, on: bool = true, second: bool = false }
+struct App { x: f32 = 0.0, over: Over = .Nothing, menu: bool = false, fade: f32 = 1.0, code: bool = false, hole: f32 = 20.0, wire: bool = false, bent: bool = false, twin: bool = false, ring: bool = false, clip: f32 = 100.0, on: bool = true, second: bool = false, page: u64 = 0 }
 
 priv const INK: ui.Color = ui.Color.srgb(232u8, 184u8, 64u8, 1.0)
 
@@ -67,6 +67,7 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
             .Triangle => v.row("over", size) { mut v => v.tri(ui.engine.tri_solid(0.0, 0.0, 9.0, 0.0, 0.0, 9.0, INK, 1.0, ui.engine.NO_CLIP, 0u32)) }
             .Ring => v.canvas("over", ui.Size { w: 20.0, h: 20.0 }) { mut c, _ => c.ring(ui.canvas.Pt.new(10.0, 10.0), 8.0, 0.0, 6.0, 1.0, ui.canvas.StrokeStyle { width: 2.0, ink: INK }) }
         }
+        if s.page > 0u64 { v.pages("pages", "${s.page}", ui.Page {}) { mut _v => } }
         if s.menu { v.rect("menu", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: above }) }
     }
 }
@@ -254,4 +255,17 @@ test "the Mac makes a handed-over spinner again when the zoom or the display cha
             assert body.contains("sys_make_spins(s);")
         }
     }
+}
+
+test "while a page leaves, Blood draws the spinner under it" {
+    let r = rig(true, App { page: 1u64 })
+    assert r.over() > 0u64
+    r.s.page = 2u64
+    assert r.frame() == 1.0 && r.w.slab.shown.leaves.len() == 1u64
+    let n: u64 = 0u64
+    while r.w.slab.shown.leaves.len() > 0u64 && n < 100u64 { let _ = r.told(); assert !r.sh.core.spins_out; let _ = r.frame(); n += 1u64 }
+    assert n > 10u64 && n < 100u64
+    let later: u64 = 0u64
+    while !r.sh.core.spins_out && later < 40u64 { let _ = r.told(); let _ = r.frame(); later += 1u64 }
+    assert later > 0u64 && later < 40u64
 }

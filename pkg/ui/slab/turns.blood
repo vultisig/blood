@@ -1,0 +1,347 @@
+/// Pages that take each other's place: the new one comes in, and the one that left goes the other way as
+/// one piece until it has faded. Which page shows is the app's state and nothing else, so a page that is
+/// asked back on its way out turns round where it is, with the speed it has.
+///
+/// The page that left is drawn from what the last frame showed of it (`Shown.leaf`), moved by three
+/// numbers: the app is not asked again, and nothing is laid out. Canvases of a page are gone at once; its
+/// texts, icons, pictures, hosted views and boxes travel.
+namespace ui.engine
+
+/// Node `node` is the page that the box `place` shows. `dx`, `dy` are the way in, as parts of the page's
+/// size, and `scale` its size at the start.
+@derive(Copy)
+pub struct Turn {
+    node: u32
+    end: u32 = 0u32
+    place: ui.Id
+    depth: i32 = 0
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    scale: f32 = 1.0
+    /// A deeper page comes in from the far side and pushes the other to the near one. Without it, a page
+    /// leaves the way it came.
+    sided: bool = false
+    /// A page goes on in the direction it came, as the digits of a counter do.
+    through: bool = false
+    /// What was in it may not stay on the screen: only its own empty box leaves.
+    private: bool = false
+    enter: ui.Transition = ui.Transition.Inherit
+    leave: ui.Transition = ui.Transition.Inherit
+}
+
+/// A page on its way out: the box it had, and where it goes.
+@derive(Copy)
+pub struct Leave {
+    id: ui.Id
+    base: ui.Rect
+    anchor_x: f32
+    anchor_y: f32
+    /// The window's sense of "in", for a layout from right to left.
+    dir: f32
+    /// The page's place cuts it off, and it stays where it is.
+    clip: ui.Rect
+    x: f32
+    y: f32
+    scale: f32
+    from: u32 = ui.NO_NODE
+    at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    s: f32 = 1.0
+    alpha: f32 = 1.0
+}
+
+/// A ghost's own part of its page, as the page lay before it moved. `leave` is `NO_NODE` for a ghost
+/// that fades by itself.
+@derive(Copy)
+pub struct Leaf {
+    leave: u32 = ui.NO_NODE
+    at: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    clip: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    alpha: f32 = 0.0
+    sx: f32 = 1.0
+    sy: f32 = 1.0
+}
+
+priv const FAR: f32 = 100000.0
+
+@budget(max_heap_allocs: 0)
+fn turn_at(turns: Vec<Turn>, place: ui.Id) -> Option<Turn> {
+    for t in turns { if t.place == place { return .Some(t) } }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+fn is_turn(turns: Vec<Turn>, node: u64) -> bool {
+    for t in turns { if t.node.to_u64() == node { return true } }
+    false
+}
+
+/// Whether what stands in node `i` has to be kept for the way out. A page in a private one is kept
+/// too: it may leave while the private one stays.
+@budget(max_heap_allocs: 0)
+fn turn_end(turns: Vec<Turn>, mut at: u64, i: u64, end: u64, d: Decl) -> u64 {
+    let far = end
+    while at < turns.len() && turns[at].node.to_u64() <= i {
+        let t = turns[at]
+        let e = d.end[t.node.to_u64()].to_u64()
+        if !t.private && e > far { far = e }
+        at += 1u64
+    }
+    far
+}
+
+/// The strength around a shared element that grows into its place in a page: it was there before the page
+/// was, so it does not fade in with it.
+@budget(max_heap_allocs: 0)
+fn lifted_alpha(decl: Decl, t: Tracks, shown: Shown, i: u64, alpha: f32) -> f32 {
+    if !t.has_track(decl.id[i], .Shared) { return alpha }
+    let out = alpha
+    for n in shown.turns {
+        if i > n.node.to_u64() && i < n.end.to_u64() { out = shown.alpha[decl.parent[n.node.to_u64()].to_u64()] }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn side(t: Turn, other: i32, entering: bool) -> f32 {
+    if !t.sided { return if t.through && !entering { -1.0 } else { 1.0 } }
+    if other == t.depth { return 0.0 }
+    let deeper = if entering { t.depth > other } else { other > t.depth }
+    if deeper == entering { 1.0 } else { -1.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn leave_of(prev: Shown, id: ui.Id) -> Option<Leave> {
+    for l in prev.leaves { if l.id == id { return .Some(l) } }
+    .None
+}
+
+/// Where a page on its way out is. A track that has arrived is gone, and stands for its end.
+@budget(max_heap_allocs: 0)
+priv fn leave_pose(l: Leave, t: Tracks, prop: ui.Prop, t_ns: u64) -> ui.motion.Pose {
+    if t.has_track(l.id, prop) { return t.at(l.id, prop, t_ns) }
+    let x = match prop { .X => l.x, .Y => l.y, .Scale => l.scale, _ => 0.0 }
+    ui.motion.Pose { x, v: 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn send(mut t: Tracks, id: ui.Id, prop: ui.Prop, from: ui.motion.Pose, to: f32, t_ns: u64, how: ui.Transition) {
+    if from.x == to && from.v == 0.0 { t.drop(id, prop) } else { t.transition(id, prop, from, to, t_ns, how) }
+}
+
+/// The pages that came with this message's layout: each comes in from its side, or turns round when it
+/// was on its way out. The first page of a place is just there.
+pub fn start_turns(decl: Decl, laid: Laid, prev: Shown, mut t: Tracks, t_ns: u64) {
+    if decl.turns.len() == 0u64 || t.morph.pending { return }
+    let pref = t.pref
+    if t.turn_pref is .Some(p) { t.pref = p; t.was.fill(prev.id) }
+    for n in decl.turns {
+        let i = n.node.to_u64()
+        let id = decl.id[i]
+        if t.was.find(prev.id, n.place) is .None { continue }
+        let old = turn_at(prev.turns, n.place)
+        if old is .Some(o) && prev.id[o.node.to_u64()] == id { continue }
+        let box = laid.target[i]
+        let opacity = ui.clamp01(decl.style_of(i).opacity)
+        let (x, y, s, a) = match leave_of(prev, id) {
+            .Some(l) => (leave_pose(l, t, .X, t_ns), leave_pose(l, t, .Y, t_ns), leave_pose(l, t, .Scale, t_ns), leave_pose(l, t, .Alpha, t_ns))
+            .None => {
+                let way = match old { .Some(o) => side(n, o.depth, true), .None => 1.0 }
+                let (dx, dy) = (n.dx * box.w * way, n.dy * box.h * way)
+                (ui.motion.Pose { x: dx, v: 0.0 }, ui.motion.Pose { x: dy, v: 0.0 }
+                    ui.motion.Pose { x: n.scale, v: 0.0 }, ui.motion.Pose { x: 0.0, v: 0.0 })
+            }
+        }
+        send(mut t, id, .X, x, 0.0, t_ns, n.enter)
+        send(mut t, id, .Y, y, 0.0, t_ns, n.enter)
+        send(mut t, id, .Scale, s, 1.0, t_ns, n.enter)
+        send(mut t, id, .Alpha, a, opacity, t_ns, n.enter)
+    }
+    t.pref = pref
+}
+
+/// Whether this frame may keep nothing of the last one but empty boxes: a private page went, whatever became
+/// of the place it was in, or it is private no more. Asked in every frame, not only for a message's.
+@budget(max_heap_allocs: 0)
+fn leaves_bare(decl: Decl, prev: Shown, t: Tracks) -> bool {
+    if t.turn_pref is .Some(_) { return true }
+    for o in prev.turns {
+        if !o.private { continue }
+        let still = false
+        for n in decl.turns { if n.private && decl.id[n.node.to_u64()] == prev.id[o.node.to_u64()] { still = true } }
+        if !still { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn posed(l: Leave, r: ui.Rect) -> ui.Rect {
+    ui.Rect { x: l.at.x + (r.x - l.base.x) * l.s, y: l.at.y + (r.y - l.base.y) * l.s, w: r.w * l.s, h: r.h * l.s }
+}
+
+/// `r` as it lay in a page at `base` that is shown at `at`, `s` times its size.
+@budget(max_heap_allocs: 0)
+priv fn unposed(r: ui.Rect, base: ui.Rect, at: ui.Rect, s: f32) -> ui.Rect {
+    ui.Rect { x: base.x + (r.x - at.x) / s, y: base.y + (r.y - at.y) / s, w: r.w / s, h: r.h / s }
+}
+
+/// `l` where it is at `t_ns`; none when it has faded.
+@budget(max_heap_allocs: 0)
+priv fn pose_leave(l: Leave, t: Tracks, t_ns: u64) -> Option<Leave> {
+    if !t.has_track(l.id, .Alpha) { return .None }
+    let alpha = ui.clamp01(t.at(l.id, .Alpha, t_ns).x)
+    if !(alpha > 0.0) { return .None }
+    let s = ui.nonneg_f32(leave_pose(l, t, .Scale, t_ns).x)
+    let x = l.base.x + leave_pose(l, t, .X, t_ns).x * l.dir + l.base.w * (1.0 - s) * l.anchor_x
+    let y = l.base.y + leave_pose(l, t, .Y, t_ns).x + l.base.h * (1.0 - s) * l.anchor_y
+    .Some(Leave { at: ui.Rect { x, y, w: l.base.w * s, h: l.base.h * s }, s, alpha, ..l })
+}
+
+/// The pages of `prev` that are still on their way out, with where they are now.
+@budget(max_heap_allocs: 0)
+fn carry_leaves(decl: Decl, prev: Shown, t: Tracks, t_ns: u64, mut shown: Shown) {
+    for i in 0u64..prev.leaves.len() {
+        let l = prev.leaves[i]
+        if t.now.find(decl.id, l.id) is .Some(_) { continue }
+        if pose_leave(l, t, t_ns) is .Some(now) { shown.leaves.push(Leave { from: i.to_u32(), ..now }) }
+    }
+}
+
+/// Appends row `j` of `prev`, part `leaf` of a page that leaves. A full table drops it: the rows of a
+/// page are as faint as each other.
+@budget(max_heap_allocs: 0)
+priv fn push_leaf(prev: Shown, j: u64, leaf: Leaf, text: u32, icon: u32, image: ui.ImageId, slide: Option<TextSlide>, payload: bool, limit: u64, mut shown: Shown) {
+    let live = shown.exiting_from.to_u64()
+    if shown.id.len() - live >= limit { return }
+    let l = shown.leaves[leaf.leave.to_u64()]
+    let dst = shown.id.len().to_u32()
+    shown.id.push(prev.id[j])
+    shown.kind.push(prev.kind[j])
+    shown.laid.push(prev.laid[j])
+    shown.presented.push(posed(l, leaf.at))
+    shown.scales.push(leaf.sx * l.s)
+    shown.scales_y.push(leaf.sy * l.s)
+    let clip = leaf.clip
+    if is_no_clip(clip) { clip = l.clip } else {
+        clip = posed(l, clip)
+        if !is_no_clip(l.clip) { clip = clip_to(l.clip, clip) }
+    }
+    shown.clip.push(clip)
+    shown.clip_radii.push(prev.clip_radii_at(j))
+    shown.alpha.push(leaf.alpha * l.alpha)
+    shown.state.push(0u8)
+    shown.style.push(prev.style[j])
+    shown.leaf.push(leaf)
+    if payload { shown.ghost_payload.push(copy_ghost_payload(prev, dst, text, icon, false, slide, mut shown)) }
+    if !image.is_none() { shown.fade_images.push(ImageAt { node: dst, image }) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn image_at(images: Vec<ImageAt>, first: u64, node: u64) -> ui.ImageId {
+    for i in first..images.len() { if images[i].node.to_u64() == node { return images[i].image } }
+    ui.ImageId.none()
+}
+
+/// Row `j` of `prev`, a ghost of a page that `carry_leaves` kept.
+@budget(max_heap_allocs: 0)
+fn carry_leaf(prev: Shown, j: u64, text: u32, icon: u32, payload: bool, limit: u64, mut shown: Shown) {
+    let leaf = prev.leaf[j - prev.exiting_from.to_u64()]
+    for i in 0u64..shown.leaves.len() {
+        if shown.leaves[i].from == leaf.leave {
+            leaf.leave = i.to_u32()
+            push_leaf(prev, j, leaf, text, icon, image_at(prev.fade_images, prev.ghost_images_from.to_u64(), j), .None, payload, limit, mut shown)
+            return
+        }
+    }
+}
+
+/// An edge of `clip` that is only its place's edge does not belong to the page.
+@budget(max_heap_allocs: 0)
+priv fn own_clip(clip: ui.Rect, place: ui.Rect) -> ui.Rect {
+    if is_no_clip(clip) || is_no_clip(place) { return clip }
+    let (l, u, r, b) = (clip.x, clip.y, clip.x + clip.w, clip.y + clip.h)
+    if (l - place.x).abs() < 0.5 { l = l - FAR }
+    if (u - place.y).abs() < 0.5 { u = u - FAR }
+    if (r - place.x - place.w).abs() < 0.5 { r = r + FAR }
+    if (b - place.y - place.h).abs() < 0.5 { b = b + FAR }
+    ui.Rect { x: l, y: u, w: r - l, h: b - u }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn off_clip(r: ui.Rect, clip: ui.Rect) -> bool {
+    !is_no_clip(clip) && (r.y >= clip.y + clip.h || r.y + r.h <= clip.y || r.x >= clip.x + clip.w || r.x + r.w <= clip.x)
+}
+
+/// Sends off the pages that this message's layout no longer has. `bare`: as empty boxes.
+@budget(max_heap_allocs: 0)
+fn leave_turns(decl: Decl, prev: Shown, mut t: Tracks, bare: bool, payload: bool, t_ns: u64, limit: u64, mut shown: Shown) {
+    let pref = t.pref
+    if t.turn_pref is .Some(p) { t.pref = p }
+    for o in prev.turns {
+        let r = o.node.to_u64()
+        let id = prev.id[r]
+        if t.now.find(decl.id, o.place) is .None || t.now.find(decl.id, id) is .Some(_) { continue }
+        let .Some(pp) = t.was.find(prev.id, o.place) else { continue }
+        let (st, shown_at, laid, place) = (prev.style[r], prev.presented[r], prev.laid[r], prev.presented[pp])
+        // No page to follow, and nothing that could be seen: it is just gone.
+        if !(prev.alpha[r] > 0.001) || !(shown_at.w > 0.0) || !(laid.w > 0.0) { continue }
+        let next = turn_at(decl.turns, o.place)
+        let way = side(o, match next { .Some(n) => n.depth, .None => o.depth }, false)
+        let s0 = shown_at.w / laid.w
+        let base = ui.Rect { x: place.x + laid.x - prev.laid[pp].x, y: place.y + laid.y - prev.laid[pp].y, w: laid.w, h: laid.h }
+        let l = Leave {
+            id, base, anchor_x: st.anchor_x, anchor_y: st.anchor_y, dir: st.direction.horizontal(1.0), clip: prev.clip[r]
+            x: o.dx * laid.w * way, y: o.dy * laid.h * way, scale: o.scale
+        }
+        let a = t.opacity(id, st.opacity, t_ns)
+        send(mut t, id, .X, t.at(id, .X, t_ns), l.x, t_ns, o.enter)
+        send(mut t, id, .Y, t.at(id, .Y, t_ns), l.y, t_ns, o.enter)
+        send(mut t, id, .Scale, t.at(id, .Scale, t_ns), l.scale, t_ns, o.enter)
+        t.transition(id, .Alpha, a, 0.0, t_ns, o.leave)
+        let .Some(now) = pose_leave(l, t, t_ns) else { continue }
+        let g = shown.leaves.len().to_u32()
+        shown.leaves.push(now)
+        let above = prev.alpha[pp] / prev.alpha[r]
+        let (ti, ii, si): (u64, u64, u64) = (0u64, 0u64, 0u64)
+        let end = if bare { r + 1u64 } else { std.num.min<u64>(o.end.to_u64(), prev.exiting_from.to_u64()) }
+        let j = r
+        while j < end {
+            let row = j
+            j += 1u64
+            // It lives on in the page that came.
+            let shared = false
+            for s in prev.tags {
+                if s.node.to_u64() == row && has_tag(decl.shares, s.tag) { shared = true; j = std.num.max<u64>(s.end.to_u64(), row + 1u64) }
+            }
+            if shared || !(prev.alpha[row] > 0.0) || off_clip(prev.presented[row], prev.clip[row]) { continue }
+            let k = prev.kind[row]
+            let text = if k is .Text | .Button { find_live_fade_text(prev, row, mut ti) } else { ui.NO_NODE }
+            let icon = if k is .Icon { find_live_fade_icon(prev, row, mut ii) } else { ui.NO_NODE }
+            let image = if k is .Spacer { image_at(prev.fade_images, 0u64, row) } else { ui.ImageId.none() }
+            if text == ui.NO_NODE && icon == ui.NO_NODE && image.is_none() && !(k is .Surface { slot: _ }) && !style_shows(prev.style[row]) { continue }
+            let slide = if k is .Text | .Button { find_field_slide(prev.field_slides, row, mut si) } else { Option<TextSlide>.None }
+            let q = prev.presented[row]
+            let c = own_clip(prev.clip[row], prev.clip[r])
+            push_leaf(prev, row, Leaf {
+                leave: g, at: unposed(q, base, shown_at, s0), clip: if is_no_clip(c) { c } else { unposed(c, base, shown_at, s0) }, alpha: prev.alpha[row] * above
+                sx: prev.scale_at(row) / s0, sy: prev.scale_y_at(row) / s0
+            }, text, icon, image, slide, payload, limit, mut shown)
+        }
+    }
+    t.pref = pref
+}
+
+@budget(max_heap_allocs: 0)
+fn leaving(shown: Shown, id: ui.Id) -> bool {
+    for l in shown.leaves { if l.id == id { return true } }
+    false
+}
+
+/// Whether row `j` belongs to a page that `leave_turns` sends off.
+@budget(max_heap_allocs: 0)
+fn left_with_turn(decl: Decl, prev: Shown, t: Tracks, j: u64) -> bool {
+    for o in prev.turns {
+        if j >= o.node.to_u64() && j < o.end.to_u64()
+            && t.now.find(decl.id, o.place) is .Some(_) && t.now.find(decl.id, prev.id[o.node.to_u64()]) is .None { return true }
+    }
+    false
+}

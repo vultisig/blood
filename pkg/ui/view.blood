@@ -1047,12 +1047,14 @@ priv fn clear_scope_routes(
     start_keys: u64,
     start_marks: u64,
     start_shares: u64,
+    start_turns: u64,
     start_sprung: u64,
 ) {
     for i in start_nodes..d.msg.len() { d.msg[i] = .None }
     if d.keys.len() > start_keys { d.keys.truncate(start_keys) }
     if d.marks.len() > start_marks { d.marks.truncate(start_marks) }
     if d.shares.len() > start_shares { d.shares.truncate(start_shares) }
+    if d.turns.len() > start_turns { d.turns.truncate(start_turns) }
     if d.sprung.len() > start_sprung { d.sprung.truncate(start_sprung) }
 }
 
@@ -1288,6 +1290,7 @@ priv fn scope_rollback<Msg>(
     start_keys: u64,
     start_marks: u64,
     start_shares: u64,
+    start_turns: u64,
     start_sprung: u64,
     start_fields: u64,
     start_stops: u64,
@@ -1303,7 +1306,7 @@ priv fn scope_rollback<Msg>(
     saved_input_reply: u8,
     saved_last_closed: u32,
 ) {
-    clear_scope_routes(mut v.decl, start_nodes, start_keys, start_marks, start_shares, start_sprung)
+    clear_scope_routes(mut v.decl, start_nodes, start_keys, start_marks, start_shares, start_turns, start_sprung)
     if v.msgs.len() > msg_base { v.msgs.truncate(msg_base) }
     if v.fields.len() > start_fields { v.fields.truncate(start_fields) }
     if v.field_stops.len() > start_stops { v.field_stops.truncate(start_stops) }
@@ -1331,6 +1334,7 @@ priv fn scope_restore_abort<Msg, Child>(
     start_keys: u64,
     start_marks: u64,
     start_shares: u64,
+    start_turns: u64,
     start_sprung: u64,
     start_fields: u64,
     start_stops: u64,
@@ -1353,7 +1357,7 @@ priv fn scope_restore_abort<Msg, Child>(
         || child.drag_request is .Some(_) || v.drag_request is .Some(_)
         || child.input_request is .Some(_) || v.input_request is .Some(_)
     scope_restore_buffers<Msg, Child>(mut v, mut child, start_nodes, start_open, start_scopes, saved_ord, had_reply, true)
-    scope_rollback<Msg>(mut v, start_nodes, start_keys, start_marks, start_shares, start_sprung, start_fields, start_stops, msg_base, sf_snap, sp_snap, had_reply, was_probe, saved_consumed, move saved_request, saved_drag_request, move saved_input_request, saved_input_reply, saved_last_closed)
+    scope_rollback<Msg>(mut v, start_nodes, start_keys, start_marks, start_shares, start_turns, start_sprung, start_fields, start_stops, msg_base, sf_snap, sp_snap, had_reply, was_probe, saved_consumed, move saved_request, saved_drag_request, move saved_input_request, saved_input_reply, saved_last_closed)
 }
 
 /// Runs `body` against a child `View<Child>` backed by `v`'s own declaration and field buffers
@@ -1382,6 +1386,7 @@ pub fn View.scope<Msg, Child>(
     let start_keys = v.decl.keys.len()
     let start_marks = v.decl.marks.len()
     let start_shares = v.decl.shares.len()
+    let start_turns = v.decl.turns.len()
     let start_sprung = v.decl.sprung.len()
     let start_fields = v.fields.len()
     let start_stops = v.field_stops.len()
@@ -1408,9 +1413,9 @@ pub fn View.scope<Msg, Child>(
             let restore_request = std.mem.replace(mut saved_request, .None)
             let restore_input = std.mem.replace(mut saved_input_request, .None)
             if !restored {
-                scope_restore_abort<Msg, Child>(mut v, mut child, start_nodes, start_keys, start_marks, start_shares, start_sprung, start_fields, start_stops, start_open, start_scopes, saved_ord, msg_base, sf_snap, sp_snap, had_reply, entry_probe, saved_consumed, move restore_request, saved_drag_request, move restore_input, saved_input_reply, saved_last_closed)
+                scope_restore_abort<Msg, Child>(mut v, mut child, start_nodes, start_keys, start_marks, start_shares, start_turns, start_sprung, start_fields, start_stops, start_open, start_scopes, saved_ord, msg_base, sf_snap, sp_snap, had_reply, entry_probe, saved_consumed, move restore_request, saved_drag_request, move restore_input, saved_input_reply, saved_last_closed)
             } else {
-                scope_rollback<Msg>(mut v, start_nodes, start_keys, start_marks, start_shares, start_sprung, start_fields, start_stops, msg_base, sf_snap, sp_snap, had_reply, was_probe, saved_consumed, move restore_request, saved_drag_request, move restore_input, saved_input_reply, saved_last_closed)
+                scope_rollback<Msg>(mut v, start_nodes, start_keys, start_marks, start_shares, start_turns, start_sprung, start_fields, start_stops, msg_base, sf_snap, sp_snap, had_reply, was_probe, saved_consumed, move restore_request, saved_drag_request, move restore_input, saved_input_reply, saved_last_closed)
             }
         }
     }

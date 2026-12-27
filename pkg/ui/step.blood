@@ -1422,9 +1422,13 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
             w.prev_pose_gen = old_shown_gen
             // What fades out would keep the old frame's words on the screen, and in memory.
             let pref = w.motion.pref
-            if w.forgets { w.motion.pref = .Instant }
+            if w.forgets {
+                w.motion.pref = .Instant
+                if !(pref is .Instant) { w.motion.turn_pref = .Some(pref) }
+            }
             ui.engine.commit(w.slab.v.decl, w.slab.laid, w.eph, w.slab.prev, mut w.motion, kind, w.now_ns, mut w.slab.shown)
             w.motion.pref = pref
+            w.motion.turn_pref = .None
             w.surfaces_dirty = ui.engine.surfaces_differ(w.slab.prev.surfaces.view_of(), w.slab.shown.surfaces.view_of())
             let focus_before = w.eph.focus
             let vis_before = w.slab.shown.focus_visible

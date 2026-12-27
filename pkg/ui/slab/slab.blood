@@ -443,6 +443,8 @@ pub struct Style {
     enter_dy: f32 = 0.0
     /// Part of its `scale` that the node grows from when it appears, about `anchor_x`/`anchor_y`.
     enter_scale: f32 = 1.0
+    /// What a press does to this node and all in it.
+    press: ui.Press = ui.Press {}
     vibrancy: bool = false
     /// Clips descendants, local group marks, canvas strokes, and attached triangles to the
     /// presented bounds inset inward by `nonneg_f32(border_w)` with concentric radii.
@@ -548,6 +550,17 @@ pub fn Style.with_focus_for(s: ui.Style, focus_for: ui.Id) -> ui.Style {
 pub fn Style.with_transition(s: ui.Style, transition: ui.Transition) -> ui.Style {
     ui.Style { transition, ..s }
 }
+
+/// Shrinks and fades a box as it is pressed, and lets it out more slowly. Colours and `pressed_opacity`
+/// change at once and add to it. With less motion it only fades.
+@derive(Copy, Eq, Hash)
+pub struct Press { scale: f32 = 1.0, opacity: f32 = 1.0 }
+
+/// The press of a tile or a round button.
+pub fn Press.soft() -> ui.Press { ui.Press { scale: 0.95, opacity: 0.55 } }
+
+pub const PRESS_IN: ui.motion.Spring = ui.motion.Spring { duration: 0.08, bounce: 0.0 }
+pub const PRESS_OUT: ui.motion.Spring = ui.motion.Spring { duration: 0.2, bounce: 0.0 }
 
 /// Opaque 4-byte handle to a deduplicated `ui.Style` in the current frame's `Decl.styles` palette.
 /// `StyleId.none()` (`raw == 0`) refers to slot 0 (`Style.plain()`). Valid only for the frame
@@ -971,6 +984,8 @@ pub struct Decl {
     tracks: Vec<ui.GridTrack>
     lists: Vec<ui.ListAt>
     shares: Vec<ui.engine.Share>
+    /// The pages of this frame's `View.pages` and `View.sheet`, in node order.
+    turns: Vec<ui.engine.Turn> = []
     marks: Vec<ui.engine.Mark>
     slides: Vec<ui.engine.TextSlide>
     live_boxes: Vec<ui.engine.LiveAt> = []
@@ -1043,7 +1058,7 @@ pub struct ImageAt { node: u32, image: ui.ImageId }
 
 /// Node `node` carries shared tag `tag`: the node that takes the tag next grows out of its rect.
 @derive(Eq, Copy)
-pub struct Share { node: u32, tag: ui.Id }
+pub struct Share { node: u32, tag: ui.Id, end: u32 = 0u32 }
 
 @budget(max_heap_allocs: 0)
 pub fn sub_cap(cap: u64, floor: u64, scaled: u64) -> u64 {
@@ -1192,6 +1207,7 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
     d.tracks.clear()
     d.lists.clear()
     d.shares.clear()
+    d.turns.clear()
     d.marks.clear()
     d.slides.clear()
     d.live_boxes.clear()
@@ -1388,6 +1404,14 @@ pub struct Shown {
     /// Per-ghost index into `fade_texts` (`Text`/`Button`) or `fade_icons` (`Icon`), parallel to
     /// rows `exiting_from..` when any `fade_exit` text/icon payload existed; `ui.NO_NODE` for none.
     ghost_payload: Vec<u32> = []
+    /// Pictures on pages that could leave, then from `ghost_images_from` on those that do.
+    fade_images: Vec<ui.engine.ImageAt> = []
+    ghost_images_from: u32 = 0u32
+    turns: Vec<ui.engine.Turn> = []
+    /// Pages on their way out, and per ghost (rows `exiting_from..`) its part of one. `leaf` is empty
+    /// while no page leaves.
+    leaves: Vec<ui.engine.Leave> = []
+    leaf: Vec<ui.engine.Leaf> = []
     ghost_texts_from: u32 = 0u32
     ghost_icons_from: u32 = 0u32
     ghost_bytes_from: u32 = 0u32
@@ -1460,6 +1484,11 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.state.clear()
     s.style.clear()
     s.tags.clear()
+    s.turns.clear()
+    s.leaves.clear()
+    s.leaf.clear()
+    s.fade_images.clear()
+    s.ghost_images_from = 0u32
     s.clips.clear()
     s.clip_slot_radii.clear()
     s.live.clear()

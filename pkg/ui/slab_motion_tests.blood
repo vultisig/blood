@@ -784,9 +784,9 @@ test "folded motion proofs: 1000 C1 retargets zero-alloc, jiggle detection, asse
     assert sc.pops == 1u64 && !sc.ok()
 }
 
-priv const ALL_PROPS: [ui.Prop; 17] = [
+priv const ALL_PROPS: [ui.Prop; 18] = [
     .X, .Y, .Alpha, .Shared, .Scroll, .Width, .Height, .Radius,
-    .Border, .Red, .Green, .Blue, .FillAlpha, .OffsetW, .OffsetH, .Scale, .Rotation
+    .Border, .Red, .Green, .Blue, .FillAlpha, .OffsetW, .OffsetH, .Scale, .Rotation, .Press
 ]
 
 /// Exhaustive classifier (no wildcard) so adding a `ui.Prop` variant forces classifying it for
@@ -794,7 +794,7 @@ priv const ALL_PROPS: [ui.Prop; 17] = [
 priv fn is_opted_node_lane(prop: ui.Prop) -> bool {
     match prop {
         .X | .Y | .Scale | .Rotation | .Alpha | .Radius | .Border | .Red | .Green | .Blue | .FillAlpha => true
-        .Shared | .Scroll | .Width | .Height | .OffsetW | .OffsetH => false
+        .Shared | .Scroll | .Width | .Height | .OffsetW | .OffsetH | .Press => false
     }
 }
 
@@ -817,6 +817,7 @@ priv fn prop_slot_index(p: ui.Prop) -> u64 {
         .OffsetH => 14u64,
         .Scale => 15u64,
         .Rotation => 16u64,
+        .Press => 17u64,
     }
 }
 
