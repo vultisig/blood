@@ -8,7 +8,7 @@ priv fn run(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { 
     std.sys.Process.run_status(cmd)?
 }
 
-test "a frame is known by all its bytes, and one refresh missed is not paid for by every frame after it" {
+test "a frame is known by all its bytes, a changed secret always goes out, and one refresh missed is not paid for by every frame after it" {
     if std.os.target_os() == 2u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let td = std.r#test.TempDir.with_prefix("ui_frame_same")?

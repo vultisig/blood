@@ -683,6 +683,8 @@ test "The host is told whether the shown secrets are those of the last frame" {
             let _ = sh.flush_with_anim(w.slab.v.decl.bytes.view_of(), kind, true, false, ui.PRESENT_OFFSCREEN)
             let _ = sh.flush(w.slab.v.decl.bytes.view_of(), kind, true)
             assert ((sh.core.last_present_flags & ui.PRESENT_SECRETS_SAME) != 0u64) == same
+            // Told or not, the host gets the frame: whether it is one to show is its decision (`mac/ui_frame_sig.h`).
+            assert !(kind is ui.engine.FrameKind.Idle) && (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) == 0u64
         }
         sh.core.handle = 0u64
         s.store.close()

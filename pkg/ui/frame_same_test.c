@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "ui_frame_same.h"
+#include "mac/ui_frame_sig.h"
 #include "ui_queue_drain.h"
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "frame_same_test: line %d\n", __LINE__); return 1; } } while (0)
@@ -127,4 +128,46 @@ static int hold_checks(void) {
     return 0;
 }
 
-int main(void) { return same_checks() || drain_checks() || hold_checks(); }
+// The Mac's renderer as far as it decides whether to hand a frame over, and what the display then shows.
+typedef struct { uint64_t sig; UiFrameHold hold; char shown[8]; double now; } Screen;
+
+// A line of text, and a secret of seven characters in the same place each time. `lost`: there was no
+// drawable. True when the frame reached the display.
+static bool show(Screen *s, const char *line, const char *secret, bool told_same, bool lost) {
+    char text[16];
+    memcpy(text, line, 8u);
+    memcpy(text + 8, secret, 8u);
+    TextRun runs[2];
+    memset(runs, 0, sizeof runs);
+    runs[0].byte_len = 8u;
+    runs[1].byte_off = 8u;
+    runs[1].byte_len = 7u;
+    runs[1].align = UI_RUN_SECRET;
+    s->now += 1.0;
+    ui_shown_secrets(&s->sig, frame_has_secret(runs, 2u), told_same);
+    uint64_t sig = ui_frame_sig(NULL, 0u, NULL, 0u, NULL, 0u, runs, 2u, (const uint8_t *)text, 16u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f);
+    if (ui_frame_hold(&s->hold, sig != 0u && sig == s->sig, s->now) || lost) return false;
+    s->sig = sig;
+    memcpy(s->shown, secret, 8u);
+    return true;
+}
+
+static int secret_checks(void) {
+    Screen s = { 0 };
+    CHECK(show(&s, "a line.", "one two", false, false));
+    // Nothing changed: not again. Something beside it changed: again.
+    CHECK(!show(&s, "a line.", "one two", true, false));
+    CHECK(show(&s, "a word.", "one two", true, false) && !show(&s, "a word.", "one two", true, false));
+    // Another secret of the same length, and nothing else: it goes out, and the old one is gone.
+    const uint64_t before = s.sig;
+    CHECK(show(&s, "a word.", "two one", false, false) && strcmp(s.shown, "two one") == 0);
+    // The number that is kept is the same for both: there is nothing of the secret in it.
+    CHECK(s.sig == before);
+    // The frame with the new one got lost. The next has the same secret as that, and must go out all the same.
+    CHECK(!show(&s, "a word.", "six ten", false, true) && strcmp(s.shown, "two one") == 0);
+    CHECK(show(&s, "a word.", "six ten", true, false) && strcmp(s.shown, "six ten") == 0);
+    CHECK(!show(&s, "a word.", "six ten", true, false));
+    return 0;
+}
+
+int main(void) { return same_checks() || drain_checks() || hold_checks() || secret_checks(); }
