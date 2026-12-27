@@ -85,6 +85,8 @@ priv fn in_hole(r: ui.Rect, x: f32, y: f32, hole: f32) -> bool {
 /// about `x`, `y`: the host's layers lie over all that Blood draws, menus included.
 @budget(max_heap_allocs: 0)
 fn stands_free(decl: ui.engine.Decl, shown: ui.engine.Shown, node: u64, box: ui.Rect, x: f32, y: f32, hole: f32) -> bool {
+    // A page on its way out lies over all of the next one, and that one still moves.
+    if shown.leaves.len() > 0u64 { return false }
     for j in 0u64..decl.len() {
         if (j > node || shown.style[j].overlay) && overlaps(shown.presented[j], box) && !in_hole(shown.presented[j], x, y, hole) && paints(decl, shown, j) { return false }
     }

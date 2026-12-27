@@ -421,3 +421,63 @@ test "rows slide to their places, and one that is gone fades where it was" {
     d.settle()
     assert d.alpha(ui.key("root").child("row2")) == 1.0
 }
+
+struct Pw { store: ui.Secrets, pw: ui.SecretText, open: bool }
+
+fn draw_pw(s: Pw, mut v: ui.View<Small>) {
+    v.col("root", ui.Box.fill(), |mut v| {
+        v.swap("pw", if s.open { "letters" } else { "dots" }, ui.Swap.fade(), |mut v| {
+            if s.open { v.secret_text("pw", "Password", s.pw, ui.SecretTextSpec {}) } else { v.text("dots", "••••••••", ui.StyleId.none()) }
+        })
+    })
+}
+
+test "what is left of a shown secret as it is hidden is dots" {
+    let store = ui.Secrets.new()
+    let app = Pw { store, pw: store.text(), open: true }
+    app.pw.set("hunter-7431")?
+    let w = ui.Scene.open<Small>(64, 400.0, 120.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_pw)
+    app.open = false
+    w.invalidate()
+    for i in 1u64..8u64 {
+        w.now_ns = i * FRAME
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_pw)
+        assert w.slab.shown.leaves.len() == 1
+        let kept = std.text.from_utf8_lossy(w.slab.shown.fade_bytes.view_of())
+        assert !kept.contains("hunter") && !kept.contains("7431") && kept.contains("•")
+    }
+    app.store.close()
+}
+
+fn memo_page(mut v: ui.View<Small>, n: u64) {
+    v.pages("main", "p${n}", ui.Page { depth: n.to_i32() }, |mut v| { v.text("t", "page ${n}", ui.StyleId.none()) })
+}
+
+struct Kept { page: u64, extra: bool }
+fn draw_kept(s: Kept, mut v: ui.View<Small>) {
+    v.col("root", ui.Box.fill(), |mut v| {
+        if s.extra { v.text("x", "above", ui.StyleId.none()) }
+        v.memo("m", s.page, memo_page)
+    })
+}
+
+test "pages that are kept from one draw to the next still turn, wherever they lie by then" {
+    let app = Kept { page: 0, extra: false }
+    let w = ui.Scene.open<Small>(64, 400.0, 120.0)
+    let sh = ui.FakeShell {}
+    for i in 1u64..5u64 {
+        app.extra = i % 2u64 == 0u64
+        w.now_ns = i * FRAME
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_kept)
+        assert w.slab.shown.turns.len() == 1
+    }
+    app.page = 1
+    w.now_ns = 5u64 * FRAME
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_kept)
+    let s = w.slab.shown
+    assert s.leaves.len() == 1 && s.presented[s.turns[0].node.to_u64()].x == 100.0
+}

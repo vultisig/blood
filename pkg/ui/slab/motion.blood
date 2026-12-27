@@ -57,7 +57,7 @@ fn eps_of(p: ui.Prop) -> f32 {
 pub const NS_PER_S: f32 = 1000000000.0
 priv const MAX_TABLE_CAP: u64 = 1u64 << 61
 priv const MAX_TABLE_SIZE: u64 = 1u64 << 62
-const TRACKS_PER_NODE: u64 = 17u64
+const TRACKS_PER_NODE: u64 = 18u64
 /// Initial reserved track slot count, decoupled from node capacity.
 pub const INITIAL_TRACK_CAP: u64 = 64u64
 /// Props cleared by an explicit `Transition.Snap` (all but `Scroll`, which belongs to `Ephemera`).
