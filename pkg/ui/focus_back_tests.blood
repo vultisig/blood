@@ -463,3 +463,59 @@ test "a held key still types, deletes, steps and moves: only the press of a butt
     hold(mut w, mut s, mut sh, .Tab, none, 1u64)
     assert w.eph.focus == key_at("step")
 }
+
+/// A list with a button, and a sheet whose Return is Done; `field`: the binding is at a field in it that has the focus.
+struct Held { sheet: bool = false, opened: u64 = 0u64, closed: u64 = 0u64, field: bool = false }
+@derive(Copy) enum Hold { Open, Done, None }
+fn draw_held(s: Held, mut v: ui.View<Hold>) {
+    v.stack("root", ui.Box.fill(), |mut v| {
+        v.col("under", ui.Box.fill(), |mut v| { v.button("settings", "Settings", .Open) })
+        if s.sheet {
+            let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.3)) })
+            v.stack("sheet", ui.Box { style: st, w: .Fill, h: .Fill }, |mut v| {
+                if !s.field { v.key(.Enter, ui.Mods {}, .Done) }
+                v.field("name", "Name", "", ui.FieldSpec {}, |move t| { let _ = t; Hold.None })
+                if s.field { v.on_key(.Enter, ui.Mods {}, .Done) }
+            })
+        }
+    })
+}
+fn on_held(mut s: Held, move m: Hold, move cmds: ui.Cmds<Hold>) -> ui.Cmds<Hold> {
+    match m {
+        .Open => { s.sheet = true; s.opened += 1u64 }
+        .Done => { s.sheet = false; s.closed += 1u64 }
+        .None => ()
+    }
+    move cmds
+}
+
+test "Return held since it opened a sheet does not press the sheet's own Done, a new press does" {
+    for field in [false, true] {
+        let (s, w, sh) = (Held { field }, ui.Scene.open<Hold>(64, 400.0, 300.0), ui.FakeShell {})
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_held)
+        w.input_with(mut s, .Focus { id: ui.key("root").child("under").child("settings") }, draw_held, on_held)
+        // Pressed, held for five repeats, let go and pressed anew.
+        for n in 0u64..7u64 {
+            let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut w, .Key { key: .Enter }, 0u64, ui.engine.InputMeta { repeat: n > 0u64 && n < 6u64 })
+            let pump = first
+            loop {
+                match move pump {
+                    .Done => break
+                    .Draw => { draw_held(s, mut w.draft); pump = drv.after_draw(mut w) }
+                    .On { msg } => {
+                        let sink = ui.dispatch_prepare(mut w)
+                        let back = on_held(mut s, move msg, move sink)
+                        ui.dispatch_commit(mut w, move back)
+                        pump = .Draw
+                    }
+                }
+            }
+            for _ in 0u64..2u64 { let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_held) }
+            if field && n == 0u64 {
+                w.input_with(mut s, .Focus { id: ui.key("root").child("sheet").child("name") }, draw_held, on_held)
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_held)
+            }
+            assert w.key_handled && s.opened == 1u64 && s.closed == (if n < 6u64 { 0u64 } else { 1u64 })
+        }
+    }
+}
