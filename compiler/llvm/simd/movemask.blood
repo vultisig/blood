@@ -8,6 +8,9 @@ namespace compiler;
 /// because the `zext` of the compare is `0`/`1` in the IR and `0`/`0xFF` after that fold
 /// (measured: 17 vector ops for a 64-lane mask against 13, see the W3-A handoff).
 priv const NEON_MOVEMASK_WEIGHTS: str = "<i8 1, i8 2, i8 4, i8 8, i8 16, i8 32, i8 64, i8 -128, i8 1, i8 2, i8 4, i8 8, i8 16, i8 32, i8 64, i8 -128>"
+/// The lowest bit of each lane, and how far left each lane's bit goes: `(x & 1) << (i % 8)`.
+priv const NEON_MOVEMASK_ONES: str = "<i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1, i8 1>"
+priv const NEON_MOVEMASK_SHIFTS: str = "<i8 0, i8 1, i8 2, i8 3, i8 4, i8 5, i8 6, i8 7, i8 0, i8 1, i8 2, i8 3, i8 4, i8 5, i8 6, i8 7>"
 
 /// Whether a `LaneOpKind.Movemask` result is only tested against `0` (`.any()`) or all-ones
 /// (`.all()`), allowing `wasm32` SIMD128 to emit `v128.any_true` / `i8x16.all_true` directly and
@@ -674,20 +677,25 @@ priv fn emit_lane_movemask(mut out: str, mut fe: FnEmitter, c: FnCtx, w: u64, ds
             }
             .Full | .ScanOnly => ()
         }
-        emit_ir3(mut out, fe, "  %lmm_b_~n = trunc ~0 ~1 to ~2\n  %lmm_s_~n = sext ~2 %lmm_b_~n to ~0\n", n, vt, mv, bt)
         if w == 16 {
+            emit_ir3(mut out, fe, "  %lmm_b_~n = trunc ~0 ~1 to ~2\n  %lmm_s_~n = sext ~2 %lmm_b_~n to ~0\n", n, vt, mv, bt)
             // A 16-lane mask is 16 bits and the extraction reads a whole `<4 x i32>` lane, so the fold
             // needs its duplicate halves to stay zero: `addp(a0, a0)` puts a second copy of the mask in
             // bytes 2-3 (measured on Apple Silicon: `0x01000100` for the mask `0x0100`), which is why
             // this is the one fold with a zero vector beside it.
             emit_ir1(mut out, fe, "  %lmm_a0_~n = and <16 x i8> %lmm_s_~n, ~0\n  %lmm_p0_~n = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %lmm_a0_~n, <16 x i8> zeroinitializer)\n", n, NEON_MOVEMASK_WEIGHTS)
         } else {
+            // No `<32 x i1>` or `<64 x i1>` is asked for: when the lanes are an `and` of compares and the
+            // mask is taken in a later block, LLVM carries the wide `i1` vector there, NEON has no
+            // register for it, and it is rebuilt a lane at a time (`umov.b` + `mov.b`).
+            // From the bytes: `and`, `ushl`, `addp`.
             let chunks = w / 16
             for ci in 0..chunks {
                 let mask = lane_range_mask(ci * 16, 16)
-                emit_ir2(mut out, fe, "  %lmm_c~0_~n = shufflevector ~1 %lmm_s_~n, ~1 poison, <16 x i32> ", n, "$ci", vt)
+                emit_ir3(mut out, fe, "  %lmm_c~0_~n = shufflevector ~1 ~2, ~1 poison, <16 x i32> ", n, "$ci", vt, mv)
                 out.push(mask); push_inst_end(mut out, fe)
-                emit_ir2(mut out, fe, "  %lmm_a~0_~n = and <16 x i8> %lmm_c~0_~n, ~1\n", n, "$ci", NEON_MOVEMASK_WEIGHTS)
+                emit_ir2(mut out, fe, "  %lmm_o~0_~n = and <16 x i8> %lmm_c~0_~n, ~1\n", n, "$ci", NEON_MOVEMASK_ONES)
+                emit_ir2(mut out, fe, "  %lmm_a~0_~n = shl <16 x i8> %lmm_o~0_~n, ~1\n", n, "$ci", NEON_MOVEMASK_SHIFTS)
             }
             emit_ir0(mut out, fe, "  %lmm_p0_~n = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %lmm_a0_~n, <16 x i8> %lmm_a1_~n)\n", n)
             if w == 64 {

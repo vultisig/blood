@@ -1145,6 +1145,106 @@ priv fn simd_probe_movemask64_sroa_unit(target: str) -> UnitInput fails { Malfor
     u
 }
 
+priv fn mm_pair_load(dst: u32, data: u32, at: u32) -> BirInst {
+    ir_probe_inst(BirOp.LaneOp { dst: .Some(dst), ty: 5, kind: LaneOpKind.Load, args: [data, at], place: .None, bounds: Bounds.Proved })
+}
+priv fn mm_pair_two(dst: u32, ty: u32, op: BirBinOp, lhs: u32, rhs: u32) -> BirInst {
+    ir_probe_inst(BirOp.LaneBinary { dst: dst, ty: ty, op: op, lhs: lhs, rhs: rhs })
+}
+priv fn mm_pair_mask(dst: u32, src: u32) -> BirInst {
+    ir_probe_inst(BirOp.LaneOp { dst: .Some(dst), ty: 6, kind: LaneOpKind.Movemask, args: [src], place: .None, bounds: Bounds.Proved })
+}
+
+/// `h0 = (a[0..w] == 44) & (b[0..w] == 34)`, `h1` the same over the next `w` lanes, both in locals, and
+/// `if (h0 | h1).bitmask() == 0 { 0 } else { h0.bitmask() ^ h1.bitmask() }`: the block scan of
+/// `std.bytes.find`, whose exact masks are taken in a later block than the compares.
+priv fn simd_probe_movemask_pair_unit(target: str, w: u32) -> UnitInput fails { Malformed, BodyGap } {
+    let m = empty_module()
+    // 0: (), 1: u64, 2: u8, 3: the mask's integer, 4: bool, 5: simd<u8, w>, 6: simd<bool, w>, 7: [u8]
+    let mask_int = if w == 64 { BirScalar.U64 } else { BirScalar.U32 }
+    m.types = [
+        BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.U8), ty_scalar(mask_int), BirTypeNode.Bool,
+        BirTypeNode.Simd { lane: BirScalar.U8, width: w }, BirTypeNode.Array { elem: 4, len: w }, BirTypeNode.Slice { elem: 2 },
+    ]
+    m.refs = [tcallee(0x6501)]
+    let blocks: Vec<BirBlock> = [
+        BirBlock {
+            id: 0, label: "", loop_origin: .None,
+            insts: [
+                ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+                ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+                ir_probe_const(2, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0 }),
+                ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U64, bits: w.to_u64() }),
+                ir_probe_const(4, BirLiteral.Scalar { scalar: BirScalar.U8, bits: 44 }),
+                ir_probe_const(5, BirLiteral.Scalar { scalar: BirScalar.U8, bits: 34 }),
+                ir_probe_inst(BirOp.LaneSplat { dst: 6, ty: 5, src: 4 }),
+                ir_probe_inst(BirOp.LaneSplat { dst: 7, ty: 5, src: 5 }),
+                mm_pair_load(8, 0, 2), mm_pair_load(9, 1, 2), mm_pair_load(10, 0, 3), mm_pair_load(11, 1, 3),
+                mm_pair_two(12, 5, BirBinOp.Eq, 8, 6), mm_pair_two(13, 5, BirBinOp.Eq, 9, 7), mm_pair_two(14, 6, BirBinOp.BitAnd, 12, 13),
+                mm_pair_two(15, 5, BirBinOp.Eq, 10, 6), mm_pair_two(16, 5, BirBinOp.Eq, 11, 7), mm_pair_two(17, 6, BirBinOp.BitAnd, 15, 16),
+                mm_pair_two(18, 6, BirBinOp.BitOr, 14, 17),
+                ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 2, projections: [] }, src: 14 }),
+                ir_probe_inst(BirOp.StorePlace { place: BirPlace { root: 3, projections: [] }, src: 17 }),
+                mm_pair_mask(19, 18),
+                ir_probe_const(20, BirLiteral.Scalar { scalar: mask_int, bits: 0 }),
+                ir_probe_inst(BirOp.Binary { dst: 21, operand_ty: 3, op: BirBinOp.Eq, lhs: 19, rhs: 20 }),
+            ],
+            term: BirTerminator.Branch { cond: 21, then_bb: 1, else_bb: 2, weights: .None },
+        },
+        BirBlock { id: 1, label: "", loop_origin: .None, insts: [], term: BirTerminator.Return { value: 20, origin: .None } },
+        BirBlock {
+            id: 2, label: "", loop_origin: .None,
+            insts: [
+                ir_probe_copy_load(22, BirPlace { root: 2, projections: [] }),
+                ir_probe_copy_load(23, BirPlace { root: 3, projections: [] }),
+                mm_pair_mask(24, 22), mm_pair_mask(25, 23),
+                ir_probe_inst(BirOp.Binary { dst: 26, operand_ty: 3, op: BirBinOp.BitXor, lhs: 24, rhs: 25 }),
+            ],
+            term: BirTerminator.Return { value: 26, origin: .None },
+        },
+    ]
+    let params: Vec<BirParam> = [
+        BirParam { name: "a", slot: 0, ty: 7, convention: ParamConvention.Read },
+        BirParam { name: "b", slot: 1, ty: 7, convention: ParamConvention.Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "a", ty: 7, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "b", ty: 7, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 2, name: "h0", ty: 6, kind: BirSlotKind.Local },
+        BirSlot { id: 3, name: "h1", ty: 6, kind: BirSlotKind.Local },
+    ]
+    let f = ir_probe_fn(0, params, slots, 3, [7, 7, 1, 1, 2, 2, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 3, 3, 4, 6, 6, 3, 3, 3], [], 26)
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    f.counted = .Some(FnOwnership {
+        regs: Vec.filled(27, no_rc), slots: Vec.filled(4, no_rc),
+        blocks: [BlockOwnership { dead_on_entry: [], entry: [], insts: Vec.filled(blocks[bi].insts.len(), InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }) } for bi in 0..blocks.len()],
+    })
+    f.blocks = blocks
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let wire = BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+    ir_probe_unit(wire, [])?
+}
+
+test "arm64 Movemask of combined compares asks for no wide i1 and stays in vector registers for 32 and 64 lanes" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        for w in [32u32, 64u32] {
+            for (triple, cc_triple, isa, cpu) in [
+                ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", SimdIsa.Neon, "-march=armv8-a"),
+                ("aarch64-apple-darwin", "arm64-apple-darwin", SimdIsa.NeonCrypto, "-mcpu=apple-m1"),
+            ] {
+                let u = simd_probe_movemask_pair_unit(triple, w)?
+                u.simd_isa = isa
+                let ir = emit_fn_unit(u)?
+                assert ir.contains("shl <16 x i8> %lmm_o0_") && !ir.contains("sext <$w x i1> %lmm_")
+                assert cc != ""
+                let asm_o3 = simd_compile_asm(cc, "mm_pair_o3", cc_triple, ["-O3", cpu.clone()], ir)?
+                std.r#test.assert_msg(!asm_o3.contains("umov") && asm_o3.contains("addp"), "$cc_triple, $w lanes: ${std.text.count(asm_o3, "umov")} umov")
+            }
+        }
+    }
+}
+
 priv const MOVEMASK64_HARNESS_C: str = "#include <stdint.h>\n#include <string.h>\n#include <stdio.h>\nuint64_t __blood_buf_empty = 0;\ntypedef struct { uint64_t base, delim, quote, nl; } Block64;\nextern uint64_t run_mm64(uint8_t valid, Block64 *st, const uint8_t *data, uint64_t len, uint64_t p, uint32_t *out16);\nint main(void) {\n  uint8_t buf[128];\n  for (int lane = 0; lane < 64; lane++) {\n    memset(buf, 'x', sizeof(buf)); buf[lane] = ',';\n    Block64 st = {0, 0, 0, 0}; uint32_t m16 = 0xffffffffu;\n    uint64_t r = run_mm64(0, &st, buf, 128, 0, &m16);\n    uint64_t exp = 1ULL << lane;\n    if (st.delim != exp || st.quote != 0 || st.nl != 0 || r != exp) return 1;\n    if (m16 != (uint32_t)(exp & 0xffffULL)) return 2;\n  }\n  Block64 cached = {0, 0xfedcba9876543210ULL, 0x5555555555555555ULL, 0xaaaaaaaaaaaaaaaaULL};\n  memset(buf, ',', sizeof(buf)); uint32_t m16 = 0;\n  uint64_t rc = run_mm64(1, &cached, buf, 128, 0, &m16);\n  if (cached.delim != 0xfedcba9876543210ULL || m16 != 0xffffu || rc != (0xfedcba9876543210ULL ^ 0xffffffffffffffffULL)) return 3;\n  uint64_t seed = 0x9e3779b97f4a7c15ULL, fnv = 0xcbf29ce484222325ULL;\n  for (int it = 0; it < 64; it++) {\n    uint64_t rd = 0, rq = 0, rn = 0;\n    for (int i = 0; i < 64; i++) {\n      seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;\n      uint64_t k = seed & 7ULL;\n      uint8_t b = k == 0 ? ',' : k == 1 ? '\"' : k == 2 ? '\\n' : (uint8_t)((seed >> 8) & 0xffULL);\n      buf[i] = b;\n      if (b == ',') rd |= 1ULL << i;\n      if (b == '\"') rq |= 1ULL << i;\n      if (b == '\\n') rn |= 1ULL << i;\n    }\n    Block64 st = {0, 0, 0, 0}; m16 = 0;\n    uint64_t r = run_mm64(0, &st, buf, 64, 0, &m16);\n    if (st.delim != rd || st.quote != rq || st.nl != rn || r != (rd ^ rq ^ rn) || m16 != (uint32_t)(rd & 0xffffULL)) return 4;\n    fnv = (fnv ^ st.delim) * 0x100000001b3ULL;\n    fnv = (fnv ^ st.quote) * 0x100000001b3ULL;\n    fnv = (fnv ^ st.nl) * 0x100000001b3ULL;\n    fnv = (fnv ^ (uint64_t)m16) * 0x100000001b3ULL;\n    uint8_t tmp64[64]; memcpy(tmp64, buf, 64); memset(buf, ',', 16); memcpy(buf + 16, tmp64, 64);\n    Block64 st2 = {0, 0, 0, 0}; uint32_t m16b = 0;\n    (void)run_mm64(0, &st2, buf, 128, 16, &m16b);\n    if (st2.base != 16 || st2.delim != rd || m16b != 0xffffu) return 5;\n  }\n  if (fnv != 0x08c2e1f4d8a6f118ULL) { fprintf(stderr, \"fnv: %llx\\n\", (unsigned long long)fnv); return 6; }\n  return 0;\n}\n"
 
 test "clang-23 lowers width-64 Movemask across struct SROA without vpinsrb on x86 and via addp.16b + 1 fmov on arm64" {
