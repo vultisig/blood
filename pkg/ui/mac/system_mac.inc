@@ -9,6 +9,7 @@
 @property(nonatomic) uint32_t key;
 @property(nonatomic) uint32_t rev;
 @property(nonatomic, strong) NSMutableIndexSet *disabled;
+@property(nonatomic, weak) NSMenuItem *at_point; // a pop-up menu opens with it at its point
 @end
 
 @implementation UiSysMenuTarget
@@ -130,6 +131,7 @@ static NSMenu *sys_build_menu(UiSysReader *r, UiSysMenuTarget *target, NSString 
         item.representedObject = target;
         item.tag = (NSInteger)it.id;
         item.state = (it.flags & UI_SYS_ITEM_CHECKED) != 0u ? NSControlStateValueOn : NSControlStateValueOff;
+        if ((it.flags & UI_SYS_ITEM_AT_POINT) != 0u && depth == 0u && !target.at_point) target.at_point = item;
         if ((it.flags & UI_SYS_ITEM_ENABLED) == 0u) [target.disabled addIndex:(NSUInteger)it.id];
         if (it.symbol.len > 0u) {
             item.image = [NSImage imageWithSystemSymbolName:sys_nsstring(it.symbol) accessibilityDescription:nil];
@@ -173,6 +175,7 @@ static bool sys_perform_app_item(NSMenu *menu, NSEvent *e) {
 }
 
 static uint64_t sys_set_menu_bar(const uint8_t *data, uint64_t len) {
+    START_STEP("the app's own menus are asked for");
     ensure_app_initialized([[NSProcessInfo processInfo] processName]);
     g_edit_menu = nil;
     g_close_menu_item = nil;
@@ -249,14 +252,15 @@ static uint64_t sys_popup(uint64_t host, const uint8_t *data, uint64_t len) {
     uint32_t rev = ui_sys_u32(&r);
     float x = ui_sys_f32(&r);
     float y = ui_sys_f32(&r);
-    NSMenu *menu = sys_build_menu(&r, sys_menu_target(UI_SYS_POPUP_MENU, rev), @"", false);
+    UiSysMenuTarget *target = sys_menu_target(UI_SYS_POPUP_MENU, rev);
+    NSMenu *menu = sys_build_menu(&r, target, @"", false);
     // AppKit tracks a menu in a loop of its own. Opened from the main queue it runs inside the
     // shell's event wait, where a frame can still be drawn, and not inside Blood's update.
     dispatch_async(dispatch_get_main_queue(), ^{
         if (view.window) {
             bool was = tl_live_poll.in_appkit_send;
             tl_live_poll.in_appkit_send = true;
-            [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(x * scale, y * scale) inView:view];
+            [menu popUpMenuPositioningItem:target.at_point atLocation:NSMakePoint(x * scale, y * scale) inView:view];
             tl_live_poll.in_appkit_send = was;
             sys_release_buttons(host);
         }
@@ -294,6 +298,12 @@ static uint32_t sys_look_now(void) {
     return bits;
 }
 
+static bool sys_visit_countdowns(void *ptr, void *ctx) {
+    (void)ctx;
+    sys_make_countdowns((MacShell *)ptr);
+    return false;
+}
+
 @implementation UiSysObserver
 - (void)lookMayHaveChanged {
     uint32_t bits = sys_look_now();
@@ -305,6 +315,10 @@ static uint32_t sys_look_now(void) {
     (void)change; (void)ctx;
     if ([path isEqualToString:@"firstResponder"]) sys_keyboard_moved((NSWindow *)object);
     else [self lookMayHaveChanged];
+}
+- (void)clockMoved:(NSNotification *)n {
+    (void)n;
+    (void)ui_host_table_for_each(&g_shells, sys_visit_countdowns, NULL);
 }
 - (void)displayOptionsChanged:(NSNotification *)n {
     (void)n;
@@ -322,12 +336,18 @@ static void sys_start(void) {
                                                            selector:@selector(displayOptionsChanged:)
                                                                name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
                                                              object:nil];
+    [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:g_sys_observer selector:@selector(clockMoved:) name:NSWorkspaceDidWakeNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:g_sys_observer selector:@selector(clockMoved:) name:NSSystemClockDidChangeNotification object:nil];
 }
 
 static bool ui_system_platform_look(uint32_t *bits_out) {
+    // Asked before a window opens: the earliest that Blood runs at all.
+    ui_metal_begin_early();
+    START_STEP("the app's first question");
     @autoreleasepool {
         *bits_out = sys_look_now();
     }
+    START_STEP("the system's look, asked by the app");
     return true;
 }
 
@@ -728,13 +748,28 @@ static uint64_t sys_drag_picture(uint64_t host, const uint8_t *data, uint64_t le
 @interface UiSurfaceBox : NSView
 @property(nonatomic, strong) NSView *content;
 @property(nonatomic) BOOL over; // its slot is in an overlay box: above Blood's overlay layer
+@property(nonatomic) BOOL leaving; // it fades out: no clicks, keys or screen reader
+@property(nonatomic) BOOL ends; // the host's own view, taken out once it is no longer seen
 @end
 
 @implementation UiSurfaceBox
 - (BOOL)isFlipped { return YES; }
+- (NSView *)hitTest:(NSPoint)point { return self.leaving ? nil : [super hitTest:point]; }
+- (BOOL)isAccessibilityHidden { return self.leaving; }
+@end
+
+// Holds the system's caret and lets clicks through.
+@interface UiCaretBox : NSView
+@end
+
+@implementation UiCaretBox
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)isAccessibilityElement { return NO; }
 @end
 
 static bool sys_over_overlay(NSView *view) {
+    // Beside the metal view only the caret of a field in an overlay lies; others are inside it.
+    if ([view isKindOfClass:[UiCaretBox class]]) return true;
     return [view isKindOfClass:[UiSurfaceBox class]] && ((UiSurfaceBox *)view).over;
 }
 
@@ -774,6 +809,9 @@ static void sys_drop_keyboard(MacShell *s, NSView *leaving) {
 
 static void sys_place(MacShell *s, UiSurfaceBox *box, const UiSysSurface *sf) {
     box.over = (sf->flags & UI_SYS_SURFACE_OVERLAY) != 0u;
+    const BOOL leaving = (sf->flags & UI_SYS_SURFACE_LEAVING) != 0u;
+    if (leaving && !box.leaving) sys_drop_keyboard(s, box);
+    box.leaving = leaving;
     NSView *root = s->window.contentView;
     double k = s->ui_scale > 0.0f ? (double)s->ui_scale : 1.0;
     NSRect full = NSMakeRect(sf->rect[0] * k, sf->rect[1] * k, sf->rect[2] * k, sf->rect[3] * k);
@@ -792,11 +830,30 @@ static void sys_place(MacShell *s, UiSurfaceBox *box, const UiSysSurface *sf) {
     // Blood counts from the top, the window's content view from the bottom.
     NSRect outer = NSMakeRect(seen.origin.x, root.bounds.size.height - NSMaxY(seen), seen.size.width, seen.size.height);
     outer = [root backingAlignedRect:outer options:NSAlignAllEdgesNearest];
-    NSRect inner = NSMakeRect(full.origin.x - seen.origin.x, full.origin.y - seen.origin.y, full.size.width, full.size.height);
+    // Shown larger or smaller, the view keeps its own size and AppKit scales what it draws: laid out
+    // anew at each frame, its lines would break elsewhere.
+    const double z = (double)sf->scale;
+    NSRect inner = NSMakeRect((full.origin.x - seen.origin.x) / z, (full.origin.y - seen.origin.y) / z, full.size.width / z, full.size.height / z);
     if (!NSEqualRects(box.frame, outer)) box.frame = outer;
-    if (!NSEqualRects(box.content.frame, inner)) box.content.frame = inner;
+    NSSize room = NSMakeSize(outer.size.width / z, outer.size.height / z);
+    if (fabs(box.bounds.size.width - room.width) > 0.001 || fabs(box.bounds.size.height - room.height) > 0.001) [box setBoundsSize:room];
+    NSRect has = box.content.frame;
+    if (z != 1.0 && fabs(has.size.width - inner.size.width) < 0.05 && fabs(has.size.height - inner.size.height) < 0.05) inner.size = has.size;
+    if (!NSEqualRects(has, inner)) box.content.frame = inner;
+    if (fabs(box.alphaValue - (double)sf->alpha) > 0.0005) box.alphaValue = (double)sf->alpha;
     box.layer.cornerRadius = NSEqualRects(seen, full) ? (CGFloat)(sf->radius * k) : 0.0;
     if (box.isHidden) box.hidden = NO;
+}
+
+// Takes out what the host put into a slot itself and the app has withdrawn, once it is not seen.
+static void sys_take_out_ended(MacShell *s) {
+    for (NSNumber *slot in s->surface_boxes.allKeys) {
+        UiSurfaceBox *box = (UiSurfaceBox *)s->surface_boxes[slot];
+        if (!box.ends || (box.leaving && !box.isHidden)) continue;
+        sys_drop_keyboard(s, box);
+        [box removeFromSuperview];
+        [s->surface_boxes removeObjectForKey:slot];
+    }
 }
 
 // Runs just before the frame that moves the slots is presented, so both reach the screen in one
@@ -830,6 +887,7 @@ static uint64_t sys_set_surfaces(uint64_t host, const uint8_t *data, uint64_t le
     }
     sys_stack(s, s->window.contentView);
     [CATransaction commit];
+    sys_take_out_ended(s);
     return all;
 }
 
@@ -845,25 +903,73 @@ static uint64_t sys_set_surfaces(uint64_t host, const uint8_t *data, uint64_t le
 - (BOOL)isAccessibilityElement { return NO; }
 @end
 
+// The stroke's path within a box whose top left is at `x`, `y` in points; `way` -1 where the layer counts upwards.
+static CGPathRef sys_spin_path(const UiSysSpin *sp, double x, double y, double h, double way, double k) {
+    CGMutablePathRef path = CGPathCreateMutable();
+    double p[6];
+    for (int i = 0; i < 6; i += 2) {
+        p[i] = ((double)sp->at[i] - x) * k;
+        p[i + 1] = ((double)sp->at[i + 1] - y) * k;
+        if (way < 0.0) p[i + 1] = h - p[i + 1];
+    }
+    if (sp->kind == UI_SYS_RUNS) {
+        CGPathMoveToPoint(path, NULL, p[0], p[1]);
+        CGPathAddQuadCurveToPoint(path, NULL, p[2], p[3], p[4], p[5]);
+        return path;
+    }
+    // Blood's angles run clockwise, as y does downwards; in a layer that counts upwards they are mirrored.
+    const double r = (double)sp->at[2] * k, a0 = (double)sp->at[3], a1 = (double)sp->at[4];
+    // From where it starts, by an angle that may be all round: two angles would not tell that from none.
+    if (sp->kind == UI_SYS_TURNS) CGPathAddArc(path, NULL, p[0], p[1], r, a0 * way, a1 * way, way < 0.0);
+    else CGPathAddRelativeArc(path, NULL, p[0], p[1], r, a0 * way, fmin(a1 - a0, 2.0 * M_PI) * way);
+    return path;
+}
+
+// One round of its motion, without when it begins.
+static CAAnimation *sys_spin_motion(const UiSysSpin *sp, double way) {
+    if (sp->kind == UI_SYS_TURNS || sp->kind == UI_SYS_FILLS) {
+        const bool fills = sp->kind == UI_SYS_FILLS;
+        CABasicAnimation *turn = [CABasicAnimation animationWithKeyPath:fills ? @"strokeEnd" : @"transform.rotation.z"];
+        turn.fromValue = @0.0;
+        turn.toValue = fills ? @1.0 : @((sp->rate < 0.0f ? -2.0 : 2.0) * M_PI * way);
+        // Each picture costs the window server alike. Sixty a second are twice what AppKit's own spinner has.
+        if (!fills) turn.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, 60.0f, 60.0f);
+        return turn;
+    }
+    // Its head comes in at the beginning and stays at the end until the tail is there too.
+    const double part = (double)sp->part, whole = 1.0 + part;
+    CAKeyframeAnimation *head = [CAKeyframeAnimation animationWithKeyPath:@"strokeEnd"], *tail = [CAKeyframeAnimation animationWithKeyPath:@"strokeStart"];
+    head.values = @[ @0.0, @1.0, @1.0 ];
+    head.keyTimes = @[ @0.0, @(1.0 / whole), @1.0 ];
+    tail.values = @[ @0.0, @0.0, @1.0 ];
+    tail.keyTimes = @[ @0.0, @(part / whole), @1.0 ];
+    head.duration = tail.duration = (double)sp->period_ns / 1e9;
+    CAAnimationGroup *both = [CAAnimationGroup animation];
+    both.animations = @[ head, tail ];
+    return both;
+}
+
 static UiSpinView *sys_spin_view(MacShell *s, const UiSysSpin *sp) {
-    const CGFloat k = s->ui_scale > 0.0f ? (CGFloat)s->ui_scale : 1.0;
-    const CGFloat half = ((CGFloat)sp->radius + (CGFloat)sp->half_w + 1.0) * k;
-    UiSpinView *v = [[UiSpinView alloc] initWithFrame:NSMakeRect((CGFloat)sp->x * k - half, (CGFloat)sp->y * k - half, half * 2.0, half * 2.0)];
+    const double k = s->ui_scale > 0.0f ? (double)s->ui_scale : 1.0, edge = (double)sp->half_w + 1.0;
+    double x0 = (double)sp->at[0], y0 = (double)sp->at[1], x1 = x0, y1 = y0;
+    if (sp->kind == UI_SYS_RUNS) {
+        for (int i = 2; i < 6; i += 2) {
+            x0 = fmin(x0, (double)sp->at[i]); x1 = fmax(x1, (double)sp->at[i]);
+            y0 = fmin(y0, (double)sp->at[i + 1]); y1 = fmax(y1, (double)sp->at[i + 1]);
+        }
+    } else {
+        const double r = (double)sp->at[2];
+        x0 -= r; y0 -= r; x1 += r; y1 += r;
+    }
+    x0 -= edge; y0 -= edge; x1 += edge; y1 += edge;
+    UiSpinView *v = [[UiSpinView alloc] initWithFrame:NSMakeRect(x0 * k, y0 * k, (x1 - x0) * k, (y1 - y0) * k)];
     v.wantsLayer = YES;
     [s->metal_view addSubview:v];
     CAShapeLayer *arc = [CAShapeLayer layer];
-    arc.frame = NSMakeRect(0.0, 0.0, half * 2.0, half * 2.0);
+    arc.frame = NSMakeRect(0.0, 0.0, (x1 - x0) * k, (y1 - y0) * k);
     arc.contentsScale = s->window.backingScaleFactor;
-    // Blood's angles run clockwise, as y does downwards; in a layer that counts upwards they are mirrored.
-    const CGFloat way = [v.layer contentsAreFlipped] ? 1.0 : -1.0;
-    CGMutablePathRef path = CGPathCreateMutable();
-    if (sp->fill_ns == 0u) {
-        CGPathAddArc(path, NULL, half, half, (CGFloat)sp->radius * k, (CGFloat)sp->a0 * way, (CGFloat)sp->a1 * way, way < 0.0);
-    } else {
-        // From where it starts, by an angle that may be all round: two angles would not tell that from none.
-        const CGFloat sweep = fmin((CGFloat)sp->a1 - (CGFloat)sp->a0, 2.0 * M_PI);
-        CGPathAddRelativeArc(path, NULL, half, half, (CGFloat)sp->radius * k, (CGFloat)sp->a0 * way, sweep * way);
-    }
+    const double way = [v.layer contentsAreFlipped] ? 1.0 : -1.0;
+    CGPathRef path = sys_spin_path(sp, x0, y0, (y1 - y0) * k, way, k);
     arc.path = path;
     CGPathRelease(path);
     arc.fillColor = NULL;
@@ -875,18 +981,19 @@ static UiSpinView *sys_spin_view(MacShell *s, const UiSysSpin *sp) {
     arc.strokeColor = ink;
     CGColorRelease(ink);
     CGColorSpaceRelease(linear);
-    // At the angle Blood drew it: whole turns are counted from time 0 of the same clock.
-    const bool fills = sp->fill_ns != 0u;
-    CABasicAnimation *turn = [CABasicAnimation animationWithKeyPath:fills ? @"strokeEnd" : @"transform.rotation.z"];
-    const double whole = fills ? (double)sp->fill_ns / 1e9 : 2.0 * M_PI / fabs((double)sp->rad_per_s);
-    turn.fromValue = @0.0;
-    turn.toValue = fills ? @1.0 : @((sp->rad_per_s < 0.0f ? -2.0 : 2.0) * M_PI * (double)way);
-    turn.duration = whole;
-    turn.repeatCount = HUGE_VALF;
-    turn.removedOnCompletion = NO;
-    turn.beginTime = [arc convertTime:floor(CACurrentMediaTime() / whole) * whole fromLayer:nil];
+    // Where Blood drew it: whole rounds are counted from time 0 of the same clock.
+    CAAnimation *moves = sys_spin_motion(sp, way);
+    const double whole = sp->kind == UI_SYS_TURNS ? 2.0 * M_PI / fabs((double)sp->rate) : (double)sp->period_ns / 1e9;
+    moves.duration = whole;
+    moves.repeatCount = HUGE_VALF;
+    moves.removedOnCompletion = NO;
+    // Blood's frames reach the display some refreshes after the time they are drawn for. As late as they
+    // are, this lies on Blood's while both show, and nothing jumps when one of them goes. The last
+    // beginning that has passed: before its beginning a ring would be whole.
+    const double from = ui_metal_behind_s(s->metal) - whole * (double)sp->gone / (1.0 + (double)sp->part);
+    moves.beginTime = [arc convertTime:floor((CACurrentMediaTime() - from) / whole) * whole + from fromLayer:nil];
     [v.layer addSublayer:arc];
-    [arc addAnimation:turn forKey:@"turn"];
+    [arc addAnimation:moves forKey:@"moves"];
     return v;
 }
 
@@ -912,6 +1019,301 @@ static uint64_t sys_set_spins(uint64_t host, const uint8_t *data, uint64_t len) 
     if (!s || s->headless || !s->window || !s->metal_view) return 0u;
     s->spins_told = len > 0u ? [NSData dataWithBytes:data length:len] : nil;
     sys_make_spins(s);
+    return 1u;
+}
+
+// ---- Countdowns ----
+
+static CGColorRef sys_ink(const float ink[4]) CF_RETURNS_RETAINED {
+    const CGFloat a = (CGFloat)ink[3], by = a > 0.0 ? 1.0 / a : 0.0;
+    CGColorSpaceRef linear = CGColorSpaceCreateWithName(kCGColorSpaceLinearSRGB);
+    CGColorRef made = CGColorCreate(linear, (const CGFloat[]){ (CGFloat)ink[0] * by, (CGFloat)ink[1] * by, (CGFloat)ink[2] * by, a });
+    CGColorSpaceRelease(linear);
+    return made;
+}
+
+// The number in the middle of a picture of `w` by `h` points, as Blood sets it: the line's own height centred.
+static CGImageRef sys_number(uint32_t n, NSFont *font, NSColor *ink, CGFloat w, CGFloat h, CGFloat px) CF_RETURNS_RETAINED {
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef c = CGBitmapContextCreate(NULL, (size_t)(w * px), (size_t)(h * px), 8u, 0u, rgb, (uint32_t)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(rgb);
+    if (!c) return NULL;
+    CGContextScaleCTM(c, px, px);
+    CGContextSetShouldSmoothFonts(c, false); // no fattening: Blood's glyphs have none
+    NSAttributedString *text = [[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"%u", n]
+                                                              attributes:@{ NSFontAttributeName : font, NSForegroundColorAttributeName : ink }];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)text);
+    const CGFloat wide = (CGFloat)CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+    // `descender` is below zero.
+    CGContextSetTextPosition(c, (w - wide) / 2.0, (h - font.ascender - font.descender) / 2.0);
+    CTLineDraw(line, c);
+    CFRelease(line);
+    CGImageRef made = CGBitmapContextCreateImage(c);
+    CGContextRelease(c);
+    return made;
+}
+
+static void sys_run_countdown(CALayer *on, NSString *path, NSArray *values, NSArray<NSNumber *> *times, bool steps, uint32_t period, double from) {
+    CAKeyframeAnimation *run = [CAKeyframeAnimation animationWithKeyPath:path];
+    run.values = values;
+    run.keyTimes = times;
+    run.calculationMode = steps ? kCAAnimationDiscrete : kCAAnimationLinear;
+    run.duration = (double)period;
+    run.repeatCount = HUGE_VALF;
+    run.removedOnCompletion = NO;
+    run.beginTime = [on convertTime:from fromLayer:nil];
+    [on addAnimation:run forKey:path];
+}
+
+static UiSpinView *sys_countdown_view(MacShell *s, const UiSysCountdown *cd) {
+    const CGFloat k = s->ui_scale > 0.0f ? (CGFloat)s->ui_scale : 1.0, px = s->window.backingScaleFactor;
+    const CGFloat half = ceil(((CGFloat)cd->radius + (CGFloat)cd->half_w + 1.0) * k), side = half * 2.0;
+    UiSpinView *v = [[UiSpinView alloc] initWithFrame:NSMakeRect((CGFloat)cd->x * k - half, (CGFloat)cd->y * k - half, side, side)];
+    v.wantsLayer = YES;
+    [s->metal_view addSubview:v];
+    // When the period that runs now began, by Core Animation's clock.
+    const double period = (double)cd->period, unix_now = [NSDate date].timeIntervalSince1970;
+    const double from = CACurrentMediaTime() - fmod(unix_now, period);
+
+    CAShapeLayer *arc = [CAShapeLayer layer];
+    arc.frame = NSMakeRect(0.0, 0.0, side, side);
+    arc.contentsScale = px;
+    const CGFloat way = [v.layer contentsAreFlipped] ? 1.0 : -1.0; // as in sys_spin_view
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathAddRelativeArc(path, NULL, half, half, (CGFloat)cd->radius * k, -M_PI_2 * way, 2.0 * M_PI * way);
+    arc.path = path;
+    CGPathRelease(path);
+    arc.fillColor = NULL;
+    arc.lineWidth = (CGFloat)cd->half_w * 2.0 * k;
+    arc.lineCap = kCALineCapRound;
+    CGColorRef ink = sys_ink(cd->ink), late = sys_ink(cd->late), number = sys_ink(cd->text);
+    arc.strokeColor = ink;
+    [v.layer addSublayer:arc];
+    float at[UI_SYS_COUNTDOWN_KEYS], level[UI_SYS_COUNTDOWN_KEYS];
+    const uint32_t n = ui_sys_countdown_keys(cd->period, at, level);
+    NSMutableArray *times = [NSMutableArray array], *levels = [NSMutableArray array];
+    for (uint32_t i = 0u; i < n; i++) { [times addObject:@(at[i])]; [levels addObject:@(level[i])]; }
+    sys_run_countdown(arc, @"strokeEnd", levels, times, false, cd->period, from);
+    if (cd->last > 0u) {
+        const double turn = (period - (double)cd->last) / period, move = (double)UI_SYS_COUNTDOWN_MOVE / period;
+        sys_run_countdown(arc, @"strokeColor", @[ (__bridge id)late, (__bridge id)ink, (__bridge id)ink, (__bridge id)late, (__bridge id)late ],
+                              @[ @0.0, @(move), @(turn), @(turn + move), @1.0 ], false, cd->period, from);
+    }
+
+    CALayer *face = [CALayer layer];
+    const CGFloat w = ceil((CGFloat)cd->size * k * 2.5), h = ceil((CGFloat)cd->size * k * 1.6);
+    // On whole pixels, or every digit is blurred.
+    face.frame = NSMakeRect(round((half - w / 2.0) * px) / px, round((half - h / 2.0) * px) / px, w, h);
+    face.contentsScale = px;
+    NSFont *font = [NSFont monospacedDigitSystemFontOfSize:(CGFloat)cd->size * k weight:NSFontWeightRegular];
+    NSColor *color = number ? [NSColor colorWithCGColor:number] : [NSColor labelColor];
+    NSMutableArray *faces = [NSMutableArray array], *steps = [NSMutableArray array];
+    for (uint32_t i = 0u; i < cd->period; i++) {
+        CGImageRef one = sys_number(cd->period - i, font, color, w, h, px);
+        if (!one) break;
+        [faces addObject:(__bridge id)one];
+        [steps addObject:@((double)i / period)];
+        CGImageRelease(one);
+    }
+    [steps addObject:@1.0]; // one more than the pictures: when the last one ends
+    [v.layer addSublayer:face];
+    if (faces.count == cd->period) sys_run_countdown(face, @"contents", faces, steps, true, cd->period, from);
+    CGColorRelease(ink); CGColorRelease(late); CGColorRelease(number);
+    return v;
+}
+
+// As sys_make_spins, and again when the clock was set or the Mac slept: Core Animation's stood still then.
+static void sys_make_countdowns(MacShell *s) {
+    if (!s->countdowns_told && s->countdowns.count == 0u) return;
+    if (!s->window || !s->metal_view) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (NSView *v in s->countdowns) [v removeFromSuperview];
+    s->countdowns = [NSMutableArray array];
+    UiSysReader r = ui_sys_reader(s->countdowns_told.bytes, s->countdowns_told.length);
+    UiSysCountdown cd;
+    while (s->countdowns_told && ui_sys_countdown(&r, &cd)) [s->countdowns addObject:sys_countdown_view(s, &cd)];
+    [CATransaction commit];
+}
+
+static uint64_t sys_set_countdowns(uint64_t host, const uint8_t *data, uint64_t len) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->window || !s->metal_view) return 0u;
+    s->countdowns_told = len > 0u ? [NSData dataWithBytes:data length:len] : nil;
+    sys_make_countdowns(s);
+    return 1u;
+}
+
+// ---- Alerts ----
+
+@interface UiAlertField : NSTextField <NSTextFieldDelegate>
+@property(nonatomic) uint32_t rev;
+@end
+
+@implementation UiAlertField
+- (void)tell {
+    const char *text = self.stringValue.UTF8String;
+    if (text) (void)ui_system_emit_alert_text(self.rev, (const uint8_t *)text, strlen(text));
+}
+- (void)controlTextDidChange:(NSNotification *)n {
+    (void)n;
+    [self tell];
+}
+@end
+
+static void sys_enable_buttons(MacShell *s, uint32_t enabled) {
+    NSArray<NSButton *> *buttons = s->alert.buttons;
+    for (NSUInteger i = 0; i < buttons.count && i < UI_SYS_MAX_ALERT_BUTTONS; i++) buttons[i].enabled = (enabled >> s->alert_order[i] & 1u) != 0u;
+}
+
+static void sys_end_alert(MacShell *s) {
+    NSAlert *old = s->alert;
+    s->alert = nil; // first: its handler then says nothing
+    if (old && s->window.attachedSheet == old.window) [s->window endSheet:old.window returnCode:NSModalResponseStop];
+}
+
+static uint64_t sys_set_alert(uint64_t host, const uint8_t *data, uint64_t len) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->window || !s->metal_view) return 0u;
+    if (len == 0u) {
+        sys_end_alert(s);
+        return 1u;
+    }
+    UiSysReader r = ui_sys_reader(data, len);
+    UiSysAlert al;
+    if (!ui_sys_alert(&r, &al)) return 0u;
+    if (s->alert_rev == al.rev) { // perhaps answered already, and the app has yet to hear it
+        sys_enable_buttons(s, al.enabled);
+        return 1u;
+    }
+    sys_end_alert(s);
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = sys_nsstring(al.title);
+    alert.informativeText = sys_nsstring(al.text);
+    // AppKit puts the first at the right and goes on to the left, where Cancel belongs.
+    uint32_t n = 0u;
+    for (uint32_t pass = 0u; pass < 2u; pass++) {
+        for (uint32_t i = 0u; i < al.buttons; i++) {
+            if ((al.role[i] == UI_SYS_BUTTON_CANCEL) != (pass == 1u)) continue;
+            NSButton *b = [alert addButtonWithTitle:sys_nsstring(al.name[i])];
+            // Its own guess goes by the place and by the English word.
+            const bool enter = al.role[i] == UI_SYS_BUTTON_DEFAULT || (al.buttons == 1u && al.role[i] == UI_SYS_BUTTON_PLAIN);
+            b.keyEquivalent = enter ? @"\r" : al.role[i] == UI_SYS_BUTTON_CANCEL ? @"\033" : @"";
+            if (al.role[i] == UI_SYS_BUTTON_DESTRUCTIVE) b.hasDestructiveAction = YES;
+            s->alert_order[n++] = i;
+        }
+    }
+    if (al.field) {
+        UiAlertField *field = [[UiAlertField alloc] initWithFrame:NSMakeRect(0.0, 0.0, 204.0, 24.0)];
+        field.rev = al.rev;
+        field.stringValue = sys_nsstring(al.value);
+        field.placeholderString = sys_nsstring(al.label);
+        [field setAccessibilityLabel:sys_nsstring(al.label)];
+        field.delegate = field;
+        alert.accessoryView = field;
+        alert.window.initialFirstResponder = field;
+    }
+    s->alert = alert;
+    s->alert_rev = al.rev;
+    sys_enable_buttons(s, al.enabled);
+    const uint32_t rev = al.rev;
+    NSWindow *win = s->window;
+    // Not inside Blood's update: AppKit may run its loop while the sheet comes down.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        {
+            BORROW_SHELL(now, host);
+            if (!now || now->alert != alert) return;
+        }
+        [alert beginSheetModalForWindow:win completionHandler:^(NSModalResponse code) {
+            uint32_t button = UI_SYS_MAX_ALERT_BUTTONS;
+            {
+                BORROW_SHELL(then, host);
+                if (!then || then->alert != alert) return; // the app took it down
+                if (code >= NSAlertFirstButtonReturn && code < NSAlertFirstButtonReturn + (NSModalResponse)then->alert.buttons.count)
+                    button = then->alert_order[code - NSAlertFirstButtonReturn];
+                then->alert = nil;
+            }
+            if (button == UI_SYS_MAX_ALERT_BUTTONS) return;
+            // What an input method still held is in the field by now.
+            if ([alert.accessoryView isKindOfClass:[UiAlertField class]]) [(UiAlertField *)alert.accessoryView tell];
+            (void)ui_system_emit_alert(rev, button);
+        }];
+    });
+    return 1u;
+}
+
+// ---- The caret at rest ----
+
+static void sys_caret_key(MacShell *s, bool key) {
+    // As a text field of the system's: none in a window that does not get the keys.
+    s->caret.displayMode = key ? NSTextInsertionIndicatorDisplayModeAutomatic : NSTextInsertionIndicatorDisplayModeHidden;
+}
+
+// Shows it where the last message says, if it is shown at all: for another zoom or display too.
+static void sys_put_caret(MacShell *s) {
+    [s->caret_view removeFromSuperview];
+    s->caret_view = nil;
+    s->caret = nil;
+    if (!s->caret_told || !s->window || !s->metal_view) return;
+    UiSysReader r = ui_sys_reader(s->caret_told.bytes, s->caret_told.length);
+    UiSysCaret ct;
+    if (!ui_sys_caret(&r, &ct)) return;
+    const CGFloat k = s->ui_scale > 0.0f ? (CGFloat)s->ui_scale : 1.0;
+    NSRect at = NSMakeRect((CGFloat)ct.rect[0] * k, (CGFloat)ct.rect[1] * k, (CGFloat)ct.rect[2] * k, (CGFloat)ct.rect[3] * k);
+    NSView *root = s->window.contentView;
+    if (ct.overlay == 1u) at = [root convertRect:at fromView:s->metal_view];
+    UiCaretBox *v = [[UiCaretBox alloc] initWithFrame:at];
+    v.wantsLayer = YES;
+    NSTextInsertionIndicator *caret = [[NSTextInsertionIndicator alloc] initWithFrame:v.bounds];
+    CGColorRef ink = sys_ink(ct.ink);
+    NSColor *color = ink ? [NSColor colorWithCGColor:ink] : nil;
+    if (color) caret.color = color;
+    CGColorRelease(ink);
+    [v addSubview:caret];
+    if (ct.overlay == 1u) {
+        // Above Blood's overlay layer, which lies over what is in the metal view.
+        v.autoresizingMask = NSViewMinYMargin;
+        [root addSubview:v positioned:NSWindowAbove relativeTo:nil];
+        sys_stack(s, root);
+    } else {
+        [s->metal_view addSubview:v];
+    }
+    s->caret_view = v;
+    s->caret = caret;
+    sys_caret_key(s, s->window.isKeyWindow);
+}
+
+static void sys_make_caret(MacShell *s) {
+    if (s->caret_view) sys_put_caret(s);
+}
+
+static uint64_t sys_set_caret(uint64_t host, const uint8_t *data, uint64_t len) {
+    uint32_t rev = 0u;
+    {
+        BORROW_SHELL(s, host);
+        if (!s || s->headless || !s->window || !s->metal_view) return 0u;
+        [s->caret_view removeFromSuperview];
+        s->caret_view = nil;
+        s->caret = nil;
+        s->caret_told = len > 0u ? [NSData dataWithBytes:data length:len] : nil;
+        if (len == 0u) return 1u;
+        UiSysReader r = ui_sys_reader(data, len);
+        rev = ui_sys_u32(&r);
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)UI_SYS_CARET_REST_NS), dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            {
+                BORROW_SHELL(s, host);
+                if (!s || !s->caret_told || s->caret_view) return;
+                UiSysReader r = ui_sys_reader(s->caret_told.bytes, s->caret_told.length);
+                if (ui_sys_u32(&r) != rev) return;
+                sys_put_caret(s);
+                if (!s->caret_view) return;
+            }
+            // Over Blood's own, which goes with its next frame.
+            (void)ui_system_emit_caret(host, rev);
+        }
+    });
     return 1u;
 }
 
@@ -1144,10 +1546,27 @@ static uint64_t sys_date_field(uint64_t host, const uint8_t *data, uint64_t len)
         if (!s || s->headless || !s->surface_boxes) return 0u;
         NSView *content = ((UiSurfaceBox *)s->surface_boxes[@(slot)]).content;
         if ([content isKindOfClass:[UiSysDateView class]]) view = (UiSysDateView *)content;
+        if (view && len > 4u) ((UiSurfaceBox *)s->surface_boxes[@(slot)]).ends = NO;
         // A slot the app filled itself stays the app's.
         else if (content) return 0u;
     }
-    if (len == 4u) return view ? blood_mac_surface_attach(host, slot, NULL) : 0u;
+    if (len == 4u) {
+        if (!view) return 0u;
+        BORROW_SHELL(s, host);
+        UiSurfaceBox *box = s ? (UiSurfaceBox *)s->surface_boxes[@(slot)] : nil;
+        if (!box) return 0u;
+        // It may still fade out with the box round it; sys_set_surfaces takes it out then. No frame
+        // may come, as in a window that is covered: at the latest in a second.
+        box.ends = YES;
+        if (box.isHidden) sys_take_out_ended(s);
+        else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            BORROW_SHELL(now, host);
+            if (!now || !box.ends || now->surface_boxes[@(slot)] != box) return;
+            box.leaving = NO;
+            sys_take_out_ended(now);
+        });
+        return 1u;
+    }
     uint32_t year = ui_sys_u32(&r), month = ui_sys_u32(&r), day = ui_sys_u32(&r);
     NSString *label = sys_nsstring(ui_sys_str(&r));
     bool fresh = view == nil;
@@ -1201,6 +1620,7 @@ static uint64_t sys_frame_name(uint64_t host, const uint8_t *data, uint64_t len)
         if (s->ui_scale > 0.0f) k = (double)s->ui_scale;
     }
     (void)[win setFrameUsingName:name];
+    START_STEP("the window where it was left");
     if (![win setFrameAutosaveName:name]) return 0u;
     NSSize size = [win contentRectForFrameRect:win.frame].size;
     return (uint64_t)lround(size.width / k) << 32 | (uint64_t)lround(size.height / k);
@@ -1286,6 +1706,9 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
             }
             case UI_SYS_SURFACES:      return sys_set_surfaces(host, data, len);
             case UI_SYS_SPINS:         return sys_set_spins(host, data, len);
+            case UI_SYS_COUNTDOWNS:    return sys_set_countdowns(host, data, len);
+            case UI_SYS_ALERT:         return sys_set_alert(host, data, len);
+            case UI_SYS_CARET:         return sys_set_caret(host, data, len);
             case UI_SYS_FRAME_NAME:    return sys_frame_name(host, data, len);
             case UI_SYS_FOCUS_SURFACE: return sys_focus_surface(host, data, len);
             case UI_SYS_DRAG_FILE:     return len > 0u ? sys_drag_file(host, data, len) : 0u;

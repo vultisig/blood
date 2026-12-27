@@ -27,11 +27,11 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #include "ui_host_abi.h"
 
 // Taken numbers. Add a new one here first, in the range of its topic; `set` and `get` share them.
-//   Keys    1..31  system: 1..14 set, 16..21 get; 15 and 22..31 are free
+//   Keys    1..31  system: 1..15 set, 16..21 get; 22..31 are free
 //           32..63 accessibility and input: 32, 33
 //           64..95 frame recorder: 64..67
-//           96..127 motion that the host carries out: 96
-//   Records (UI_SYS_EV_*) 1..10
+//           96..127 motion that the host carries out: 96..98
+//   Records (UI_SYS_EV_*) 1..13
 //   Events of the inbox (ui_host_abi.h, ui_inbox.h, window/core.blood) 1..21 and 256; 22 is set
 //           aside for accessibility, 23 for secure text; the runner's own 0x4002
 // system_host_test.c does not compile when two keys are the same.
@@ -55,6 +55,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_PICTURE        12u // the bytes of a PNG, JPEG, ...; answers token | UI_PICTURE_* << 32
 #define UI_SYS_PICTURE_FORGET 13u // key | token << 32, no data; token 0 for all
 #define UI_SYS_DATE_FIELD    14u // u32 slot, u32 year, u32 month, u32 day, str label; the slot alone takes it away
+#define UI_SYS_ALERT         15u // UiSysAlert; nothing: none. Without data too it answers whether the host can
 #define UI_SYS_FIELD_TEXT    32u // UTF-8: the focused field's text, for the input method; never a secure field's
 #define UI_SYS_FIELD_TEXT_MAX 4096u
 #define UI_SYS_FORGET_TEXTS  34u // no data: drop the words that the text caches hold
@@ -69,7 +70,9 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 // UI_SYS_FRAME_TIME_BYTES a frame, oldest first, taken once copied: as many whole ones as fit in
 // `cap`, and the bytes copied are returned.
 #define UI_SYS_FRAME_TIMES 66u
-#define UI_SYS_SPINS        96u // arcs that turn by themselves, UiSysSpin each; without data: none, and answers whether the host can
+#define UI_SYS_SPINS        96u // strokes that move by themselves, UiSysSpin each; without data: none, and answers whether the host can
+#define UI_SYS_COUNTDOWNS   97u // seconds left that run by themselves, UiSysCountdown each; without data: none, and answers whether the host can
+#define UI_SYS_CARET        98u // UiSysCaret, or nothing: none. Without data too it answers whether the host can
 #define UI_SYS_FRAME_WANTED 67u // 1 when BLOOD_UI_FRAMES names a file
 #define UI_SYS_FRAME_TIME_BYTES 24u // u64 frame number, u64 ns when shown (0: not known, all ones: never, one less: UI_FRAME_UNCHANGED), u64 ns on the GPU
 #define UI_SYS_PICTURE_BYTES 20u // key | token << 32: taken once copied
@@ -95,6 +98,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_OP_HELP      6u // str title: a submenu the system adds its help search to
 #define UI_SYS_ITEM_ENABLED 1u
 #define UI_SYS_ITEM_CHECKED 2u
+#define UI_SYS_ITEM_AT_POINT 4u // a pop-up menu opens with it at the point
 #define UI_SYS_MENU_DEPTH   8u
 
 #define UI_SYS_ROLE_ABOUT         1u
@@ -128,6 +132,9 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_EV_REOPEN       8u // u8 1 when a window is showing (Dock click, second launch)
 #define UI_SYS_EV_QUIT         9u // the app is asked to quit and no window is open
 #define UI_SYS_EV_DATE         10u // u32 slot, u32 year, u32 month, u32 day, u32 u32 host low, high
+#define UI_SYS_EV_ALERT        12u // u32 rev, u32 button
+#define UI_SYS_EV_ALERT_TEXT   13u // u32 rev, str what the field holds
+#define UI_SYS_EV_CARET        11u // u32 rev, u32 u32 host low, high: the host shows the caret of place `rev`
 
 #define UI_LOOK_DARK            1u
 #define UI_LOOK_REDUCE_MOTION   2u
@@ -135,14 +142,19 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_LOOK_LESS_CLEAR      8u // reduce transparency
 
 // One placed slot: u32 slot, u32 flags, f32 x y w h, f32 radius, f32 clip x y w h, u32 0.
-#define UI_SYS_SURFACE_BYTES   48u
+#define UI_SYS_SURFACE_BYTES   52u
 #define UI_SYS_SURFACE_VISIBLE 1u
 #define UI_SYS_SURFACE_CLIPPED 2u
+#define UI_SYS_SURFACE_LEAVING 8u // fades out; seen only
 #define UI_SYS_SURFACE_OVERLAY 4u // inside a `Style.overlay` box: above what Blood draws as overlay
 #define UI_SYS_MAX_SURFACES    64u
 #define UI_SYS_MAX_SPINS       16u
 #define UI_SYS_FILL_MIN_NS     50000000uLL
 #define UI_SYS_FILL_MAX_NS     3600000000000uLL
+#define UI_SYS_MAX_COUNTDOWNS  16u
+#define UI_SYS_COUNTDOWN_MAX_S 120u // the host keeps a picture of each number
+#define UI_SYS_COUNTDOWN_KEYS  (2u * UI_SYS_COUNTDOWN_MAX_S + 1u)
+#define UI_SYS_COUNTDOWN_MOVE  0.25f // of a second: how long the arc takes to its new place
 
 #define UI_SYS_MAX_BYTES   (1u << 20) // one message or payload
 #define UI_SYS_MAX_QUEUED  256u       // events not yet read
@@ -189,15 +201,57 @@ typedef struct UiSysSurface {
     float    rect[4];
     float    radius;
     float    clip[4];
+    float    alpha;
+    float    scale; // `rect` is the view's own size times this
 } UiSysSurface;
 
-// In points of the window from its top left, and radians, clockwise as seen. It turns from `a0` to `a1`
-// at time 0 of blood_ui_now_ns, or if `fill_ns` is not 0 fills up from `a0` to `a1` once in each such
-// time, counted from 0 too. `ink` is linear sRGB, premultiplied.
+#define UI_SYS_TURNS    0u // an arc turns by `rate` radians a second, clockwise as seen
+#define UI_SYS_FILLS    1u // an arc fills up from its first angle once every `period_ns`
+#define UI_SYS_RUNS_ARC 2u // a window of an arc, `part` of its length, runs along it and off its end
+#define UI_SYS_RUNS     3u // the same along a line or a quadratic curve
+
+// In points of the window from its top left, and radians. `at`: centre, radius, first and last angle
+// of an arc, or the three points of a curve. Angles are those at time 0 of blood_ui_now_ns, periods
+// count from there, and a window has come `gone` of its way then. `ink` is linear sRGB, premultiplied.
 typedef struct UiSysSpin {
-    float x, y, radius, half_w, a0, a1, rad_per_s, ink[4];
-    uint64_t fill_ns;
+    uint32_t kind;
+    float at[6], half_w, ink[4], rate, part, gone;
+    uint64_t period_ns;
 } UiSysSpin;
+
+// The seconds left of a period that starts at every multiple of `period` in Unix time, as those of
+// one-time codes do: an arc that runs back from the top, round once at the full period, and the number
+// at its centre. The arc is in `late` for the last `last` seconds and in `ink` before, the number always
+// in `text`. Points of the window; inks linear sRGB, premultiplied.
+typedef struct UiSysCountdown {
+    float x, y, radius, half_w, size, ink[4], late[4], text[4];
+    uint32_t period, last;
+} UiSysCountdown;
+
+// Where the caret stands, in points of the window. After UI_SYS_CARET_REST_NS without another one the
+// host may show its own there, and says so with UI_SYS_EV_CARET. `ink` linear sRGB, premultiplied.
+#define UI_SYS_CARET_BYTES   40u
+#define UI_SYS_CARET_REST_NS 500000000uLL
+typedef struct UiSysCaret {
+    uint32_t rev, overlay; // 1: in a `Style.overlay` box
+    float    rect[4], ink[4];
+} UiSysCaret;
+
+#define UI_SYS_MAX_ALERT_BUTTONS 4u
+#define UI_SYS_BUTTON_PLAIN       0u
+#define UI_SYS_BUTTON_DEFAULT     1u // Return
+#define UI_SYS_BUTTON_CANCEL      2u // Esc
+#define UI_SYS_BUTTON_DESTRUCTIVE 3u
+// u32 rev, u32 enabled (a bit a button), str value, str title, str text, u8 1 with a field, str the
+// field's label, u8 how many buttons, for each u8 UI_SYS_BUTTON_* and str title. The same rev again
+// changes `enabled` alone.
+typedef struct UiSysAlert {
+    uint32_t rev, enabled, buttons;
+    UiSysStr value, title, text, label;
+    bool     field;
+    uint8_t  role[UI_SYS_MAX_ALERT_BUTTONS];
+    UiSysStr name[UI_SYS_MAX_ALERT_BUTTONS];
+} UiSysAlert;
 
 // Supplied by the host. `set` sees only messages ui_system_check accepted; `wake` makes the
 // app's event wait return, after an event was queued.
@@ -326,7 +380,7 @@ static inline bool ui_sys_item(UiSysReader *r, UiSysItem *out) {
             out->key = ui_sys_u32(r);
             out->symbol = ui_sys_str(r);
             out->title = ui_sys_str(r);
-            if (out->flags > (UI_SYS_ITEM_ENABLED | UI_SYS_ITEM_CHECKED) || out->mods > 15u ||
+            if (out->flags > (UI_SYS_ITEM_ENABLED | UI_SYS_ITEM_CHECKED | UI_SYS_ITEM_AT_POINT) || out->mods > 15u ||
                 out->key > 0xFFFFu || (out->key >= 0xD800u && out->key < 0xE000u) || out->title.len == 0u) r->bad = true;
             break;
         case UI_SYS_OP_SEPARATOR:
@@ -354,25 +408,98 @@ static inline bool ui_sys_surface(UiSysReader *r, UiSysSurface *out) {
     for (int i = 0; i < 4; i++) out->rect[i] = ui_sys_f32(r);
     out->radius = ui_sys_f32(r);
     for (int i = 0; i < 4; i++) out->clip[i] = ui_sys_f32(r);
-    if (ui_sys_u32(r) != 0u || out->flags > 7u || out->rect[2] < 0.0f || out->rect[3] < 0.0f ||
+    out->alpha = ui_sys_f32(r);
+    out->scale = ui_sys_f32(r);
+    if (out->flags > 15u || !(out->alpha >= 0.0f && out->alpha <= 1.0f) || !(out->scale > 0.0f) || out->rect[2] < 0.0f || out->rect[3] < 0.0f ||
         out->radius < 0.0f || out->clip[2] < 0.0f || out->clip[3] < 0.0f) r->bad = true;
     return !r->bad;
 }
 
 static inline bool ui_sys_spin(UiSysReader *r, UiSysSpin *out) {
     if (r->bad || r->at == r->end) return false;
-    float v[11];
-    for (int i = 0; i < 11; i++) v[i] = ui_sys_f32(r);
-    uint64_t fill_ns = ui_sys_u32(r);
-    fill_ns |= (uint64_t)ui_sys_u32(r) << 32;
+    out->kind = ui_sys_u32(r);
+    for (int i = 0; i < 6; i++) out->at[i] = ui_sys_f32(r);
+    out->half_w = ui_sys_f32(r);
+    for (int i = 0; i < 4; i++) out->ink[i] = ui_sys_f32(r);
+    out->rate = ui_sys_f32(r);
+    out->part = ui_sys_f32(r);
+    out->gone = ui_sys_f32(r);
+    out->period_ns = ui_sys_u32(r);
+    out->period_ns |= (uint64_t)ui_sys_u32(r) << 32;
     if (r->bad) return false;
-    *out = (UiSysSpin){ v[0], v[1], v[2], v[3], v[4], v[5], v[6], { v[7], v[8], v[9], v[10] }, fill_ns };
-    float speed = out->rad_per_s < 0.0f ? -out->rad_per_s : out->rad_per_s;
-    bool ok = out->radius > 0.0f && out->half_w > 0.0f && out->a1 > out->a0 &&
-              (fill_ns == 0u ? speed >= 0.1f && speed <= 100.0f : speed == 0.0f && fill_ns >= UI_SYS_FILL_MIN_NS && fill_ns <= UI_SYS_FILL_MAX_NS);
+    const float speed = out->rate < 0.0f ? -out->rate : out->rate;
+    const bool runs = out->kind == UI_SYS_RUNS || out->kind == UI_SYS_RUNS_ARC;
+    bool ok = out->kind <= UI_SYS_RUNS && out->half_w > 0.0f;
+    if (out->kind != UI_SYS_RUNS) ok = ok && out->at[2] > 0.0f && out->at[4] > out->at[3];
+    if (out->kind == UI_SYS_TURNS) ok = ok && speed >= 0.1f && speed <= 100.0f && out->period_ns == 0u;
+    else ok = ok && speed == 0.0f && out->period_ns >= UI_SYS_FILL_MIN_NS && out->period_ns <= UI_SYS_FILL_MAX_NS;
+    ok = ok && (runs ? out->part > 0.0f && out->part <= 1.0f && out->gone >= 0.0f && out->gone <= 1.0f : out->part == 0.0f && out->gone == 0.0f);
     for (int i = 0; i < 4; i++) ok = ok && out->ink[i] >= 0.0f && out->ink[i] <= 1.0f;
     if (!ok) r->bad = true;
     return ok;
+}
+
+static inline bool ui_sys_countdown(UiSysReader *r, UiSysCountdown *out) {
+    if (r->bad || r->at == r->end) return false;
+    float v[17];
+    bool ok = true;
+    for (int i = 0; i < 17; i++) v[i] = ui_sys_f32(r);
+    *out = (UiSysCountdown){ v[0], v[1], v[2], v[3], v[4], { v[5], v[6], v[7], v[8] }, { v[9], v[10], v[11], v[12] }, { v[13], v[14], v[15], v[16] }, 0u, 0u };
+    out->period = ui_sys_u32(r);
+    out->last = ui_sys_u32(r);
+    for (int i = 5; i < 17; i++) ok = ok && v[i] >= 0.0f && v[i] <= 1.0f;
+    ok = ok && out->radius > 0.0f && out->half_w > 0.0f && out->size > 0.0f && out->size <= 100.0f &&
+         out->period >= 2u && out->period <= UI_SYS_COUNTDOWN_MAX_S && out->last < out->period;
+    if (!ok) r->bad = true;
+    return !r->bad;
+}
+
+static inline bool ui_sys_alert(UiSysReader *r, UiSysAlert *out) {
+    *out = (UiSysAlert){ 0 };
+    out->rev = ui_sys_u32(r);
+    out->enabled = ui_sys_u32(r);
+    out->value = ui_sys_str(r);
+    out->title = ui_sys_str(r);
+    out->text = ui_sys_str(r);
+    uint8_t field = ui_sys_u8(r);
+    out->field = field == 1u;
+    out->label = ui_sys_str(r);
+    out->buttons = ui_sys_u8(r);
+    if (r->bad || field > 1u || out->title.len == 0u || out->buttons == 0u || out->buttons > UI_SYS_MAX_ALERT_BUTTONS) { r->bad = true; return false; }
+    for (uint32_t i = 0u; i < out->buttons; i++) {
+        out->role[i] = ui_sys_u8(r);
+        out->name[i] = ui_sys_str(r);
+        if (out->role[i] > UI_SYS_BUTTON_DESTRUCTIVE || out->name[i].len == 0u) r->bad = true;
+    }
+    if (out->enabled >> out->buttons != 0u || r->at != r->end) r->bad = true;
+    return !r->bad;
+}
+
+static inline bool ui_sys_caret(UiSysReader *r, UiSysCaret *out) {
+    out->rev = ui_sys_u32(r);
+    out->overlay = ui_sys_u32(r);
+    for (int i = 0; i < 4; i++) out->rect[i] = ui_sys_f32(r);
+    for (int i = 0; i < 4; i++) out->ink[i] = ui_sys_f32(r);
+    bool ok = out->overlay <= 1u && out->rect[2] > 0.0f && out->rect[3] > 0.0f;
+    for (int i = 0; i < 4; i++) ok = ok && out->ink[i] >= 0.0f && out->ink[i] <= 1.0f;
+    if (!ok) r->bad = true;
+    return !r->bad;
+}
+
+// The arc's way through one period: how much of it is seen (`level`, 1 all round) at each `at`, 0 to 1
+// of the period, and in a straight line between. Returns how many, UI_SYS_COUNTDOWN_KEYS at most.
+static inline uint32_t ui_sys_countdown_keys(uint32_t period, float *at, float *level) {
+    uint32_t n = 0u;
+    const float p = (float)period;
+    for (uint32_t k = 0u; k < period; k++) {
+        at[n] = (float)k / p;
+        level[n++] = k == 0u ? 1.0f / p : (float)(period - k + 1u) / p;
+        at[n] = ((float)k + UI_SYS_COUNTDOWN_MOVE) / p;
+        level[n++] = (float)(period - k) / p;
+    }
+    at[n] = 1.0f;
+    level[n++] = 1.0f / p;
+    return n;
 }
 
 // The name becomes one component of a path the receiver chose.
@@ -408,7 +535,7 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
     if (key == UI_SYS_FIELD_TEXT) return len <= UI_SYS_FIELD_TEXT_MAX;
     if (key == UI_SYS_CARET_MOVED || key == UI_SYS_FORGET_TEXTS) return len == 0u;
     if (key == UI_SYS_TEXT_AREA) return len == 8u || len >= 32u; // The area itself checks the rest, against the text it has.
-    if (len == 0u) return (key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE) || key == UI_SYS_FRAME_LOG || key == UI_SYS_SPINS;
+    if (len == 0u) return (key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE) || key == UI_SYS_FRAME_LOG || key == UI_SYS_SPINS || key == UI_SYS_COUNTDOWNS || key == UI_SYS_CARET || key == UI_SYS_ALERT;
     // A name for the user's settings: letters, digits, '.', '-' and '_'.
     if (key == UI_SYS_FRAME_NAME) {
         UiSysStr name = ui_sys_str(&r);
@@ -456,6 +583,20 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
             UiSysSpin sp;
             uint32_t n = 0u;
             while (ui_sys_spin(&r, &sp)) if (++n > UI_SYS_MAX_SPINS) return false;
+            return !r.bad;
+        }
+        case UI_SYS_ALERT: {
+            UiSysAlert al;
+            return ui_sys_alert(&r, &al);
+        }
+        case UI_SYS_CARET: {
+            UiSysCaret ct;
+            return ui_sys_caret(&r, &ct) && r.at == r.end;
+        }
+        case UI_SYS_COUNTDOWNS: {
+            UiSysCountdown cd;
+            uint32_t n = 0u;
+            while (ui_sys_countdown(&r, &cd)) if (++n > UI_SYS_MAX_COUNTDOWNS) return false;
             return !r.bad;
         }
         case UI_SYS_FOCUS_SURFACE:
@@ -578,6 +719,25 @@ static inline bool ui_system_emit_date(uint64_t host, uint32_t slot, uint32_t ye
     at = sys_put_u32(sys_put_u32(at, month), day);
     sys_put_u32(sys_put_u32(at, (uint32_t)host), (uint32_t)(host >> 32));
     return sys_emit(head, sizeof(head), NULL, 0u, false);
+}
+
+static inline bool ui_system_emit_caret(uint64_t host, uint32_t rev) {
+    uint8_t head[13] = { UI_SYS_EV_CARET };
+    sys_put_u32(sys_put_u32(sys_put_u32(head + 1, rev), (uint32_t)host), (uint32_t)(host >> 32));
+    return sys_emit(head, sizeof(head), NULL, 0u, false);
+}
+
+static inline bool ui_system_emit_alert(uint32_t rev, uint32_t button) {
+    uint8_t head[9] = { UI_SYS_EV_ALERT };
+    sys_put_u32(sys_put_u32(head + 1, rev), button);
+    return sys_emit(head, sizeof(head), NULL, 0u, false);
+}
+
+static inline bool ui_system_emit_alert_text(uint32_t rev, const uint8_t *text, uint64_t len) {
+    uint8_t head[9] = { UI_SYS_EV_ALERT_TEXT };
+    sys_put_u32(sys_put_u32(head + 1, rev), 0u);
+    if (len == 0u) return sys_emit(head, 9u, NULL, 0u, false); // cleared
+    return sys_emit(head, 5u, text, len, true);
 }
 
 static inline bool ui_system_emit_reopen(bool visible) {

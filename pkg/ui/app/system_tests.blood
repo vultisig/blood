@@ -6,7 +6,7 @@ namespace ui.app
 priv enum SWin { Main }
 
 @derive(Eq, Show)
-priv enum SMsg { Copy { row: u32 }, Lock, Closed, Sys { ev: ui.SystemEvent }, Tick, Drag { kind: ui.DragKind }, Over { item: str }, Left, Put { item: str }, QuitNow }
+priv enum SMsg { Typed { text: str }, Deleted, Kept, Copy { row: u32 }, Lock, Closed, Sys { ev: ui.SystemEvent }, Tick, Drag { kind: ui.DragKind }, Over { item: str }, Left, Put { item: str }, QuitNow }
 
 priv struct SApp {
     row: u32 = 7u32
@@ -510,5 +510,162 @@ test "a native view that takes the keyboard while a field is being drag-selected
             k_point(mut r, mut s, ui.engine.EV_UP, 8i32)
             assert r.live[0u64].session.scene.eph.focus == ui.key("pw")
         }
+    }
+}
+
+priv struct Asking { ask: u32 = 1u32, typed: str = "", got: Vec<SMsg> = [], windows: u64 = 0u64 }
+
+priv fn a_alert(s: Asking) -> ui.Alert<SMsg> {
+    if s.ask == 2u32 { return ui.Alert<SMsg> { title: "Error", text: "It failed.", buttons: [ui.AlertButton { title: "OK", role: .Default, msg: .Closed }] } }
+    ui.Alert<SMsg> {
+        title: "Delete vault", text: "Only a backup brings it back."
+        buttons: [ui.AlertButton { title: "Delete vault", role: .Destructive, enabled: s.typed == "DELETE", msg: .Deleted }, ui.AlertButton { title: "Cancel", role: .Cancel, msg: .Kept }]
+        field: .Some(ui.AlertField { label: "Type DELETE", value: s.typed.clone() })
+    }
+}
+priv fn a_shell(s: Asking, mut sh: ui.app.Shell<SWin, SMsg>) {
+    sh.window(.Main, "Notes", 400.0, 300.0)
+    sh.on_quit(.Tick)
+    if s.ask != 0u32 { sh.alert(a_alert(s)) }
+    sh.on_system { ev => .Sys { ev: ev.clone() } }
+}
+priv fn a_update(mut s: Asking, move msg: SMsg, mut _c: ui.Cmds<SMsg>) {
+    if msg is .Sys { ev: .AlertText { text } } { s.typed = text.clone() }
+    s.got.push(move msg)
+}
+priv fn a_draw(_w: SWin, _s: Asking, mut _v: ui.View<SMsg>) {}
+
+/// As a Mac that shows the alert: what the host answered is not known here, so it is set.
+priv fn shown(mut r: ui.app.Runner<SWin, SMsg>, s: Asking) needs { ui.WindowHost } {
+    r.sh.clear()
+    r.sh.last_win = .Some(0u64)
+    r.sh.items.clear()
+    a_declare(s, mut r.sh)
+    reconcile_alert(mut r)
+    if r.sh.system.alert.on { r.system.alert_done = r.system.alert_rev == 0u32 }
+}
+priv fn a_declare(s: Asking, mut sh: ui.app.Shell<SWin, SMsg>) { a_shell(s, mut sh) }
+
+test "an alert is sent once, again when a button may be pressed, and another question is another one" {
+    provide { ui.WindowHost } {
+        if ui.engine.host_has_system() { return }
+        let r = ui.app.Runner.open<SWin, SMsg>()
+        defer r.close()
+        let s = Asking {}
+        shown(mut r, s)
+        let first = r.system.alert_rev
+        assert first != 0u32 && r.system.alert_enabled == 2u32 && r.system.alert_msgs.len() == 2u64
+        r.system.out.clear()
+        shown(mut r, s)
+        assert r.system.out.is_empty() && r.system.alert_rev == first
+        // What is typed alone sends nothing: the alert has it already.
+        s.typed = "DELET"
+        shown(mut r, s)
+        assert r.system.out.is_empty() && r.system.alert_rev == first
+        s.typed = "DELETE"
+        shown(mut r, s)
+        assert !r.system.out.is_empty() && r.system.alert_rev == first && r.system.alert_enabled == 3u32
+        s.ask = 2u32
+        shown(mut r, s)
+        assert r.system.alert_rev != first && r.system.alert_msgs.len() == 1u64
+        s.ask = 0u32
+        shown(mut r, s)
+        assert r.system.alert_done && r.system.alert.is_empty()
+        // The same question asked again later is shown again.
+        s.ask = 2u32
+        let last = r.system.alert_rev
+        shown(mut r, s)
+        assert r.system.alert_rev != last && !r.system.alert_done
+    }
+}
+
+test "an alert's answer comes after what was typed before it, once, and an old alert's counts for nothing" {
+    provide { ui.WindowHost } {
+        if ui.engine.host_has_system() { return }
+        let r = ui.app.Runner.open<SWin, SMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0u64)
+        let s = Asking {}
+        assert r.next(mut s, a_shell, a_draw, a_update)
+        r.system.alert_done = false
+        let rev = r.system.alert_rev
+        take_system(mut r, .AlertText { rev: rev + 1u32, text: "old" })
+        take_system(mut r, .Alert { rev: rev + 1u32, button: 0u32 })
+        take_system(mut r, .Alert { rev, button: 2u32 })
+        assert r.system.queue.is_empty() && r.system.alert_answer.is_empty()
+        take_system(mut r, .AlertText { rev, text: "DELETE" })
+        take_system(mut r, .Alert { rev, button: 0u32 })
+        take_system(mut r, .Alert { rev, button: 1u32 })
+        s.got.clear()
+        s.ask = 0u32
+        assert r.next(mut s, a_shell, a_draw, a_update)
+        assert s.got.len() == 2u64 && s.got[0u64] == .Sys { ev: .AlertText { text: "DELETE" } } && s.got[1u64] == .Deleted
+        // Answered and still declared, it does not come back.
+        s.ask = 1u32
+        s.typed = ""
+        shown(mut r, s)
+        r.system.alert_done = true
+        let now = r.system.alert_rev
+        // Not for a button that may be pressed now, either.
+        s.typed = "DELETE"
+        r.system.out.clear()
+        r.sh.clear()
+        a_declare(s, mut r.sh)
+        reconcile_alert(mut r)
+        assert r.system.alert_rev == now && r.system.alert_done && r.system.out.is_empty()
+    }
+}
+
+priv const ALERT: str = "07000000020000000300000044454c0c00000044656c657465207661756c741d0000004f6e6c792061206261636b7570206272696e6773206974206261636b2e010b000000547970652044454c45544502030c00000044656c657465207661756c74020600000043616e63656c"
+
+test "an alert crosses as the hosts read it, and an item meant for the point says so" {
+    let sh = ui.app.Shell.new<SWin, SMsg>()
+    sh.last_win = .Some(0u64)
+    sh.alert(a_alert(Asking { typed: "DEL" }))
+    let m: Vec<u8> = []
+    ui.engine.sys_put_u32(mut m, 7u32)
+    ui.engine.sys_put_u32(mut m, sh.system.alert.enabled)
+    ui.engine.sys_put_str(mut m, sh.system.alert.value)
+    for b in sh.system.alert.about { m.push(b) }
+    // The same text is read by the hosts' C in system_host_tests.blood.
+    assert hex(m) == ALERT
+    sh.popup_menu(4.0, 5.0, .Closed)
+    sh.item_with("One", ui.MenuItem { checked: true, at_point: true }, .Lock)
+    // Coordinates, the item's tag and its id come before the flags.
+    assert sh.system.popup.bytes[13u64] == 7u8
+}
+
+test "less motion holds in every window at once, for as long as the system asks, and never makes an app move more" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<SWin, SMsg>()
+        defer r.close()
+        let spec = ui.app.WindowSpec.standard(300.0, 200.0)
+        r.live.push(ui.app.WindowSlot<SWin, SMsg> {
+            id: .Main
+            seq: 1u64
+            sh: ui.Window.headless(spec.theme)
+            session: ui.Session.open_in<SMsg>(1u64, 32u64, 300.0, 200.0)
+            spec
+            pending_reveal: false
+            host_vis: .Visible
+            opened_this_turn: true
+        })
+        assert r.live[0u64].session.scene.motion.pref == .Full
+        take_system(mut r, .App { ev: .Appearance { look: ui.Appearance { reduce_motion: true } } })
+        assert r.live[0u64].session.scene.motion.pref == .Reduced && r.live[0u64].spec.motion == .Full
+        // As for a window that opens meanwhile.
+        r.live[0u64].session.set_motion(.Full)
+        apply_initial_props(mut r.live[0u64], ui.app.FontSet {})
+        assert r.live[0u64].session.scene.motion.pref == .Reduced
+        // The app wants none at all, and then as much as before.
+        for (was, want, now) in [(ui.MotionPref.Full, ui.MotionPref.Instant, ui.MotionPref.Instant), (ui.MotionPref.Instant, ui.MotionPref.Full, ui.MotionPref.Reduced)] {
+            r.live[0u64].spec.motion = was
+            diff_window_props(mut r.live[0u64], b"Notes", ui.app.WindowSpec { motion: want, ..spec }, false, true)
+            assert r.live[0u64].session.scene.motion.pref == now
+        }
+        r.live[0u64].spec.motion = .Full
+        take_system(mut r, .App { ev: .Appearance { look: ui.Appearance {} } })
+        assert r.live[0u64].session.scene.motion.pref == .Full
     }
 }

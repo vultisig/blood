@@ -243,7 +243,6 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
     shown.ime_text_at = 0u32
     shown.ime_text_len = 0u32
     if fields.len == 0 { return }
-    let selection_color = ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
     for f in fields {
         let i = f.node.to_u64()
         if i >= shown.presented.len() || i >= decl.len() || i >= shown.style.len() { continue }
@@ -251,6 +250,7 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         if !(f.kind is .SingleLine) { continue }
         let st = shown.style[i]
         let caret_color = field_caret_color(decl, shown.style.view_of(), i)
+        let selection_color = st.selection_ink ?? ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
         let tr = button_text_rect_in(at, st.pad, laid.is_cell_medium())
         let value_len = f.value_len
         let text_at = decl.text_at[i]
@@ -398,11 +398,14 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         }
         let raw_cx = ox + field_x_at(bytes, text_at, value_len, stops, f.first_stop, f.stop_count, head, line_w, scroll)
         let cx = if at.w >= 1.5 && raw_cx > at.w - 1.5 { at.w - 1.5 } else if raw_cx < 0.0 { 0.0 } else { raw_cx }
-        shown.field_paints.push(ui.engine.PaintAt {
-            node: f.node
-            mark: ui.PaintRect { at: ui.Rect.new(cx, oy, 1.5, h), fill: caret_color }
-            caret_ink: true
-        })
+        // A selection has no caret on a Mac.
+        if anchor == head {
+            shown.field_paints.push(ui.engine.PaintAt {
+                node: f.node
+                mark: ui.PaintRect { at: ui.Rect.new(cx, oy, 1.5, h), fill: caret_color }
+                caret_ink: true
+            })
+        }
         let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), sel_lo.to_u64(), sel_lo.to_u64())
         let u16_hi = if sel_lo == sel_hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), sel_hi.to_u64(), sel_hi.to_u64()) }
         shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + oy, 1.5, h), u16_lo, u16_hi)
@@ -446,7 +449,7 @@ priv fn refresh_rows(f: ui.engine.FieldBinding, at: ui.Rect, tr: ui.Rect, focuse
     if f.held { return }
     let (row, x) = field_row_at(f, head)
     let caret = ui.Rect.new(ox + x, oy + row.to_f32() * f.row_h, 1.5, f.row_h)
-    shown.field_paints.push(ui.engine.PaintAt { node: f.node, mark: ui.PaintRect { at: caret, fill: caret_color }, caret_ink: true })
+    if anchor == head { shown.field_paints.push(ui.engine.PaintAt { node: f.node, mark: ui.PaintRect { at: caret, fill: caret_color }, caret_ink: true }) }
     shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + caret.x, at.y + caret.y, 1.5, f.row_h), 0u32, 0u32)
     shown.ime_cursor.active = ui.IME_SECURE
 }

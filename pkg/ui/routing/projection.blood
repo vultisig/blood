@@ -349,6 +349,62 @@ priv fn resolve_hover_node(decl: ui.engine.Decl, eph: ui.engine.Ephemera, st: ui
     (node_state, p_alpha * st.opacity_window.apply(eff_op), has_fx)
 }
 
+/// Row `i` as it is once nothing moves any more: the same as the loop of `commit` does, with where the
+/// tracks go for where they are.
+@budget(max_heap_allocs: 0)
+priv fn push_rest(decl: ui.engine.Decl, eph: ui.engine.Ephemera, motion: ui.engine.Tracks, i: u64, l: ui.Rect, state: u8, show_focus: bool, t_ns: u64, mut shown: ui.engine.Shown) {
+    let st = decl.style_of(i)
+    // For the page that fingers hold: nothing moves it by itself.
+    let id = if decl.id[i] == motion.held { ui.Id.none() } else { decl.id[i] }
+    let scale = ui.nonneg_f32(motion.end_of(id, .Scale, st.scale))
+    let r = l
+    let clip = ui.Rect.zero()
+    let alpha: f32 = 1.0
+    let by: [f32; 2] = [1.0, 1.0]
+    let p_node = decl.parent[i]
+    if p_node != ui.NO_NODE {
+        let p = p_node.to_u64()
+        let (at, was) = (shown.rest_at[p], shown.laid[p])
+        by = shown.rest_scale[p]
+        alpha = shown.rest_alpha[p]
+        clip = shown.rest_clip[p]
+        let scrolls = decl.kind[p] is ui.engine.Kind.Scroll
+        let lists = decl.kind[p] is ui.engine.Kind.List { at: _ }
+        let dy: f32 = if scrolls { eph.scroll_at(decl.id[p], t_ns).x } else { 0.0 }
+        if decl.clips_children(p) || scrolls || lists {
+            let (inner, _) = inner_clip_box(shown.style[p], at)
+            clip = clip_to(clip, inner)
+        }
+        r.x = at.x + (l.x - was.x) * by[0]
+        r.y = at.y + (l.y - was.y - dy) * by[1]
+    }
+    r.x += (st.direction.horizontal(motion.end_of(id, .X, 0.0)) + l.w * (1.0 - scale) * st.anchor_x) * by[0]
+    r.y += (motion.end_of(id, .Y, 0.0) + l.h * (1.0 - scale) * st.anchor_y) * by[1]
+    by = [by[0] * scale, by[1] * scale]
+    r.w = l.w * by[0]
+    r.h = l.h * by[1]
+    let op = ui.clamp01(motion.end_of(id, .Alpha, st.opacity))
+    if st.hover_opacity is .Some(_) || st.pressed_opacity is .Some(_) { op = pick_state_opacity(st, paint_state(state, show_focus), op) }
+    // The page that a swipe shows beneath another is not there yet for a reader.
+    for u in decl.turns { if u.under && u.node.to_u64() == i { op = 0.0 } }
+    shown.rest_at.push(r)
+    shown.rest_clip.push(clip)
+    shown.rest_alpha.push(alpha * st.opacity_window.apply(op))
+    shown.rest_scale.push(by)
+}
+
+/// How far `id` is pressed in, on its way there when that has just changed.
+@budget(max_heap_allocs: 0)
+priv fn pressed_in(id: ui.Id, pressed: ui.Id, was: ui.Id, mut motion: ui.engine.Tracks, t_ns: u64) -> f32 {
+    let to: f32 = if id == pressed { 1.0 } else { 0.0 }
+    if (id == was) != (id == pressed) && !(motion.pref is .Instant) {
+        let from: f32 = if id == was { 1.0 } else { 0.0 }
+        let pose = motion.value(id, .Press, from, t_ns)
+        motion.transition(id, .Press, pose, to, t_ns, .Curve(if id == pressed { ui.PRESS_IN } else { ui.PRESS_OUT }))
+    }
+    motion.value(id, .Press, to, t_ns).x
+}
+
 /// Phase 3 seals Shown for both the scheduler and synchronous live resize.
 /// Projection, accessibility and native encoding only borrow the sealed result.
 /// What this frame shows at its present time `t_ns`. Reads `decl`, `laid`, `eph` and
@@ -361,9 +417,13 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
     // is already the pose. No previous/current id maps or exit scan needed.
     let instant = motion.pref is .Instant && motion.items.len() == 0 && motion.handoffs.len() == 0
         && prev.exiting_from.to_u64() == prev.id.len()
-    let animate = !instant && kind == ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let told = kind == ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let animate = told && (!instant || (motion.turn_pref is .Some(_) && prev.turns.len() > 0u64))
     // Viewport rebuilds do not call start_tracks; dropping live tracks for `.Snap` nodes there is a follow-up.
-    if animate { ui.engine.start_tracks(decl, laid, prev, mut motion, t_ns) }
+    if animate {
+        ui.engine.start_tracks(decl, laid, prev, mut motion, t_ns)
+        start_turns(decl, laid, prev, mut motion, t_ns)
+    }
     else { motion.revive_returning(decl, prev) }
     shown.clear()
     shown.cell_medium = laid.is_cell_medium()
@@ -380,6 +440,11 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
     let hover_ix: u64 = std.u64.MAX
     let press_ix: u64 = std.u64.MAX
     let any_hover_fx = false
+    for u in decl.turns { shown.turns.push(Turn { end: decl.end[u.node.to_u64()], ..u }) }
+    let was_pressed = motion.pressed
+    motion.pressed = eph.press
+    let turn_ix: u64 = 0u64
+    let kept_to: u64 = 0u64
     for i in 0..n {
         let id = decl.id[i]
         let l = laid.target[i]
@@ -495,7 +560,14 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
             shown.style[i].rotation = 0.0
         }
         let local = shown.style[i].scale
-        let scale = if tracked { ui.nonneg_f32(motion.value(id, .Scale, local, t_ns).x) } else { local }
+        let push: f32 = 0.0
+        if shown.style[i].press != (ui.Press {}) {
+            push = pressed_in(id, eph.press, was_pressed, mut motion, t_ns)
+            if push > 0.0 && motion.pref is .Full { local *= 1.0 + (shown.style[i].press.scale - 1.0) * push }
+        }
+        let scale = if tracked && motion.has_track(id, .Scale) {
+            ui.nonneg_f32(motion.at(id, .Scale, t_ns).x * (if shown.style[i].scale > 0.0 { local / shown.style[i].scale } else { 1.0 }))
+        } else { local }
         let total = parent_scale * scale
         let total_y = parent_scale_y * scale
         if scale != 1.0 {
@@ -555,20 +627,28 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
             }
             if next_fade != cur_fade { st[0u64].fade_exit = next_fade }
         }
+        if push > 0.0 { p_alpha *= 1.0 + (ui.clamp01(shown.style[i].press.opacity) - 1.0) * ui.clamp01(push) }
+        if motion.handoffs.len() > 0u64 && decl.turns.len() > 0u64 { p_alpha = lifted_alpha(decl, motion, shown, i, p_alpha) }
         let (node_state, alpha, has_fx) = resolve_hover_node(decl, eph, shown.style[i], i, n, op, p_alpha, show_focus, mut hover_ix, mut press_ix)
         if has_fx { any_hover_fx = true }
         shown.alpha.push(alpha)
         shown.state.push(node_state)
+        if tracked { push_rest(decl, eph, motion, i, l, node_state, show_focus, t_ns, mut shown) }
         if show_focus && alpha > 0.0 && shown.style[i].focus_for == eph.focus {
             shown.focus_anchor = i.to_u32()
         }
-        if next_fade && is_ghostable_kind(decl.kind[i]) {
-            shown.fade_exit_count = shown.fade_exit_count + 1u64
+        if turn_ix < decl.turns.len() { kept_to = turn_end(decl.turns, mut turn_ix, i, kept_to, decl) }
+        let fades = next_fade && is_ghostable_kind(decl.kind[i])
+        if fades { shown.fade_exit_count = shown.fade_exit_count + 1u64 }
+        if fades || i < kept_to {
             snapshot_fade_content(decl, i, mut fade_icon_ix, mut fade_slide_ix, mut shown)
         }
     }
     shown.has_hover_effects = any_hover_fx
-    for s in decl.shares { shown.tags.push(s) }
+    for s in decl.shares { shown.tags.push(Share { end: decl.end[s.node.to_u64()], ..s }) }
+    if kept_to > 0u64 {
+        for im in decl.images { shown.fade_images.push(im) }
+    }
     ui.engine.hand_off(decl, motion, t_ns, mut shown)
     ui.engine.keep_ghosts(decl, prev, mut motion, animate, t_ns, mut shown)
     motion.morph.pending = false
@@ -904,16 +984,18 @@ fn ring_visible(d: Decl, s: Shown, focus: ui.Id) -> bool {
     !button_covered(d, s, i, at)
 }
 
-/// Returns `Some(node)` when `focus` is a live, enabled, unclipped, non-occluded focusable node
-/// currently hidden only by zero alpha (for example on the first frame of `fade_enter`).
+/// Returns `Some(node)` when `focus` is a live, enabled, non-occluded focusable node hidden only by zero
+/// alpha (as on the first frame of `fade_enter`) or by lying outside its clip (as a page that comes from
+/// the side). The caller asks whether it is on its way in.
 @budget(max_heap_allocs: 0)
 fn focus_zero_alpha_node(d: Decl, s: Shown, focus: ui.Id) -> Option<u64> {
     let .Some(node) = d.find(focus) else { return .None }
     let i = node.to_u64()
-    if !is_clickable(d, i, d.kind[i]) || s.alpha[i] != 0.0 { return .None }
+    if !is_clickable(d, i, d.kind[i]) { return .None }
     if has_any_disabled(d) && is_disabled_node(d, i) { return .None }
     let at = clip_to(s.clip[i], s.presented[i])
-    if !(at.w > 0.0 && at.h > 0.0) || button_covered(d, s, i, at) { return .None }
+    if !(at.w > 0.0 && at.h > 0.0) { return .Some(i) }
+    if s.alpha[i] != 0.0 || button_covered(d, s, i, at) { return .None }
     .Some(i)
 }
 
@@ -1008,7 +1090,7 @@ fn refresh_hover_sidecars(decl: ui.engine.Decl, now_ns: u64, mut shown: ui.engin
         paint_live(decl, now_ns, mut shown)
         resolve_tris(decl, mut shown)
     }
-    if decl.surfaces.len() > 0u64 {
+    if decl.surfaces.len() > 0u64 || shown.surfaces.len() > 0u64 {
         shown.surfaces.clear()
         collect_surfaces(decl, mut shown)
     }

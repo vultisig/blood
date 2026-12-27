@@ -90,6 +90,12 @@ pub fn FramePacer.holds(p: ui.FramePacer, link_on: bool, now_ns: u64) -> bool {
     link_on && !p.due && p.heard_ns != 0u64 && now_ns < p.heard_ns + ui.PACE_HOLD_NS
 }
 
+/// Whether the link runs and yet no tick came for long, as for a window that others cover.
+@budget(max_heap_allocs: 0)
+pub fn FramePacer.silent(p: ui.FramePacer, link_on: bool, now_ns: u64) -> bool {
+    link_on && p.heard_ns != 0u64 && now_ns >= p.heard_ns + ui.PACE_LINGER_NS
+}
+
 /// Milliseconds until `holds` gives up, at least one.
 @budget(max_heap_allocs: 0)
 pub fn FramePacer.hold_ms(p: ui.FramePacer, now_ns: u64) -> u64 {

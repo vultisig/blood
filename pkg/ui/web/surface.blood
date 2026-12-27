@@ -401,6 +401,8 @@ priv fn finish_step<Msg>(mut s: Surface<Msg>, key_sel_changed: bool) -> FrameHea
 
     s.surfaces.clear()
     for place in s.win.surfaces() {
+        // The page's own elements go at once; the wire has no opacity.
+        if place.leaving { continue }
         let sflags = 0u32
         if place.visible { sflags = sflags | SURFACE_VISIBLE }
         if place.overlay { sflags = sflags | SURFACE_OVERLAY }

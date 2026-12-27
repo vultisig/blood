@@ -35,8 +35,10 @@
 #include "ui_abi.h"
 #include "../ui_clips.h"
 #include "../ui_frame_same.h"
+#include "ui_frame_sig.h"
 #include "../ui_queue_drain.h"
 #include "secret_text_mac.h"
+#include "start_mac.h"
 
 // C23 embeds the guarded types followed by the shaders as one NUL-terminated MSL string.
 #include "shaders_msl.h"
@@ -54,6 +56,10 @@
 _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
 #define ATLAS_SIZE        2048
 #define COLOR_ATLAS_SIZE  1024
+// Where the CPU writes them, the glyph atlases begin low and grow downwards between frames: a window
+// with a few hundred letters and no emoji needs 1 MB of the 8.
+#define ATLAS_INIT_H       512u
+#define COLOR_ATLAS_INIT_H 256u
 #define ATLAS_RESET_COOLDOWN_NS 1000000000uLL
 // Reset provenance is a bitmask: a concurrent non-overflow reset (face rebind, scale change)
 // must not be mistaken for a pure overflow reset and charge the overflow cooldown.
@@ -397,6 +403,19 @@ typedef struct UiMetalPipelines {
     id<MTLRenderPipelineState> state[PIPE_COUNT];
 } UiMetalPipelines;
 
+// What a window's first frame needs of Metal, made on another thread while AppKit starts
+// (ui_metal_begin_early). `base` guards all but the pipelines after the first, `rest` those. The first
+// window takes it.
+typedef struct UiMetalEarly {
+    dispatch_group_t    base;
+    dispatch_group_t    rest;
+    id<MTLDevice>       device;
+    id<MTLCommandQueue> queue;
+    UiMetalPipelines    pipelines;
+    bool                metallib;
+    bool                ok;
+} UiMetalEarly;
+
 typedef struct {
     id<MTLRenderPipelineState> state[UI_MAX_MATERIALS];
     bool any;
@@ -479,6 +498,7 @@ struct UiMetal {
     id<MTLDevice>              device;
     id<MTLCommandQueue>        queue;
     UiMetalPipelines           pipelines;
+    UiMetalEarly              *early;   // until its other pipelines are taken
     UiMaterialPipelines        materials;
     // Frosted backdrops use a separable blur ping-pong at half-point resolution.
     id<MTLTexture>             blur_tex_a;
@@ -581,6 +601,8 @@ struct UiMetal {
     _Atomic uint32_t           atlas_reset_bits;
     bool                       atlas_needs_clear;
     bool                       color_atlas_needs_clear;
+    float                      atlas_inv_h, color_atlas_inv_h; // 1 / the heights of the glyph atlases
+    bool                       atlas_tight, color_atlas_tight; // a glyph found no room though the atlas may grow
     atomic_bool                icon_atlas_full;
 
     // Shelf packers for R8 2048x2048 monochrome and BGRA8 1024x1024 color glyph atlases
@@ -1115,6 +1137,7 @@ static CTFontRef get_font_locked(UiMetal *m, uint16_t size_milli, uint8_t face) 
         if (m->fonts[slot].font) CFRelease(m->fonts[slot].font);
     }
     m->fonts[slot] = (CachedFont){ size_milli, face, base, ++m->font_clock };
+    START_STEP("the first font");
     return base;
 }
 
@@ -2401,14 +2424,15 @@ bool ui_metal_test_atlas_state(UiMetal *m, uint32_t *out_usage, uint32_t *out_st
     if (out_storage) *out_storage = (uint32_t)m->atlas_tex.storageMode;
     if (out_needs_clear) *out_needs_clear = m->atlas_needs_clear;
     if (out_nonzero) {
-        size_t bytes = (size_t)ATLAS_SIZE * ATLAS_SIZE;
+        const NSUInteger atlas_h = m->atlas_tex.height;
+        size_t bytes = (size_t)ATLAS_SIZE * atlas_h;
         id<MTLBuffer> buf = [m->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         id<MTLCommandBuffer> cb = [m->queue commandBuffer];
         if (!buf || !cb) return false;
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         if (!blit) return false;
         [blit copyFromTexture:m->atlas_tex sourceSlice:0 sourceLevel:0
-                 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(ATLAS_SIZE, ATLAS_SIZE, 1)
+                 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(ATLAS_SIZE, atlas_h, 1)
                      toBuffer:buf destinationOffset:0 destinationBytesPerRow:ATLAS_SIZE
           destinationBytesPerImage:bytes];
         [blit endEncoding];
@@ -2640,42 +2664,90 @@ static CFDictionaryRef font_attrs_for_ctfont(UiMetal *m, CTFontRef font) {
     return NULL;
 }
 
-// No atlas allocation in windows without text. The private texture is cleared
-// to zero on the GPU before first use and after each atlas reset so
-// uninitialized 1 px gutters cannot bleed along glyph edges.
-static bool ensure_glyph_atlas(UiMetal *m) {
-    if (m->atlas_tex) return true;
-    MTLTextureDescriptor *ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:ATLAS_SIZE height:ATLAS_SIZE mipmapped:NO];
+// Whether the CPU writes new glyphs into the atlas itself. A copy pass in the frame that shows them
+// costs some 130 MB of the driver's memory for as long as frames follow (measured), and these
+// textures lie in memory that both share. A glyph goes only where nothing was since the last reset,
+// so no frame under way reads there; a reset waits until none is.
+static inline bool atlas_by_cpu(const UiMetal *m) {
+    return cpu_tex_storage_mode(m->device) == MTLStorageModeShared;
+}
+
+static void atlas_for_cpu(MTLTextureDescriptor *d) {
+    d.storageMode = MTLStorageModeShared;
+    // Packed, neighbours share memory, and the GPU could read one while the other is written.
+    d.allowGPUOptimizedContents = NO;
+}
+
+// Fills `tex`, which no frame under way may read, with the rows of `old` and then with zeros. Heights are
+// multiples of 64.
+static bool fill_atlas(id<MTLTexture> tex, id<MTLTexture> old, NSUInteger bpp) {
+    enum { ROWS = 64 };
+    const NSUInteger w = tex.width, h = tex.height, kept = old ? old.height : 0u;
+    uint8_t *rows = calloc(ROWS, w * bpp);
+    if (!rows) return false;
+    for (NSUInteger y = 0; y < h; y += ROWS) {
+        const MTLRegion at = MTLRegionMake2D(0, y, w, ROWS);
+        if (y < kept) [old getBytes:rows bytesPerRow:w * bpp fromRegion:at mipmapLevel:0];
+        else if (y == kept) memset(rows, 0, (size_t)ROWS * w * bpp);
+        [tex replaceRegion:at mipmapLevel:0 withBytes:rows bytesPerRow:w * bpp];
+    }
+    free(rows);
+    return true;
+}
+
+static id<MTLTexture> new_atlas(UiMetal *m, bool color, NSUInteger h) {
+    MTLTextureDescriptor *ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatR8Unorm
+                                                                                  width:color ? COLOR_ATLAS_SIZE : ATLAS_SIZE height:h mipmapped:NO];
     ad.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     ad.storageMode = MTLStorageModePrivate;
-    id<MTLTexture> atlas = [m->device newTextureWithDescriptor:ad];
+    if (atlas_by_cpu(m)) atlas_for_cpu(ad);
+    return [m->device newTextureWithDescriptor:ad];
+}
+
+// Before a frame's first glyph, as a glyph's place in the atlas is told by its share of the height. More
+// than half full is enough: a frame adds little. Frames under way keep the texture they were made with.
+static void grow_atlas(UiMetal *m, bool color) {
+    id<MTLTexture> old = color ? m->color_atlas_tex : m->atlas_tex;
+    const NSUInteger full = color ? COLOR_ATLAS_SIZE : ATLAS_SIZE;
+    const bool tight = color ? m->color_atlas_tight : m->atlas_tight;
+    if (!old || old.height >= full || (!tight && (color ? m->color_shelf_y : m->shelf_y) <= old.height / 2u)) return;
+    id<MTLTexture> next = new_atlas(m, color, tight ? full : old.height * 2u);
+    if (!next || !fill_atlas(next, old, color ? 4u : 1u)) return;
+    if (color) { m->color_atlas_tex = next; m->color_atlas_inv_h = 1.0f / (float)next.height; m->color_atlas_tight = false; }
+    else { m->atlas_tex = next; m->atlas_inv_h = 1.0f / (float)next.height; m->atlas_tight = false; }
+    m->last_frame.valid = false;
+    pictures_stale(m);
+}
+
+// No atlas allocation in windows without text. The texture is cleared to zero, by the CPU or in a
+// pass, before first use and after each atlas reset so uninitialized 1 px gutters cannot bleed
+// along glyph edges.
+static bool ensure_glyph_atlas(UiMetal *m) {
+    if (m->atlas_tex) return true;
+    id<MTLTexture> atlas = new_atlas(m, false, atlas_by_cpu(m) ? ATLAS_INIT_H : ATLAS_SIZE);
     MTLTextureDescriptor *fd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:16 height:24 mipmapped:NO];
     fd.usage = MTLTextureUsageShaderRead;
     fd.storageMode = cpu_tex_storage_mode(m->device);
     id<MTLTexture> fallback = [m->device newTextureWithDescriptor:fd];
-    if (!atlas || !fallback) return false;
+    if (!atlas || !fallback || (atlas_by_cpu(m) && !fill_atlas(atlas, nil, 1u))) return false;
     uint8_t box[16 * 24] = {0};
     for (uint32_t y = 1; y < 23; y++) for (uint32_t x = 1; x < 15; x++)
         if (x == 1 || x == 14 || y == 1 || y == 22 || x == 1 + y / 2) box[y * 16 + x] = 255;
     [fallback replaceRegion:MTLRegionMake2D(0, 0, 16, 24) mipmapLevel:0 withBytes:box bytesPerRow:16];
     m->atlas_tex = atlas;
-    m->atlas_needs_clear = true;
+    m->atlas_inv_h = 1.0f / (float)atlas.height;
+    m->atlas_needs_clear = !atlas_by_cpu(m);
     m->glyph_fallback_tex = fallback;
     return true;
 }
 
 static bool ensure_color_glyph_atlas(UiMetal *m) {
     if (m->color_atlas_tex) return true;
-    MTLTextureDescriptor *ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                  width:COLOR_ATLAS_SIZE
-                                                                                 height:COLOR_ATLAS_SIZE
-                                                                              mipmapped:NO];
-    ad.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
-    ad.storageMode = MTLStorageModePrivate;
-    id<MTLTexture> atlas = [m->device newTextureWithDescriptor:ad];
-    if (!atlas) return false;
+    id<MTLTexture> atlas = new_atlas(m, true, atlas_by_cpu(m) ? COLOR_ATLAS_INIT_H : COLOR_ATLAS_SIZE);
+    if (!atlas || (atlas_by_cpu(m) && !fill_atlas(atlas, nil, 4u))) return false;
     m->color_atlas_tex = atlas;
-    m->color_atlas_needs_clear = true;
+    m->color_atlas_inv_h = 1.0f / (float)atlas.height;
+    m->color_atlas_needs_clear = !atlas_by_cpu(m);
     return true;
 }
 
@@ -2887,8 +2959,11 @@ miss:;
         // Overflow spills to the bounded dedicated cache instead of wiping live glyphs mid-frame.
         uint32_t x = cur_sx, y = cur_sy, sh = cur_sh;
         if (x + (uint32_t)gw + 1 >= atlas_lim) { x = 1; y += sh + 1; sh = 0; }
-        if (y + (uint32_t)gh + 1 >= atlas_lim) dedicated = true;
-        else {
+        const uint32_t atlas_h = (uint32_t)(is_color ? m->color_atlas_tex : m->atlas_tex).height;
+        if (y + (uint32_t)gh + 1 >= atlas_h) {
+            dedicated = true;
+            if (atlas_h < atlas_lim) *(is_color ? &m->color_atlas_tight : &m->atlas_tight) = true;
+        } else {
             ax = (uint16_t)x; ay = (uint16_t)y;
             shelf_base_h = sh;
             next_sx = (uint16_t)(x + (uint32_t)gw + 1);
@@ -2987,20 +3062,24 @@ miss:;
         m->large_glyph_bytes += bytes;
         texture = (uint16_t)m->large_glyph_count | (is_color ? GLYPH_COLOR_BIT : 0u);
     } else {
-        // Stage into this frame's GPU-idle ring buffer and blit before the render pass so we
-        // never CPU-write atlas tiles while earlier command buffers are still sampling them.
-        uint32_t stage_off = 0u;
-        if (!glyph_stage_reserve(m, (uint16_t)gw, (uint16_t)gh, (uint32_t)bpp, &stage_off)) {
-            // Transient per-frame staging limit: skip caching GLYPH_FALLBACK so the next frame retries without wiping the atlas.
-            m->glyph_stage_short = true;
-            return glyph_fallback(m);
+        if (atlas_by_cpu(m)) {
+            [(is_color ? m->color_atlas_tex : m->atlas_tex) replaceRegion:MTLRegionMake2D(ax, ay, (NSUInteger)gw, (NSUInteger)gh)
+                                                              mipmapLevel:0 withBytes:src bytesPerRow:scratch_stride];
+        } else {
+            // Stage into this frame's GPU-idle ring buffer and blit before the render pass.
+            uint32_t stage_off = 0u;
+            if (!glyph_stage_reserve(m, (uint16_t)gw, (uint16_t)gh, (uint32_t)bpp, &stage_off)) {
+                // Transient per-frame staging limit: skip caching GLYPH_FALLBACK so the next frame retries without wiping the atlas.
+                m->glyph_stage_short = true;
+                return glyph_fallback(m);
+            }
+            uint8_t *dst = m->glyph_stage_dst + stage_off;
+            for (int y = 0; y < gh; y++) memcpy(dst + (size_t)y * row_bytes, src + (size_t)y * scratch_stride, row_bytes);
+            m->glyph_blits[m->glyph_blit_n++] = (GlyphBlit){
+                .x = ax, .y = ay, .w = (uint16_t)gw, .h = (uint16_t)gh, .off = stage_off, .color = is_color,
+            };
+            m->glyph_stage_used = stage_off + (uint32_t)bytes;
         }
-        uint8_t *dst = m->glyph_stage_dst + stage_off;
-        for (int y = 0; y < gh; y++) memcpy(dst + (size_t)y * row_bytes, src + (size_t)y * scratch_stride, row_bytes);
-        m->glyph_blits[m->glyph_blit_n++] = (GlyphBlit){
-            .x = ax, .y = ay, .w = (uint16_t)gw, .h = (uint16_t)gh, .off = stage_off, .color = is_color,
-        };
-        m->glyph_stage_used = stage_off + (uint32_t)bytes;
         if (is_color) {
             m->color_shelf_x = next_sx;
             m->color_shelf_y = next_sy;
@@ -3083,11 +3162,13 @@ static bool emit_glyph_inst(
         gi->uv_pos[0] = 0; gi->uv_pos[1] = 0;
         gi->uv_size[0] = 1; gi->uv_size[1] = 1;
     } else {
-        float inv = ((e->texture & GLYPH_COLOR_BIT) != 0u) ? (1.0f / (float)COLOR_ATLAS_SIZE) : inv_atlas;
+        const bool color = (e->texture & GLYPH_COLOR_BIT) != 0u;
+        float inv = color ? (1.0f / (float)COLOR_ATLAS_SIZE) : inv_atlas;
+        float inv_h = color ? m->color_atlas_inv_h : m->atlas_inv_h;
         gi->uv_pos[0] = (_Float16)((float)e->ax * inv);
-        gi->uv_pos[1] = (_Float16)((float)e->ay * inv);
+        gi->uv_pos[1] = (_Float16)((float)e->ay * inv_h);
         gi->uv_size[0] = (_Float16)((float)e->w * inv);
-        gi->uv_size[1] = (_Float16)((float)e->h * inv);
+        gi->uv_size[1] = (_Float16)((float)e->h * inv_h);
     }
     memcpy(&gi->color, col, sizeof(gi->color));
     gi->clip_ix = clip_ix;
@@ -5023,25 +5104,27 @@ static bool build_pipeline(UiMetalPipelines *p, UiPipeline pass, char *diag, siz
 
 // No file or driver-cache prerequisite. A source edit made before regeneration, or
 // a device that rejects the offline library, takes the same MSL path as live reload.
-static bool open_ui_pipelines(UiMetal *m, char *diag, size_t cap) {
-    UiMetalPipelines *p = &m->pipelines;
+static bool open_ui_pipelines(id<MTLDevice> dev, UiMetalPipelines *p, bool *metallib, char *diag, size_t cap) {
+    *metallib = false;
 #if TARGET_OS_OSX
+    START_STEP("Metal: before the shaders");
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     _Static_assert(sizeof(ui_metallib_source_hash) == sizeof(digest) + 1, "Metal source digest size");
     CC_SHA256(ui_shaders_msl, sizeof(ui_shaders_msl) - 1, digest);
+    START_STEP("Metal: the shaders' hash");
     if (memcmp(digest, ui_metallib_source_hash, sizeof(digest)) == 0) {
         // Static bytes outlive the library; the empty destructor avoids a copy.
         dispatch_data_t data = dispatch_data_create(ui_metallib, sizeof(ui_metallib), NULL, ^{});
-        if (data) p->library = [m->device newLibraryWithData:data error:NULL];
+        if (data) p->library = [dev newLibraryWithData:data error:NULL];
+        START_STEP("Metal: the shaders");
         if (p->library && build_pipeline(p, PIPE_QUAD, diag, cap)) {
-#ifdef UI_METAL_TEST
-            m->used_metallib = true;
-#endif
+            START_STEP("Metal: the first pipeline");
+            *metallib = true;
             return true;
         }
     }
 #endif
-    p->library = source_library(m->device, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, cap);
+    p->library = source_library(dev, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, cap);
     return p->library && build_pipeline(p, PIPE_QUAD, diag, cap);
 }
 
@@ -5056,6 +5139,30 @@ static bool build_ui_pipelines(id<MTLDevice> dev, const char *src, size_t len,
     return true;
 }
 
+static void early_free(UiMetalEarly *e) {
+    if (!e) return;
+    (void)dispatch_group_wait(e->rest, DISPATCH_TIME_FOREVER);
+    *e = (UiMetalEarly){ 0 };
+    free(e);
+}
+
+// UI thread. Takes the pipelines that were made beside, once a frame lacks one of them.
+static void take_early_pipelines(UiMetal *m, const bool needed[PIPE_COUNT]) {
+    UiMetalEarly *e = m->early;
+    bool lacks = false;
+    for (UiPipeline i = 0; i < PIPE_COUNT; i++) lacks = lacks || (needed[i] && !m->pipelines.state[i]);
+    if (!e || !lacks) return;
+    (void)dispatch_group_wait(e->rest, DISPATCH_TIME_FOREVER);
+    pthread_mutex_lock(&m->pso_mu);
+    // Not over those of shaders that were loaded since.
+    if (m->pipelines.library == e->pipelines.library) {
+        for (UiPipeline i = 0; i < PIPE_COUNT; i++) if (!m->pipelines.state[i]) m->pipelines.state[i] = e->pipelines.state[i];
+    }
+    pthread_mutex_unlock(&m->pso_mu);
+    m->early = NULL;
+    early_free(e);
+}
+
 static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, UiMetalPipelines *out) {
     const bool needed[PIPE_COUNT] = {
         [PIPE_TRI] = f->base_t_count || f->ov_t_count,
@@ -5067,6 +5174,7 @@ static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, UiMeta
         [PIPE_BLUR] = frost,
         [PIPE_FROST] = frost,
     };
+    take_early_pipelines(m, needed);
     pthread_mutex_lock(&m->pso_mu);
     *out = m->pipelines;
     uint64_t generation = m->shader_reload_gen;
@@ -5082,6 +5190,7 @@ static bool frame_pipelines(UiMetal *m, const UiLastFrame *f, bool frost, UiMeta
         }
         added = true;
     }
+    START_STEP("first frame: the other pipelines");
     if (added) {
         // The UI thread is the only lazy builder. A reload that finished while
         // Metal compiled owns the next frame; never publish over that library.
@@ -5433,6 +5542,49 @@ static id<MTLDevice> ui_default_device(void) {
     return MTLCreateSystemDefaultDevice();
 }
 
+static UiMetalEarly *s_early; // UI thread
+
+// Called on the UI thread as a program starts, with a window to come. BLOOD_UI_METAL_EARLY=1 turns it on:
+// for now, so that a start with it and one without can be timed.
+void ui_metal_begin_early(void) {
+    static bool asked;
+    if (asked) return;
+    asked = true;
+    const char *v = getenv("BLOOD_UI_METAL_EARLY");
+    if (!v || strcmp(v, "1") != 0) return;
+    UiMetalEarly *e = calloc(1, sizeof(*e));
+    if (!e) return;
+    e->base = dispatch_group_create();
+    e->rest = dispatch_group_create();
+    if (!e->base || !e->rest) { *e = (UiMetalEarly){ 0 }; free(e); return; }
+    // Said here, so that the other thread finds the clock set.
+    START_STEP("Metal: begun on another thread");
+    dispatch_group_enter(e->base);
+    dispatch_group_enter(e->rest);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        @autoreleasepool {
+            char diag[512];
+            e->device = ui_default_device();
+            START_STEP("beside: the device");
+            e->queue = [e->device newCommandQueue];
+            e->ok = e->queue && open_ui_pipelines(e->device, &e->pipelines, &e->metallib, diag, sizeof(diag));
+            const bool ok = e->ok;
+            dispatch_group_leave(e->base);
+            if (ok) {
+                static const UiPipeline page[] = { PIPE_GLYPH, PIPE_ICON, PIPE_STROKE, PIPE_TRI };
+                // One that fails is made again, and told of, where the frame needs it.
+                dispatch_apply(sizeof(page) / sizeof(page[0]), DISPATCH_APPLY_AUTO, ^(size_t i) {
+                    char why[512];
+                    (void)build_pipeline(&e->pipelines, page[i], why, sizeof(why));
+                });
+                START_STEP("beside: a page's other pipelines");
+            }
+            dispatch_group_leave(e->rest);
+        }
+    });
+    s_early = e;
+}
+
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless) {
     UiMetal *m = calloc(1, sizeof(UiMetal));
     if (!m) return NULL;
@@ -5466,10 +5618,26 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     m->icon_mu_init = true;
     m->pso_mu_init = true;
 
-    m->device = ui_default_device();
+    if (!headless && s_early) {
+        UiMetalEarly *e = s_early;
+        s_early = NULL;
+        (void)dispatch_group_wait(e->base, DISPATCH_TIME_FOREVER);
+        if (e->ok) {
+            m->early = e;
+            m->device = e->device;
+            m->queue = e->queue;
+            m->pipelines.library = e->pipelines.library;
+            m->pipelines.state[PIPE_QUAD] = e->pipelines.state[PIPE_QUAD];
+        } else {
+            early_free(e);
+        }
+    }
+    if (!m->device) m->device = ui_default_device();
     if (!m->device) { ui_metal_destroy(m); return NULL; }
-    m->queue = [m->device newCommandQueue];
+    START_STEP("Metal: the device");
+    if (!m->queue) m->queue = [m->device newCommandQueue];
     m->inflight = dispatch_semaphore_create(RING_COUNT);
+    START_STEP("Metal: the queue");
     if (!m->queue || !m->inflight) {
         fprintf(stderr, "ui metal: no command queue or frame semaphore\n");
         ui_metal_destroy(m);
@@ -5485,11 +5653,18 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     if (!m->async_state) { ui_metal_destroy(m); return NULL; }
     atomic_init(&m->async_state->fail_bits, 0u);
     char init_diag[512] = { 0 };
-    if (!open_ui_pipelines(m, init_diag, sizeof(init_diag))) {
+    bool metallib = m->early && m->early->metallib;
+    if (!m->early && !open_ui_pipelines(m->device, &m->pipelines, &metallib, init_diag, sizeof(init_diag))) {
         fprintf(stderr, "ui metal PSO error: %s\n", init_diag[0] ? init_diag : "unknown");
         ui_metal_destroy(m);
         return NULL;
     }
+
+#ifdef UI_METAL_TEST
+    m->used_metallib = metallib;
+#else
+    (void)metallib;
+#endif
 
     if (headless) {
         // offscreen_tex is allocated lazily on the first headless render or capture.
@@ -6143,28 +6318,6 @@ void ui_metal_test_reset_icon_atlas_idle(UiMetal *m) {
 }
 #endif
 
-// Stands for all a frame says. 0 when it may not be kept or does not say all: the text of a secret
-// must not be worked into a number that stays, and a texture bound from outside is drawn to there.
-static uint64_t ui_frame_sig(
-    const QuadInst *quads, uint32_t quad_count, const TriInst *tris, uint32_t tri_count,
-    const IconRun *icons, uint32_t icon_count, const TextRun *runs, uint32_t run_count,
-    const uint8_t *text_bytes, uint64_t text_len, const StrokeInst *strokes, uint32_t stroke_count,
-    const ImageInst *images, uint32_t image_count, const ClipRect *clips, uint32_t clip_count, float sidebar_w_pt
-) {
-    for (uint32_t i = 0; runs && i < run_count; i++) if ((runs[i].align & 3u) == UI_RUN_SECRET) return 0u;
-    for (uint32_t i = 0; images && i < image_count; i++) if ((images[i].image & UI_IMAGE_EXTERNAL) != 0u) return 0u;
-    uint64_t h = ui_sig_mix(1u, &sidebar_w_pt, sizeof sidebar_w_pt);
-    h = ui_sig_mix(h, quads, quads ? quad_count * sizeof(QuadInst) : 0u);
-    h = ui_sig_mix(h, tris, tris ? tri_count * sizeof(TriInst) : 0u);
-    h = ui_sig_mix(h, icons, icons ? icon_count * sizeof(IconRun) : 0u);
-    h = ui_sig_mix(h, runs, runs ? run_count * sizeof(TextRun) : 0u);
-    h = ui_sig_mix(h, text_bytes, text_bytes ? (size_t)text_len : 0u);
-    h = ui_sig_mix(h, strokes, strokes ? stroke_count * sizeof(StrokeInst) : 0u);
-    h = ui_sig_mix(h, images, images ? image_count * sizeof(ImageInst) : 0u);
-    h = ui_sig_mix(h, clips, clips ? clip_count * sizeof(ClipRect) : 0u);
-    return h ? h : 1u;
-}
-
 // Whether the picture on the display still is what its frame says. Any doubt is a no.
 static bool shown_still_right(UiMetal *m) {
     if (!atomic_load(&m->shown_fresh) || atomic_load(&m->async_state->lost) || atomic_load(&m->async_state->fail_bits) != 0u) return false;
@@ -6185,6 +6338,12 @@ void ui_metal_note_tick(UiMetal *m, double at_s, double period_s) {
     if (fabs(period_s - m->period_s) > 0.001) m->drain = (UiQueueDrain){ 0 };
     m->tick_s = at_s;
     m->period_s = period_s;
+}
+
+double ui_metal_behind_s(UiMetal *m) {
+    if (!m || m->headless) return 0.0;
+    const double period = m->period_s > 0.0 ? m->period_s : 1.0 / 120.0;
+    return ui_drain_behind(&m->drain) * period;
 }
 
 bool ui_metal_should_let_tick_pass(UiMetal *m) {
@@ -6220,6 +6379,7 @@ uint64_t ui_metal_render_frame(
         m->frame_atlas_reset = false;
         m->frame_seq = m->frame_times && !use_offscreen ? [m->frame_times begin] : 0u;
         uint64_t sig = 0u;
+        if (!use_offscreen) ui_shown_secrets(&m->shown_sig, frame_has_secret(runs, run_count), (flags & UI_METAL_FRAME_SECRETS_SAME) != 0u);
         if (!use_offscreen && !sync_transaction) {
             sig = ui_frame_sig(quads, quad_count, tris, tri_count, icons, icon_count, runs, run_count, text_bytes, text_len,
                                strokes, stroke_count, images, image_count, clips, clip_count, sidebar_w_pt);
@@ -6233,6 +6393,7 @@ uint64_t ui_metal_render_frame(
                 return 0;
             }
         }
+        if (!use_offscreen) START_STEP("first frame: laid out");
         const bool tracing = __builtin_expect(m->trace.enabled, 0);
         UiMetalTraceFrame tf = { 0 };
         uint64_t t_tr0 = 0uLL, t_tr_p = 0uLL, t_tr_up = 0uLL, t_tr_ic = 0uLL, t_tr_dr = 0uLL;
@@ -6281,8 +6442,14 @@ uint64_t ui_metal_render_frame(
                 memset(m->glyph_map, 0, sizeof(m->glyph_map));
                 m->shelf_x = 1; m->shelf_y = 1; m->shelf_h = 0;
                 m->color_shelf_x = 1; m->color_shelf_y = 1; m->color_shelf_h = 0;
-                if (m->atlas_tex) m->atlas_needs_clear = true;
-                if (m->color_atlas_tex) m->color_atlas_needs_clear = true;
+                if (atlas_by_cpu(m)) {
+                    // Without the memory for that, new ones are made when next needed.
+                    if (m->atlas_tex && !fill_atlas(m->atlas_tex, nil, 1u)) m->atlas_tex = nil;
+                    if (m->color_atlas_tex && !fill_atlas(m->color_atlas_tex, nil, 4u)) m->color_atlas_tex = nil;
+                } else {
+                    if (m->atlas_tex) m->atlas_needs_clear = true;
+                    if (m->color_atlas_tex) m->color_atlas_needs_clear = true;
+                }
                 clear_font_ids(m);
                 txb_frame_cache_clear(m);
                 m->glyph_blit_n = 0;
@@ -6337,6 +6504,8 @@ uint64_t ui_metal_render_frame(
             if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_UPLOAD, 0u, &tf);
             return drop_frame(m);
         }
+        grow_atlas(m, false);
+        grow_atlas(m, true);
         if (tracing) { uint64_t t = now_ns(m); t_tr_up += trace_ns_diff(t, t_tr_p); t_tr_p = t; }
         if (icon_count > 0 && icons && !m->icon_atlas_tex) {
             (void)ensure_icon_atlas(m);
@@ -6646,6 +6815,7 @@ uint64_t ui_metal_render_frame(
             t_tr_p = t;
         }
 
+        if (!use_offscreen) START_STEP(m->glyph_budget_short ? "first frame: its letters, some left for the next" : "first frame: its letters");
         // Measure pure Metal encode + submit latency (matches ui target <= 50 us).
         uint64_t t_sub0 = now_ns(m);
         if (tracing) {
@@ -6668,6 +6838,7 @@ uint64_t ui_metal_render_frame(
         } else {
             m->layer.presentsWithTransaction = sync_transaction ? YES : NO;
             drawable = [m->layer nextDrawable];
+            START_STEP("first frame: a picture to draw into");
             waited = now_ns(m) - t_sub0 > 200000uLL;
             if (!drawable) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
@@ -6960,6 +7131,7 @@ uint64_t ui_metal_render_frame(
         } else {
             [cb commit];
         }
+        if (!use_offscreen) START_STEP("first frame: handed over");
         if (ov_drawable) m->overlay_dirty = has_overlay;
         m->ring_ix = (ri + 1) % RING_COUNT;
         uint64_t t_sub1 = now_ns(m);
@@ -7314,6 +7486,8 @@ void ui_metal_destroy(UiMetal *m) {
     }
     m->async_state = nil;
     m->pipelines = (UiMetalPipelines){0};
+    early_free(m->early);
+    m->early = NULL;
     for (uint32_t i = 0; i < UI_MAX_MATERIALS; i++) m->materials.state[i] = nil;
     m->materials.any = false;
     m->blur_tex_a = nil;

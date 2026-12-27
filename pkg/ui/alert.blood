@@ -1,0 +1,85 @@
+/// A question of the system's own kind: a title, a line below it, a few buttons, perhaps a field.
+///
+/// Give the same [[ui.Alert]] to `ui.app.Shell.alert` and to `View.alert`, for as long as the question is
+/// open. Where the desktop has such alerts (macOS) it shows one on the window, and `View.alert` draws
+/// nothing; anywhere else, in a scene without a window too, `View.alert` draws the question in the window.
+/// Either way a button sends its message, and the app then stops declaring the alert.
+namespace ui
+
+@derive(Copy, Eq, Show)
+pub enum AlertRole {
+    Plain
+    /// Return chooses it.
+    Default
+    /// Esc chooses it. It stands at the left whatever its place in the list.
+    Cancel
+    /// Takes something away: shown in red, and no key chooses it.
+    Destructive
+}
+
+pub struct AlertButton<Msg> { pub title: str, pub role: ui.AlertRole = ui.AlertRole.Plain, pub enabled: bool = true, pub msg: Msg }
+
+/// One line to fill in, never a secret: the system's alert keeps what is typed in memory of its own,
+/// which nobody overwrites. `label` stands in the field while it is empty and is its name for a screen reader.
+/// `value` is what it begins with; from then on the user's typing is, as `SystemEvent.AlertText` or
+/// through `View.alert`.
+pub struct AlertField { pub label: str, pub value: str = "" }
+
+/// Another title, text, label, or other buttons make it another question: it replaces the one shown.
+/// Whether a button is enabled may change while it is open.
+pub struct Alert<Msg> { pub title: str, pub text: str = "", pub buttons: Vec<ui.AlertButton<Msg>>, pub field: Option<ui.AlertField> = Option<ui.AlertField>.None }
+
+priv const ALERT_WIDTH: f32 = 260.0
+
+/// The stand-in for the system's alert, in its measures. Declare it last in the page. `typed` gets the
+/// field's text as it changes.
+pub fn View.alert<Msg: std.Clone>(mut v: ui.View<Msg>, move a: ui.Alert<Msg>, theme: ui.tokens.Theme, typed: |move str| -> Msg) {
+    if v.host_alerts { return }
+    let t = if theme is .Dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let red = if theme is .Dark { ui.Color.srgb(255u8, 105u8, 97u8, 1.0) } else { ui.Color.srgb(196u8, 32u8, 24u8, 1.0) }
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.3)) })
+    v.stack("ui.alert", ui.Box { style: scrim, w: .Fill, h: .Fill }) { mut v =>
+        v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), radius: 26.0, pad: ui.Insets { left: 15.0, top: 19.0, right: 15.0, bottom: 15.0 } })
+            v.col("panel", ui.Box { style: panel, w: .Fixed { pt: ALERT_WIDTH }, h: .Hug, gap: 8.0 }) { mut v =>
+                v.describe_dialog()
+                let aside = v.style(ui.Style { pad: ui.Insets.xy(6.0, 0.0) })
+                v.col("words", ui.Box { style: aside, w: .Fill, gap: 8.0 }) { mut v =>
+                    v.text_box("title", a.title, .Fill, .Hug, v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_BOLD, if a.text.is_empty() { ui.TextAlign.Center } else { ui.TextAlign.Left }), color: .Some(t.text) }))
+                    v.describe_heading()
+                    if !a.text.is_empty() { v.text_box("text", a.text, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text) })) }
+                    if a.field is .Some(f) {
+                        let line = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.text), border_w: 1.0, border: .Some(t.border), radius: 6.0, pad: ui.Insets.xy(7.0, 4.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+                        v.field("field", f.label, f.value, ui.FieldSpec { h: .Fixed { pt: 24.0 }, style: line }) { move text => typed(move text) }
+                    }
+                }
+                let first = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } })
+                if a.buttons.len() <= 2u64 { v.row("buttons", ui.Box { style: first, w: .Fill, gap: 6.0 }) { mut v => alert_buttons(mut v, a, t, red, true) } }
+                else { v.col("buttons", ui.Box { style: first, w: .Fill, gap: 6.0 }) { mut v => alert_buttons(mut v, a, t, red, false) } }
+            }
+        }
+    }
+}
+
+priv fn alert_buttons<Msg: std.Clone>(mut v: ui.View<Msg>, a: ui.Alert<Msg>, t: ui.Theme, red: ui.Color, cancel_first: bool) {
+    for pass in 0u64..2u64 {
+        for i in 0u64..a.buttons.len() {
+            let b = a.buttons[i]
+            if (b.role is .Cancel) == ((pass == 0u64) == cancel_first) { alert_button(mut v, i, b.title, b.role, b.enabled, b.msg.clone(), a.buttons.len() == 1u64, t, red) }
+        }
+    }
+}
+
+priv fn alert_button<Msg: std.Clone>(mut v: ui.View<Msg>, i: u64, title: str, role: ui.AlertRole, enabled: bool, move msg: Msg, alone: bool, t: ui.Theme, red: ui.Color) {
+    if enabled {
+        if (role is .Default) || (alone && !(role is .Destructive)) { v.key(.Enter, ui.Mods {}, msg.clone()) }
+        if (role is .Cancel) || alone { v.key(.Escape, ui.Mods {}, msg.clone()) }
+    }
+    let ink = match role { .Destructive => red, _ => t.text }
+    let ground = match role { .Destructive => red.with_alpha(0.18), .Default => t.accent.with_alpha(0.3), _ => t.border }
+    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(ground), color: .Some(ink), opacity: if enabled { 1.0 } else { 0.4 }, font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center), pad: ui.Insets.xy(8.0, 7.0) })
+    if enabled { v.button_box("b$i", title, .Fill, .Fixed { pt: 30.0 }, st, move msg); return }
+    v.text_box("b$i", title, .Fill, .Fixed { pt: 30.0 }, st)
+    v.describe_role(.Button)
+    v.describe(ui.DISABLED, "")
+}

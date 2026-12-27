@@ -1,0 +1,201 @@
+/// The tree of the first frame of a change is the tree of the last one: names, boxes, order, and nothing is told between.
+namespace ui.a11y_rest_tests
+
+const FRAME: u64 = 16_666_667
+
+@derive(Eq, Copy)
+enum Msg { Open(u64), Back, Lock, Unlock, Sheet, Close, Turn, Del, Reveal, Out, None }
+
+struct App {
+    page: u64 = 0
+    locked: bool = false
+    sheet: bool = false
+    turned: bool = false
+    del: bool = false
+    shown: bool = false
+    travel: f32 = 0.25
+    rtl: bool = false
+    back: bool = false
+}
+
+fn draw(s: App, mut v: ui.View<Msg>) {
+    let way = v.style(ui.Style { direction: if s.rtl { .RightToLeft } else { .LeftToRight } })
+    v.stack("root", ui.Box { style: way, w: .Fill, h: .Fill }, |mut v| {
+        v.pages("door", if s.locked { "shut" } else { "open" }, ui.Page { private: !s.locked, travel: 0.0, scale: 0.9 }, |mut v| {
+            if s.locked { v.text("title", "Locked", ui.StyleId.none()); v.button("un", "Unlock", .Unlock); return }
+            if s.page == 0 { v.pages("main", "list", ui.Page { travel: s.travel }, |mut v| { list(s, mut v) }); return }
+            if s.back {
+                v.pages_back("main", "page${s.page}", ui.Page { depth: 1, travel: s.travel }, "list", .Out, |mut v, under| { if under { list(s, mut v) } else { page(s, mut v) } })
+            } else {
+                v.pages("main", "page${s.page}", ui.Page { depth: 1, travel: s.travel }, |mut v| { page(s, mut v) })
+            }
+        })
+        let card = v.style(ui.Style { pad: ui.Insets.all(12.0) })
+        v.sheet("sheet", if s.sheet { "new" } else { "" }, ui.Sheet { style: card, w: .Fixed(200.0), h: .Fixed(160.0), scale: 0.5 }, .Some(Msg.Close), |mut v| {
+            v.text("title", "New login", ui.StyleId.none())
+            v.button("save", "Save", .Close)
+            v.scroll("more", ui.Box { h: .Fixed(40.0) }, |mut v| { for i in 0u64..6u64 { v.button("b${i}", "more ${i}", .None) } })
+        })
+    })
+}
+
+fn list(s: App, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {}.moves())
+    v.scroll("all", ui.Box { h: .Fixed(120.0) }, |mut v| {
+        for k in 1u64..7u64 {
+            let i = if s.turned { 7u64 - k } else { k }
+            if s.del && i == 2u64 { continue }
+            v.row("row${i}", ui.Box { h: .Fixed(40.0), style: st }, |mut v| {
+                v.col("tile", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0) }, |mut v| {})
+                v.shared("tile:${i}")
+                v.text("label", "login ${i}", ui.StyleId.none())
+            })
+            v.on_click(.Open(i))
+        }
+    })
+}
+
+fn page(s: App, mut v: ui.View<Msg>) {
+    v.button("back", "Back", .Back)
+    v.col("tile", ui.Box { w: .Fixed(60.0), h: .Fixed(60.0) }, |mut v| { v.describe_image("its picture") })
+    v.shared("tile:${s.page}")
+    v.swap("pw", if s.shown { "letters" } else { "dots" }, ui.Swap.fade(), |mut v| { v.text("t", if s.shown { "a test value" } else { "hidden" }, ui.StyleId.none()) })
+    v.swap("copy", if s.shown { "tick" } else { "copy" }, ui.Swap.pop(), |mut v| { v.button("b", if s.shown { "Copied" } else { "Copy" }, .None) })
+    let less = v.style(ui.Style { scale: 0.8 })
+    v.row("small", ui.Box { w: .Fixed(100.0), h: .Fixed(30.0), style: less }, |mut v| { v.button("in", "Small", .None) })
+    v.row("side", ui.Box {}, |mut v| { v.spacer("gap", .Fixed(330.0), .Fixed(10.0)); v.button("far", "Far", .None) })
+}
+
+fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Open(i) => s.page = i
+        .Back => s.page = 0
+        .Out => s.page = 0
+        .Lock => { s.locked = true; s.sheet = false }
+        .Unlock => s.locked = false
+        .Sheet => s.sheet = true
+        .Close => s.sheet = false
+        .Turn => s.turned = !s.turned
+        .Del => s.del = !s.del
+        .Reveal => s.shown = !s.shown
+        .None => ()
+    }
+    cmds
+}
+
+struct Rig { w: ui.Scene<Msg>, app: App, sh: ui.FakeShell, now: u64 }
+fn rig(move app: App) -> Rig {
+    let r = Rig { w: ui.Scene.open<Msg>(96, 400.0, 300.0), app: move app, sh: ui.FakeShell {}, now: 0 }
+    r.step()
+    r
+}
+fn Rig.step(mut r: Rig) {
+    r.now += FRAME
+    r.w.input_with(mut r.app, .Tick { now_ns: r.now }, draw, on)
+    let _ = r.w.step_with(r.app, mut r.sh, ui.OutlineText {}, draw)
+}
+fn Rig.tell(mut r: Rig, m: Msg) { ui.dispatch_with(mut r.w, mut r.app, m, draw, on); r.step() }
+fn Rig.swipe(mut r: Rig, dx: f32, phase: ui.ScrollPhase) {
+    r.w.input_with(mut r.app, .Wheel { x: 200.0, y: 250.0, dy: 0.0, dx: 0.0 - dx, phase, precise: true }, draw, on)
+    r.step()
+}
+
+fn t(f: f32) -> i64 { (f * 10.0 + (if f < 0.0 { -0.5 } else { 0.5 })).to_i64() }
+
+/// The whole tree in words, in its order, each box from the window's corner, to a tenth of a point.
+fn Rig.said(r: Rig) -> str {
+    let out = ""
+    for n in r.w.a11y.curr.nodes {
+        let (x, y) = (0.0f32, 0.0f32)
+        let at = n.id
+        for _ in 0u64..32u64 {
+            let .Some(b) = r.w.a11y.node(at) else { break }
+            x += b.bounds.x
+            y += b.bounds.y
+            at = b.parent
+        }
+        out.push("${r.w.a11y.speak(n.id)} ${t(x)} ${t(y)} ${t(n.bounds.w)} ${t(n.bounds.h)}\n")
+    }
+    out
+}
+
+fn say(t: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(t) }
+
+/// Tells `m` and looks whether anything is told after its first frame; `cut`: goes on after so many frames, not at rest.
+fn Rig.check(mut r: Rig, what: str, m: Msg, cut: u64 = 0u64) -> u64 needs { std.sys.Stdio } {
+    r.tell(m)
+    r.quiet(what, cut)
+}
+fn Rig.quiet(mut r: Rig, what: str, cut: u64) -> u64 needs { std.sys.Stdio } {
+    let first = r.said()
+    let (i, told, bad) = (0u64, 0u64, 0u64)
+    while r.w.wants_frame() && i < 150u64 && (cut == 0u64 || i < cut) { r.step(); if !r.w.a11y.update.is_empty() { told += 1u64 }; i += 1u64 }
+    if told > 0u64 { say("$what: told $told times more in $i frames"); bad += 1u64 }
+    if cut == 0u64 {
+        // Made anew from what stands there now, whether the engine saw a reason to or not.
+        let held = r.said()
+        r.w.a11y.marks ^= 1u64
+        r.w.invalidate()
+        r.step()
+        let last = r.said()
+        if held != last { say("$what: the tree at rest was not what stands there") }
+        if first != last { bad += 1u64; say("WRONG $what\n-- first\n$first-- last\n$last") }
+    }
+    bad
+}
+
+test "the first tree is the last" {
+    provide { std.sys.SystemStdio } {
+        let bad = 0u64
+        for pref in [ui.MotionPref.Full, ui.MotionPref.Reduced] {
+            for travel in [0.25f32, 1.0] {
+                for rtl in [false, true] {
+                    let r = rig(App { travel, rtl })
+                    r.w.motion.pref = pref
+                    say("== travel $travel, rtl $rtl, reduced ${pref is .Reduced}")
+                    bad += r.check("rows turned", .Turn)
+                    bad += r.check("row gone", .Del)
+                    bad += r.check("row there", .Del)
+                    bad += r.check("in", .Open(3))
+                    bad += r.check("reveal", .Reveal)
+                    bad += r.check("hide", .Reveal)
+                    bad += r.check("sheet", .Sheet)
+                    bad += r.check("sheet closed", .Close)
+                    bad += r.check("out", .Back)
+                    bad += r.check("in, cut", .Open(2), 5u64)
+                    bad += r.check("and out again", .Back)
+                    bad += r.check("in, cut", .Open(2), 5u64)
+                    bad += r.check("a sheet over a page that comes", .Sheet, 4u64)
+                    bad += r.check("sheet closed on its way", .Close)
+                    bad += r.check("lock", .Lock)
+                    bad += r.check("unlock", .Unlock)
+                    bad += r.check("out", .Back)
+                    // A list that is scrolled as rows move and pages turn.
+                    r.w.input_with(mut r.app, .Wheel { x: 100.0, y: 60.0, dy: 55.0, precise: true }, draw, on)
+                    r.step()
+                    let all = ui.key("root").child("door").child("open").child("main").child("list").child("all")
+                    say("  scrolled by ${r.w.eph.scroll_at(all, r.now).x}")
+                    if r.w.eph.scroll_at(all, r.now).x < 1.0 { bad += 1u64 }
+                    bad += r.quiet("scrolled", 0u64)
+                    bad += r.check("rows turned, scrolled", .Turn)
+                    bad += r.check("in from a scrolled list", .Open(5))
+                    bad += r.check("back to it", .Back)
+                }
+            }
+        }
+        // Two fingers.
+        for go in [false, true] {
+            let r = rig(App { back: true })
+            r.tell(.Open(2)); let _ = r.quiet("in", 0u64)
+            r.swipe(20.0, .Began)
+            for _ in 0u64..(if go { 6u64 } else { 2u64 }) { r.swipe(40.0, .Changed) }
+            // The page beneath is not told while the fingers hold the one above.
+            for n in r.w.a11y.curr.nodes { if r.w.a11y.speak(n.id).contains("login") { bad += 1u64 } }
+            for _ in 0u64..8u64 { r.step() }
+            r.swipe(0.0, .Ended)
+            bad += r.quiet("after the fingers", 0u64)
+        }
+        say("bad $bad")
+        assert bad == 0
+    }
+}

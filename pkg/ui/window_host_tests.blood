@@ -292,6 +292,7 @@ priv fn host_abi_probe_c() -> str {
     s.push("_Static_assert(UI_WINDOW_LEVEL_SCREEN_SAVER == ${ui.WindowLevel.ScreenSaver.bits()}u, \"UI_WINDOW_LEVEL_SCREEN_SAVER\");\n")
     s.push("_Static_assert(UI_CURSOR_DEFAULT == ${ui.PointerCursor.Default.raw()}u && UI_CURSOR_POINTER == ${ui.PointerCursor.Pointer.raw()}u && UI_CURSOR_TEXT == ${ui.PointerCursor.Text.raw()}u && UI_CURSOR_RESIZE_EW == ${ui.PointerCursor.ResizeEW.raw()}u && UI_CURSOR_RESIZE_NS == ${ui.PointerCursor.ResizeNS.raw()}u, \"UI_CURSOR\");\n")
     s.push("_Static_assert(UI_PRESENT_OFFSCREEN == ${ui.PRESENT_OFFSCREEN}u, \"UI_PRESENT_OFFSCREEN\");\n")
+    s.push("_Static_assert(UI_PRESENT_SECRETS_SAME == ${ui.PRESENT_SECRETS_SAME}u, \"UI_PRESENT_SECRETS_SAME\");\n")
     s.push("_Static_assert(UI_PRESENT_LINK_ONLY == ${ui.PRESENT_LINK_ONLY}u, \"UI_PRESENT_LINK_ONLY\");\n")
     s.push("_Static_assert(UI_PRESENT_SYNC_TX == ${ui.PRESENT_SYNC_TX}u, \"UI_PRESENT_SYNC_TX\");\n")
     s.push("_Static_assert(UI_OVERLAY_HIT_CAP == ${ui.OVERLAY_HIT_CAP}u, \"UI_OVERLAY_HIT_CAP\");\n")
@@ -644,6 +645,61 @@ test "A link left running is switched off without a frame, unless text has to se
         let _ = sh.flush([], .Idle, false)
         assert (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) != 0u64
         sh.core.handle = 0u64
+    }
+}
+
+priv struct ShownSecret { store: ui.Secrets, pw: ui.SecretText, pad: f32 = 0.0, shows: bool = true }
+
+priv fn shown_secret_draw(s: ShownSecret, mut v: ui.View<u64>) {
+    v.row("row", ui.Box { pad: ui.Insets.xy(s.pad, 0.0) }) { mut v =>
+        if s.shows { v.secret_text("pw", "Password", s.pw, ui.SecretTextSpec {}) }
+        v.text("t", "a line of text", ui.StyleId.none())
+    }
+}
+
+test "The host is told whether the shown secrets are those of the last frame" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        // The host does not know this handle and refuses every call.
+        sh.core.handle = 9_000_002u64
+        let w = ui.Scene.open<u64>(32u64, 300.0, 200.0)
+        let store = ui.Secrets.new()
+        let s = ShownSecret { store, pw: store.text() }
+        s.pw.set("one two")?
+        // First shown; again; moved elsewhere, which the host sees itself; another text of the same length; the same text set
+        // again; not shown; shown again.
+        for (step, same) in [(0u64, false), (1u64, true), (2u64, true), (1u64, true), (3u64, false), (1u64, true), (4u64, false), (5u64, false), (6u64, false), (1u64, true)] {
+            match step {
+                2u64 => { s.pad = 5.0 }
+                3u64 => { s.pw.set("two one")? }
+                4u64 => { s.pw.set("two one")? }
+                5u64 => { s.shows = false }
+                6u64 => { s.shows = true }
+                _ => ()
+            }
+            w.pending = .Rebuild(.Msg)
+            let kind = w.step_with(s, mut sh, ui.OutlineText {}, shown_secret_draw)
+            // A picture for the app itself in between is not what the display shows.
+            let _ = sh.flush_with_anim(w.slab.v.decl.bytes.view_of(), kind, true, false, ui.PRESENT_OFFSCREEN)
+            let _ = sh.flush(w.slab.v.decl.bytes.view_of(), kind, true)
+            assert ((sh.core.last_present_flags & ui.PRESENT_SECRETS_SAME) != 0u64) == same
+            // Told or not, the host gets the frame: whether it is one to show is its decision (`mac/ui_frame_sig.h`).
+            assert !(kind is ui.engine.FrameKind.Idle) && (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) == 0u64
+        }
+        // The app locks and opens again within one message: a new store, with another text that has changed as
+        // often as the old one.
+        s.store.close()
+        s.store = ui.Secrets.new()
+        s.pw = s.store.text()
+        for text in ["one two", "two one", "two one"] { s.pw.set(text)? }
+        for same in [false, true] {
+            w.pending = .Rebuild(.Msg)
+            let kind = w.step_with(s, mut sh, ui.OutlineText {}, shown_secret_draw)
+            let _ = sh.flush(w.slab.v.decl.bytes.view_of(), kind, true)
+            assert ((sh.core.last_present_flags & ui.PRESENT_SECRETS_SAME) != 0u64) == same
+        }
+        sh.core.handle = 0u64
+        s.store.close()
     }
 }
 

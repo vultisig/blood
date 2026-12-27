@@ -21,6 +21,7 @@ pub const SYS_DRAG_PICTURE: u64 = 11u64
 pub const SYS_PICTURE: u64 = 12u64
 pub const SYS_PICTURE_FORGET: u64 = 13u64
 pub const SYS_DATE_FIELD: u64 = 14u64
+pub const SYS_ALERT: u64 = 15u64
 pub const SYS_FIELD_TEXT: u64 = 32u64
 pub const SYS_CARET_MOVED: u64 = 33u64
 /// Drop the words that the text caches of a window hold.
@@ -34,6 +35,8 @@ pub const SYS_FRAME_TIMES: u64 = 66u64
 pub const SYS_FRAME_WANTED: u64 = 67u64
 pub const SYS_IDLE_MS: u64 = 19u64
 pub const SYS_SPINS: u64 = 96u64
+pub const SYS_COUNTDOWNS: u64 = 97u64
+pub const SYS_CARET: u64 = 98u64
 pub const SYS_PICTURE_BYTES: u64 = 20u64
 pub const SYS_DATE_SIZE: u64 = 21u64
 
@@ -52,11 +55,13 @@ pub const SYS_OP_HELP: u8 = 6u8
 pub const SYS_MAX_BYTES: u64 = 1048576u64
 /// Placed `View.surface` slots one window tells its host about.
 pub const SYS_MAX_SURFACES: u64 = 64u64
+/// Buttons of one `ui.Alert`.
+pub const SYS_MAX_ALERT_BUTTONS: u64 = 4u64
 
 namespace ui
 
-/// How the system asks apps to look. An app chooses what to follow: pass `theme()` and `motion()`
-/// on to `ui.app.WindowSpec`.
+/// How the system asks apps to look. An app chooses what to follow: pass `theme()` on to
+/// `ui.app.WindowSpec`. `reduce_motion` holds in every window without it.
 @derive(Copy, Eq, Show)
 pub struct Appearance {
     pub dark: bool = false
@@ -131,6 +136,8 @@ pub enum SystemEvent {
     Appearance { look: ui.Appearance }
     /// A link of a scheme the app registered. Treat it as untrusted: any program can open one.
     OpenLink { link: str }
+    /// The text of the field of [[ui.Alert]] on screen, each time it changes.
+    AlertText { text: str }
     /// A file the user opened with the app.
     OpenFile { path: str }
     /// The place where a file from `Shell.drag_file(id, ..)` was dropped wants it: write it to
@@ -297,6 +304,9 @@ pub struct MenuItem {
     pub checked: bool = false
     /// The name of a system symbol drawn before the title, such as `"lock"`; empty for none.
     pub symbol: str = ""
+    /// In a pop-up menu: it opens with this item at the point in place of its corner, as a picker lays
+    /// the chosen one over its button. Not for an item of a submenu; the first such item counts.
+    pub at_point: bool = false
 }
 
 namespace ui.engine
@@ -370,6 +380,11 @@ pub enum SysRecord {
     App { ev: ui.SystemEvent }
     Surface { host: u64, slot: u32, focused: bool }
     Date { host: u64, slot: u32, day: ui.Day }
+    /// The host shows the caret of place `rev` itself.
+    Caret { host: u64, rev: u32 }
+    /// Button `button` of the alert `rev`.
+    Alert { rev: u32, button: u32 }
+    AlertText { rev: u32, text: str }
     /// Asked to quit with no window open.
     Quit
 }
@@ -413,6 +428,19 @@ pub fn sys_decode(data: [u8]) -> Option<ui.engine.SysRecord> {
             let host = low | (r.word(data).to_u64() << 32u64)
             if !day.is_real() { return .None }
             .Date { host, slot, day }
+        }
+        12u8 => {
+            let rev = r.word(data)
+            .Alert { rev, button: r.word(data) }
+        }
+        13u8 => {
+            let rev = r.word(data)
+            .AlertText { rev, text: r.text(data) }
+        }
+        11u8 => {
+            let rev = r.word(data)
+            let low = r.word(data).to_u64()
+            .Caret { host: low | (r.word(data).to_u64() << 32u64), rev }
         }
         _ => return .None
     }
@@ -488,7 +516,7 @@ pub fn sys_encode_surfaces(places: [ui.engine.SurfacePlacement], mut m: Vec<u8>)
         count += 1u64
         let clipped = !ui.engine.is_no_clip(p.clip)
         sys_put_u32(mut m, p.slot_id)
-        sys_put_u32(mut m, (if p.visible { 1u32 } else { 0u32 }) | (if clipped { 2u32 } else { 0u32 }) | (if p.overlay { 4u32 } else { 0u32 }))
+        sys_put_u32(mut m, (if p.visible { 1u32 } else { 0u32 }) | (if clipped { 2u32 } else { 0u32 }) | (if p.overlay { 4u32 } else { 0u32 }) | (if p.leaving { 8u32 } else { 0u32 }))
         sys_put_f32(mut m, p.rect.x)
         sys_put_f32(mut m, p.rect.y)
         sys_put_f32(mut m, ui.nonneg_f32(p.rect.w))
@@ -498,7 +526,8 @@ pub fn sys_encode_surfaces(places: [ui.engine.SurfacePlacement], mut m: Vec<u8>)
         sys_put_f32(mut m, p.clip.y)
         sys_put_f32(mut m, ui.nonneg_f32(p.clip.w))
         sys_put_f32(mut m, ui.nonneg_f32(p.clip.h))
-        sys_put_u32(mut m, 0u32)
+        sys_put_f32(mut m, p.alpha)
+        sys_put_f32(mut m, p.scale)
     }
 }
 

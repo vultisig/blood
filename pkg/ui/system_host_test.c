@@ -69,6 +69,12 @@ static int queue_checks(void) {
     CHECK(!ui_system_emit_date(1u, 3u, 2031u, 2u, 29u) && !ui_system_emit_date(1u, 3u, 0u, 1u, 1u) && !ui_system_pending());
     CHECK(ui_system_day_ok(2000u, 2u, 29u) && !ui_system_day_ok(1900u, 2u, 29u) && ui_system_day_ok(2028u, 2u, 29u) && !ui_system_day_ok(2031u, 4u, 31u));
     CHECK(blood_ui_system_get(0u, UI_SYS_DATE_SIZE, NULL, 0u) == 8u && blood_ui_system_get(0u, UI_SYS_DATE_SIZE, out, 8u) == 8u && out[0] == 97u && out[4] == 22u);
+    CHECK(ui_system_emit_caret(0x0000000100000005uLL, 9u) && next(out, sizeof(out)) == 13u);
+    const uint8_t taken[13] = { 11, 9, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0 };
+    CHECK(memcmp(out, taken, 13u) == 0);
+    CHECK(ui_system_emit_alert(9u, 1u) && next(out, sizeof(out)) == 9u && out[0] == 12u && out[1] == 9u && out[5] == 1u);
+    CHECK(ui_system_emit_alert_text(9u, (const uint8_t *)"abc", 3u) && next(out, sizeof(out)) == 12u && out[0] == 13u && out[5] == 3u && out[11] == 'c');
+    CHECK(ui_system_emit_alert_text(9u, (const uint8_t *)"", 0u) && next(out, sizeof(out)) == 9u && out[5] == 0u);
     CHECK(ui_system_emit_reopen(true) && next(out, sizeof(out)) == 2u && out[0] == 8u && out[1] == 1u);
     CHECK(ui_system_emit_quit() && next(out, sizeof(out)) == 1u && out[0] == 9u);
     return 0;
@@ -255,6 +261,9 @@ static int fuzz(void) {
 static bool is_key(uint64_t key) {
     switch (key) {
         case UI_SYS_SPINS:
+        case UI_SYS_COUNTDOWNS:
+        case UI_SYS_CARET:
+        case UI_SYS_ALERT:
         case UI_SYS_MENU_BAR:
         case UI_SYS_STATUS_ITEM:
         case UI_SYS_POPUP_MENU:
@@ -289,32 +298,91 @@ static bool is_key(uint64_t key) {
     }
 }
 
+static int countdown_checks(void) {
+    struct { float v[17]; uint32_t period, last; } cd[17], was;
+    for (int i = 0; i < 17; i++) {
+        cd[i].period = 30u; cd[i].last = 5u;
+        memcpy(cd[i].v, (float[]){ 20, 20, 13, 1.5f, 10, 0.1f, 0.2f, 0.3f, 1, 0.5f, 0, 0, 1, 0.4f, 0.4f, 0.4f, 0.8f }, sizeof cd[i].v);
+    }
+    const uint8_t *raw = (const uint8_t *)cd;
+    CHECK(sizeof cd[0] == 76u && ui_system_check(UI_SYS_COUNTDOWNS, NULL, 0u) && ui_system_check(UI_SYS_COUNTDOWNS, raw, 16u * 76u));
+    CHECK(!ui_system_check(UI_SYS_COUNTDOWNS, raw, 17u * 76u) && !ui_system_check(UI_SYS_COUNTDOWNS, raw, 75u));
+    UiSysReader r = ui_sys_reader(raw, 76u);
+    UiSysCountdown got;
+    CHECK(ui_sys_countdown(&r, &got) && got.size == 10.0f && got.late[0] == 0.5f && got.text[3] == 0.8f && got.period == 30u && got.last == 5u);
+    was = cd[0];
+    static const struct { int at; float to; } wrong[] = { { 0, NAN }, { 2, 0 }, { 3, -1 }, { 4, 0 }, { 4, 101 }, { 5, 2 }, { 12, -1 }, { 16, 1.5f } };
+    for (size_t i = 0; i < sizeof wrong / sizeof wrong[0]; i++) {
+        cd[0].v[wrong[i].at] = wrong[i].to;
+        CHECK(!ui_system_check(UI_SYS_COUNTDOWNS, raw, 76u));
+        cd[0] = was;
+    }
+    static const struct { uint32_t period, last; bool ok; } times[] = { { 2u, 0u, true }, { 120u, 119u, true }, { 1u, 0u, false }, { 121u, 5u, false }, { 30u, 30u, false }, { 0u, 0u, false } };
+    for (size_t i = 0; i < sizeof times / sizeof times[0]; i++) {
+        cd[0].period = times[i].period; cd[0].last = times[i].last;
+        CHECK(ui_system_check(UI_SYS_COUNTDOWNS, raw, 76u) == times[i].ok);
+    }
+    float at[UI_SYS_COUNTDOWN_KEYS], level[UI_SYS_COUNTDOWN_KEYS];
+    for (uint32_t p = 2u; p <= UI_SYS_COUNTDOWN_MAX_S; p++) {
+        uint32_t n = ui_sys_countdown_keys(p, at, level);
+        CHECK(n == 2u * p + 1u && n <= UI_SYS_COUNTDOWN_KEYS && at[0] == 0.0f && at[n - 1u] == 1.0f && level[0] == level[n - 1u]);
+        for (uint32_t i = 1u; i < n; i++) CHECK(at[i] > at[i - 1u] && level[i] > 0.0f && level[i] <= 1.0f);
+        // A quarter of a second into second k all p - k are seen, and it stays so to the second's end.
+        for (uint32_t k = 0u; k < p; k++) CHECK(level[2u * k + 1u] == (float)(p - k) / (float)p && level[2u * k + 2u] == level[2u * k + 1u]);
+    }
+    return 0;
+}
+
+static int caret_checks(void) {
+    struct { uint32_t rev, overlay; float v[8]; } ct = { 7u, 1u, { 10, 20, 1.5f, 14, 0.2f, 0.2f, 0.2f, 0.9f } }, was = ct;
+    const uint8_t *raw = (const uint8_t *)&ct;
+    CHECK(sizeof ct == UI_SYS_CARET_BYTES && ui_system_check(UI_SYS_CARET, NULL, 0u) && ui_system_check(UI_SYS_CARET, raw, 40u));
+    CHECK(!ui_system_check(UI_SYS_CARET, raw, 39u));
+    static const struct { int at; float to; } wrong[] = { { 0, NAN }, { 2, 0 }, { 3, -1 }, { 4, 2 }, { 7, -1 } };
+    for (size_t i = 0; i < sizeof wrong / sizeof wrong[0]; i++) {
+        ct.v[wrong[i].at] = wrong[i].to;
+        CHECK(!ui_system_check(UI_SYS_CARET, raw, 40u));
+        ct = was;
+    }
+    ct.overlay = 2u;
+    CHECK(!ui_system_check(UI_SYS_CARET, raw, 40u));
+    return 0;
+}
+
 static int frame_checks(void) {
     CHECK(is_key(UI_SYS_FRAME_LOG) && !is_key(0u));
     const uint8_t area[32] = { 0 };
     CHECK(ui_system_check(UI_SYS_TEXT_AREA, area, 32u) && ui_system_check(UI_SYS_TEXT_AREA, area, 8u) && !ui_system_check(UI_SYS_TEXT_AREA, area, 9u) && !ui_system_check(UI_SYS_TEXT_AREA, area, 0u));
-    float spin[13 * 17];
-    for (int i = 0; i < 17; i++) memcpy(spin + 13 * i, (float[]){ 20, 20, 8, 1, 0, 4.7f, 3, 0.1f, 0.2f, 0.3f, 1, 0, 0 }, 52u);
+    enum { WORDS = 17, BYTES = 4 * WORDS };
+    static float spin[WORDS * 17]; // the kind and the period are whole numbers in it
+    for (int i = 0; i < 17; i++) memcpy(spin + WORDS * i, (float[WORDS]){ 0, 20, 20, 8, 0, 4.7f, 0, 1, 0.1f, 0.2f, 0.3f, 1, 3, 0, 0, 0, 0 }, BYTES);
     const uint8_t *raw = (const uint8_t *)spin;
-    CHECK(ui_system_check(UI_SYS_SPINS, NULL, 0u) && ui_system_check(UI_SYS_SPINS, raw, 16u * 52u));
-    CHECK(!ui_system_check(UI_SYS_SPINS, raw, 17u * 52u) && !ui_system_check(UI_SYS_SPINS, raw, 53u));
-    static const struct { int at; float to; } wrong[] = { { 2, 0 }, { 2, NAN }, { 3, -1 }, { 5, 0 }, { 6, 0 }, { 6, 101 }, { 7, 2 }, { 10, -1 } };
+    CHECK(ui_system_check(UI_SYS_SPINS, NULL, 0u) && ui_system_check(UI_SYS_SPINS, raw, 16u * BYTES));
+    CHECK(!ui_system_check(UI_SYS_SPINS, raw, 17u * BYTES) && !ui_system_check(UI_SYS_SPINS, raw, BYTES + 1u));
+    static const struct { int at; float to; } wrong[] = { { 0, 1 }, { 3, 0 }, { 3, NAN }, { 5, 0 }, { 7, -1 }, { 8, 2 }, { 11, -1 }, { 12, 0 }, { 12, 101 }, { 13, 0.5f }, { 14, 0.5f } };
     for (size_t i = 0; i < sizeof wrong / sizeof wrong[0]; i++) {
         float was = spin[wrong[i].at];
         spin[wrong[i].at] = wrong[i].to;
-        CHECK(!ui_system_check(UI_SYS_SPINS, raw, 52u));
+        CHECK(!ui_system_check(UI_SYS_SPINS, raw, BYTES));
         spin[wrong[i].at] = was;
     }
-    // One that fills does not turn as well, and takes a time that can be told.
-    static const struct { uint64_t ns; float turns; bool ok; } fills[] = { { 30000000000uLL, 0, true }, { 30000000000uLL, 3, false }, { 1u, 0, false }, { UINT64_MAX, 0, false } };
-    for (size_t i = 0; i < sizeof fills / sizeof fills[0]; i++) {
-        spin[6] = fills[i].turns;
-        memcpy(spin + 11, &fills[i].ns, 8u);
-        CHECK(ui_system_check(UI_SYS_SPINS, raw, 52u) == fills[i].ok);
-        if (!fills[i].ok) continue;
-        UiSysReader r = ui_sys_reader(raw, 52u);
+    // One that fills or runs does not turn as well, and takes a time that can be told; only a window has a length.
+    const uint64_t half_minute = 30000000000uLL;
+    const struct { uint32_t kind; uint64_t ns; float rate, part, gone; bool ok; } moves[] = {
+        { UI_SYS_FILLS, half_minute, 0, 0, 0, true }, { UI_SYS_FILLS, half_minute, 3, 0, 0, false }, { UI_SYS_FILLS, 1u, 0, 0, 0, false },
+        { UI_SYS_FILLS, UINT64_MAX, 0, 0, 0, false }, { UI_SYS_FILLS, half_minute, 0, 0.5f, 0, false }, { UI_SYS_TURNS, half_minute, 3, 0, 0, false },
+        { UI_SYS_RUNS, half_minute, 0, 0.01f, 0.6f, true }, { UI_SYS_RUNS_ARC, half_minute, 0, 1, 0, true }, { UI_SYS_RUNS, half_minute, 0, 0, 0, false },
+        { UI_SYS_RUNS, half_minute, 0, 1.1f, 0, false }, { UI_SYS_RUNS, half_minute, 0, 0.1f, -0.1f, false }, { 4u, half_minute, 0, 0.1f, 0, false },
+    };
+    for (size_t i = 0; i < sizeof moves / sizeof moves[0]; i++) {
+        memcpy(spin, &moves[i].kind, 4u);
+        memcpy(spin + 12, &moves[i].rate, 12u);
+        memcpy(spin + 15, &moves[i].ns, 8u);
+        CHECK(ui_system_check(UI_SYS_SPINS, raw, BYTES) == moves[i].ok);
+        if (!moves[i].ok) continue;
+        UiSysReader r = ui_sys_reader(raw, BYTES);
         UiSysSpin sp;
-        CHECK(ui_sys_spin(&r, &sp) && sp.fill_ns == fills[i].ns && sp.ink[3] == 1.0f);
+        CHECK(ui_sys_spin(&r, &sp) && sp.kind == moves[i].kind && sp.period_ns == moves[i].ns && sp.gone == moves[i].gone && sp.ink[3] == 1.0f && sp.at[4] == 4.7f);
     }
     const uint8_t one = 1u, two = 2u;
     const char *head = "window,kind,after,clock_ns,submit_ns,shown_ns,gpu_ns,update_ns,draw_ns,layout_ns,encode_ns,submit_work_ns,allocs\n";
@@ -367,5 +435,5 @@ int main(int argc, char **argv) {
         fclose(f);
         return ui_system_check(strtoull(argv[1], NULL, 10), data, n) ? 0 : 3;
     }
-    return frame_checks() || queue_checks() || drop_checks() || picture_checks() || wipe_checks() || key_checks() || refuse_checks() || fuzz();
+    return frame_checks() || countdown_checks() || caret_checks() || queue_checks() || drop_checks() || picture_checks() || wipe_checks() || key_checks() || refuse_checks() || fuzz();
 }

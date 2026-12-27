@@ -1,0 +1,85 @@
+/// The caret at rest. While text changes Blood draws it, steady, with the frame that has the text. Once
+/// it has stood still for half a second a host that can (macOS) puts its own there, which blinks as the
+/// user has set it, and says so; Blood then draws one frame without. No frame is due for a blink.
+///
+/// Each place has a number. The host's word is taken for the last one only, so that a caret that moved
+/// meanwhile is not left out.
+namespace ui.engine
+
+/// Window points; `ink` linear, premultiplied. `overlay`: in a `Style.overlay` box.
+@derive(Eq, Copy)
+pub struct HostCaret { x: f32, y: f32, w: f32, h: f32, ink: [f32; 4], overlay: bool }
+
+pub struct CaretHand {
+    takes: bool = false
+    at: Option<ui.engine.HostCaret> = .None
+    rev: u32 = 0u32
+    unsent: bool = false
+    /// The host shows it, Blood does not.
+    out: bool = false
+}
+
+/// The caret among the quads of the frame, and which one it is. None too when something may lie over it.
+@budget(max_heap_allocs: 0)
+priv fn caret_of(c: ui.engine.ShellCore, decl: ui.engine.Decl, shown: ui.engine.Shown) -> Option<(u64, ui.engine.HostCaret)> {
+    let i = shown.ime_cursor
+    if i.active == 0u32 || !(i.w > 0.0 && i.h > 0.0) || shown.presented.len() != decl.len() { return .None }
+    let place = ui.Rect.new(i.x, i.y, i.w, i.h)
+    let node: Option<u64> = for p in shown.field_paints {
+        let n = p.node.to_u64()
+        if n >= shown.presented.len() { continue }
+        let box = shown.presented[n]
+        if p.mark.at.w == i.w && p.mark.at.h == i.h && box.x + p.mark.at.x == i.x && box.y + p.mark.at.y == i.y { break .Some(n) }
+    } else { .None }
+    let .Some(n) = node else { return .None }
+    if shown.scale_at(n) != 1.0 || shown.scale_y_at(n) != 1.0 || shown.alpha[n] != 1.0 { return .None }
+    let k = shown.clip[n]
+    if !ui.engine.is_no_clip(k) && !(place.x >= k.x && place.y >= k.y && place.x + place.w <= k.x + k.w && place.y + place.h <= k.y + k.h) { return .None }
+    if !stands_free(decl, shown, n, place, 0.0, 0.0, 0.0) { return .None }
+    for q in 0u64..c.fb.quads.len() {
+        let quad = c.fb.quads[q]
+        if quad.flags & ui.engine.QUAD_FIELD_MARK == 0u32 { continue }
+        let r = std.simd.f32x4.to_array(quad.rect)
+        if r[0u64] != i.x || r[1u64] != i.y || r[2u64] != i.w || r[3u64] != i.h { continue }
+        let f = std.simd.f16x4.to_array(quad.fill)
+        let ink: [f32; 4] = [f[0u64].to_f32(), f[1u64].to_f32(), f[2u64].to_f32(), f[3u64].to_f32()]
+        if !(ink[3u64] > 0.0) { return .None }
+        return .Some((q, HostCaret { x: i.x, y: i.y, w: i.w, h: i.h, ink, overlay: shown.style[n].overlay }))
+    }
+    .None
+}
+
+/// Notes where the caret of the frame just encoded is, and takes it out of the frame while the host shows it.
+@budget(max_heap_allocs: 0)
+fn ShellCore.hand_caret(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown: ui.engine.Shown) {
+    if !c.caret.takes { return }
+    let got = caret_of(c, decl, shown)
+    let at: Option<ui.engine.HostCaret> = if got is .Some((_, h)) { .Some(h) } else { .None }
+    if at != c.caret.at {
+        c.caret.at = at
+        c.caret.rev = if c.caret.rev == std.u32.MAX { 1u32 } else { c.caret.rev + 1u32 }
+        c.caret.unsent = true
+        c.caret.out = false
+    }
+    if c.caret.out && got is .Some((q, _)) {
+        let none = (0.0f32).to_f16()
+        c.fb.quads[q] = ui.engine.QuadInst { fill: std.simd.f16x4.from_array([none, none, none, none]), ..c.fb.quads[q] }
+    }
+}
+
+/// The host shows the caret of place `rev`. True when a frame without Blood's is due.
+@budget(max_heap_allocs: 0)
+fn ShellCore.caret_taken(mut c: ui.engine.ShellCore, rev: u32) -> bool {
+    if !c.caret.takes || c.caret.unsent || c.caret.out || rev != c.caret.rev || c.caret.at is .None { return false }
+    c.caret.out = true
+    true
+}
+
+/// `SYS_CARET`: its number, whether it is in an overlay, then eight numbers. Nothing: there is none.
+pub fn sys_encode_caret(at: Option<ui.engine.HostCaret>, rev: u32, mut m: Vec<u8>) {
+    m.clear()
+    let .Some(c) = at else { return }
+    sys_put_u32(mut m, rev)
+    sys_put_u32(mut m, if c.overlay { 1u32 } else { 0u32 })
+    for v in [c.x, c.y, c.w, c.h, c.ink[0u64], c.ink[1u64], c.ink[2u64], c.ink[3u64]] { sys_put_f32(mut m, v) }
+}

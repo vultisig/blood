@@ -1,0 +1,191 @@
+/// The seconds left that the host runs (`window/countdown.blood`): when they are handed over, that a
+/// second that passes then brings no new picture, and that nobody sees the change.
+namespace ui.countdown_tests
+
+enum Msg { None }
+struct App { left: u32 = 17, period: u32 = 30, by_clock: bool = true, menu: bool = false, over: bool = false, fade: f32 = 1.0, clip: f32 = 100.0, x: f32 = 0.0, second: bool = false, on: bool = true, late: ui.Color = ui.Color.srgb(200u8, 40u8, 40u8, 1.0), sheet: bool = false, page: u64 = 0u64 }
+
+priv const INK: ui.Color = ui.Color.srgb(232u8, 184u8, 64u8, 1.0)
+priv const DIM: ui.Color = ui.Color.srgb(90u8, 90u8, 90u8, 1.0)
+
+priv fn spec(s: App) -> ui.Countdown { ui.Countdown { left: s.left, period: s.period, ink: INK, late: s.late, track: DIM, text: DIM, by_clock: s.by_clock } }
+
+priv fn draw(s: App, mut v: ui.View<Msg>) {
+    let cut = v.style(ui.Style { clip_children: true })
+    let faint = v.style(ui.Style { opacity: s.fade, overlay: s.sheet })
+    let above = v.style(ui.Style { bg: .Some(INK), overlay: true })
+    v.stack("page", ui.Box.fill()) { mut v =>
+        v.row("row", ui.Box { pad: ui.Insets.xy(s.x, 0.0), h: .Fixed { pt: 40.0 }, w: .Fill, style: faint }) { mut v =>
+            v.row("cut", ui.Box { w: .Fixed { pt: s.clip }, h: .Fixed { pt: 40.0 }, style: cut }) { mut v =>
+                if s.on { v.countdown("one", spec(s)); v.describe(0, "${s.left} seconds left") }
+                if s.second { v.countdown("two", ui.Countdown { left: 50u32, period: 60u32, ..spec(s) }) }
+            }
+            // Far enough that a box cut short is not mended by what comes after it.
+            v.spacer("gap", .Fixed { pt: 30.0 }, .Fixed { pt: 1.0 })
+            v.text("after", "Copy", ui.StyleId.none())
+        }
+        if s.over { v.rect("over", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 4.0 }, style: v.style(ui.Style { bg: .Some(INK) }) }) }
+        if s.page > 0u64 { v.pages("pages", "${s.page}", ui.Page {}) { mut _v => } }
+        if s.menu { v.rect("menu", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: above }) }
+    }
+}
+
+priv struct Rig { w: ui.Scene<Msg>, sh: ui.Window, s: App, t: u64 = 1_000_000_000u64 }
+
+priv fn rig(takes: bool, move s: App) -> Rig {
+    let r = Rig { w: ui.Scene.new<Msg>(300.0, 200.0), sh: ui.Window.headless(.Dark), s: move s }
+    r.sh.core.counts.takes = takes
+    r
+}
+
+/// Draws the next refresh as a turn does. Whether Blood shows the number and the arc, and nothing amiss.
+priv fn Rig.frame(mut r: Rig) -> bool {
+    r.t += 8_333_333u64
+    r.w.now_ns = r.t
+    r.w.pending = .Rebuild(.Msg)
+    let _ = r.w.step_outline_with(r.s, mut r.sh, ui.OutlineText {}, draw)
+    r.w.eph.counts_due = r.sh.core.counts.due()
+    let ink = 0u64
+    for st in r.sh.core.fb.strokes { if std.simd.f16x4.to_array(st.ink)[3u64].to_f32() > 0.0 { ink += 1u64 } }
+    let text = 0u64
+    for t in r.sh.core.fb.runs { if t.byte_len > 0u32 { text += 1u64 } }
+    // The track, and "Copy", are always Blood's.
+    assert (ink == 2u64 && text == 2u64) || (ink == 1u64 && text == 1u64)
+    ink == 2u64
+}
+
+/// As the window does when it hands a frame over; whether it told the host something new.
+priv fn Rig.told(mut r: Rig) -> bool {
+    let was = r.sh.core.counts.unsent
+    if !was && r.sh.core.counts.beside_still() { r.sh.core.counts.beside += 1u32 }
+    r.sh.core.counts.unsent = false
+    r.sh.core.pending_onscreen.sync_surfaces = false
+    was
+}
+
+/// Frames until the host has it alone; 0 if that does not come.
+priv fn Rig.over(mut r: Rig) -> u64 {
+    for n in 1u64..40u64 {
+        let shown = r.frame()
+        if r.sh.core.counts.out { let _ = r.told(); return if shown { 0u64 } else { n } }
+        if !shown || !r.w.wants_frame_now() || r.sh.core.pending_onscreen.sync_surfaces { return 0u64 }
+        let _ = r.told()
+    }
+    0u64
+}
+
+/// The frame as the Mac's renderer tells it from another (`ui_frame_sig`): all but where texts lie.
+priv fn picture(sh: ui.Window) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for st in sh.core.fb.strokes {
+        for v in std.simd.f32x4.to_array(st.ctrl) { out.push(v) }
+        for v in std.simd.f32x4.to_array(st.end_w) { out.push(v) }
+        for v in std.simd.f16x4.to_array(st.arc) { out.push(v.to_f32()) }
+        for v in std.simd.f16x4.to_array(st.ink) { out.push(v.to_f32()) }
+        for v in std.simd.u32x4.to_array(st.meta) { out.push((v % 65_536u32).to_f32()) }
+    }
+    for t in sh.core.fb.runs {
+        for v in std.simd.f32x4.to_array(t.rect) { out.push(v) }
+        for v in std.simd.f32x4.to_array(t.clip) { out.push(v) }
+        for v in t.rgba { out.push(v.to_f32()) }
+        for v in [t.byte_len, t.size_milli.to_u32(), t.face.to_u32(), t.align.to_u32()] { out.push(v.to_f32()) }
+    }
+    for n in [sh.core.fb.quads.len(), sh.core.fb.clips.len(), sh.core.fb.icons.len()] { out.push(n.to_f32()) }
+    out
+}
+
+test "a countdown is told to the host with its second frame, drawn beside it, and then a second that passes changes nothing" {
+    let r = rig(true, App {})
+    assert r.frame() && !r.sh.core.counts.told && r.w.wants_frame_now() && !r.told()
+    for i in 0u32..ui.engine.SPINS_BESIDE + 1u32 {
+        assert r.frame() && r.sh.core.counts.told && !r.sh.core.counts.out && r.w.wants_frame_now()
+        assert !r.sh.core.pending_onscreen.sync_surfaces && r.told() == (i == 0u32)
+    }
+    assert !r.frame() && r.sh.core.counts.out && !r.w.wants_frame_now() && !r.told()
+    let was = picture(r.sh)
+    // Two digits, one digit, the last five in red, and a new period: the same picture each time.
+    for left in [16u32, 10u32, 9u32, 5u32, 1u32, 30u32] {
+        r.s.left = left
+        assert !r.frame() && picture(r.sh) == was && !r.told() && !r.w.wants_frame_now()
+        assert !r.sh.core.pending_onscreen.sync_surfaces
+    }
+    let c = r.sh.core.counts.now[0u64]
+    assert c.x == 15.0 && c.y == 15.0 && c.radius == 13.0 && c.half_w == 1.5 && c.size == 10.0 && c.period == 30u32 && c.last == 5u32
+    assert c.ink[3u64] == 1.0 && (c.ink[0u64] - INK.r).abs() < 0.0001 && (c.late[0u64] - r.s.late.r).abs() < 0.0001
+}
+
+test "a countdown is Blood's again in the very frame that covers it, with the seconds of that moment" {
+    for k in 0u64..4u64 {
+        let r = rig(true, App {})
+        assert r.over() == 15u64
+        r.s.left = 8u32
+        match k { 0u64 => r.s.menu = true, 1u64 => r.s.over = true, 2u64 => r.s.fade = 0.5, _ => r.s.clip = 20.0 }
+        assert r.frame() && !r.sh.core.counts.told && r.sh.core.pending_onscreen.sync_surfaces && r.told()
+        let seen = false
+        for t in r.sh.core.fb.runs { if t.byte_len == 1u32 { seen = true } }
+        assert seen && !r.w.wants_frame_now()
+        r.s = App { left: 7u32 }
+        assert r.over() == 15u64
+    }
+    // Gone: the host is told so in one transaction with the frame without it.
+    let r = rig(true, App {})
+    assert r.over() == 15u64
+    r.s.on = false
+    r.w.now_ns = r.t + 1u64
+    r.w.pending = .Rebuild(.Msg)
+    let _ = r.w.step_outline_with(r.s, mut r.sh, ui.OutlineText {}, draw)
+    assert !r.sh.core.counts.told && r.sh.core.counts.unsent && r.sh.core.pending_onscreen.sync_surfaces
+}
+
+test "a countdown that moves is handed over once it stands still" {
+    let r = rig(true, App {})
+    assert r.over() == 15u64
+    r.s.x = 3.0
+    assert r.frame() && r.sh.core.pending_onscreen.sync_surfaces && r.told()
+    for _ in 0u64..5u64 { r.s.x += 1.0; assert r.frame() && !r.sh.core.counts.told; let _ = r.told() }
+    assert r.over() == 14u64
+    // A ring of another colour is another one.
+    r.s.late = INK
+    assert r.frame() && r.sh.core.counts.unsent
+}
+
+test "a countdown the host could not show just so stays Blood's, and asks for no frames" {
+    for i in 0u64..9u64 {
+        let s = match i {
+            0u64 => App { by_clock: false }
+            1u64 => App { period: 121u32 }
+            2u64 => App { period: 1u32, left: 1u32 }
+            3u64 => App { period: 5u32, left: 5u32 }
+            4u64 => App { fade: 0.9 }
+            5u64 => App { clip: 25.0 }
+            6u64 => App { menu: true }
+            7u64 => App { over: true }
+            _ => App { sheet: true }
+        }
+        let r = rig(true, move s)
+        for _ in 0u64..20u64 { assert r.frame() && !r.sh.core.counts.told && !r.w.wants_frame_now(); let _ = r.told() }
+    }
+    let r = rig(false, App {})
+    for _ in 0u64..20u64 { assert r.frame() && !r.sh.core.counts.told && !r.w.wants_frame_now(); let _ = r.told() }
+}
+
+test "while a page leaves, Blood draws the seconds, and the host has them again once it is gone" {
+    let r = rig(true, App { page: 1u64 })
+    assert r.over() > 0u64
+    r.s.page = 2u64
+    assert r.frame() && !r.sh.core.counts.out
+    let n = 0u64
+    while r.w.wants_frame_now() && n < 400u64 {
+        let _ = r.told()
+        r.t += 8_333_333u64
+        r.w.now_ns = r.t
+        r.w.pending = r.w.pending.join(.Paint)
+        r.w.eph.counts_due = r.sh.core.counts.due()
+        let _ = r.w.step_outline_with(r.s, mut r.sh, ui.OutlineText {}, draw)
+        r.w.eph.counts_due = r.sh.core.counts.due()
+        if r.w.slab.shown.leaves.len() > 0u64 { assert !r.sh.core.counts.out && !r.sh.core.counts.told }
+        n += 1u64
+    }
+    // The page, then the frames in which both show it.
+    assert n > 20u64 && n < 400u64 && r.sh.core.counts.out
+}

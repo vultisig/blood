@@ -164,6 +164,11 @@ pub fn reserve_shown(mut s: ui.engine.Shown, cap: u64) {
     grow_vec(mut s.kind, rows)
     grow_vec(mut s.laid, rows)
     grow_vec(mut s.presented, rows)
+    // Swapped with the three beside them, so as large.
+    grow_vec(mut s.rest_at, rows)
+    grow_vec(mut s.rest_clip, rows)
+    grow_vec(mut s.rest_alpha, rows)
+    grow_vec(mut s.rest_scale, rows)
     grow_vec(mut s.scales, rows)
     grow_vec(mut s.scales_y, rows)
     grow_vec(mut s.clip, rows)
@@ -227,15 +232,18 @@ priv fn decl_fade_need(d: ui.engine.Decl) -> (u64, u64, u64) {
             break
         }
     }
-    if !any_fade { return (0u64, 0u64, 0u64) }
+    if !any_fade && d.turns.len() == 0u64 { return (0u64, 0u64, 0u64) }
+    let turn_ix: u64 = 0u64
+    let kept_to: u64 = 0u64
     let texts: u64 = 0u64
     let icons: u64 = 0u64
     let bytes: u64 = 0u64
     let fade_end: u64 = 0u64
     for i in 0u64..d.len() {
         let own = d.styles[d.style[i].to_u64()].fade_exit
-        if own || i < fade_end {
-            if !d.snaps_children(i) {
+        if turn_ix < d.turns.len() { kept_to = turn_end(d.turns, mut turn_ix, i, kept_to, d) }
+        if own || i < fade_end || i < kept_to {
+            if (own || i < fade_end) && !d.snaps_children(i) {
                 let e = d.end[i].to_u64()
                 if e > fade_end { fade_end = e }
             }
@@ -369,6 +377,18 @@ pub fn ensure_sidecars(
         if next > shown.fade_bytes_cap { grow_bytes(mut shown.fade_bytes, next); shown.fade_bytes_cap = next }
         if next > prev.fade_bytes_cap { grow_bytes(mut prev.fade_bytes, next); prev.fade_bytes_cap = next }
     }
+    let turns = std.num.max<u64>(primary.turns.len(), std.num.max<u64>(shown.turns.len(), prev.turns.len()))
+    if turns > 0u64 || shown.leaves.len() > 0u64 {
+        // Every frame's pages may leave while those before them still do.
+        let ghosts = std.num.max<u64>(std.num.max<u64>(shown.ghost_cap, prev.ghost_cap), primary.len())
+        let leaves = next_pow2_from(8u64, 2u64 * (shown.leaves.len() + turns))
+        let most_turns = next_pow2_from(8u64, turns)
+        let images = next_pow2_from(8u64, 2u64 * (primary.images.len() + shown.fade_images.len()))
+        grow_vec(mut shown.turns, most_turns); grow_vec(mut prev.turns, most_turns)
+        grow_vec(mut shown.leaves, leaves); grow_vec(mut prev.leaves, leaves)
+        grow_vec(mut shown.leaf, ghosts); grow_vec(mut prev.leaf, ghosts)
+        grow_vec(mut shown.fade_images, images); grow_vec(mut prev.fade_images, images)
+    }
     if need_ft > 0u64 || need_fi > 0u64 {
         let need_gp = std.num.max<u64>(std.num.max<u64>(shown.ghost_cap, prev.ghost_cap), primary.len())
         if need_gp > shown.ghost_payload_cap || need_gp > prev.ghost_payload_cap {
@@ -500,6 +520,7 @@ pub fn ensure_track_capacity(
         if !(t.pref is ui.MotionPref.Instant) {
             add = ui.sat_add_u64(add, prev.fade_exit_count)
         }
+        add = ui.sat_add_u64(add, (d.turns.len() + prev.turns.len()) * 4u64 + 2u64)
     }
     let need = ui.sat_add_u64(cur, add)
     if need <= t.items_cap && need <= t.keyed.slots.len() / 2u64 { return }

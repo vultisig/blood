@@ -8,6 +8,7 @@ priv const STATUS: str = "00000000050000004e6f7465730b0000005a7765690a5a65696c65
 priv const POPUP: str = "000048410000a04201000000000101000000000000000004000000436f7079"
 priv const DRAG: str = "070000000b000000c3bc206e6f74652e747874110000007075626c69632e706c61696e2d74657874"
 
+priv const ALERT: str = "07000000020000000300000044454c0c00000044656c657465207661756c741d0000004f6e6c792061206261636b7570206272696e6773206974206261636b2e010b000000547970652044454c45544502030c00000044656c657465207661756c74020600000043616e63656c"
 priv const DATE: str = "03000000ef070000070000000800000006000000c39c62657221"
 
 priv fn unhex(s: str) -> Vec<u8> {
@@ -69,10 +70,20 @@ test "the hosts' C passes its own checks and a fuzz run, and accepts what Blood 
         assert h_accepts(bin, dir, ui.engine.SYS_DATE_FIELD, date)?
         date.truncate(4u64)
         assert h_accepts(bin, dir, ui.engine.SYS_DATE_FIELD, date)?
+        let alert = unhex(ALERT)
+        assert h_accepts(bin, dir, ui.engine.SYS_ALERT, alert)?
+        // A third button that is not there cannot be enabled.
+        alert[4u64] = 4u8
+        assert !h_accepts(bin, dir, ui.engine.SYS_ALERT, alert)?
+        let said: [u8; 12] = [13u8, 9u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 97u8, 98u8, 99u8]
+        assert ui.engine.sys_decode(said) == .Some(.AlertText { rev: 9u32, text: "abc" })
+        let answer: [u8; 9] = [12u8, 9u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+        assert ui.engine.sys_decode(answer) == .Some(.Alert { rev: 9u32, button: 1u32 }) && ui.engine.sys_decode(answer[0u64..8u64]) is .None
         // The bar is not a status item, and a message cut by one byte is none.
         assert !h_accepts(bin, dir, ui.engine.SYS_MENU_BAR, popup)?
-        for i in 0u64..4u64 {
+        for i in 0u64..5u64 {
             let (key, m): (u64, Vec<u8>) = match i {
+                4u64 => (ui.engine.SYS_ALERT, unhex(ALERT))
                 0u64 => (ui.engine.SYS_MENU_BAR, bar.clone())
                 1u64 => (ui.engine.SYS_STATUS_ITEM, status.clone())
                 2u64 => (ui.engine.SYS_POPUP_MENU, popup.clone())
@@ -122,13 +133,109 @@ test "the Mac host stacks a slot in an overlay above Blood's overlay layer, and 
         assert inc.contains("box.over = (sf->flags & UI_SYS_SURFACE_OVERLAY) != 0u;")
         assert inc.contains("if (sys_over_overlay(view)) return 2u;")
         // When the slots move, and when a view comes into a slot that is placed already.
-        assert inc.contains("    sys_stack(s, s->window.contentView);\n    [CATransaction commit];\n    return all;")
+        assert inc.contains("    sys_stack(s, s->window.contentView);\n    [CATransaction commit];\n    sys_take_out_ended(s);\n    return all;")
         assert inc.contains("sys_place(s, box, &sf);\n            sys_stack(s, s->window.contentView);")
         let shell = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
         assert shell.contains("    }\n    sys_stack(s, root);\n    if (ov.layer) {")
         assert !shell.contains("[root addSubview:ov")
         assert shell.contains("|| sys_over_overlay(view)) return false;")
         assert shell.contains("bool has_sib = shell_has_sibling(s, true);") && shell.contains("bool has_sibling = shell_has_sibling(dst, false);")
+    }
+}
+
+test "the Mac host fades a slot with its box, lets nothing reach it while it leaves, and draws the new size while the window goes to full screen" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let inc = std.sys.Fs.read_text("pkg/ui/mac/system_mac.inc")?
+        assert inc.contains("box.alphaValue = (double)sf->alpha;") && inc.contains("[box setBoundsSize:room];")
+        assert inc.contains("return self.leaving ? nil : [super hitTest:point];")
+        assert inc.contains("if (leaving && !box.leaving) sys_drop_keyboard(s, box);")
+        assert inc.contains("if (!box.ends || (box.leaving && !box.isHidden)) continue;")
+        assert inc.contains("((UiSurfaceBox *)s->surface_boxes[@(slot)]).ends = NO;")
+        let shell = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        assert shell.contains("|| (s->changing_fullscreen && ev.kind == 2u)")
+        let (on, off) = (0u64, 0u64)
+        for line in shell.lines() {
+            if line.contains("s->changing_fullscreen = true;") { on += 1u64 }
+            if line.contains("s->changing_fullscreen = false;") { off += 1u64 }
+        }
+        assert on == 2u64 && off == 4u64
+    }
+}
+
+test "a countdown crosses as the hosts read it" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if std.os.target_os() == 2u8 { return }
+        let td = std.r#test.TempDir.with_prefix("ui_system_countdown")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bin: str = td.join("system_host_test")?
+        let dir: str = td.join(".")?
+        assert h_code(h_run(["clang", "-std=c23", "-O1", "-Ipkg/ui", "pkg/ui/system_host_test.c", "-o", bin.clone()])?) == 0i32
+        let one = ui.engine.RunningCountdown { x: 15.0, y: 15.0, radius: 13.0, half_w: 1.5, size: 10.0, ink: [0.5, 0.25, 0.0, 1.0], late: [1.0, 0.0, 0.0, 1.0], text: [0.1, 0.1, 0.1, 0.5], period: 30u32, last: 5u32 }
+        let m: Vec<u8> = []
+        ui.engine.sys_encode_countdowns([one, ui.engine.RunningCountdown { period: 120u32, ..one }], mut m)
+        assert m.len() == 152u64 && m[68u64] == 30u8 && m[72u64] == 5u8 && m[144u64] == 120u8
+        assert h_accepts(bin, dir, ui.engine.SYS_COUNTDOWNS, m)?
+        // Period and last the wrong way round.
+        ui.engine.sys_encode_countdowns([ui.engine.RunningCountdown { period: 5u32, last: 30u32, ..one }], mut m)
+        assert !h_accepts(bin, dir, ui.engine.SYS_COUNTDOWNS, m)?
+    }
+}
+
+test "the Mac host asks no more than one question at a time, keeps the window behind it still, and hears no answer to one taken down" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let inc = std.sys.Fs.read_text("pkg/ui/mac/system_mac.inc")?
+        assert inc.contains("    s->alert = nil; // first: its handler then says nothing\n")
+        assert inc.contains("if (!then || then->alert != alert) return; // the app took it down")
+        // What was typed last is said before the button.
+        let told = inc.find("[(UiAlertField *)alert.accessoryView tell];") ?? inc.len()
+        assert told < (inc.find("(void)ui_system_emit_alert(rev, button);") ?? 0u64)
+        assert inc.contains("popUpMenuPositioningItem:target.at_point atLocation")
+        let shell = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        assert shell.contains("} else if (dst->window.attachedSheet && t != NSEventTypeFlagsChanged) {")
+    }
+}
+
+test "a caret crosses as the hosts read it, and their word on it as Blood does" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if std.os.target_os() == 2u8 { return }
+        let td = std.r#test.TempDir.with_prefix("ui_system_caret")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bin: str = td.join("system_host_test")?
+        let dir: str = td.join(".")?
+        assert h_code(h_run(["clang", "-std=c23", "-O1", "-Ipkg/ui", "pkg/ui/system_host_test.c", "-o", bin.clone()])?) == 0i32
+        let m: Vec<u8> = []
+        ui.engine.sys_encode_caret(.Some(ui.engine.HostCaret { x: 10.0, y: 20.0, w: 1.5, h: 14.0, ink: [0.1, 0.1, 0.1, 0.9], overlay: true }), 0x01020304u32, mut m)
+        assert m.len() == 40u64 && m[0u64] == 4u8 && m[3u64] == 1u8 && m[4u64] == 1u8
+        assert h_accepts(bin, dir, ui.engine.SYS_CARET, m)?
+        ui.engine.sys_encode_caret(.None, 5u32, mut m)
+        assert m.is_empty()
+        let taken: [u8; 13] = [11u8, 9u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+        assert ui.engine.sys_decode(taken) == .Some(.Caret { host: 0x0000000100000005u64, rev: 9u32 })
+        assert ui.engine.sys_decode(taken[0u64..12u64]) is .None
+        let inc = std.sys.Fs.read_text("pkg/ui/mac/system_mac.inc")?
+        // Half a second on, only if no other place came meanwhile; and first shown, then said.
+        assert inc.contains("                if (ui_sys_u32(&r) != rev) return;\n                sys_put_caret(s);")
+        let shell = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        assert shell.contains("sys_caret_key(s, false);") && shell.contains("sys_caret_key(s, true);") && shell.contains("        sys_make_caret(s);\n        sys_rescaled(s);")
+    }
+}
+
+test "the Mac makes a countdown again when the zoom, the display or the clock changes" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let shell = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        for (from, to) in [("uint64_t blood_ui_set_ui_scale(uint64_t host", "[s->metal_view setFrameSize"), ("- (void)viewDidChangeBackingProperties {", "HostEvent ev")] {
+            let a = std.text.find(shell, from)?
+            let part = shell[a..shell.len()]
+            assert part[0u64..std.text.find(part, to)?].contains("sys_make_countdowns(s);")
+        }
+        let inc = std.sys.Fs.read_text("pkg/ui/mac/system_mac.inc")?
+        // Core Animation's clock stands still while the Mac sleeps.
+        assert inc.contains("selector:@selector(clockMoved:) name:NSWorkspaceDidWakeNotification")
+        assert inc.contains("selector:@selector(clockMoved:) name:NSSystemClockDidChangeNotification")
+        assert inc.contains("    sys_make_countdowns((MacShell *)ptr);\n")
+        // Texts that only a screen reader gets are no part of what a frame shows.
+        let metal = std.sys.Fs.read_text("pkg/ui/mac/ui_frame_sig.h")?
+        assert !metal.contains("ui_sig_mix(h, text_bytes, ") && metal.contains("        TextRun r = runs[i];\n        r.byte_off = 0u;")
     }
 }
 
@@ -150,18 +257,25 @@ test "slots cross as the hosts read them: the first of two alike, unclipped or c
         }
         let m: Vec<u8> = []
         ui.engine.sys_encode_surfaces([one, one, ui.engine.SurfacePlacement { slot_id: 4u32, clip: ui.Rect.zero(), visible: false, ..one }], mut m)
-        assert m.len() == 96u64
+        assert m.len() == 104u64
         assert m[0u64] == 3u8 && m[4u64] == 3u8
-        assert m[48u64] == 4u8 && m[52u64] == 0u8
+        assert m[52u64] == 4u8 && m[56u64] == 0u8
         assert h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
         ui.engine.sys_encode_surfaces([ui.engine.SurfacePlacement { overlay: true, ..one }], mut m)
         assert m[4u64] == 7u8 && h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
-        m[4u64] = 8u8
+        ui.engine.sys_encode_surfaces([ui.engine.SurfacePlacement { leaving: true, alpha: 0.5, scale: 0.96, ..one }], mut m)
+        assert m[4u64] == 11u8 && m[47u64] == 63u8 && h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
+        ui.engine.sys_encode_surfaces([ui.engine.SurfacePlacement { alpha: 1.5, ..one }], mut m)
+        assert !h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
+        ui.engine.sys_encode_surfaces([ui.engine.SurfacePlacement { scale: 0.0, ..one }], mut m)
+        assert !h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
+        ui.engine.sys_encode_surfaces([one], mut m)
+        m[4u64] = 16u8
         assert !h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
         let many: Vec<ui.engine.SurfacePlacement> = []
         for i in 0u64..70u64 { many.push(ui.engine.SurfacePlacement { slot_id: i.to_u32(), ..one }) }
         ui.engine.sys_encode_surfaces(many.view_of(), mut m)
-        assert m.len() == 64u64 * 48u64
+        assert m.len() == 64u64 * 52u64
         assert h_accepts(bin, dir, ui.engine.SYS_SURFACES, m)?
     }
 }

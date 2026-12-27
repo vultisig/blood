@@ -133,6 +133,8 @@ pub fn InputClickTracker.reset(mut t: InputClickTracker) {
 pub struct Ephemera {
     /// The host turns every stroke that moves with time (`ShellCore.spins_out`): no frame is due for them.
     spins_out: bool = false
+    /// A countdown changes hands (`Countdowns.due`): frames are due until it has.
+    counts_due: bool = false
     hover: ui.Id
     /// The button a press landed on, until it is released.
     press: ui.Id

@@ -139,6 +139,10 @@ pub const PRESENT_OFFSCREEN: u64 = 8u64
 /// Flag bit in `WindowHost.present_frame` (`UI_PRESENT_LINK_ONLY`): the frame is the one already
 /// shown, and only the display link is to stop. macOS then draws nothing; other hosts present.
 pub const PRESENT_LINK_ONLY: u64 = 32u64
+/// Flag bit in `WindowHost.present_frame` (`UI_PRESENT_SECRETS_SAME`): the shown secrets are those of
+/// the last frame handed over. A host that does not send a frame like the one it
+/// shows leaves the secrets out of what it compares, and needs this instead; others ignore it.
+pub const PRESENT_SECRETS_SAME: u64 = 64u64
 /// Flag bit in `WindowHost.present_frame` (`UI_PRESENT_SYNC_TX`) requesting synchronous `CATransaction`
 /// drawable presentation on macOS (main thread) in lockstep with hosted native subviews; accepted as an
 /// ordinary present hint on Linux, Windows, and iOS.

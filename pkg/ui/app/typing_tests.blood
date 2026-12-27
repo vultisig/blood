@@ -11,7 +11,7 @@ priv enum One { Main }
 
 priv enum KMsg { Plain { change: ui.FieldChange }, Secret { change: ui.FieldChange }, Slide { x: f32 } }
 
-priv struct Form { store: ui.Secrets, name: ui.TextField, pw: ui.SecretText, secret: bool, hop: bool, slides: bool = false, waits: bool = false, x: f32 = 0.0 }
+priv struct Form { store: ui.Secrets, name: ui.TextField, pw: ui.SecretText, secret: bool, hop: bool, slides: bool = false, waits: bool = false, left: u32 = 0u32, x: f32 = 0.0 }
 
 priv fn form(secret: bool, hop: bool) -> Form {
     let store = ui.Secrets.new()
@@ -21,6 +21,10 @@ priv fn form(secret: bool, hop: bool) -> Form {
 priv fn draw_form(_w: One, s: Form, mut v: ui.View<KMsg>) {
     v.col("form", ui.Box.fill()) { mut v =>
         if s.waits { ui.kit.spinner(mut v, "busy", 24.0, ui.Color.srgb(232u8, 184u8, 64u8, 1.0)) }
+        if s.left > 0u32 {
+            let ink = ui.Color.srgb(232u8, 184u8, 64u8, 1.0)
+            v.countdown("left", ui.Countdown { left: s.left, period: 30u32, ink, late: ink, track: ink, text: ink })
+        }
         if s.slides {
             v.rect("handle", ui.Box { w: .Fixed(400.0), h: .Fixed(30.0) })
             v.on_drag(|ev| .Some(KMsg.Slide { x: ev.x }))
@@ -60,6 +64,8 @@ priv struct Desk {
     got: Typed = Typed {}
     /// Nobody takes the frames, as without a display.
     alone: bool = false
+    /// Others cover the window: the display asks for nothing.
+    covered: bool = false
 }
 
 priv fn desk(paced: bool, secret: bool, hop: bool) -> Desk {
@@ -97,7 +103,7 @@ priv fn Desk.turn_with(mut d: Desk, keys: u64, named: i32, pointer: Vec<(u32, i3
     d.r.ev_n = 0u64
     d.r.ev_win.clear()
     while d.next_tick + HZ120 <= d.now { d.next_tick += HZ120 }
-    if d.r.live[0u64].sh.link_on() && d.next_tick > d.ticked {
+    if !d.covered && d.r.live[0u64].sh.link_on() && d.next_tick > d.ticked {
         d.ticked = d.next_tick
         d.push(ui.engine.EV_TICK, 0i32, 0i32, 0u32, d.next_tick + HZ120)
     }
@@ -143,6 +149,10 @@ priv fn Desk.hand_over(mut d: Desk) {
     // What `flush_spins` does where there is a host.
     if !d.r.live[0u64].sh.core.spins_unsent && d.r.live[0u64].sh.core.spins_told { d.r.live[0u64].sh.core.spins_beside += 1u32 }
     d.r.live[0u64].sh.core.spins_unsent = false
+    // And `flush_countdowns`.
+    if d.r.live[0u64].sh.core.counts.beside_still() { d.r.live[0u64].sh.core.counts.beside += 1u32 }
+    d.r.live[0u64].sh.core.counts.unsent = false
+    d.r.live[0u64].sh.core.caret.unsent = false
     if !d.alone { d.r.live[0u64].sh.core.clear_submit(0u64) }
     d.got.frames += 1u64
     let vsync = (d.now / HZ120 + 1u64) * HZ120
@@ -399,6 +409,91 @@ test "a spinner that the host turns costs no frame, and one that Blood draws cos
             d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
             for _ in 0u64..1_000u64 { d.turn(0u64) }
             assert d.got.frames == 2u64 && !d.r.live[0u64].sh.core.spins_told && !slot_link(d.r.live[0u64], 0u64, pace_of(d.r))
+        }
+    }
+}
+
+test "a window that gets covered while a spinner changes hands ends with one arc, and rests" {
+    provide { ui.WindowHost } {
+        let d = desk(true, false, false)
+        defer { d.s.store.close(); d.r.close() }
+        d.r.live[0u64].sh.core.takes_spins = true
+        d.begin()
+        d.s.waits = true
+        d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
+        let turns: u64 = 0u64
+        while !d.r.live[0u64].sh.core.spins_beside_still() && turns < 1_000u64 { d.turn(0u64); turns += 1u64 }
+        assert turns < 1_000u64
+        d.covered = true
+        d.got = Typed {}
+        // Ticks that are merely late are waited for.
+        for _ in 0u64..200u64 { d.turn(0u64) }
+        assert !d.r.live[0u64].sh.core.spins_out
+        for _ in 0u64..300u64 { d.turn(0u64) }
+        assert d.r.live[0u64].sh.core.spins_out && d.got.frames <= 2u64
+        assert !slot_link(d.r.live[0u64], 0u64, pace_of(d.r)) && !d.r.live[0u64].session.has_work()
+    }
+}
+
+test "a countdown that the host runs costs no refresh, and goes over in a covered window too" {
+    provide { ui.WindowHost } {
+        for takes in [false, true] {
+            let d = desk(true, false, false)
+            defer { d.s.store.close(); d.r.close() }
+            d.r.live[0u64].sh.core.counts.takes = takes
+            d.s.left = 17u32
+            d.begin()
+            for _ in 0u64..1_500u64 { d.turn(0u64) }
+            d.got = Typed {}
+            for _ in 0u64..1_000u64 { d.turn(0u64) }
+            assert d.r.live[0u64].sh.core.counts.out == takes && d.got.frames == 0u64 && !slot_link(d.r.live[0u64], 0u64, pace_of(d.r))
+            // A second passes: one draw, one frame handed to the renderer, which sees that it is the same.
+            d.s.left = 16u32
+            d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
+            for _ in 0u64..500u64 { d.turn(0u64) }
+            assert d.got.frames == 1u64 && d.r.live[0u64].sh.core.counts.out == takes
+            if !takes { continue }
+            d.s.left = 0u32
+            d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
+            for _ in 0u64..500u64 { d.turn(0u64) }
+            assert !d.r.live[0u64].sh.core.counts.told && !d.r.live[0u64].session.has_work()
+            // Again, and the window is covered midway.
+            d.s.left = 29u32
+            d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
+            let turns: u64 = 0u64
+            while !d.r.live[0u64].sh.core.counts.beside_still() && turns < 1_000u64 { d.turn(0u64); turns += 1u64 }
+            assert turns < 1_000u64
+            d.covered = true
+            for _ in 0u64..600u64 { d.turn(0u64) }
+            assert d.r.live[0u64].sh.core.counts.out && !slot_link(d.r.live[0u64], 0u64, pace_of(d.r)) && !d.r.live[0u64].session.has_work()
+        }
+    }
+}
+
+test "typing: the system's caret costs one frame once the letters pause, none after it, and no letter waits" {
+    provide { ui.WindowHost } {
+        for secret in [false, true] {
+            let d = desk(true, secret, false)
+            defer { d.s.store.close(); d.r.close() }
+            d.r.live[0u64].sh.core.caret.takes = true
+            d.begin()
+            d.turn(3u64)
+            let _ = d.settle()
+            for _ in 0u64..1_700u64 { d.turn(0u64) }
+            let rev = d.r.live[0u64].sh.core.caret.rev
+            d.got = Typed {}
+            // Half a second on, the host says so; an old word changes nothing.
+            take_system(mut d.r, .Caret { host: 0u64, rev: rev - 1u32 })
+            take_system(mut d.r, .Caret { host: 9u64, rev })
+            for _ in 0u64..100u64 { d.turn(0u64) }
+            assert d.got.frames == 0u64
+            take_system(mut d.r, .Caret { host: 0u64, rev })
+            for _ in 0u64..1_000u64 { d.turn(0u64) }
+            assert d.got.frames == 1u64 && d.r.live[0u64].sh.core.caret.out && !slot_link(d.r.live[0u64], 0u64, pace_of(d.r))
+            d.got = Typed {}
+            d.turn(1u64)
+            let _ = d.settle()
+            assert d.typed() == 4u64 && d.got.frames == 1u64 && !d.r.live[0u64].sh.core.caret.out && d.r.live[0u64].sh.core.caret.rev != rev
         }
     }
 }

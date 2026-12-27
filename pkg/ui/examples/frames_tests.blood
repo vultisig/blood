@@ -8,12 +8,36 @@ test "every scene plays without a window, moves, and allocates nothing once warm
             let log = ui.frames.windowless(p, 360u64, 120u64)
             let s = log.summary(log.len() / 3u64)
             // Typing draws a frame for each letter, a slide only while it slides, the rest at every refresh.
-            let least: u64 = match p { .Type => 30u64, .Push => 60u64, _ => 200u64 }
+            let least: u64 = match p { .Type => 30u64, .Push | .Pages | .Sheet | .Rows | .Lock => 60u64, _ => 200u64 }
             assert log.total() > least && s.frames > least / 2u64
-            // The typed text grows its own buffer.
-            if !(p is .Type) { assert s.allocs_most == 0u64 }
+            // The typed text grows its own buffer, and a shown secret has its characters counted at each draw.
+            // The first move that interrupts one that interrupts one may make room, once.
+            if p.turns() { assert s.allocs_frames <= 1u64 } else if !(p is .Type) && !(p is .Letters { secret: true }) { assert s.allocs_most == 0u64 }
         }
     }
+}
+
+test "the letters after a rest are told from those that follow one another" {
+    let l = ui.FrameLog.new()
+    l.start(20u64)
+    let at: u64 = 5_000_000_000u64
+    for i in 0u64..9u64 {
+        // First, then 0.3 s, then 60 ms later; the ones after a rest come 9 ms later on the display.
+        at += match i % 3u64 { 0u64 => 2_640_000_000u64, 1u64 => 300_000_000u64, _ => 60_000_000u64 }
+        l.put(ui.FrameSample { seq: i * 2u64 + 1u64, kind: 3u8, submit_ns: at, shown_ns: at + (if i % 3u64 == 0u64 { 33_000_000u64 } else { 24_000_000u64 }) })
+        // A frame with nothing new in between changes nothing.
+        l.put(ui.FrameSample { seq: i * 2u64 + 2u64, kind: 1u8, submit_ns: at + 5_000_000u64, shown_ns: ui.FRAME_UNCHANGED })
+    }
+    let text = ui.frames.pauses(l)
+    // The very first follows nothing.
+    assert text.contains("after-rest letters 2 latency 33.000 33.000 33.000")
+    assert text.contains("after-0.3s letters 3 latency 24.000 24.000 24.000") && text.contains("after-60ms letters 3 latency 24.000")
+}
+
+test "letters come in threes, three seconds from one three to the next" {
+    let gaps = [ui.frames.pause_ns(0u64), ui.frames.pause_ns(1u64), ui.frames.pause_ns(2u64), ui.frames.pause_ns(3u64)]
+    assert gaps[0u64] == 300_000_000u64 && gaps[1u64] == 60_000_000u64 && gaps[3u64] == gaps[0u64]
+    assert gaps[0u64] + gaps[1u64] + gaps[2u64] == 3_000_000_000u64
 }
 
 test "a report reads back by window, and what is no frame begins one" {
