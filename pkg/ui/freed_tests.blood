@@ -1,0 +1,84 @@
+/// Texts on their way to a note, in the ways a window sends them, for a run that looks at every block when it is freed.
+namespace ui
+
+struct WayApp { t: ui.RichText, tapped: bool = false }
+enum WayMsg { Edit { change: ui.FieldChange } }
+
+priv fn way_draw(s: WayApp, mut v: ui.View<WayMsg>) {
+    v.scroll("page", ui.Box.fill()) { mut v =>
+        // A part of the page with messages of its own.
+        v.scope("part", |move c: ui.FieldChange| WayMsg.Edit { change: move c }) { mut v: ui.View<ui.FieldChange> =>
+            v.rich_editor("f", "Note", s.t, ui.RichSpec { width: 300.0, base: ui.RichBase { ink: ui.Color.srgb(9u8, 9u8, 9u8, 1.0) } }, |move c| move c)
+        }
+    }
+}
+priv fn way_on(mut s: WayApp, move msg: WayMsg, move c: ui.Cmds<WayMsg>) -> ui.Cmds<WayMsg> {
+    match move msg { .Edit { change } => { let _ = s.t.apply_change(move change, note_looks, no_answer, no_answer) } }
+    c
+}
+
+/// Sends `input` and overwrites the text it had, as the window does with its own.
+priv fn way_send(mut s: WayApp, mut w: ui.Scene<WayMsg>, mut sh: ui.Window, move input: ui.Input) {
+    w.input_with(mut s, input, way_draw, way_on)
+    ui.engine.wipe_input(.Some(move input))
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, way_draw)
+    w.clipboard_dirty = false
+}
+
+test "a note in a part of a page is typed, composed, pasted, cut and undone, and nothing of it is left in memory" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.FsSys, std.sys.SystemFs } {
+        let s = WayApp { t: ui.RichText.new("", note_looks) }
+        let w = ui.Scene.new<WayMsg>(320.0, 200.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, way_draw)
+        way_send(mut s, mut w, mut sh, .Focus { id: ui.key("page").child("part").child("f") })
+        let cmd = ui.Mods { cmd: true }
+        for turn in 0u64..3u64 {
+            way_send(mut s, mut w, mut sh, .Preedit { text: hidden_text(), cursor_start: 3u32, cursor_end: 3u32 })
+            way_send(mut s, mut w, mut sh, .Preedit { text: "", cursor_start: 0u32, cursor_end: 0u32 })
+            way_send(mut s, mut w, mut sh, .Commit { text: hidden_text(), composed: turn == 1u64 })
+            way_send(mut s, mut w, mut sh, .Key { key: .Enter })
+            assert s.t.len() > LEN
+            for ch in [97u32, 99u32, 118u32, 118u32, 122u32, 97u32, 120u32, 122u32] { way_send(mut s, mut w, mut sh, .Key { key: .Char { ch }, mods: cmd }) }
+        }
+        s.t.wipe()
+        w.forget_drawn()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, way_draw)
+        assert "${search_self()?.0}" == "0"
+        s.t.close()
+    }
+}
+
+struct RawApp { got: u64 = 0u64 }
+priv fn raw_draw(_s: RawApp, mut v: ui.View<u64>) {
+    v.scope("part", |move n: u64| n) { mut v: ui.View<u64> =>
+        v.col("own", ui.Box.fill()) { mut v => v.text("t", "Own", ui.StyleId.none()) }
+        // The event is the app's, and so is its text.
+        v.on_input(|move e| match move e.kind {
+            .Text { text } => { let t = move text; let n = t.len; std.text.zeroize(mut t); .Send(n) }
+            .Composing { text, .. } => { let t = move text; std.text.zeroize(mut t); .Take }
+            _ => .Pass
+        })
+    }
+}
+priv fn raw_on(mut s: RawApp, move n: u64, move c: ui.Cmds<u64>) -> ui.Cmds<u64> { s.got += n; c }
+
+test "a part of a page that takes letters itself gets them, and no copy of them is freed as it is" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.FsSys, std.sys.SystemFs } {
+        let s = RawApp {}
+        let w = ui.Scene.new<u64>(320.0, 200.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, raw_draw)
+        w.input_with(mut s, ui.Input.Focus { id: ui.key("part").child("own") }, raw_draw, raw_on)
+        for k in 0u64..4u64 {
+            let ev = if k % 2u64 == 0u64 { ui.Input.Preedit { text: hidden_text(), cursor_start: 0u32, cursor_end: 3u32 } } else { ui.Input.Commit { text: hidden_text(), composed: true } }
+            w.input_with(mut s, ev, raw_draw, raw_on)
+            ui.engine.wipe_input(.Some(move ev))
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, raw_draw)
+        }
+        assert s.got == 2u64 * LEN
+        assert "${search_self()?.0}" == "0"
+    }
+}
