@@ -1,0 +1,203 @@
+/// The seconds left of a one-time code: a ring that runs back, and the number in it. Drawn by Blood it
+/// is a new picture of the whole window each second, and macOS keeps some 170 MB for a window that draws
+/// so. The host can run both by the clock alone; then nothing is drawn until something else changes.
+///
+/// Who draws it changes as with spinners (`spins.blood`): told to the host in its second frame that is
+/// the same, drawn beside the host's for `SPINS_BESIDE` frames, then left out. Taken back in one
+/// transaction. The seconds are no part of what is told: only the period is, which starts at every
+/// multiple of itself in Unix time.
+namespace ui
+
+/// What `View.countdown` shows: `left` of `period` seconds, both in whole seconds. The ring is `late` for
+/// the last `last` seconds and `ink` before.
+@derive(Copy)
+pub struct Countdown {
+    left: u32
+    period: u32
+    last: u32 = 5u32
+    /// A square of `side` points; the ring's outer edge is 0.5 inside it.
+    side: f32 = 30.0
+    width: f32 = 3.0
+    /// Size of the number.
+    size: f32 = 10.0
+    ink: ui.Color
+    late: ui.Color
+    track: ui.Color
+    text: ui.Color
+    /// `left` is what this device's clock says: the seconds to the next multiple of `period` in Unix
+    /// time. False: another clock's, which only the app knows, so that Blood draws each second.
+    by_clock: bool = true
+}
+
+/// The seconds left as a ring with the number in it. The app declares it again each second, as anything
+/// else that changes; while the host runs it (macOS), that brings no new frame. Say with `v.describe`
+/// after it what a screen reader is to read.
+pub fn View.countdown<Msg>(mut v: ui.View<Msg>, key: str, c: ui.Countdown) {
+    let node = v.decl.len().to_u32()
+    v.stack(key, ui.Box.fixed(c.side, c.side)) { mut v =>
+        let arc_at = v.decl.len().to_u32()
+        // Not `canvas_static`: a subtree kept by `View.memo` would lose what is noted below.
+        v.canvas("arc", ui.Size { w: c.side, h: c.side }) { mut g, _ =>
+            let at = ui.canvas.Pt.new(c.side * 0.5, c.side * 0.5)
+            let run = ui.canvas.StrokeStyle { width: c.width, ink: if c.left <= c.last { c.late } else { c.ink }, caps: ui.CAP_ROUND }
+            g.arc(at, c.radius(), ui.engine.COUNTDOWN_TOP, ui.engine.COUNTDOWN_TOP + ui.engine.COUNTDOWN_TURN, ui.canvas.StrokeStyle { ink: c.track, ..run })
+            g.arc(at, c.radius(), ui.engine.COUNTDOWN_TOP, ui.engine.COUNTDOWN_TOP + ui.engine.COUNTDOWN_TURN * ui.clamp01(c.left.to_f32() / std.num.max(c.period, 1u32).to_f32()), run)
+        }
+        v.decorative()
+        v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.text("left", "${c.left}", v.style(ui.Style { font: ui.Font.sized(c.size, ui.FACE_TABULAR_MONO), color: .Some(c.text) }))
+            if !v.is_probe && v.decl.len().to_u32() > arc_at + 2u32 {
+                v.decl.countdowns.push(ui.engine.CountdownAt { node, arc: arc_at, text: v.decl.len().to_u32() - 1u32, spec: c })
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn Countdown.radius(c: ui.Countdown) -> f32 { std.f32.max((c.side - c.width) * 0.5 - 0.5, 0.0) }
+
+namespace ui.engine
+
+pub const COUNTDOWN_TOP: f32 = -1.5707964
+pub const COUNTDOWN_TURN: f32 = 6.2831855
+/// `UI_SYS_MAX_COUNTDOWNS`, `UI_SYS_COUNTDOWN_MAX_S`.
+pub const SYS_MAX_COUNTDOWNS: u64 = 16u64
+priv const COUNTDOWN_MAX_S: u32 = 120u32
+
+/// A declared `View.countdown`: its box, the canvas with track and arc, and the number.
+@derive(Copy)
+pub struct CountdownAt { node: u32, arc: u32, text: u32, spec: ui.Countdown }
+
+/// One as the host is told it, in window points; inks linear, premultiplied.
+@derive(Eq, Copy)
+pub struct RunningCountdown { x: f32, y: f32, radius: f32, half_w: f32, size: f32, ink: [f32; 4], late: [f32; 4], text: [f32; 4], period: u32, last: u32 }
+
+/// Who shows the countdowns of a window; the fields mean what `ShellCore.spins*` mean.
+pub struct Countdowns {
+    takes: bool = false
+    now: Vec<ui.engine.RunningCountdown> = []
+    before: Vec<ui.engine.RunningCountdown> = []
+    fit: bool = false
+    told: bool = false
+    unsent: bool = false
+    beside: u32 = 0u32
+    out: bool = false
+}
+
+/// The host shows them and Blood still draws them too.
+@budget(max_heap_allocs: 0)
+fn Countdowns.beside_still(c: ui.engine.Countdowns) -> bool { c.told && !c.unsent && !c.out }
+
+/// Frames are due until the host has them alone: each step needs one.
+@budget(max_heap_allocs: 0)
+fn Countdowns.due(c: ui.engine.Countdowns) -> bool { c.fit && !c.out }
+
+@budget(max_heap_allocs: 0)
+priv fn told_ink(c: ui.Color) -> [f32; 4] { [c.r * c.a, c.g * c.a, c.b * c.a, c.a] }
+
+/// The countdowns of the frame into `out`; false when the host cannot show one of them just so.
+@budget(max_heap_allocs: 0)
+priv fn countdowns_of(decl: ui.engine.Decl, shown: ui.engine.Shown, mut out: Vec<ui.engine.RunningCountdown>) -> bool {
+    out.clear()
+    // What fades out lies over the rest, and is no part of the declaration any more.
+    if shown.presented.len() != decl.len() { return false }
+    for d in decl.countdowns {
+        let c = d.spec
+        let node = d.arc.to_u64()
+        if !c.by_clock || c.period < 2u32 || c.period > COUNTDOWN_MAX_S || c.last >= c.period || out.len() == out.cap() { return false }
+        if d.text.to_u64() >= shown.presented.len() || !(c.radius() > 0.0) || !(c.width > 0.0) || !(c.size > 0.0 && c.size <= 100.0) { return false }
+        for i in [node, d.text.to_u64()] {
+            if shown.scale_at(i) != 1.0 || shown.scale_y_at(i) != 1.0 || shown.alpha[i] != 1.0 || shown.style[i].overlay { return false }
+        }
+        let at = shown.presented[node]
+        // The number is as wide as its picture at the host.
+        let half = std.f32.max(c.radius() + c.width * 0.5, c.size * 1.25)
+        let (x, y) = (at.x + c.side * 0.5, at.y + c.side * 0.5)
+        let box = ui.Rect.new(x - half, y - half, half * 2.0, half * 2.0)
+        let k = shown.clip[node]
+        if !ui.engine.is_no_clip(k) && !(box.x >= k.x && box.y >= k.y && box.x + box.w <= k.x + k.w && box.y + box.h <= k.y + k.h) { return false }
+        if !stands_free(decl, shown, node, box, x, y, c.radius() - c.width * 0.5 - 1.0) || !stands_free(decl, shown, d.text.to_u64(), box, x, y, 0.0) { return false }
+        let one = RunningCountdown { x, y, radius: c.radius(), half_w: c.width * 0.5, size: c.size, ink: told_ink(c.ink), late: told_ink(c.late), text: told_ink(c.text), period: c.period, last: c.last }
+        for ink in [one.ink, one.late, one.text] { for v in ink { if !(v >= 0.0 && v <= 1.0) { return false } } }
+        out.push(one)
+    }
+    out.len() > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn same_countdowns(a: Vec<ui.engine.RunningCountdown>, b: Vec<ui.engine.RunningCountdown>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// `ShellCore.hand_spins` for countdowns. True when Blood takes them back.
+fn ShellCore.hand_countdowns(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown: ui.engine.Shown) -> bool {
+    let had = c.counts.told
+    if !c.counts.takes || decl.countdowns.is_empty() {
+        c.counts.now.clear()
+        c.counts.before.clear()
+        c.counts.fit = false
+        c.counts.told = false
+        c.counts.out = false
+        c.counts.unsent = c.counts.unsent || had
+        return had
+    }
+    ui.engine.grow_vec(mut c.counts.now, SYS_MAX_COUNTDOWNS)
+    ui.engine.grow_vec(mut c.counts.before, SYS_MAX_COUNTDOWNS)
+    c.counts.fit = countdowns_of(decl, shown, mut c.counts.now)
+    let same = c.counts.fit && same_countdowns(c.counts.now, c.counts.before)
+    if had && same {
+        c.counts.out = c.counts.out || c.counts.beside >= SPINS_BESIDE
+        if c.counts.out { hide_countdowns(mut c, decl) }
+        return false
+    }
+    c.counts.told = same
+    c.counts.out = false
+    c.counts.beside = 0u32
+    c.counts.before.clear()
+    if c.counts.fit { for s in c.counts.now { c.counts.before.push(s) } }
+    c.counts.unsent = c.counts.unsent || had || c.counts.told
+    had
+}
+
+/// Makes what the host shows invisible, and the same whatever is left: the next second's frame is then
+/// this one again, and not sent.
+@budget(max_heap_allocs: 0)
+priv fn hide_countdowns(mut c: ui.engine.ShellCore, decl: ui.engine.Decl) {
+    let none = (0.0f32).to_f16()
+    for k in 0u64..c.counts.now.len() {
+        let s = c.counts.now[k]
+        let track: Option<ui.engine.StrokeInst> = .None
+        for i in 0u64..c.fb.strokes.len() {
+            let st = c.fb.strokes[i]
+            let p = std.simd.f32x4.to_array(st.ctrl)
+            let e = std.simd.f32x4.to_array(st.end_w)
+            if std.simd.u32x4.to_array(st.meta)[3u64] & 0xFFu32 != ui.engine.STROKE_ARC || p[0u64] != s.x || p[1u64] != s.y || e[0u64] != s.radius || e[2u64] != s.half_w { continue }
+            if track is .Some(t) {
+                c.fb.strokes[i] = ui.engine.StrokeInst { ink: std.simd.f16x4.from_array([none, none, none, none]), ..t }
+                break
+            }
+            track = .Some(st)
+        }
+        let text = decl.countdowns[k].text.to_u64()
+        for i in 0u64..c.fb.runs.len() {
+            let r = c.fb.runs[i]
+            if r.byte_off != decl.text_at[text] || r.byte_len != decl.text_len[text] { continue }
+            c.fb.runs[i] = ui.engine.TextRun { rect: std.simd.f32x4.from_array([s.x, s.y, 0.0, 0.0]), byte_off: 0u32, byte_len: 0u32, rgba: [0u8, 0u8, 0u8, 0u8], ..r }
+            break
+        }
+    }
+}
+
+/// `SYS_COUNTDOWNS`: seventeen numbers each, then period and last.
+pub fn sys_encode_countdowns(all: Vec<ui.engine.RunningCountdown>, mut m: Vec<u8>) {
+    m.clear()
+    for s in all {
+        for v in [s.x, s.y, s.radius, s.half_w, s.size] { sys_put_f32(mut m, v) }
+        for ink in [s.ink, s.late, s.text] { for v in ink { sys_put_f32(mut m, v) } }
+        sys_put_u32(mut m, s.period)
+        sys_put_u32(mut m, s.last)
+    }
+}

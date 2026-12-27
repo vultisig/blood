@@ -28,6 +28,7 @@
 #import <QuartzCore/CATransaction.h>
 #import <QuartzCore/CAAnimation.h>
 #import <QuartzCore/CAShapeLayer.h>
+#import <CoreText/CoreText.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <crt_externs.h>
 #include <dispatch/dispatch.h>
@@ -158,6 +159,9 @@ typedef struct MacShell {
     // Views of the spinners that the window server turns (UI_SYS_SPINS), on the metal view.
     NSMutableArray<NSView *> *spins;
     NSData *spins_told; // the last message, to make them again for another zoom or display
+    // The same of UI_SYS_COUNTDOWNS.
+    NSMutableArray<NSView *> *countdowns;
+    NSData *countdowns_told;
     // Native glass and frost behind the whole window, made the first time blood_ui_set_glass asks
     // for them; glass_native says glass_view is an NSGlassEffectView rather than its fallback.
     NSView            *glass_view;
@@ -251,6 +255,7 @@ static bool            g_close_menu_app_title = false;
 static NSString       *g_app_title = nil;
 static void sys_start(void);
 static void sys_make_spins(MacShell *s);
+static void sys_make_countdowns(MacShell *s);
 static void sys_note_input(NSEvent *e);
 static void sys_unwatch_surfaces(MacShell *s);
 static void sys_rescaled(MacShell *s);
@@ -1703,6 +1708,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     sync_metal_scale(s);
     if (fabsf(scale - prev_scale) > 0.001f) {
         sys_make_spins(s);
+        sys_make_countdowns(s);
         s->sync_next_present = true;
         float ui_sc = (s->ui_scale > 0.0f) ? s->ui_scale : 1.0f;
         NSSize sz = self.bounds.size;
@@ -2464,6 +2470,8 @@ static void detach_appkit(MacShell *s) {
     s->surface_places = nil;
     s->spins = nil;
     s->spins_told = nil;
+    s->countdowns = nil;
+    s->countdowns_told = nil;
     ui_system_forget_host(s->handle);
     s->metal_view = nil;
     s->vibrancy = nil;
@@ -4630,6 +4638,7 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     if (!s->window) return 1u;
     @autoreleasepool {
         sys_make_spins(s);
+        sys_make_countdowns(s);
         sys_rescaled(s);
         if (!s->is_panel && s->metal_view) {
             // Reuse the live resize path for logical bounds, hit testing and

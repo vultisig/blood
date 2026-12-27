@@ -294,6 +294,12 @@ static uint32_t sys_look_now(void) {
     return bits;
 }
 
+static bool sys_visit_countdowns(void *ptr, void *ctx) {
+    (void)ctx;
+    sys_make_countdowns((MacShell *)ptr);
+    return false;
+}
+
 @implementation UiSysObserver
 - (void)lookMayHaveChanged {
     uint32_t bits = sys_look_now();
@@ -305,6 +311,10 @@ static uint32_t sys_look_now(void) {
     (void)change; (void)ctx;
     if ([path isEqualToString:@"firstResponder"]) sys_keyboard_moved((NSWindow *)object);
     else [self lookMayHaveChanged];
+}
+- (void)clockMoved:(NSNotification *)n {
+    (void)n;
+    (void)ui_host_table_for_each(&g_shells, sys_visit_countdowns, NULL);
 }
 - (void)displayOptionsChanged:(NSNotification *)n {
     (void)n;
@@ -322,6 +332,8 @@ static void sys_start(void) {
                                                            selector:@selector(displayOptionsChanged:)
                                                                name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
                                                              object:nil];
+    [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:g_sys_observer selector:@selector(clockMoved:) name:NSWorkspaceDidWakeNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:g_sys_observer selector:@selector(clockMoved:) name:NSSystemClockDidChangeNotification object:nil];
 }
 
 static bool ui_system_platform_look(uint32_t *bits_out) {
@@ -964,6 +976,128 @@ static uint64_t sys_set_spins(uint64_t host, const uint8_t *data, uint64_t len) 
     return 1u;
 }
 
+// ---- Countdowns ----
+
+static CGColorRef sys_ink(const float ink[4]) CF_RETURNS_RETAINED {
+    const CGFloat a = (CGFloat)ink[3], by = a > 0.0 ? 1.0 / a : 0.0;
+    CGColorSpaceRef linear = CGColorSpaceCreateWithName(kCGColorSpaceLinearSRGB);
+    CGColorRef made = CGColorCreate(linear, (const CGFloat[]){ (CGFloat)ink[0] * by, (CGFloat)ink[1] * by, (CGFloat)ink[2] * by, a });
+    CGColorSpaceRelease(linear);
+    return made;
+}
+
+// The number in the middle of a picture of `w` by `h` points, as Blood sets it: the line's own height centred.
+static CGImageRef sys_number(uint32_t n, NSFont *font, NSColor *ink, CGFloat w, CGFloat h, CGFloat px) CF_RETURNS_RETAINED {
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef c = CGBitmapContextCreate(NULL, (size_t)(w * px), (size_t)(h * px), 8u, 0u, rgb, (uint32_t)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(rgb);
+    if (!c) return NULL;
+    CGContextScaleCTM(c, px, px);
+    CGContextSetShouldSmoothFonts(c, false); // no fattening: Blood's glyphs have none
+    NSAttributedString *text = [[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"%u", n]
+                                                              attributes:@{ NSFontAttributeName : font, NSForegroundColorAttributeName : ink }];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)text);
+    const CGFloat wide = (CGFloat)CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+    // `descender` is below zero.
+    CGContextSetTextPosition(c, (w - wide) / 2.0, (h - font.ascender - font.descender) / 2.0);
+    CTLineDraw(line, c);
+    CFRelease(line);
+    CGImageRef made = CGBitmapContextCreateImage(c);
+    CGContextRelease(c);
+    return made;
+}
+
+static void sys_run_countdown(CALayer *on, NSString *path, NSArray *values, NSArray<NSNumber *> *times, bool steps, uint32_t period, double from) {
+    CAKeyframeAnimation *run = [CAKeyframeAnimation animationWithKeyPath:path];
+    run.values = values;
+    run.keyTimes = times;
+    run.calculationMode = steps ? kCAAnimationDiscrete : kCAAnimationLinear;
+    run.duration = (double)period;
+    run.repeatCount = HUGE_VALF;
+    run.removedOnCompletion = NO;
+    run.beginTime = [on convertTime:from fromLayer:nil];
+    [on addAnimation:run forKey:path];
+}
+
+static UiSpinView *sys_countdown_view(MacShell *s, const UiSysCountdown *cd) {
+    const CGFloat k = s->ui_scale > 0.0f ? (CGFloat)s->ui_scale : 1.0, px = s->window.backingScaleFactor;
+    const CGFloat half = ceil(((CGFloat)cd->radius + (CGFloat)cd->half_w + 1.0) * k), side = half * 2.0;
+    UiSpinView *v = [[UiSpinView alloc] initWithFrame:NSMakeRect((CGFloat)cd->x * k - half, (CGFloat)cd->y * k - half, side, side)];
+    v.wantsLayer = YES;
+    [s->metal_view addSubview:v];
+    // When the period that runs now began, by Core Animation's clock.
+    const double period = (double)cd->period, unix_now = [NSDate date].timeIntervalSince1970;
+    const double from = CACurrentMediaTime() - fmod(unix_now, period);
+
+    CAShapeLayer *arc = [CAShapeLayer layer];
+    arc.frame = NSMakeRect(0.0, 0.0, side, side);
+    arc.contentsScale = px;
+    const CGFloat way = [v.layer contentsAreFlipped] ? 1.0 : -1.0; // as in sys_spin_view
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathAddRelativeArc(path, NULL, half, half, (CGFloat)cd->radius * k, -M_PI_2 * way, 2.0 * M_PI * way);
+    arc.path = path;
+    CGPathRelease(path);
+    arc.fillColor = NULL;
+    arc.lineWidth = (CGFloat)cd->half_w * 2.0 * k;
+    arc.lineCap = kCALineCapRound;
+    CGColorRef ink = sys_ink(cd->ink), late = sys_ink(cd->late), number = sys_ink(cd->text);
+    arc.strokeColor = ink;
+    [v.layer addSublayer:arc];
+    float at[UI_SYS_COUNTDOWN_KEYS], level[UI_SYS_COUNTDOWN_KEYS];
+    const uint32_t n = ui_sys_countdown_keys(cd->period, at, level);
+    NSMutableArray *times = [NSMutableArray array], *levels = [NSMutableArray array];
+    for (uint32_t i = 0u; i < n; i++) { [times addObject:@(at[i])]; [levels addObject:@(level[i])]; }
+    sys_run_countdown(arc, @"strokeEnd", levels, times, false, cd->period, from);
+    if (cd->last > 0u) {
+        const double turn = (period - (double)cd->last) / period, move = (double)UI_SYS_COUNTDOWN_MOVE / period;
+        sys_run_countdown(arc, @"strokeColor", @[ (__bridge id)late, (__bridge id)ink, (__bridge id)ink, (__bridge id)late, (__bridge id)late ],
+                              @[ @0.0, @(move), @(turn), @(turn + move), @1.0 ], false, cd->period, from);
+    }
+
+    CALayer *face = [CALayer layer];
+    const CGFloat w = ceil((CGFloat)cd->size * k * 2.5), h = ceil((CGFloat)cd->size * k * 1.6);
+    // On whole pixels, or every digit is blurred.
+    face.frame = NSMakeRect(round((half - w / 2.0) * px) / px, round((half - h / 2.0) * px) / px, w, h);
+    face.contentsScale = px;
+    NSFont *font = [NSFont monospacedDigitSystemFontOfSize:(CGFloat)cd->size * k weight:NSFontWeightRegular];
+    NSColor *color = number ? [NSColor colorWithCGColor:number] : [NSColor labelColor];
+    NSMutableArray *faces = [NSMutableArray array], *steps = [NSMutableArray array];
+    for (uint32_t i = 0u; i < cd->period; i++) {
+        CGImageRef one = sys_number(cd->period - i, font, color, w, h, px);
+        if (!one) break;
+        [faces addObject:(__bridge id)one];
+        [steps addObject:@((double)i / period)];
+        CGImageRelease(one);
+    }
+    [steps addObject:@1.0]; // one more than the pictures: when the last one ends
+    [v.layer addSublayer:face];
+    if (faces.count == cd->period) sys_run_countdown(face, @"contents", faces, steps, true, cd->period, from);
+    CGColorRelease(ink); CGColorRelease(late); CGColorRelease(number);
+    return v;
+}
+
+// As sys_make_spins, and again when the clock was set or the Mac slept: Core Animation's stood still then.
+static void sys_make_countdowns(MacShell *s) {
+    if (!s->countdowns_told && s->countdowns.count == 0u) return;
+    if (!s->window || !s->metal_view) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (NSView *v in s->countdowns) [v removeFromSuperview];
+    s->countdowns = [NSMutableArray array];
+    UiSysReader r = ui_sys_reader(s->countdowns_told.bytes, s->countdowns_told.length);
+    UiSysCountdown cd;
+    while (s->countdowns_told && ui_sys_countdown(&r, &cd)) [s->countdowns addObject:sys_countdown_view(s, &cd)];
+    [CATransaction commit];
+}
+
+static uint64_t sys_set_countdowns(uint64_t host, const uint8_t *data, uint64_t len) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->window || !s->metal_view) return 0u;
+    s->countdowns_told = len > 0u ? [NSData dataWithBytes:data length:len] : nil;
+    sys_make_countdowns(s);
+    return 1u;
+}
+
 // The page was zoomed. A slot that is where it was, in Blood's points, is not sent again.
 static void sys_rescaled(MacShell *s) {
     for (NSNumber *slot in s->surface_boxes) {
@@ -1335,6 +1469,7 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
             }
             case UI_SYS_SURFACES:      return sys_set_surfaces(host, data, len);
             case UI_SYS_SPINS:         return sys_set_spins(host, data, len);
+            case UI_SYS_COUNTDOWNS:    return sys_set_countdowns(host, data, len);
             case UI_SYS_FRAME_NAME:    return sys_frame_name(host, data, len);
             case UI_SYS_FOCUS_SURFACE: return sys_focus_surface(host, data, len);
             case UI_SYS_DRAG_FILE:     return len > 0u ? sys_drag_file(host, data, len) : 0u;

@@ -990,6 +990,7 @@ pub struct Decl {
     images: Vec<ui.engine.ImageAt>
     icons: Vec<ui.engine.IconAt>
     surfaces: Vec<ui.engine.SurfaceAt> = []
+    countdowns: Vec<ui.engine.CountdownAt> = []
     tris: Vec<ui.engine.TriAt> = []
     /// Where `bytes` holds dots in place of a shown secret's characters.
     secrets: Vec<ui.engine.SecretRun> = []
@@ -1203,6 +1204,7 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
     d.images.clear()
     d.icons.clear()
     d.surfaces.clear()
+    d.countdowns.clear()
     d.tris.clear()
     d.secrets.clear()
     d.rich_marks.clear()

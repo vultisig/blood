@@ -132,6 +132,44 @@ test "the Mac host stacks a slot in an overlay above Blood's overlay layer, and 
     }
 }
 
+test "a countdown crosses as the hosts read it" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if std.os.target_os() == 2u8 { return }
+        let td = std.r#test.TempDir.with_prefix("ui_system_countdown")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bin: str = td.join("system_host_test")?
+        let dir: str = td.join(".")?
+        assert h_code(h_run(["clang", "-std=c23", "-O1", "-Ipkg/ui", "pkg/ui/system_host_test.c", "-o", bin.clone()])?) == 0i32
+        let one = ui.engine.RunningCountdown { x: 15.0, y: 15.0, radius: 13.0, half_w: 1.5, size: 10.0, ink: [0.5, 0.25, 0.0, 1.0], late: [1.0, 0.0, 0.0, 1.0], text: [0.1, 0.1, 0.1, 0.5], period: 30u32, last: 5u32 }
+        let m: Vec<u8> = []
+        ui.engine.sys_encode_countdowns([one, ui.engine.RunningCountdown { period: 120u32, ..one }], mut m)
+        assert m.len() == 152u64 && m[68u64] == 30u8 && m[72u64] == 5u8 && m[144u64] == 120u8
+        assert h_accepts(bin, dir, ui.engine.SYS_COUNTDOWNS, m)?
+        // Period and last the wrong way round.
+        ui.engine.sys_encode_countdowns([ui.engine.RunningCountdown { period: 5u32, last: 30u32, ..one }], mut m)
+        assert !h_accepts(bin, dir, ui.engine.SYS_COUNTDOWNS, m)?
+    }
+}
+
+test "the Mac makes a countdown again when the zoom, the display or the clock changes" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let shell = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        for (from, to) in [("uint64_t blood_ui_set_ui_scale(uint64_t host", "[s->metal_view setFrameSize"), ("- (void)viewDidChangeBackingProperties {", "HostEvent ev")] {
+            let a = std.text.find(shell, from)?
+            let part = shell[a..shell.len()]
+            assert part[0u64..std.text.find(part, to)?].contains("sys_make_countdowns(s);")
+        }
+        let inc = std.sys.Fs.read_text("pkg/ui/mac/system_mac.inc")?
+        // Core Animation's clock stands still while the Mac sleeps.
+        assert inc.contains("selector:@selector(clockMoved:) name:NSWorkspaceDidWakeNotification")
+        assert inc.contains("selector:@selector(clockMoved:) name:NSSystemClockDidChangeNotification")
+        assert inc.contains("    sys_make_countdowns((MacShell *)ptr);\n")
+        // Texts that only a screen reader gets are no part of what a frame shows.
+        let metal = std.sys.Fs.read_text("pkg/ui/mac/ui_frame_sig.h")?
+        assert !metal.contains("ui_sig_mix(h, text_bytes, ") && metal.contains("        TextRun r = runs[i];\n        r.byte_off = 0u;")
+    }
+}
+
 test "slots cross as the hosts read them: the first of two alike, unclipped or clipped, and at most 64" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         if std.os.target_os() == 2u8 { return }
