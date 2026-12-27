@@ -349,10 +349,13 @@ priv fn resolve_hover_node(decl: ui.engine.Decl, eph: ui.engine.Ephemera, st: ui
     (node_state, p_alpha * st.opacity_window.apply(eff_op), has_fx)
 }
 
-/// Row `i` as it is once nothing moves any more: the same as the loop of `commit` does, without tracks.
+/// Row `i` as it is once nothing moves any more: the same as the loop of `commit` does, with where the
+/// tracks go for where they are.
 @budget(max_heap_allocs: 0)
-priv fn push_rest(decl: ui.engine.Decl, eph: ui.engine.Ephemera, i: u64, l: ui.Rect, state: u8, show_focus: bool, t_ns: u64, mut shown: ui.engine.Shown) {
+priv fn push_rest(decl: ui.engine.Decl, eph: ui.engine.Ephemera, motion: ui.engine.Tracks, i: u64, l: ui.Rect, state: u8, show_focus: bool, t_ns: u64, mut shown: ui.engine.Shown) {
     let st = decl.style_of(i)
+    let id = decl.id[i]
+    let scale = ui.nonneg_f32(motion.end_of(id, .Scale, st.scale))
     let r = l
     let clip = ui.Rect.zero()
     let alpha: f32 = 1.0
@@ -374,12 +377,12 @@ priv fn push_rest(decl: ui.engine.Decl, eph: ui.engine.Ephemera, i: u64, l: ui.R
         r.x = at.x + (l.x - was.x) * by[0]
         r.y = at.y + (l.y - was.y - dy) * by[1]
     }
-    r.x += l.w * by[0] * (1.0 - st.scale) * st.anchor_x
-    r.y += l.h * by[1] * (1.0 - st.scale) * st.anchor_y
-    by = [by[0] * st.scale, by[1] * st.scale]
+    r.x += (st.direction.horizontal(motion.end_of(id, .X, 0.0)) + l.w * (1.0 - scale) * st.anchor_x) * by[0]
+    r.y += (motion.end_of(id, .Y, 0.0) + l.h * (1.0 - scale) * st.anchor_y) * by[1]
+    by = [by[0] * scale, by[1] * scale]
     r.w = l.w * by[0]
     r.h = l.h * by[1]
-    let op = ui.clamp01(st.opacity)
+    let op = ui.clamp01(motion.end_of(id, .Alpha, st.opacity))
     if st.hover_opacity is .Some(_) || st.pressed_opacity is .Some(_) { op = pick_state_opacity(st, paint_state(state, show_focus), op) }
     // The page that a swipe shows beneath another is not there yet for a reader.
     for u in decl.turns { if u.under && u.node.to_u64() == i { op = 0.0 } }
@@ -629,7 +632,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
         if has_fx { any_hover_fx = true }
         shown.alpha.push(alpha)
         shown.state.push(node_state)
-        if tracked { push_rest(decl, eph, i, l, node_state, show_focus, t_ns, mut shown) }
+        if tracked { push_rest(decl, eph, motion, i, l, node_state, show_focus, t_ns, mut shown) }
         if show_focus && alpha > 0.0 && shown.style[i].focus_for == eph.focus {
             shown.focus_anchor = i.to_u32()
         }

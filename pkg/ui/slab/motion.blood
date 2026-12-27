@@ -338,6 +338,13 @@ pub fn Tracks.opacity(t: ui.engine.Tracks, id: ui.Id, rest: f32, t_ns: u64) -> u
     t.value(id, .Alpha, ui.clamp01(rest), t_ns)
 }
 
+/// Where `prop` of `id` goes, or `rest` when nothing moves it. An app's own animation may end anywhere.
+@budget(max_heap_allocs: 0)
+fn Tracks.end_of(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, rest: f32) -> f32 {
+    let i = slot(t, id, prop)
+    if i < t.items.len() { t.items[i].s.seg.target } else { rest }
+}
+
 pub fn Tracks.has_track(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop) -> bool {
     slot(t, id, prop) < t.items.len()
 }
