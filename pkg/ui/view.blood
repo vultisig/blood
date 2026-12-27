@@ -2676,8 +2676,8 @@ priv fn secret_before(b: [u8], x: (u64, u64), y: (u64, u64)) -> bool {
 /// message never holds the text. Pass it to [[SecretText.apply_change]].
 ///
 /// While it has the focus and the window is key, the Mac host turns on secure keyboard input and
-/// keeps the input method, autocorrection and composition out. Paste works, cut and undo do not, and
-/// copy only while it is revealed and [[Secrets.let_copy]] allows it. A screen reader is told that it is a secure field, and gets no value and no length. All
+/// keeps the input method, autocorrection and composition out. Paste works, undo does not, and
+/// copy and cut only while it is revealed and [[Secrets.let_copy]] allows it. A screen reader is told that it is a secure field, and gets no value and no length. All
 /// of this holds while it is revealed too.
 @inline
 pub fn View.secret_field<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, reveal: bool, spec: ui.FieldSpec, send: |move ui.FieldChange| -> Msg) {

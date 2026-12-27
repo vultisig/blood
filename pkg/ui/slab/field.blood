@@ -1059,10 +1059,19 @@ pub fn sync_field_clipboard_in<Msg>(mut w: ui.Scene<Msg>, host: u64, ev: ui.engi
                 .None => { std.text.zeroize(mut w.clipboard); w.clipboard = ""; w.host_clip = .Rejected }
             }
         }
-        // A part of a secret goes at the end of the turn, by the way of `Cmds.copy_secret`.
-        .Copy | .Cut => { w.host_clip = if f.secret is .Some(_) { if edit is .Copy { .Local } else { .Rejected } } else { host_write_selection(mut w, host, f.id) } }
+        // A part of a secret goes at the end of the turn, by the way of `Cmds.copy_secret`. A cut has it copied
+        // now: what could not be copied is not deleted.
+        .Copy | .Cut => { w.host_clip = if f.secret is .None { host_write_selection(mut w, host, f.id) } else if edit is .Copy { .Local } else { host_cut_secret(mut w, host, f) } }
         .Pass | .Move | .Delete | .SelectAll | .Undo | .Redo => ()
     }
+}
+
+fn host_cut_secret<Msg>(mut w: ui.Scene<Msg>, host: u64, f: FieldBinding) -> ui.HostClip needs { ui.WindowHost } {
+    if f.held { return .Rejected }
+    let _ = flush_deferred_selection(mut w)
+    let .Some(.Part { text, from, to, ms, .. }) = field_secret_part(w, f.id) else { return .Rejected }
+    w.secret_copy = host_copy_part(host, text, from, to, ms)
+    if w.secret_copy is .Refused { .Rejected } else { .Wrote }
 }
 
 @derive(Copy)
@@ -1122,6 +1131,8 @@ fn field_cut<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField> {
     let gate = w.host_clip
     w.host_clip = .Local
     if gate is .Rejected { return .None }
+    // Deleted like a selection by Backspace: a secret's changes carry no text. Only when the host has the copy.
+    if field_secret(w, field) is .Some(_) { return if gate is .Wrote { field_change(mut w, field, ui.FieldOperation.Backspace, "") } else { .None } }
     if !(gate is .Wrote) {
         let _ = flush_deferred_selection(mut w)
         let .Some(text) = field_selection_text(w, field) else { return .None }
