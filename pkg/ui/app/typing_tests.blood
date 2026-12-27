@@ -1,0 +1,417 @@
+/// Keys that come faster than the display refreshes, through whole turns of a paced `Runner`.
+/// macOS hands over one key a turn, because each may move the focus (`ui_key_hold.h`). The display
+/// is a model: 120 Hz, three drawables, and a turn that costs the thread `TURN_NS`.
+namespace ui.app
+
+priv const HZ120: u64 = 8_333_333u64
+priv const TURN_NS: u64 = 300_000u64
+
+@derive(Copy, Eq, Show)
+priv enum One { Main }
+
+priv enum KMsg { Plain { change: ui.FieldChange }, Secret { change: ui.FieldChange }, Slide { x: f32 } }
+
+priv struct Form { store: ui.Secrets, name: ui.TextField, pw: ui.SecretText, secret: bool, hop: bool, slides: bool = false, waits: bool = false, x: f32 = 0.0 }
+
+priv fn form(secret: bool, hop: bool) -> Form {
+    let store = ui.Secrets.new()
+    Form { store, name: ui.TextField {}, pw: store.text(), secret, hop }
+}
+
+priv fn draw_form(_w: One, s: Form, mut v: ui.View<KMsg>) {
+    v.col("form", ui.Box.fill()) { mut v =>
+        if s.waits { ui.kit.spinner(mut v, "busy", 24.0, ui.Color.srgb(232u8, 184u8, 64u8, 1.0)) }
+        if s.slides {
+            v.rect("handle", ui.Box { w: .Fixed(400.0), h: .Fixed(30.0) })
+            v.on_drag(|ev| .Some(KMsg.Slide { x: ev.x }))
+            v.on_input(|move e| match e.kind {
+                .Wheel { dy, .. } => .Send(KMsg.Slide { x: if s.x > 300.0 { 0.0 } else { s.x + 1.0 + dy * 0.0 } })
+                _ => .Pass
+            })
+            v.rect("thumb", ui.Box { w: .Fixed(20.0 + s.x), h: .Fixed(4.0) })
+        }
+        if !s.secret { v.text_field("name", "Name", s.name, ui.FieldSpec {}, |move c| KMsg.Plain { change: move c }) }
+        if s.secret || s.hop { v.secret_field("pw", "Password", s.pw, false, ui.FieldSpec {}, |move c| KMsg.Secret { change: move c }) }
+    }
+}
+
+priv fn on_key(mut s: Form, move msg: KMsg, mut c: ui.Cmds<KMsg>) {
+    match move msg {
+        .Plain { change } => {
+            let _ = s.name.apply_change(change)
+            // A field that is full after one letter passes the focus on.
+            if s.hop { c.focus(ui.key("form").child("pw")) }
+        }
+        .Slide { x } => { s.x = x }
+        .Secret { change } => { let _ = s.pw.apply_change(change) }
+    }
+}
+
+priv struct Typed { turns: u64 = 0u64, frames: u64 = 0u64, ns: u64 = 0u64, blocked_ns: u64 = 0u64 }
+
+priv struct Desk {
+    r: ui.app.Runner<One, KMsg>
+    s: Form
+    now: u64 = 1_000_000_000u64
+    next_tick: u64 = 0u64
+    /// When each frame handed over and not yet replaced on the display is replaced.
+    out: Vec<u64> = []
+    ticked: u64 = 0u64
+    got: Typed = Typed {}
+    /// Nobody takes the frames, as without a display.
+    alone: bool = false
+}
+
+priv fn desk(paced: bool, secret: bool, hop: bool) -> Desk {
+    let r = ui.app.Runner.open_headless<One, KMsg>()
+    r.set_paced(paced)
+    let spec = ui.app.WindowSpec.standard(400.0, 300.0)
+    r.live.push(ui.app.WindowSlot<One, KMsg> {
+        id: .Main
+        seq: 1u64
+        sh: ui.Window.headless(spec.theme)
+        session: ui.Session.open_in<KMsg>(1u64, 32u64, 400.0, 300.0)
+        spec
+        pending_reveal: false
+        host_vis: .Visible
+        opened_this_turn: true
+    })
+    r.next_win_seq = 2u64
+    Desk { r: move r, s: form(secret, hop) }
+}
+
+priv fn Desk.push(mut d: Desk, kind: u32, a: i32, b: i32, mods: u32, t_ns: u64) {
+    ensure_ev_buf(mut d.r, 1u64)
+    d.r.ev_buf.set(d.r.ev_n, ui.engine.HostEvent { kind, mods, a, b, t_ns })
+    d.r.ev_win.push(d.r.live[0u64].seq)
+    d.r.ev_n += 1u64
+}
+
+/// One turn, in which the pump hands over the display's tick if it is time, and `keys` letters.
+priv fn Desk.turn(mut d: Desk, keys: u64, named: i32 = 0i32) needs { ui.WindowHost } { d.turn_with(keys, named, []) }
+
+priv fn Desk.turn_with(mut d: Desk, keys: u64, named: i32, pointer: Vec<(u32, i32, u64)>) needs { ui.WindowHost } {
+    d.now += TURN_NS
+    d.r.host_clock_ns = d.now
+    d.r.ev_i = 0u64
+    d.r.ev_n = 0u64
+    d.r.ev_win.clear()
+    while d.next_tick + HZ120 <= d.now { d.next_tick += HZ120 }
+    if d.r.live[0u64].sh.link_on() && d.next_tick > d.ticked {
+        d.ticked = d.next_tick
+        d.push(ui.engine.EV_TICK, 0i32, 0i32, 0u32, d.next_tick + HZ120)
+    }
+    // A turn steps what the last one left, then polls and routes.
+    for _ in 0u64..keys { d.push(ui.engine.EV_TEXT, 0i32, 97i32, 0u32, d.now) }
+    if named != 0i32 { d.push(ui.engine.EV_KEY, named, 0i32, 0u32, d.now) }
+    for (kind, x, at) in pointer { d.push(kind, x, 160i32, 0u32, at) }
+    let polled = d.r.ev_n
+    let was = d.r.live[0u64].pace
+    d.pump(d.r.begin_step())
+    d.pump(d.r.poll_and_begin_route())
+    d.got.turns += 1u64
+    // The real poll notes them before they are routed; the next step is the first to care.
+    note_ticks(mut d.r, polled, d.now)
+    if d.r.live[0u64].pace.frame_at() != was.frame_at() { d.hand_over() }
+}
+
+/// Runs what a step or a routed event asks of the app.
+priv fn Desk.pump(mut d: Desk, move p0: ui.app.TurnPump<KMsg>) needs { ui.WindowHost } {
+    let p = move p0
+    loop {
+        match move p {
+            .Draw { slot } => {
+                let leased = d.r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    draw_form(.Main, d.s, mut lw.session.scene.draft)
+                    d.r.restore_slot(slot, move lw)
+                }
+                p = d.r.after_draw()
+            }
+            .On { slot, msg } => {
+                let sink = d.r.begin_on_any(slot)
+                on_key(mut d.s, move msg, mut sink)
+                p = d.r.end_on_any(slot, move sink)
+            }
+            _ => return
+        }
+    }
+}
+
+/// The renderer takes a drawable, waiting for one if all three are out.
+priv fn Desk.hand_over(mut d: Desk) {
+    // What `flush_spins` does where there is a host.
+    if !d.r.live[0u64].sh.core.spins_unsent && d.r.live[0u64].sh.core.spins_told { d.r.live[0u64].sh.core.spins_beside += 1u32 }
+    d.r.live[0u64].sh.core.spins_unsent = false
+    if !d.alone { d.r.live[0u64].sh.core.clear_submit(0u64) }
+    d.got.frames += 1u64
+    let vsync = (d.now / HZ120 + 1u64) * HZ120
+    let last = if d.out.len() > 0u64 { d.out[d.out.len() - 1u64] } else { 0u64 }
+    // Shown at `at`, one frame for each refresh, and on the display for one refresh at least.
+    let at = if vsync > last { vsync } else { last }
+    d.out.push(at + HZ120)
+    while d.out.len() > 0u64 && d.out[0u64] <= d.now { let _ = d.out.remove(0u64) ?? 0u64 }
+    while d.out.len() > 3u64 {
+        let free = d.out.remove(0u64) ?? d.now
+        if free > d.now { d.got.blocked_ns += free - d.now; d.now = free }
+    }
+}
+
+/// `n` letters that are all there at once, `per_turn` handed over each turn.
+priv fn Desk.burst(mut d: Desk, n: u64, per_turn: u64) -> Typed needs { ui.WindowHost } {
+    d.now += 1_000_000_000u64
+    d.out.clear()
+    d.got = Typed {}
+    let began = d.now
+    let left = n
+    while left > 0u64 {
+        let k = if left < per_turn { left } else { per_turn }
+        d.turn(k)
+        left -= k
+    }
+    d.turn(0u64)
+    d.got.ns = d.now - began
+    d.got
+}
+
+/// Opens the window and puts the focus into its first field.
+priv fn Desk.begin(mut d: Desk) needs { ui.WindowHost } {
+    d.turn(0u64)
+    d.turn(0u64)
+    d.turn(0u64, ui.engine.HOST_KEY_TAB)
+    for _ in 0u64..4u64 { d.turn(0u64) }
+    assert !d.r.live[0u64].session.scene.focused().is_none()
+}
+
+/// Turns without a key until the last frame is handed over; how many.
+priv fn Desk.settle(mut d: Desk) -> u64 needs { ui.WindowHost } {
+    let n: u64 = 0u64
+    while n < 1_000u64 && (d.r.live[0u64].sh.has_pending_submit() || d.r.live[0u64].session.has_work()) {
+        d.turn(0u64)
+        n += 1u64
+    }
+    n
+}
+
+priv fn Desk.typed(d: Desk) -> u64 { if d.s.secret { d.s.pw.len() } else { d.s.name.value.len() } }
+
+test "typing: 300 letters at one a turn cost the work alone, not a refresh each" {
+    provide { ui.WindowHost } {
+        for secret in [false, true] {
+            let d = desk(true, secret, false)
+            defer { d.s.store.close(); d.r.close() }
+            d.begin()
+            let t = d.burst(300u64, 1u64)
+            // 90 ms of work, 11 refreshes; the first frames come before the link runs.
+            assert d.typed() == 300u64 && t.turns == 301u64
+            assert t.blocked_ns == 0u64 && t.ns == 301u64 * TURN_NS && t.frames <= 14u64
+            assert compute_wait_ms(d.r) <= ui.app.ACTIVE_WAIT_MS
+            // The last letter is shown at the next tick.
+            assert d.settle() * TURN_NS <= HZ120 + TURN_NS
+            // All in one turn, as before the pump kept keys back: the same frames, fewer turns.
+            let whole = desk(true, secret, false)
+            defer { whole.s.store.close(); whole.r.close() }
+            whole.begin()
+            let b = whole.burst(30u64, 30u64)
+            assert whole.typed() == 30u64 && b.turns == 2u64 && b.blocked_ns == 0u64
+            // Without pacing each letter is a frame, and the display takes 120 a second.
+            let u = desk(false, secret, false)
+            defer { u.s.store.close(); u.r.close() }
+            u.begin()
+            let v = u.burst(300u64, 1u64)
+            assert u.typed() == 300u64 && v.frames == 300u64 && v.ns > 2_400_000_000u64
+        }
+    }
+}
+
+test "typing: a key held down is shown within a refresh of each repeat" {
+    provide { ui.WindowHost } {
+        for secret in [false, true] {
+            let d = desk(true, secret, false)
+            defer { d.s.store.close(); d.r.close() }
+            d.begin()
+            for n in 1u64..31u64 {
+                d.turn(1u64)
+                assert d.typed() == n
+                assert d.settle() * TURN_NS <= HZ120 + TURN_NS
+                for _ in 0u64..100u64 { d.turn(0u64) }
+            }
+            assert d.got.blocked_ns == 0u64
+        }
+    }
+}
+
+test "typing: the focus that a letter moves is known before the next key, though no frame was shown" {
+    provide { ui.WindowHost } {
+        let d = desk(true, false, true)
+        defer { d.s.store.close(); d.r.close() }
+        d.begin()
+        // The link runs, this refresh has its frame, and the next tick is some turns away.
+        let tries: u64 = 0u64
+        while !d.r.live[0u64].sh.link_on() || d.now > d.ticked + 3u64 * TURN_NS {
+            d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
+            assert d.settle() < 1_000u64 && tries < 20u64
+            tries += 1u64
+        }
+        assert d.r.live[0u64].sh.core.ime_cursor.active == 1u32
+        let frame = d.r.live[0u64].pace.frame_at()
+        d.turn(1u64)
+        assert d.r.live[0u64].pace.holds(d.r.live[0u64].sh.link_on(), d.now)
+        assert compute_wait_ms(d.r) == 0u64
+        // The step that begins the next turn, as the poll finds it.
+        d.pump(d.r.begin_step())
+        assert d.r.live[0u64].sh.core.ime_cursor.active == ui.IME_SECURE
+        assert d.r.live[0u64].sh.has_pending_submit() && d.r.live[0u64].pace.frame_at() == frame
+        assert !d.r.live[0u64].session.scene.needs_routes_step()
+        d.turn(1u64)
+        assert d.s.name.value == "a" && d.s.pw.len() == 1u64
+    }
+}
+
+@derive(Copy)
+priv struct Drag { frames: u64 = 0u64, selected: u64 = 0u64, blocked_ns: u64 = 0u64, stale_ns: u64 = 0u64, first_ns: u64 = 0u64 }
+
+/// Half a second of a drag that widens a bar, or without `slides` selects in a field of 60 letters, by a mouse that reports every 2 ms. With `kept`, the
+/// moves behind the press stay in the system's queue until the next poll. `stale_ns` is the most
+/// that the pointer moved on before a frame that shows an earlier place was handed over.
+priv fn drag(kept: bool, slides: bool = true, secret: bool = false) -> Drag needs { ui.WindowHost } {
+    let d = desk(true, secret, false)
+    defer { d.s.store.close(); d.r.close() }
+    d.s.slides = slides
+    d.begin()
+    if !slides { let _ = d.burst(60u64, 60u64) }
+    for _ in 0u64..1_000u64 { d.turn(0u64) }
+    d.got = Typed {}
+    let out = Drag {}
+    let began = d.now
+    let sent: u64 = 0u64
+    let shows = d.now
+    while d.now < began + 500_000_000u64 {
+        let due = (d.now - began) / 2_000_000u64 + 1u64
+        let moves: Vec<(u32, i32, u64)> = []
+        while sent < due {
+            let at = began + sent * 2_000_000u64
+            // A brisk selection: several letters a refresh.
+            let x = 160i32 + (if slides { (sent % 200u64).to_i32() * 16i32 } else { (sent % 60u64).to_i32() * 64i32 })
+            moves.push((if sent == 0u64 { ui.engine.EV_DOWN } else { ui.engine.EV_MOVE }, x, at))
+            sent += 1u64
+            if kept && sent == 1u64 { break }
+        }
+        let frames = d.got.frames
+        let before = shows
+        if moves.len() > 0u64 { shows = moves[moves.len() - 1u64].2 }
+        d.turn_with(0u64, 0i32, moves)
+        if d.got.frames > frames {
+            // The step came before this turn's events.
+            if d.now - before > out.stale_ns { out.stale_ns = d.now - before }
+            if out.first_ns == 0u64 { out.first_ns = d.now - began }
+        }
+    }
+    if d.r.live[0u64].session.scene.eph.selection is .Some(sel) { out.selected = std.num.max(sel.anchor, sel.head).to_u64() - std.num.min(sel.anchor, sel.head).to_u64() }
+    out.frames = d.got.frames
+    out.blocked_ns = d.got.blocked_ns
+    out
+}
+
+test "typing: moves kept behind a press cost a drag nothing that the display could show" {
+    provide { ui.WindowHost } {
+        let (free, kept) = (drag(false), drag(true))
+        for g in [free, kept] {
+            // One frame a refresh, none waited for, each with a place at most a report and a turn old.
+            assert g.frames >= 59u64 && g.frames <= 62u64 && g.blocked_ns == 0u64
+            assert g.stale_ns <= 3_000_000u64 && g.first_ns <= 3u64 * TURN_NS
+        }
+        assert free.frames == kept.frames && free.stale_ns == kept.stale_ns
+    }
+}
+
+test "typing: a scroll goes on evenly while letters are typed, and no letter waits for it" {
+    provide { ui.WindowHost } {
+        let d = desk(true, false, false)
+        defer { d.s.store.close(); d.r.close() }
+        d.begin()
+        d.s.slides = true
+        d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
+        for _ in 0u64..1_000u64 { d.turn(0u64) }
+        d.got = Typed {}
+        let began = d.now
+        let (scrolls, letters, waited) = (0u64, 0u64, 0u64)
+        while d.now < began + 500_000_000u64 {
+            let events: Vec<(u32, i32, u64)> = []
+            // A trackpad every 2 ms, and a letter every 30 ms that comes in the midst of it.
+            while scrolls * 2_000_000u64 <= d.now - began {
+                events.push((ui.engine.EV_MOVE, 160i32, d.now))
+                events.push((ui.engine.EV_SCROLL, 0i32, d.now))
+                scrolls += 1u64
+            }
+            let letter = letters * 30_000_000u64 <= d.now - began
+            if letter { letters += 1u64 }
+            d.turn_with(if letter { 1u64 } else { 0u64 }, 0i32, events)
+            if d.s.name.value.len() != letters { waited += 1u64 }
+            // The next key may come at once: no focus is still to be told when it is asked for.
+            if letter { assert compute_wait_ms(d.r) == 0u64 }
+        }
+        assert letters == 17u64 && waited == 0u64
+        // Every scroll arrived, and each refresh got one frame though letters came between ticks.
+        assert scrolls == 250u64 && d.s.x == 250.0
+        assert d.got.frames >= 59u64 && d.got.frames <= 62u64 && d.got.blocked_ns == 0u64
+    }
+}
+
+test "typing: selecting with the mouse gets one frame a refresh, in a plain and in a secret field" {
+    provide { ui.WindowHost } {
+        for secret in [false, true] {
+            for kept in [false, true] {
+                let g = drag(kept, false, secret)
+                assert g.frames >= 59u64 && g.frames <= 63u64 && g.blocked_ns == 0u64
+                assert g.stale_ns <= 3_000_000u64 && g.first_ns <= 3u64 * TURN_NS
+                // It ends where the pointer is: six letters, or six dots.
+                assert g.selected == (if secret { 6u64 * ui.SECRET_DOT_LEN } else { 6u64 })
+            }
+        }
+    }
+}
+
+test "a spinner that the host turns costs no frame, and one that Blood draws costs each refresh" {
+    provide { ui.WindowHost } {
+        for takes in [false, true] {
+            let d = desk(true, false, false)
+            defer { d.s.store.close(); d.r.close() }
+            d.r.live[0u64].sh.core.takes_spins = takes
+            d.s.waits = true
+            d.begin()
+            for _ in 0u64..1_000u64 { d.turn(0u64) }
+            d.got = Typed {}
+            // Three tenths of a second.
+            for _ in 0u64..1_000u64 { d.turn(0u64) }
+            assert d.r.live[0u64].sh.core.spins_out == takes && slot_link(d.r.live[0u64], 0u64, pace_of(d.r)) != takes
+            assert if takes { d.got.frames == 0u64 } else { d.got.frames >= 35u64 && d.got.frames <= 37u64 }
+            // Typing beside it leaves it where it is, and is one frame a letter.
+            d.turn(1u64)
+            let _ = d.settle()
+            assert d.typed() == 1u64 && d.r.live[0u64].sh.core.spins_out == takes
+            if !takes { continue }
+            // It is over. The frame that takes it away goes with the window's transaction and may overtake the
+            // letter's; one more comes behind them both, and then all rests.
+            for _ in 0u64..1_000u64 { d.turn(0u64) }
+            d.got = Typed {}
+            d.s.waits = false
+            d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
+            for _ in 0u64..1_000u64 { d.turn(0u64) }
+            assert d.got.frames == 2u64 && !d.r.live[0u64].sh.core.spins_told && !slot_link(d.r.live[0u64], 0u64, pace_of(d.r))
+        }
+    }
+}
+
+test "a frame for the window's transaction that nobody takes does not keep the app busy" {
+    provide { ui.WindowHost } {
+        let d = desk(true, false, false)
+        defer { d.s.store.close(); d.r.close() }
+        d.begin()
+        d.alone = true
+        d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
+        d.r.live[0u64].sh.core.pending_onscreen.sync_surfaces = true
+        for _ in 0u64..100u64 { d.turn(0u64) }
+        assert d.r.live[0u64].sh.core.pending_onscreen.sync_surfaces && !d.r.live[0u64].session.has_work()
+    }
+}

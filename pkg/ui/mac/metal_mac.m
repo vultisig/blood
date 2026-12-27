@@ -34,6 +34,8 @@
 #include <dispatch/dispatch.h>
 #include "ui_abi.h"
 #include "../ui_clips.h"
+#include "../ui_frame_same.h"
+#include "../ui_queue_drain.h"
 #include "secret_text_mac.h"
 
 // C23 embeds the guarded types followed by the shaders as one NUL-terminated MSL string.
@@ -202,10 +204,77 @@ enum {
 @interface UiMetalAsyncState : NSObject {
 @public
     _Atomic uint32_t fail_bits;
+    atomic_bool      lost; // a frame did not get through the GPU
+    // The last frame that was timed: refreshes from its tick to the display, 0 once read, and whether it
+    // had to wait for a drawable in the bit above them.
+    _Atomic uint32_t came;
 }
 @end
 
 @implementation UiMetalAsyncState
+@end
+
+// When frames reached the display. Metal reports on threads of its own and maybe after the renderer
+// is gone, so its blocks hold this object and never the renderer. nil unless the recorder is on.
+#define FRAME_TIMES_CAP 1024u
+#define FRAME_TIMES_LATE 16u
+typedef struct { uint64_t seq, shown_ns, gpu_ns; bool shown, gpu; } UiFrameTime;
+
+@interface UiFrameTimes : NSObject {
+@public
+    os_unfair_lock lock;
+    uint64_t       next; // the number of the latest frame begun
+    uint64_t       taken; // reports up to here were handed out or overwritten
+    UiFrameTime    ring[FRAME_TIMES_CAP];
+}
+- (uint64_t)begin;
+- (void)frame:(uint64_t)seq shown:(uint64_t)ns;
+- (void)frame:(uint64_t)seq gpu:(uint64_t)ns;
+- (uint64_t)take:(uint8_t *)out cap:(uint64_t)cap;
+@end
+
+@implementation UiFrameTimes
+- (instancetype)init {
+    self = [super init];
+    if (self) lock = OS_UNFAIR_LOCK_INIT;
+    return self;
+}
+- (uint64_t)begin {
+    os_unfair_lock_lock(&lock);
+    uint64_t seq = ++next;
+    ring[seq % FRAME_TIMES_CAP] = (UiFrameTime){ .seq = seq };
+    if (next - taken > FRAME_TIMES_CAP) taken = next - FRAME_TIMES_CAP;
+    os_unfair_lock_unlock(&lock);
+    return seq;
+}
+- (void)frame:(uint64_t)seq shown:(uint64_t)ns {
+    os_unfair_lock_lock(&lock);
+    UiFrameTime *t = &ring[seq % FRAME_TIMES_CAP];
+    if (t->seq == seq && !t->shown) { t->shown = true; t->shown_ns = ns; }
+    os_unfair_lock_unlock(&lock);
+}
+- (void)frame:(uint64_t)seq gpu:(uint64_t)ns {
+    os_unfair_lock_lock(&lock);
+    UiFrameTime *t = &ring[seq % FRAME_TIMES_CAP];
+    if (t->seq == seq) { t->gpu = true; t->gpu_ns = ns; }
+    os_unfair_lock_unlock(&lock);
+}
+// Hands out reports in order and stops at the first frame that may still be under way. With at most
+// RING_COUNT frames in flight, one that is FRAME_TIMES_LATE behind was dropped before its commit.
+- (uint64_t)take:(uint8_t *)out cap:(uint64_t)cap {
+    uint64_t at = 0u;
+    os_unfair_lock_lock(&lock);
+    while (taken < next && cap - at >= 24u) {
+        const UiFrameTime *t = &ring[(taken + 1u) % FRAME_TIMES_CAP];
+        if ((!t->shown || !t->gpu) && next - t->seq < FRAME_TIMES_LATE) break;
+        const uint64_t rec[3] = { t->seq, t->shown ? t->shown_ns : UINT64_MAX, t->gpu ? t->gpu_ns : 0u };
+        memcpy(out + at, rec, sizeof(rec));
+        at += sizeof(rec);
+        taken++;
+    }
+    os_unfair_lock_unlock(&lock);
+    return at;
+}
 @end
 
 typedef struct {
@@ -479,6 +548,14 @@ struct UiMetal {
     float                      scale;
     bool                       headless;
     atomic_bool                offscreen_fresh;
+    // ui_frame_sig of the frame on the display, 0 when not known, and whether nothing it names changed since.
+    uint64_t                   shown_sig;
+    atomic_bool                shown_fresh;
+    UiFrameHold                hold;
+    // The last tick of the display link: when the refresh before it was, and the time between two, in seconds.
+    double                     tick_s, period_s;
+    UiQueueDrain               drain;
+    uint32_t                   timed_ix;
     bool                       capturing_offscreen;
     UiLastFrame                last_frame;
 
@@ -492,6 +569,8 @@ struct UiMetal {
     // once that exact slot's prior command buffer has completed, even under out-of-order callbacks.
     dispatch_group_t           slot_done[RING_COUNT];
     UiMetalAsyncState         *async_state;
+    UiFrameTimes              *frame_times;
+    uint64_t                   frame_seq; // this frame's number in frame_times; 0 when not noted
     uint64_t                   gpu_ticket[RING_COUNT], gpu_serial;
     // Counts failed submissions, including a stalled GPU or refused staging
     // allocation. Storage failures discard the frame, never an overlay suffix.
@@ -1861,11 +1940,19 @@ float ui_metal_measure_text(
     return out_pt;
 }
 
+// Something changed that frames name but do not hold: neither what was rendered offscreen nor what
+// is on the display shows it.
+static void pictures_stale(UiMetal *m) {
+    atomic_store(&m->offscreen_fresh, false);
+    atomic_store(&m->shown_fresh, false);
+}
+
 // In-flight GPU command buffers retain the textures they sample, so mutating a slot is safe for
 // already-submitted work. last_frame stores only image IDs, however, so drop its replay descriptor
 // when a referenced image or external slot changes. Leave offscreen_fresh intact so an already
 // rendered offscreen_tex stays readable without stalling the GPU or eagerly replaying here.
 static void invalidate_last_frame_for_image(UiMetal *m, uint32_t img) {
+    atomic_store(&m->shown_fresh, false);
     const UiLastFrame *f = &m->last_frame;
     if (!f->valid) return;
     uint32_t total = f->base_i_count + f->ov_i_count;
@@ -2304,7 +2391,7 @@ void ui_metal_test_set_offscreen_size(UiMetal *m, uint32_t pw, uint32_t ph) {
     if (!m) return;
     m->test_offscreen_w = pw > 16384u ? 16384u : pw;
     m->test_offscreen_h = ph > 16384u ? 16384u : ph;
-    atomic_store(&m->offscreen_fresh, false);
+    pictures_stale(m);
     m->offscreen_tex = nil;
 }
 
@@ -4273,6 +4360,7 @@ static void flush_ready_icons(UiMetal *m) {
 
 uint64_t ui_metal_evict_icon(UiMetal *m, const uint8_t *key, uint64_t key_len) {
     if (!m || key_len > 4096u) return 0;
+    atomic_store(&m->shown_fresh, false);
     uint64_t evicted = 0;
     if (key_len == 0) {
         for (uint32_t i = 0; i < ICON_HASH_SIZE; i++) {
@@ -4804,7 +4892,7 @@ static void create_offscreen_texture(UiMetal *m) {
 
 static void release_windowed_offscreen(UiMetal *m, bool gpu_idle) {
     if (!m || m->headless) return;
-    atomic_store(&m->offscreen_fresh, false);
+    pictures_stale(m);
     if (m->offscreen_tex) {
         if (gpu_idle) [m->offscreen_tex setPurgeableState:MTLPurgeableStateEmpty];
         m->offscreen_tex = nil;
@@ -4816,7 +4904,7 @@ static bool ensure_offscreen_texture(UiMetal *m) {
     offscreen_target_dims(m, &pw, &ph);
     if (m->offscreen_tex && m->offscreen_tex.width == pw && m->offscreen_tex.height == ph) return true;
     create_offscreen_texture(m);
-    atomic_store(&m->offscreen_fresh, false);
+    pictures_stale(m);
     return m->offscreen_tex != nil;
 }
 
@@ -5013,7 +5101,7 @@ static void apply_compiled_ui_pipelines_locked(
 ) {
     if (ok && cand) {
         m->pipelines = *cand;
-        atomic_store(&m->offscreen_fresh, false);
+        pictures_stale(m);
         m->shader_reload_state = 2u;
         m->shader_reload_ms = elapsed_ms;
         snprintf(m->shader_reload_msg, sizeof(m->shader_reload_msg), "Shaders reloaded (%u ms)", elapsed_ms);
@@ -5081,7 +5169,7 @@ bool ui_metal_register_material(
             if (m->materials.state[i]) { any = true; break; }
         }
         m->materials.any = any;
-        atomic_store(&m->offscreen_fresh, false);
+        pictures_stale(m);
         pthread_mutex_unlock(&m->pso_mu);
         return true;
     }
@@ -5154,7 +5242,7 @@ bool ui_metal_register_material(
         pthread_mutex_lock(&m->pso_mu);
         m->materials.state[slot - 1u] = pso;
         m->materials.any = true;
-        atomic_store(&m->offscreen_fresh, false);
+        pictures_stale(m);
         pthread_mutex_unlock(&m->pso_mu);
         return true;
     }
@@ -5312,7 +5400,7 @@ uint64_t ui_metal_shader_reload_status(UiMetal *m, uint8_t *msg_out, uint64_t ms
 }
 
 // One separable blur direction: src into dst with taps step apart (in uv units).
-static bool encode_blur_pass(id<MTLRenderPipelineState> blur_pso, id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, float step_x, float step_y) {
+static bool encode_blur_pass(id<MTLRenderPipelineState> blur_pso, id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, float step_x, float step_y, UiTexelRect only) {
     MTLRenderPassDescriptor *bp = [MTLRenderPassDescriptor renderPassDescriptor];
     bp.colorAttachments[0].texture = dst;
     bp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -5321,6 +5409,7 @@ static bool encode_blur_pass(id<MTLRenderPipelineState> blur_pso, id<MTLCommandB
     if (!be) return false;
     float step[2] = { step_x, step_y };
     [be setRenderPipelineState:blur_pso];
+    [be setScissorRect:(MTLScissorRect){ only.x, only.y, only.w, only.h }];
     [be setFragmentTexture:src atIndex:0];
     [be setFragmentBytes:step length:sizeof(step) atIndex:0];
     [be drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -5360,6 +5449,7 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     m->color_shelf_x = 1; m->color_shelf_y = 1; m->color_shelf_h = 0;
     m->icon_shelf_x = 2; m->icon_shelf_y = 2; m->icon_shelf_h = 0;
     atomic_init(&m->offscreen_fresh, false);
+    atomic_init(&m->shown_fresh, false);
     atomic_init(&m->atlas_reset_bits, 0u);
     atomic_init(&m->icon_atlas_full, false);
     atomic_init(&m->icon_shutdown, false);
@@ -5443,7 +5533,7 @@ void ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float sc
     }
     m->width_pt = width_pt;
     m->height_pt = height_pt;
-    atomic_store(&m->offscreen_fresh, false);
+    pictures_stale(m);
     m->last_frame.valid = false;
     m->offscreen_tex = nil;
     m->blur_tex_a = nil;
@@ -5722,12 +5812,21 @@ static bool encode_frame_passes(
         enc = nil;
         float sx = 1.0f / (float)m->blur_w;
         float sy = 1.0f / (float)m->blur_h;
-        bool blurred = encode_blur_pass(psos.state[PIPE_BLUR], cb, target_tex, m->blur_tex_a, 1.5f * sx, 0.0f)
-            && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 1.5f * sy)
-            && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_b, m->blur_tex_a, 3.2f * sx, 0.0f)
-            && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 3.2f * sy)
-            && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_b, m->blur_tex_a, 6.0f * sx, 0.0f)
-            && encode_blur_pass(psos.state[PIPE_BLUR], cb, m->blur_tex_a, m->blur_tex_b, 0.0f, 6.0f * sy);
+        // Only the texels that end up in a frosted quad: a small capsule costs a small blur.
+        float under[MAX_FROSTED][4];
+        for (uint32_t i = 0; i < f->frost_n; i++) {
+            for (uint32_t k = 0; k < 4u; k++) under[i][k] = f->frost[i].rect[k];
+        }
+        bool blurred = true;
+        for (uint32_t p = 0u; p < UI_BLUR_PASSES && blurred; p++) {
+            UiTexelRect only = ui_blur_region(under, f->frost_n, p, m->blur_w, m->blur_h);
+            bool across = (p & 1u) == 0u;
+            blurred = only.w > 0u && encode_blur_pass(
+                psos.state[PIPE_BLUR], cb,
+                p == 0u ? target_tex : (across ? m->blur_tex_b : m->blur_tex_a), across ? m->blur_tex_a : m->blur_tex_b,
+                across ? UI_BLUR_STEPS[p] * sx : 0.0f, across ? 0.0f : UI_BLUR_STEPS[p] * sy, only
+            );
+        }
         MTLRenderPassDescriptor *op = [MTLRenderPassDescriptor renderPassDescriptor];
         op.colorAttachments[0].texture = target_tex;
         op.colorAttachments[0].loadAction = MTLLoadActionLoad;
@@ -5981,7 +6080,7 @@ static void recover_icon_grow_drain_timeout(UiMetal *m, uint32_t async_fail, boo
 static uint64_t drop_frame(UiMetal *m) {
     if (m->icon_atlas_prev) {
         m->last_frame.valid = false;
-        atomic_store(&m->offscreen_fresh, false);
+        pictures_stale(m);
     }
     m->icon_stage_dst = NULL;
     m->glyph_stage_dst = NULL;
@@ -6001,7 +6100,7 @@ static uint32_t consume_async_failures(UiMetal *m) {
     if ((failed & UI_ASYNC_FAIL_ICON_GROW) != 0u) {
         atomic_store_explicit(&m->icon_atlas_full, true, memory_order_release);
         m->last_frame.valid = false;
-        atomic_store(&m->offscreen_fresh, false);
+        pictures_stale(m);
     }
     if ((failed & UI_ASYNC_FAIL_OVERLAY_CLEAR) != 0u && m->overlay_layer) {
         m->overlay_dirty = true;
@@ -6009,7 +6108,7 @@ static uint32_t consume_async_failures(UiMetal *m) {
     if ((failed & UI_ASYNC_FAIL_ATLAS_CLEAR) != 0u) {
         atomic_fetch_or_explicit(&m->atlas_reset_bits, ATLAS_RESET_OTHER, memory_order_release);
         m->last_frame.valid = false;
-        atomic_store(&m->offscreen_fresh, false);
+        pictures_stale(m);
     }
     return failed;
 }
@@ -6035,7 +6134,7 @@ static void reset_icon_atlas_idle(UiMetal *m) {
         pthread_mutex_unlock(&m->icon_mu);
     }
     m->last_frame.valid = false;
-    atomic_store(&m->offscreen_fresh, false);
+    pictures_stale(m);
 }
 
 #ifdef UI_METAL_TEST
@@ -6043,6 +6142,56 @@ void ui_metal_test_reset_icon_atlas_idle(UiMetal *m) {
     if (m) reset_icon_atlas_idle(m);
 }
 #endif
+
+// Stands for all a frame says. 0 when it may not be kept or does not say all: the text of a secret
+// must not be worked into a number that stays, and a texture bound from outside is drawn to there.
+static uint64_t ui_frame_sig(
+    const QuadInst *quads, uint32_t quad_count, const TriInst *tris, uint32_t tri_count,
+    const IconRun *icons, uint32_t icon_count, const TextRun *runs, uint32_t run_count,
+    const uint8_t *text_bytes, uint64_t text_len, const StrokeInst *strokes, uint32_t stroke_count,
+    const ImageInst *images, uint32_t image_count, const ClipRect *clips, uint32_t clip_count, float sidebar_w_pt
+) {
+    for (uint32_t i = 0; runs && i < run_count; i++) if ((runs[i].align & 3u) == UI_RUN_SECRET) return 0u;
+    for (uint32_t i = 0; images && i < image_count; i++) if ((images[i].image & UI_IMAGE_EXTERNAL) != 0u) return 0u;
+    uint64_t h = ui_sig_mix(1u, &sidebar_w_pt, sizeof sidebar_w_pt);
+    h = ui_sig_mix(h, quads, quads ? quad_count * sizeof(QuadInst) : 0u);
+    h = ui_sig_mix(h, tris, tris ? tri_count * sizeof(TriInst) : 0u);
+    h = ui_sig_mix(h, icons, icons ? icon_count * sizeof(IconRun) : 0u);
+    h = ui_sig_mix(h, runs, runs ? run_count * sizeof(TextRun) : 0u);
+    h = ui_sig_mix(h, text_bytes, text_bytes ? (size_t)text_len : 0u);
+    h = ui_sig_mix(h, strokes, strokes ? stroke_count * sizeof(StrokeInst) : 0u);
+    h = ui_sig_mix(h, images, images ? image_count * sizeof(ImageInst) : 0u);
+    h = ui_sig_mix(h, clips, clips ? clip_count * sizeof(ClipRect) : 0u);
+    return h ? h : 1u;
+}
+
+// Whether the picture on the display still is what its frame says. Any doubt is a no.
+static bool shown_still_right(UiMetal *m) {
+    if (!atomic_load(&m->shown_fresh) || atomic_load(&m->async_state->lost) || atomic_load(&m->async_state->fail_bits) != 0u) return false;
+    if (m->overlay_layer || m->post_pass_fn || m->materials.any) return false;
+    if (m->immediate_wake_needed || m->atlas_overflowed || m->icon_upload_n > 0u || m->glyph_blit_n > 0u || m->icon_atlas_prev) return false;
+    if (atomic_load(&m->atlas_reset_bits) != 0u || atomic_load(&m->icon_atlas_full)) return false;
+    if (!m->icon_mu_init) return true;
+    pthread_mutex_lock(&m->icon_mu);
+    bool icons_due = m->ready_count > 0u || m->inflight_icon_count > 0u;
+    pthread_mutex_unlock(&m->icon_mu);
+    return !icons_due;
+}
+
+void ui_metal_note_tick(UiMetal *m, double at_s, double period_s) {
+    if (!m) return;
+    if (at_s - m->tick_s > 0.1) ui_drain_rest(&m->drain);
+    // Another rate, another best.
+    if (fabs(period_s - m->period_s) > 0.001) m->drain = (UiQueueDrain){ 0 };
+    m->tick_s = at_s;
+    m->period_s = period_s;
+}
+
+bool ui_metal_should_let_tick_pass(UiMetal *m) {
+    if (!m || m->headless) return false;
+    uint32_t came = atomic_exchange(&m->async_state->came, 0u);
+    return came != 0u && ui_drain_note(&m->drain, came & 0xFFu, (came & 0x100u) != 0u);
+}
 
 // The host only borrows the input slices. Every submitted instance belongs
 // to this frame's ring slot.
@@ -6069,6 +6218,21 @@ uint64_t ui_metal_render_frame(
         bool use_offscreen = m->headless || offscreen_only;
         m->frame_offscreen = use_offscreen;
         m->frame_atlas_reset = false;
+        m->frame_seq = m->frame_times && !use_offscreen ? [m->frame_times begin] : 0u;
+        uint64_t sig = 0u;
+        if (!use_offscreen && !sync_transaction) {
+            sig = ui_frame_sig(quads, quad_count, tris, tri_count, icons, icon_count, runs, run_count, text_bytes, text_len,
+                               strokes, stroke_count, images, image_count, clips, clip_count, sidebar_w_pt);
+            const bool same = sig != 0u && sig == m->shown_sig && shown_still_right(m);
+            if (ui_frame_hold(&m->hold, same, (double)now_ns(m) / 1e9)) {
+                if (m->frame_seq) {
+                    [m->frame_times frame:m->frame_seq shown:UI_FRAME_UNCHANGED];
+                    [m->frame_times frame:m->frame_seq gpu:0u];
+                }
+                m->frame_seq = 0u;
+                return 0;
+            }
+        }
         const bool tracing = __builtin_expect(m->trace.enabled, 0);
         UiMetalTraceFrame tf = { 0 };
         uint64_t t_tr0 = 0uLL, t_tr_p = 0uLL, t_tr_up = 0uLL, t_tr_ic = 0uLL, t_tr_dr = 0uLL;
@@ -6128,7 +6292,7 @@ uint64_t ui_metal_render_frame(
                 m->large_glyph_bytes = 0;
                 m->glyph_limit_reported = false;
                 m->last_frame.valid = false;
-                atomic_store(&m->offscreen_fresh, false);
+                pictures_stale(m);
             }
             if (atomic_exchange_explicit(&m->icon_atlas_full, false, memory_order_acq_rel)) {
                 reset_icon_atlas_idle(m);
@@ -6490,6 +6654,7 @@ uint64_t ui_metal_render_frame(
         }
         id<CAMetalDrawable> drawable = nil;
         id<CAMetalDrawable> ov_drawable = nil;
+        bool waited = false; // for a drawable
         id<MTLTexture> target_tex = nil;
         id<MTLTexture> overlay_tex = nil;
         bool skip_overlay_on_base = false;
@@ -6503,6 +6668,7 @@ uint64_t ui_metal_render_frame(
         } else {
             m->layer.presentsWithTransaction = sync_transaction ? YES : NO;
             drawable = [m->layer nextDrawable];
+            waited = now_ns(m) - t_sub0 > 200000uLL;
             if (!drawable) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
                 return drop_frame(m);
@@ -6728,14 +6894,43 @@ uint64_t ui_metal_render_frame(
         UiMetalAsyncState *astate = m->async_state;
         dispatch_group_enter(slot_done);
         m->encode_pending = false;
+        UiFrameTimes *times = m->frame_seq ? m->frame_times : nil;
+        const uint64_t frame_seq = m->frame_seq;
+        m->frame_seq = 0u;
+        // Metal names no time for a frame that is presented with the window's transaction.
+        if (times && sync_transaction) [times frame:frame_seq shown:0u];
+#if !TARGET_OS_SIMULATOR // the simulator's Metal has no present times
+        // While nothing seems late, one frame in eight tells how the display keeps up.
+        const double tick_s = m->tick_s, period_s = m->period_s;
+        bool timed = !use_offscreen && !sync_transaction && period_s > 0.0 && (double)t_sub0 / 1e9 - tick_s < period_s &&
+                     (m->drain.late > 0u || m->drain.settling > 0u || m->drain.trying || m->timed_ix++ % 8u == 0u);
+        if (!sync_transaction && (times || timed)) {
+            // presentedTime is 0 for a drawable that was replaced before the display took it.
+            [drawable addPresentedHandler:^(id<MTLDrawable> _Nonnull d) {
+                CFTimeInterval at = d.presentedTime;
+                if (times) [times frame:frame_seq shown:at > 0.0 ? (uint64_t)llround(at * 1e9) : UINT64_MAX];
+                if (timed && at > tick_s) {
+                    double n = round((at - tick_s) / period_s);
+                    if (n >= 1.0 && n <= 200.0) atomic_store(&astate->came, (uint32_t)n | (waited ? 0x100u : 0u));
+                }
+            }];
+        }
+#else
+        (void)waited;
+#endif
         [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull done) {
             if (done.status != MTLCommandBufferStatusCompleted) {
+                if (astate) atomic_store(&astate->lost, true);
                 if (cb_flags != 0u && astate) {
                     atomic_fetch_or_explicit(&astate->fail_bits, cb_flags, memory_order_release);
                 }
                 NSError *cerr = done.error;
                 fprintf(stderr, "ui metal: command buffer failed (status=%lu): %s\n",
                         (unsigned long)done.status, cerr ? cerr.localizedDescription.UTF8String : "unknown");
+            }
+            if (times) {
+                CFTimeInterval took = done.GPUEndTime - done.GPUStartTime;
+                [times frame:frame_seq gpu:took > 0.0 ? (uint64_t)llround(took * 1e9) : 0u];
             }
             dispatch_group_leave(slot_done);
             dispatch_group_leave(gpu_done);
@@ -6745,6 +6940,11 @@ uint64_t ui_metal_render_frame(
 
         if (!use_offscreen) {
             release_windowed_offscreen(m, false);
+            // After what makes the shown picture old, and before the commit: should this frame get
+            // lost, the next one is drawn whatever it says.
+            m->shown_sig = sig;
+            atomic_store(&m->async_state->lost, false);
+            atomic_store(&m->shown_fresh, true);
             if (sync_transaction) {
                 [cb commit];
                 uint64_t t_sc0 = tracing ? now_ns(m) : 0uLL;
@@ -6817,6 +7017,12 @@ uint64_t ui_metal_render_frame(
 }
 
 uint64_t ui_metal_dropped_frames(UiMetal *m) { return m ? m->dropped_frames : 0; }
+void ui_metal_frame_times_start(UiMetal *m, bool on) {
+    if (m) m->frame_times = on ? [UiFrameTimes new] : nil;
+}
+uint64_t ui_metal_frame_times_take(UiMetal *m, uint8_t *out, uint64_t cap) {
+    return m && m->frame_times && out ? [m->frame_times take:out cap:cap] : 0u;
+}
 uint64_t ui_metal_dropped_quads(UiMetal *m) { return m ? m->dropped_quads : 0; }
 
 // Flat fills and text compress faster and smaller without PNG row prediction.

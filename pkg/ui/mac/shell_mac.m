@@ -26,6 +26,8 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CADisplayLink.h>
 #import <QuartzCore/CATransaction.h>
+#import <QuartzCore/CAAnimation.h>
+#import <QuartzCore/CAShapeLayer.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <crt_externs.h>
 #include <dispatch/dispatch.h>
@@ -153,6 +155,9 @@ typedef struct MacShell {
     bool               surface_watched;  // g_sys_observer watches window.firstResponder
     NSMutableDictionary<NSNumber *, NSView *> *surface_boxes;
     NSMutableDictionary<NSNumber *, NSData *> *surface_places;
+    // Views of the spinners that the window server turns (UI_SYS_SPINS), on the metal view.
+    NSMutableArray<NSView *> *spins;
+    NSData *spins_told; // the last message, to make them again for another zoom or display
     // Native glass and frost behind the whole window, made the first time blood_ui_set_glass asks
     // for them; glass_native says glass_view is an NSGlassEffectView rather than its fallback.
     NSView            *glass_view;
@@ -245,6 +250,7 @@ static bool            g_close_menu_syncing = false;
 static bool            g_close_menu_app_title = false;
 static NSString       *g_app_title = nil;
 static void sys_start(void);
+static void sys_make_spins(MacShell *s);
 static void sys_note_input(NSEvent *e);
 static void sys_unwatch_surfaces(MacShell *s);
 static void sys_rescaled(MacShell *s);
@@ -496,6 +502,15 @@ static inline uint64_t shell_display_link_ns(double target_s, uint64_t now_ns, u
         }
     }
     return ts < last_ns ? last_ns : ts;
+}
+
+// A callback that runs late names a refresh that has passed: moves on to the first that has not, so
+// that motion is still sampled where the display shows it.
+static inline double shell_next_refresh_s(double target_s, double shown_s, uint64_t now_ns) {
+    double period = target_s - shown_s;
+    double late = (double)now_ns / 1e9 - target_s;
+    if (!(period >= 0.003 && period <= 0.045) || !(late > 0.0 && late < 1.0)) return target_s;
+    return target_s + ceil(late / period) * period;
 }
 
 // What the app may answer by moving the focus. All events come through inbox_push_core_locked, from
@@ -1687,6 +1702,7 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     s->scale = scale;
     sync_metal_scale(s);
     if (fabsf(scale - prev_scale) > 0.001f) {
+        sys_make_spins(s);
         s->sync_next_present = true;
         float ui_sc = (s->ui_scale > 0.0f) ? s->ui_scale : 1.0f;
         NSSize sz = self.bounds.size;
@@ -2379,8 +2395,12 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     double target_s = 0.0;
     if (@available(macOS 14.0, *)) {
         CADisplayLink *dl = (CADisplayLink *)link;
-        if (dl) target_s = dl.targetTimestamp;
+        if (dl) {
+            target_s = shell_next_refresh_s(dl.targetTimestamp, dl.timestamp, shell_now_ns(s));
+            ui_metal_note_tick(s->metal, dl.timestamp, dl.targetTimestamp - dl.timestamp);
+        }
     }
+    if (!s->in_live_resize && ui_metal_should_let_tick_pass(s->metal)) return;
     uint64_t now_ns = shell_now_ns(s);
     bool live_modal = tl_live_poll.active && tl_live_poll.fn && !tl_live_poll.in_callback &&
         (s->in_live_resize || tl_live_poll.in_appkit_send);
@@ -2442,6 +2462,8 @@ static void detach_appkit(MacShell *s) {
     sys_unwatch_surfaces(s);
     s->surface_boxes = nil;
     s->surface_places = nil;
+    s->spins = nil;
+    s->spins_told = nil;
     ui_system_forget_host(s->handle);
     s->metal_view = nil;
     s->vibrancy = nil;
@@ -3846,6 +3868,9 @@ uint64_t blood_ui_present_frame(
     bool caller_sync_tx = ((flags & UI_PRESENT_SYNC_TX) != 0) && on_main;
 
     if (!offscreen_only) set_display_link_active(s, any_active);
+    // The last frame stays on the display. A shadow still to be cut anew needs the whole way below.
+    if (!offscreen_only && !any_active && kind_bits == 0uLL && (flags & UI_PRESENT_LINK_ONLY) != 0uLL &&
+        !s->headless && !s->shadow_dirty && !s->sync_next_present && ui_shell_core_is_visible(&s->core)) return 0;
 
     uint32_t qn = (uint32_t)(quad_count < UINT32_MAX ? quad_count : UINT32_MAX);
     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);
@@ -4603,6 +4628,7 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     }
     if (!s->window) return 1u;
     @autoreleasepool {
+        sys_make_spins(s);
         sys_rescaled(s);
         if (!s->is_panel && s->metal_view) {
             // Reuse the live resize path for logical bounds, hit testing and

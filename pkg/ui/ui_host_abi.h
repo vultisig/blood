@@ -48,6 +48,10 @@
 #ifndef UI_PRESENT_SYNC_TX
 #define UI_PRESENT_SYNC_TX        0x10u
 #endif
+// Nothing in the frame changed: a host that can stops the display link and draws nothing.
+#ifndef UI_PRESENT_LINK_ONLY
+#define UI_PRESENT_LINK_ONLY      0x20u
+#endif
 #ifndef UI_PRESENT_OFFSCREEN
 #define UI_PRESENT_OFFSCREEN      0x8u
 #endif

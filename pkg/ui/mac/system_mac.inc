@@ -833,6 +833,88 @@ static uint64_t sys_set_surfaces(uint64_t host, const uint8_t *data, uint64_t le
     return all;
 }
 
+// ---- Spinners ----
+
+// Seen only: clicks go to what Blood drew under it.
+@interface UiSpinView : NSView
+@end
+
+@implementation UiSpinView
+- (BOOL)isFlipped { return YES; }
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)isAccessibilityElement { return NO; }
+@end
+
+static UiSpinView *sys_spin_view(MacShell *s, const UiSysSpin *sp) {
+    const CGFloat k = s->ui_scale > 0.0f ? (CGFloat)s->ui_scale : 1.0;
+    const CGFloat half = ((CGFloat)sp->radius + (CGFloat)sp->half_w + 1.0) * k;
+    UiSpinView *v = [[UiSpinView alloc] initWithFrame:NSMakeRect((CGFloat)sp->x * k - half, (CGFloat)sp->y * k - half, half * 2.0, half * 2.0)];
+    v.wantsLayer = YES;
+    [s->metal_view addSubview:v];
+    CAShapeLayer *arc = [CAShapeLayer layer];
+    arc.frame = NSMakeRect(0.0, 0.0, half * 2.0, half * 2.0);
+    arc.contentsScale = s->window.backingScaleFactor;
+    // Blood's angles run clockwise, as y does downwards; in a layer that counts upwards they are mirrored.
+    const CGFloat way = [v.layer contentsAreFlipped] ? 1.0 : -1.0;
+    CGMutablePathRef path = CGPathCreateMutable();
+    if (sp->fill_ns == 0u) {
+        CGPathAddArc(path, NULL, half, half, (CGFloat)sp->radius * k, (CGFloat)sp->a0 * way, (CGFloat)sp->a1 * way, way < 0.0);
+    } else {
+        // From where it starts, by an angle that may be all round: two angles would not tell that from none.
+        const CGFloat sweep = fmin((CGFloat)sp->a1 - (CGFloat)sp->a0, 2.0 * M_PI);
+        CGPathAddRelativeArc(path, NULL, half, half, (CGFloat)sp->radius * k, (CGFloat)sp->a0 * way, sweep * way);
+    }
+    arc.path = path;
+    CGPathRelease(path);
+    arc.fillColor = NULL;
+    arc.lineWidth = (CGFloat)sp->half_w * 2.0 * k;
+    arc.lineCap = kCALineCapRound;
+    const CGFloat a = (CGFloat)sp->ink[3], by = a > 0.0 ? 1.0 / a : 0.0;
+    CGColorSpaceRef linear = CGColorSpaceCreateWithName(kCGColorSpaceLinearSRGB);
+    CGColorRef ink = CGColorCreate(linear, (const CGFloat[]){ (CGFloat)sp->ink[0] * by, (CGFloat)sp->ink[1] * by, (CGFloat)sp->ink[2] * by, a });
+    arc.strokeColor = ink;
+    CGColorRelease(ink);
+    CGColorSpaceRelease(linear);
+    // At the angle Blood drew it: whole turns are counted from time 0 of the same clock.
+    const bool fills = sp->fill_ns != 0u;
+    CABasicAnimation *turn = [CABasicAnimation animationWithKeyPath:fills ? @"strokeEnd" : @"transform.rotation.z"];
+    const double whole = fills ? (double)sp->fill_ns / 1e9 : 2.0 * M_PI / fabs((double)sp->rad_per_s);
+    turn.fromValue = @0.0;
+    turn.toValue = fills ? @1.0 : @((sp->rad_per_s < 0.0f ? -2.0 : 2.0) * M_PI * (double)way);
+    turn.duration = whole;
+    turn.repeatCount = HUGE_VALF;
+    turn.removedOnCompletion = NO;
+    turn.beginTime = [arc convertTime:floor(CACurrentMediaTime() / whole) * whole fromLayer:nil];
+    [v.layer addSublayer:arc];
+    [arc addAnimation:turn forKey:@"turn"];
+    return v;
+}
+
+// Makes the views of the last message. They are made for one zoom and one display, and Blood, which
+// counts in points, sends nothing new when those change: then the shell calls this again.
+static void sys_make_spins(MacShell *s) {
+    if (!s->spins_told && s->spins.count == 0u) return;
+    if (!s->window || !s->metal_view) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (NSView *v in s->spins) [v removeFromSuperview];
+    s->spins = [NSMutableArray array];
+    UiSysReader r = ui_sys_reader(s->spins_told.bytes, s->spins_told.length);
+    UiSysSpin sp;
+    while (s->spins_told && ui_sys_spin(&r, &sp)) [s->spins addObject:sys_spin_view(s, &sp)];
+    [CATransaction commit];
+}
+
+// Without data it runs just before the frame that has them again, in one transaction with it. New ones
+// reach the display when the run loop next does; Blood draws them beside for a tenth of a second.
+static uint64_t sys_set_spins(uint64_t host, const uint8_t *data, uint64_t len) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->window || !s->metal_view) return 0u;
+    s->spins_told = len > 0u ? [NSData dataWithBytes:data length:len] : nil;
+    sys_make_spins(s);
+    return 1u;
+}
+
 // The page was zoomed. A slot that is where it was, in Blood's points, is not sent again.
 static void sys_rescaled(MacShell *s) {
     for (NSNumber *slot in s->surface_boxes) {
@@ -1138,10 +1220,9 @@ static uint64_t sys_accept(uint64_t host, uint8_t takes) {
     return 1u;
 }
 
-// The renderer does not note yet when a frame is shown; the recorder then uses the hand-over.
 static uint64_t ui_system_platform_frame_times(uint64_t host, uint8_t *out, uint64_t cap) {
-    (void)host; (void)out; (void)cap;
-    return 0u;
+    BORROW_SHELL(s, host);
+    return s && s->metal ? ui_metal_frame_times_take(s->metal, out, cap) : 0u;
 }
 
 static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_t *data, uint64_t len) {
@@ -1197,7 +1278,14 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
                 s->drop_takes = len == 1u && data[0] == 1u;
                 return 1u;
             }
+            case UI_SYS_FRAME_LOG: {
+                BORROW_SHELL(s, host);
+                if (!s || !s->metal || s->headless) return 0u;
+                ui_metal_frame_times_start(s->metal, len == 1u && data[0] == 1u);
+                return 1u;
+            }
             case UI_SYS_SURFACES:      return sys_set_surfaces(host, data, len);
+            case UI_SYS_SPINS:         return sys_set_spins(host, data, len);
             case UI_SYS_FRAME_NAME:    return sys_frame_name(host, data, len);
             case UI_SYS_FOCUS_SURFACE: return sys_focus_surface(host, data, len);
             case UI_SYS_DRAG_FILE:     return len > 0u ? sys_drag_file(host, data, len) : 0u;

@@ -1,6 +1,7 @@
 // Judges ui_system.h alone: with no arguments its own checks and a fuzz run; with KEY FILE, exits 0
 // when the message in FILE is accepted for KEY. Driven by system_host_tests.blood.
 #define _POSIX_C_SOURCE 200809L // mkstemp, setenv
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -192,6 +193,7 @@ static int refuse_checks(void) {
         { UI_SYS_DRAG_FILE, 0, { 0 } },
         { UI_SYS_FRAME_NAME, 0, { 0 } },
         { UI_SYS_FRAME_NAME, 7, { 3, 0, 0, 0, 'a', ' ', 'b' } },
+        { UI_SYS_SPINS, 40, { 0 } },                                                              // cut short
         { UI_SYS_NEXT_EVENT, 0, { 0 } },
     };
     g_sets = 0u;
@@ -252,6 +254,7 @@ static int fuzz(void) {
 // Two messages with one number do not compile.
 static bool is_key(uint64_t key) {
     switch (key) {
+        case UI_SYS_SPINS:
         case UI_SYS_MENU_BAR:
         case UI_SYS_STATUS_ITEM:
         case UI_SYS_POPUP_MENU:
@@ -290,6 +293,29 @@ static int frame_checks(void) {
     CHECK(is_key(UI_SYS_FRAME_LOG) && !is_key(0u));
     const uint8_t area[32] = { 0 };
     CHECK(ui_system_check(UI_SYS_TEXT_AREA, area, 32u) && ui_system_check(UI_SYS_TEXT_AREA, area, 8u) && !ui_system_check(UI_SYS_TEXT_AREA, area, 9u) && !ui_system_check(UI_SYS_TEXT_AREA, area, 0u));
+    float spin[13 * 17];
+    for (int i = 0; i < 17; i++) memcpy(spin + 13 * i, (float[]){ 20, 20, 8, 1, 0, 4.7f, 3, 0.1f, 0.2f, 0.3f, 1, 0, 0 }, 52u);
+    const uint8_t *raw = (const uint8_t *)spin;
+    CHECK(ui_system_check(UI_SYS_SPINS, NULL, 0u) && ui_system_check(UI_SYS_SPINS, raw, 16u * 52u));
+    CHECK(!ui_system_check(UI_SYS_SPINS, raw, 17u * 52u) && !ui_system_check(UI_SYS_SPINS, raw, 53u));
+    static const struct { int at; float to; } wrong[] = { { 2, 0 }, { 2, NAN }, { 3, -1 }, { 5, 0 }, { 6, 0 }, { 6, 101 }, { 7, 2 }, { 10, -1 } };
+    for (size_t i = 0; i < sizeof wrong / sizeof wrong[0]; i++) {
+        float was = spin[wrong[i].at];
+        spin[wrong[i].at] = wrong[i].to;
+        CHECK(!ui_system_check(UI_SYS_SPINS, raw, 52u));
+        spin[wrong[i].at] = was;
+    }
+    // One that fills does not turn as well, and takes a time that can be told.
+    static const struct { uint64_t ns; float turns; bool ok; } fills[] = { { 30000000000uLL, 0, true }, { 30000000000uLL, 3, false }, { 1u, 0, false }, { UINT64_MAX, 0, false } };
+    for (size_t i = 0; i < sizeof fills / sizeof fills[0]; i++) {
+        spin[6] = fills[i].turns;
+        memcpy(spin + 11, &fills[i].ns, 8u);
+        CHECK(ui_system_check(UI_SYS_SPINS, raw, 52u) == fills[i].ok);
+        if (!fills[i].ok) continue;
+        UiSysReader r = ui_sys_reader(raw, 52u);
+        UiSysSpin sp;
+        CHECK(ui_sys_spin(&r, &sp) && sp.fill_ns == fills[i].ns && sp.ink[3] == 1.0f);
+    }
     const uint8_t one = 1u, two = 2u;
     const char *head = "window,kind,after,clock_ns,submit_ns,shown_ns,gpu_ns,update_ns,draw_ns,layout_ns,encode_ns,submit_work_ns,allocs\n";
     uint8_t out[64], frames[2u * UI_SYS_FRAME_NUMBERS * 8u] = { 0 };

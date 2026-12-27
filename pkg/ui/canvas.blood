@@ -760,6 +760,9 @@ priv fn cycle(t_ns: u64, period_ns: u64) -> f32 {
     if period_ns == 0u64 { 0.0 } else { (t_ns % period_ns).to_f32() / period_ns.to_f32() }
 }
 
+/// Least part of an arc that `Drift.Fill` shows: an arc without any sweep has no beginning.
+priv const FILL_LEAST: f32 = 0.00001
+
 /// `st` as `d` moves it at present time `t_ns`.
 pub fn drifted(st: ui.engine.StrokeInst, d: ui.canvas.Drift, t_ns: u64) -> ui.engine.StrokeInst {
     let a = std.simd.f16x4.to_array(st.arc)
@@ -772,7 +775,23 @@ pub fn drifted(st: ui.engine.StrokeInst, d: ui.canvas.Drift, t_ns: u64) -> ui.en
             let at: f32 = cycle(t_ns, period_ns) * (1.0 + w) - w
             with_window(st, ui.clamp01(at), ui.clamp01(at + w))
         }
-        ui.canvas.Drift.Fill { period_ns } => with_window(st, s0, s0 + (s1 - s0) * cycle(t_ns, period_ns))
+        ui.canvas.Drift.Fill { period_ns } => {
+            let at = cycle(t_ns, period_ns)
+            let meta = std.simd.u32x4.to_array(st.meta)
+            if meta[META_KIND] != ui.engine.STROKE_ARC || s0 != 0.0 || a[2u64].to_f32() != 0.0 || a[3u64].to_f32() != 0.0 {
+                return with_window(st, s0, s0 + (s1 - s0) * at)
+            }
+            // A ring that takes half a minute moves by less each refresh than the 16 bits of a window can
+            // tell: it would stand still in every second one. An angle has 32.
+            let part = s1 * std.f32.max(at, FILL_LEAST)
+            let c = std.simd.f32x4.to_array(st.ctrl)
+            let e = std.simd.f32x4.to_array(st.end_w)
+            ui.engine.StrokeInst {
+                ctrl: std.simd.f32x4.from_array([c[0u64], c[1u64], c[2u64], c[2u64] + (c[3u64] - c[2u64]) * part])
+                end_w: std.simd.f32x4.from_array([e[0u64], e[1u64], e[2u64], e[3u64] * part])
+                ..with_window(st, 0.0, 1.0)
+            }
+        }
         ui.canvas.Drift.Spin { rad_per_s } => {
             let kind: u32 = std.simd.u32x4.to_array(st.meta)[META_KIND]
             let speed: f32 = rad_per_s.abs()

@@ -141,7 +141,11 @@ pub fn Window.open(w: f32, h: f32, title: str, theme: ui.tokens.Theme, mode: ui.
     if handle != 0u64 && defer_show {
         sh.set_visible(true)
     }
-    if handle != 0u64 && !(mode is ui.SurfaceMode.Headless) && frames_wanted() { sh.record_frames() }
+    if handle != 0u64 && !(mode is ui.SurfaceMode.Headless) {
+        if frames_wanted() { sh.record_frames() }
+        let none: [u8; 0] = []
+        sh.core.takes_spins = ui.WindowHost.system_set(handle, ui.engine.SYS_SPINS, none) != 0u64
+    }
     sh
 }
 
@@ -361,6 +365,8 @@ priv struct LiveRelayoutBox {
     has_later: bool
     wake_timers: bool
     fullscreen: bool
+    /// The size changed while parked: a declaration that read the old one is drawn anew after.
+    resized: bool = false
 }
 
 /// Whether a synchronous live-resize frame should keep the host display link active.
@@ -422,6 +428,7 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
         } else {
             st.vw = rw
             st.vh = rh
+            st.resized = true
             ui.engine.FrameKind.Relayout
         }
     } else {
@@ -493,16 +500,27 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
 
 priv fn can_live_relayout<Msg>(sh: ui.Window, w: ui.Scene<Msg>) -> bool {
     w.auto_confirm && !(w.pending is .Rebuild(_)) && !springing(w) && !w.needs_routes_step() && w.slab.v.decl.len() > 0u64
-        && !w.slab.v.reads_viewport && !w.measure_host_changed(sh.host_text())
+        && !w.measure_host_changed(sh.host_text())
         && (sh.core.host_places || (w.slab.v.decl.surfaces.len() == 0u64 && w.slab.shown.surfaces.len() == 0u64))
         && w.input_pending_leave is .None
+}
+
+/// Live resize placed the last declaration at each new size. One that depends on the size, as every
+/// list does, is only then drawn for the size the window ended at.
+@budget(max_heap_allocs: 0)
+priv fn note_live_resize<Msg>(mut w: ui.Scene<Msg>, resized: bool) {
+    if resized && w.slab.v.reads_viewport {
+        w.staged = false
+        w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport })
+    }
 }
 
 /// Polls pending `HostEvent`s for `sh` into `ev` while synchronously running phases 2–4
 /// (`place` -> `commit` -> `project` -> `flush`) on modal `EV_RESIZE` and `EV_TICK` callbacks
 /// during OS live resize (`presentsWithTransaction = YES`) whenever `w` has an initial frame
-/// and `draw` did not depend on viewport dimensions or host a `View.surface` slot that the host
-/// does not place itself (`blood_mac_surface_attach`).
+/// that does not host a `View.surface` slot which the host does not place itself
+/// (`blood_mac_surface_attach`). A frame that read the viewport is placed anew too, and rebuilt
+/// once the resize is over; a list shows the rows it had realized until then.
 /// Callers that manage `Cmds.after` through the poll timeout (such as `ui.app.Runner`) pass
 /// `wake_timers = false` so live resize does not re-arm the display link for future timers.
 /// For `SurfaceMode.Headless`, the `live_box` is allocated for the duration of the call and destroyed before returning so the window stays free of thread-pinned state when idle.
@@ -611,6 +629,7 @@ pub fn Window.poll_window<Msg>(
             has_later: _,
             wake_timers: _,
             fullscreen: out_fs,
+            resized: out_resized,
         } = move done
         sh = move out_sh
         if drop_box { sh.live_box = 0u64 }
@@ -635,6 +654,7 @@ pub fn Window.poll_window<Msg>(
         w.shown_ns = out_shown_ns
         w.frames = out_frames
         w.fullscreen = out_fs
+        note_live_resize(mut w, out_resized)
     } else {
         // The slot is always refilled before poll_live returns; this branch only satisfies
         // the linear place check if a foreign callback consumed it.
@@ -783,6 +803,7 @@ pub fn LiveRelayoutPool.park<Msg>(
         has_later: _,
         wake_timers: _,
         fullscreen: _,
+        resized: _,
     } = move spare
     let entry = LiveRelayoutBox {
         sh: move sh,
@@ -893,6 +914,7 @@ pub fn LiveRelayoutPool.unpark_last<Msg>(mut p: ui.LiveRelayoutPool, mut sh: ui.
             has_later: _,
             wake_timers: _,
             fullscreen: out_fs,
+            resized: out_resized,
         } = move done
         sh = move out_sh
         w.slab.v.decl = move out_decl
@@ -916,6 +938,7 @@ pub fn LiveRelayoutPool.unpark_last<Msg>(mut p: ui.LiveRelayoutPool, mut sh: ui.
         w.shown_ns = out_shown_ns
         w.frames = out_frames
         w.fullscreen = out_fs
+        note_live_resize(mut w, out_resized)
     }
 }
 
@@ -1413,8 +1436,28 @@ priv fn flush_surfaces(mut sh: ui.Window) needs { ui.WindowHost } {
         && !sh.core.last_surfaces.is_empty()
 }
 
+/// Tells the host which arcs it moves, or that it has none any more, in the transaction of the frame
+/// that has them again. A host that refuses gets no more: Blood still draws them then.
+priv fn flush_spins(mut sh: ui.Window) needs { ui.WindowHost } {
+    if !sh.core.spins_unsent {
+        if sh.core.spins_told && !sh.core.spins_out { sh.core.spins_beside += 1u32 }
+        return
+    }
+    sh.core.spins_unsent = false
+    if sh.core.spins_told { ui.engine.sys_encode_spins(sh.core.spins, mut sh.core.sys_buf) } else { sh.core.sys_buf.clear() }
+    if ui.WindowHost.system_set(sh.core.host_handle(), ui.engine.SYS_SPINS, sh.core.sys_buf.view_of()) == 0u64 {
+        sh.core.takes_spins = false
+        sh.core.spins_told = false
+        sh.core.spins_out = false
+    }
+}
+
 priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.FrameKind, active: bool, animating: bool, req_flags: u64) -> u64 needs { ui.WindowHost } {
-    if sh.core.host_handle() == 0u64 { return 0u64 }
+    if sh.core.host_handle() == 0u64 {
+        // No display, but a runner without a host still learns what it asked for.
+        if (req_flags & ui.PRESENT_OFFSCREEN) == 0u64 { sh.last_onscreen_active = active }
+        return 0u64
+    }
     if sh.core.fullscreen {
         let _ = ui.WindowHost.toggle_fullscreen(sh.core.host_handle())
         sh.core.fullscreen = false
@@ -1434,12 +1477,17 @@ priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
     let .Some(fence) = sh.begin_gpu() else { return 0 }
     sh.frames.enter(.Submit)
     let onscreen = (req_flags & ui.PRESENT_OFFSCREEN) == 0u64
+    let unsettled = sh.core.text_unsettled()
     if onscreen {
         flush_surfaces(mut sh)
+        flush_spins(mut sh)
         flush_overlay_hits(mut sh)
         sh.core.sync_moving_run_loose(animating)
     }
     let (eff_kind, extra_flags) = sh.core.resolve_submit(kind, req_flags)
+    // Nothing changed and no text is left to settle on whole pixels: only stop the display link.
+    let link_only = onscreen && !active && eff_kind is ui.engine.FrameKind.Idle && !unsettled
+    if link_only { extra_flags = extra_flags | ui.PRESENT_LINK_ONLY }
     let tris = sh.core.fb.tris.len()
     let icons = sh.core.fb.icons.len()
     let args = sh.core.present_args(eff_kind, active)
@@ -1473,7 +1521,7 @@ priv fn flush_with_flags(mut sh: ui.Window, text_bytes: [u8], kind: ui.engine.Fr
     sh.last_strokes = sh.core.fb.strokes.len()
     sh.last_gpu_us = us
     if sh.frames.is_on() {
-        if onscreen { finish_frame(mut sh, args.flags, active, animating) } else { sh.frames.leave() }
+        if onscreen && !link_only { finish_frame(mut sh, args.flags, active, animating) } else { sh.frames.leave() }
     }
     us
 }
@@ -1536,10 +1584,7 @@ pub fn Window.read_frame_times(mut sh: ui.Window) needs { ui.WindowHost } {
 @budget(max_heap_allocs: 0)
 priv fn finish_frame(mut sh: ui.Window, flags: u64, active: bool, moving: bool) needs { ui.WindowHost } {
     sh.frame_no += 1u64
-    // Frames that follow one another closely with nothing moving by itself answer a scroll or a drag.
-    let held = sh.frames.len()
-    let streams = held > 0u64 && std.perf.now_ns().wrapping_sub(sh.frames.at(held - 1u64).submit_ns) <= ui.FRAME_INPUT_PAUSE
-    let next: ui.FrameNext = if moving { .Motion } else if active || streams { .Input } else { .Rest }
+    let next: ui.FrameNext = if moving { .Motion } else if active { .Input } else { .Rest }
     sh.frames.finish(sh.frame_no, ((flags >> 1u64) & 3u64).to_u8(), next)
     if sh.frame_no % FRAME_READ_EVERY == 0u64 { sh.read_frame_times() }
 }
@@ -1609,6 +1654,10 @@ fn Window.swap_defer_encode(mut sh: ui.Window, deferred: bool) -> bool {
     sh.defer_encode = deferred
     prev
 }
+
+/// Internal to `pkg/ui`: whether the display link was left running by the last onscreen frame.
+@budget(max_heap_allocs: 0)
+fn Window.link_on(sh: ui.Window) -> bool { sh.last_onscreen_active }
 
 /// Internal to `pkg/ui`: true when the host was last presented with `active` (bit 0)
 /// and `active` is now false, so a final `.Idle` present is needed to disarm the display link.

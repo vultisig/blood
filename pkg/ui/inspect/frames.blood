@@ -47,6 +47,10 @@ pub const FRAME_LOG_DEFAULT: u64 = 36_000u64
 /// `FrameSample.shown_ns` of a frame that the host reports as never shown.
 pub const FRAME_NEVER_SHOWN: u64 = 18446744073709551615u64
 
+/// `FrameSample.shown_ns` of a frame that the host did not hand over, as it would have shown just what
+/// the display showed. `UI_FRAME_UNCHANGED` in `ui_frame_same.h`.
+pub const FRAME_UNCHANGED: u64 = 18446744073709551614u64
+
 /// What follows a frame.
 @derive(Copy, Eq, Show)
 pub enum FrameNext {
@@ -245,6 +249,8 @@ pub struct FrameSummary {
     /// Frames held, and how many of them the display never showed.
     pub frames: u64 = 0u64
     pub lost: u64 = 0u64
+    /// Frames not handed over because the display showed the same already.
+    pub unchanged: u64 = 0u64
     /// True when the intervals are between times on the display, false when only between the
     /// moments the UI thread handed frames over.
     pub on_display: bool = false
@@ -274,6 +280,8 @@ priv fn follow(before: Option<ui.FrameNext>, after: ui.FrameNext) -> ui.FrameNex
     if b == .Rest || after == .Rest { .Rest } else if b == .Motion || after == .Motion { .Motion } else { .Input }
 }
 
+priv fn is_time(shown_ns: u64) -> bool { shown_ns != 0u64 && shown_ns < ui.FRAME_UNCHANGED }
+
 /// Summarizes the held frames from number `skip` on (the first frames of a scene build caches).
 pub fn FrameLog.summary(l: ui.FrameLog, skip: u64 = 0u64) -> ui.FrameSummary {
     let n = l.len()
@@ -281,7 +289,7 @@ pub fn FrameLog.summary(l: ui.FrameLog, skip: u64 = 0u64) -> ui.FrameSummary {
     if skip >= n { return out }
     out.frames = n - skip
     let any_shown = false
-    for i in skip..n { if l.at(i).shown_ns != 0u64 { any_shown = true } }
+    for i in skip..n { if is_time(l.at(i).shown_ns) { any_shown = true } }
     out.on_display = any_shown
     let gaps = Vec.with_capacity<u64>(out.frames)
     let judder = Vec.with_capacity<u64>(out.frames)
@@ -291,13 +299,20 @@ pub fn FrameLog.summary(l: ui.FrameLog, skip: u64 = 0u64) -> ui.FrameSummary {
     let through: Option<ui.FrameNext> = .None
     for i in skip..n {
         let s = l.at(i)
+        // Nothing moved, so the time to the next frame says nothing.
+        if s.shown_ns == ui.FRAME_UNCHANGED {
+            out.unchanged += 1u64
+            through = .Some(.Rest)
+            continue
+        }
         if s.shown_ns == ui.FRAME_NEVER_SHOWN {
             out.lost += 1u64
             through = .Some(follow(through, s.after))
             continue
         }
-        // The host had not yet reported the newest frames when the log was read.
-        if any_shown && s.shown_ns == 0u64 { continue }
+        // Not yet reported when the log was read, or the host knows no time for it, as for a frame that
+        // resizes the window: neither side of it can be measured.
+        if any_shown && s.shown_ns == 0u64 { through = .Some(.Rest); continue }
         let t = if any_shown { s.shown_ns } else { s.submit_ns }
         if last is .Some(p) {
             let was = if any_shown { p.shown_ns } else { p.submit_ns }
@@ -323,7 +338,7 @@ pub fn FrameLog.summary(l: ui.FrameLog, skip: u64 = 0u64) -> ui.FrameSummary {
     if any_shown {
         for i in skip..n {
             let s = l.at(i)
-            if s.shown_ns != ui.FRAME_NEVER_SHOWN && s.shown_ns > s.submit_ns { one.push(s.shown_ns - s.submit_ns) }
+            if is_time(s.shown_ns) && s.shown_ns > s.submit_ns { one.push(s.shown_ns - s.submit_ns) }
         }
         out.latency = ui.Spread.of(mut one)
         one.clear()
@@ -364,7 +379,7 @@ priv fn spread_text(name: str, s: ui.Spread) -> str {
 /// The summary as lines of `name median p99 longest`, in milliseconds.
 pub fn FrameSummary.text(s: ui.FrameSummary) -> str {
     let clock = if s.on_display { "display" } else { "handed over" }
-    let out: str = "frames ${s.frames} lost ${s.lost} intervals ${s.intervals} (${clock})\n"
+    let out: str = "frames ${s.frames} lost ${s.lost} unchanged ${s.unchanged} intervals ${s.intervals} (${clock})\n"
     out.push("over-8.3ms ${s.over_120} over-16.7ms ${s.over_60}\n")
     out.push(spread_text("interval", s.interval))
     if s.on_display {

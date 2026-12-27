@@ -1,9 +1,12 @@
 /// How smooth `ui` runs: fixed scenes under the frame recorder (`ui.FrameLog`).
 ///
 /// `blood build ui.frames.main --release -o ui-frames`, then
-/// - `ui-frames --read FILE` sums up what any program wrote with `BLOOD_UI_FRAMES=FILE`, by window.
-/// - `ui-frames --windowless [scene...]` steps the scenes at 120 Hz without a window: the work of the
+/// - `ui-frames all` opens a window and plays every scene in it, some seconds each, and prints a
+///   summary for each; `ui-frames list1000 push` plays only those named. Leave the machine alone.
+/// - `ui-frames --at-once ...` turns off `Runner.set_paced`, to see what pacing changes.
+/// - `ui-frames --windowless ...` steps the same scenes at 120 Hz without a window: the work of the
 ///   app and the toolkit for a frame, on any machine, and nothing of the display or the GPU.
+/// - `ui-frames --read FILE` sums up what any program wrote with `BLOOD_UI_FRAMES=FILE`, by window.
 /// - `ui-frames --seconds 10 ...` plays each scene for that long instead of six seconds.
 /// The first half second of a scene, in which glyphs are drawn for the first time, is left out.
 namespace ui.frames
@@ -23,14 +26,18 @@ pub enum Play {
     Wheel { rows: u64 }
     /// A detail page slides over the list and back, turned round half way every third time.
     Push
-    /// A one-time code's ring runs down, and its digits change each second.
+    /// A one-time code's ring runs, and its digits change each second; macOS moves the ring without a frame.
     Ring
     /// A character typed every 60 ms into a field above the list.
     Type
     /// The window grows and shrinks each refresh.
     Resize
+    /// A spinner, as while the app waits for something; macOS turns it without a frame.
+    Spin
     /// The ring turns while `update` is busy for 50 ms once a second.
     Busy
+    /// The list scrolled under a bar and a capsule, solid or of glass: what the material costs.
+    Bars { glass: bool }
 }
 
 pub fn Play.name(p: ui.frames.Play) -> str {
@@ -42,11 +49,13 @@ pub fn Play.name(p: ui.frames.Play) -> str {
         .Type => "type"
         .Resize => "resize"
         .Busy => "busy"
+        .Spin => "spin"
+        .Bars { glass } => if glass { "glass" } else { "solid" }
     }
 }
 
 pub fn plays() -> Vec<ui.frames.Play> {
-    [.List { rows: 1_000u64 }, .List { rows: 10_000u64 }, .Wheel { rows: 1_000u64 }, .Push, .Ring, .Type, .Resize, .Busy]
+    [.List { rows: 1_000u64 }, .List { rows: 10_000u64 }, .Wheel { rows: 1_000u64 }, .Push, .Ring, .Type, .Resize, .Busy, .Spin, .Bars { glass: false }, .Bars { glass: true }]
 }
 
 @derive(Eq, Show, Copy)
@@ -79,7 +88,7 @@ pub fn Bench.new(play: ui.frames.Play) -> ui.frames.Bench {
     let n = match play {
         .List { rows } => rows
         .Wheel { rows } => rows
-        .Ring | .Busy => 0u64
+        .Ring | .Busy | .Spin => 0u64
         _ => 1_000u64
     }
     let rows = Vec.with_capacity<Row>(n)
@@ -102,7 +111,7 @@ priv fn Bench.step(mut s: ui.frames.Bench, now_ns: u64) {
     let dt = (now_ns - s.last_ns).to_f32() / 1_000_000_000.0
     s.last_ns = now_ns
     match s.play {
-        .List { .. } => {
+        .List { .. } | .Bars { .. } => {
             let dy = SPEED * dt
             if dt > 0.0 && !s.list.scroll_by(if s.down { dy } else { 0.0 - dy }) { s.down = !s.down }
             // Turn round every two seconds as well, so that both directions are seen.
@@ -136,7 +145,7 @@ priv fn spin(ns: u64) {
 
 pub fn bench_on(mut s: ui.frames.Bench, move msg: ui.frames.Msg, mut cmds: ui.Cmds<ui.frames.Msg>) {
     match msg {
-        .Frame => ()
+        .Frame => s.step(cmds.now_ns())
         .Wheel { dy } => { let _ = s.list.scroll_by(dy) }
         .Pick { row } => { s.second = row }
         .Second => {
@@ -203,7 +212,24 @@ pub fn bench_draw(s: ui.frames.Bench, mut v: ui.View<ui.frames.Msg>) {
                 }
             }
             if (s.play is .Ring) || (s.play is .Busy) || (s.play is .Wheel { .. }) { draw_ring(s, mut v) }
+            if s.play is .Spin { ui.kit.spinner(mut v, "busy", 32.0, accent()) }
             if s.has_list() { draw_list(s, mut v) }
+        }
+        if s.play is .Bars { glass } {
+            let b = ui.Backdrops.new(glass, ui.Appearance { dark: true })
+            let tint = ui.Color.from_rgb(0x2c2c2eu32, 1.0)
+            let bar = v.style(b.style(.Solid, tint, ink(1.0), ui.Style { radius: 16.0, pad: ui.Insets.xy(16.0, 0.0) }))
+            let pill = v.style(b.style(.Thin, tint, ink(1.0), ui.Style { radius: 18.0, pad: ui.Insets.xy(16.0, 0.0) }))
+            let label = v.style(ui.Style { color: .Some(ink(1.0)), font: ui.Font.sized(14.0, ui.FACE_MEDIUM) })
+            v.col("bars", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.row("bar", ui.Box { style: bar, w: .Fill, h: .Fixed { pt: 52.0 }, align: .Center }) { mut v =>
+                    v.text_box("all", "All logins", .Fill, .Fixed { pt: 18.0 }, label)
+                }
+                v.spacer("between", .Fill, .Fill)
+                v.row("pill", ui.Box { style: pill, w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 36.0 }, align: .Center }) { mut v =>
+                    v.text_box("copied", "Password copied", .Fill, .Fixed { pt: 18.0 }, label)
+                }
+            }
         }
         if s.play is .Push {
             // The app's own curve for this: half a second, no bounce.
@@ -238,7 +264,7 @@ pub fn windowless(play: ui.frames.Play, frames: u64, hz: u64) -> ui.FrameLog nee
         sh.frames.enter(.Update)
         w.input_with(mut s, .Tick { now_ns: now }, bench_draw, windowless_on)
         // The scene moves on by itself; `invalidate` stands for the message that says so.
-        if !(play is .Ring) && !(play is .Busy) && !(play is .Wheel { .. }) {
+        if !(play is .Ring) && !(play is .Busy) && !(play is .Spin) && !(play is .Wheel { .. }) {
             let was_w = s.w
             s.step(now)
             if !(play is .Push) && !(play is .Type) || s.last_ns == s.flip_ns { w.invalidate() }
@@ -264,6 +290,57 @@ pub fn windowless(play: ui.frames.Play, frames: u64, hz: u64) -> ui.FrameLog nee
 priv fn windowless_on(mut s: ui.frames.Bench, move msg: ui.frames.Msg, move cmds: ui.Cmds<ui.frames.Msg>) -> ui.Cmds<ui.frames.Msg> {
     bench_on(mut s, move msg, mut cmds)
     cmds
+}
+
+priv fn shell_of(s: ui.frames.Bench, mut sh: ui.app.Shell<ui.app.Main, ui.frames.Msg>) {
+    sh.window(ui.app.MAIN, "ui frames", W, H)
+    match s.play {
+        .Ring | .Busy | .Spin => sh.every("second", std.time.seconds(1i64), .Second)
+        .Wheel { .. } => ()
+        _ => sh.each_frame(.Frame)
+    }
+}
+
+/// Plays `play` in a window for `seconds`; `false` when it cannot open one.
+priv fn live(play: ui.frames.Play, seconds: u64, paced: bool) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    let s = ui.frames.Bench.new(play)
+    let r = ui.app.Runner.open<ui.app.Main, ui.frames.Msg>()
+    defer r.close()
+    if !paced { r.set_paced(false) }
+    let begun: u64 = 0u64
+    let wheel: u64 = 0u64
+    let shown_w = W
+    let text: str = ""
+    while r.next(mut s, shell_of, |_, s, mut v| { bench_draw(s, mut v) }, bench_on) {
+        if !r.is_open(ui.app.MAIN) { return false }
+        let now = std.perf.now_ns()
+        let host = r.window_handle(ui.app.MAIN)
+        if begun == 0u64 {
+            begun = now
+            wheel = now
+            let _ = r.with_window(ui.app.MAIN) { mut sh => sh.record_frames() }
+        }
+        if play is .Wheel { .. } && now >= wheel {
+            // A trackpad sends 5 points every 7 ms or so, in the system's own sign.
+            wheel = now + 7_000_000u64
+            let up = ((now - begun) / 2_000_000_000u64) % 2u64 == 1u64
+            let _ = ui.WindowHost.post_event(host, ui.engine.EV_MOVE.to_u64(), 0u64, 3_200i64, 4_800i64)
+            let _ = ui.WindowHost.post_event(host, ui.engine.EV_SCROLL.to_u64(), 0u64, 0i64, if up { 80i64 } else { -80i64 })
+        }
+        if s.w != shown_w {
+            shown_w = s.w
+            ui.WindowHost.set_logical_size(host, s.w.to_u32(), H.to_u32())
+        }
+        if now - begun >= seconds * 1_000_000_000u64 {
+            let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                sh.read_frame_times()
+                text = sh.frames.summary(sh.frames.len() / (seconds * 2u64)).text()
+            }
+            r.request_quit()
+        }
+    }
+    std.sys.Stdio.write_out("== ${play.name()}\n${text}") ?? ()
+    text.len() > 0u64
 }
 
 /// The frames of each window in a report, oldest first. A line that is no frame begins a window.
@@ -297,6 +374,8 @@ pub fn read_report(text: str) -> Vec<ui.FrameLog> {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
+        let paced = true
+        let window = true
         let seconds: u64 = 6u64
         let names: Vec<str> = []
         let args = std.os.args()
@@ -309,17 +388,24 @@ pub fn main() -> u8 {
                 for k in 0u64..logs.len() { std.sys.Stdio.write_out("== window ${k + 1u64}\n${logs[k].summary().text()}") ?? () }
                 return if logs.len() > 0u64 { 0u8 } else { 2u8 }
             }
-            if a == "--windowless" { () }
+            if a == "--at-once" { paced = false }
+            else if a == "--windowless" { window = false }
             else if a == "--seconds" && i + 1u64 < args.len() { i += 1u64; seconds = std.num.max(std.num.parse_u64(args[i]) ?? 6u64, 1u64) }
             else { names.push(a.clone()) }
             i += 1u64
         }
+        let failed = false
         for p in ui.frames.plays() {
             let name = p.name()
             if names.len() > 0u64 && !names.contains(name) && !names.contains("all") { continue }
-            let log = ui.frames.windowless(p, seconds * 120u64, 120u64)
-            std.sys.Stdio.write_out("== ${name} (windowless)\n${log.summary(log.len() / 10u64).text()}") ?? ()
+            if window {
+                if !live(p, seconds, paced) { failed = true }
+            } else {
+                let log = ui.frames.windowless(p, seconds * 120u64, 120u64)
+                std.sys.Stdio.write_out("== ${name} (windowless)\n${log.summary(60u64).text()}") ?? ()
+            }
         }
-        0u8
+        if failed { std.sys.Stdio.eprintln("ui-frames: no window could be opened") }
+        if failed { 2u8 } else { 0u8 }
     }
 }

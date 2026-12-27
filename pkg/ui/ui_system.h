@@ -30,6 +30,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 //   Keys    1..31  system: 1..14 set, 16..21 get; 15 and 22..31 are free
 //           32..63 accessibility and input: 32, 33
 //           64..95 frame recorder: 64..67
+//           96..127 motion that the host carries out: 96
 //   Records (UI_SYS_EV_*) 1..10
 //   Events of the inbox (ui_host_abi.h, ui_inbox.h, window/core.blood) 1..21 and 256; 22 is set
 //           aside for accessibility, 23 for secure text; the runner's own 0x4002
@@ -68,8 +69,9 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 // UI_SYS_FRAME_TIME_BYTES a frame, oldest first, taken once copied: as many whole ones as fit in
 // `cap`, and the bytes copied are returned.
 #define UI_SYS_FRAME_TIMES 66u
+#define UI_SYS_SPINS        96u // arcs that turn by themselves, UiSysSpin each; without data: none, and answers whether the host can
 #define UI_SYS_FRAME_WANTED 67u // 1 when BLOOD_UI_FRAMES names a file
-#define UI_SYS_FRAME_TIME_BYTES 24u // u64 frame number, u64 ns when shown (all ones: never), u64 ns on the GPU
+#define UI_SYS_FRAME_TIME_BYTES 24u // u64 frame number, u64 ns when shown (0: not known, all ones: never, one less: UI_FRAME_UNCHANGED), u64 ns on the GPU
 #define UI_SYS_PICTURE_BYTES 20u // key | token << 32: taken once copied
 #define UI_SYS_DATE_SIZE     21u // u32 u32 width and height in points of a date field; nothing where there is none
 
@@ -138,6 +140,9 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_SURFACE_CLIPPED 2u
 #define UI_SYS_SURFACE_OVERLAY 4u // inside a `Style.overlay` box: above what Blood draws as overlay
 #define UI_SYS_MAX_SURFACES    64u
+#define UI_SYS_MAX_SPINS       16u
+#define UI_SYS_FILL_MIN_NS     50000000uLL
+#define UI_SYS_FILL_MAX_NS     3600000000000uLL
 
 #define UI_SYS_MAX_BYTES   (1u << 20) // one message or payload
 #define UI_SYS_MAX_QUEUED  256u       // events not yet read
@@ -185,6 +190,14 @@ typedef struct UiSysSurface {
     float    radius;
     float    clip[4];
 } UiSysSurface;
+
+// In points of the window from its top left, and radians, clockwise as seen. It turns from `a0` to `a1`
+// at time 0 of blood_ui_now_ns, or if `fill_ns` is not 0 fills up from `a0` to `a1` once in each such
+// time, counted from 0 too. `ink` is linear sRGB, premultiplied.
+typedef struct UiSysSpin {
+    float x, y, radius, half_w, a0, a1, rad_per_s, ink[4];
+    uint64_t fill_ns;
+} UiSysSpin;
 
 // Supplied by the host. `set` sees only messages ui_system_check accepted; `wake` makes the
 // app's event wait return, after an event was queued.
@@ -346,6 +359,22 @@ static inline bool ui_sys_surface(UiSysReader *r, UiSysSurface *out) {
     return !r->bad;
 }
 
+static inline bool ui_sys_spin(UiSysReader *r, UiSysSpin *out) {
+    if (r->bad || r->at == r->end) return false;
+    float v[11];
+    for (int i = 0; i < 11; i++) v[i] = ui_sys_f32(r);
+    uint64_t fill_ns = ui_sys_u32(r);
+    fill_ns |= (uint64_t)ui_sys_u32(r) << 32;
+    if (r->bad) return false;
+    *out = (UiSysSpin){ v[0], v[1], v[2], v[3], v[4], v[5], v[6], { v[7], v[8], v[9], v[10] }, fill_ns };
+    float speed = out->rad_per_s < 0.0f ? -out->rad_per_s : out->rad_per_s;
+    bool ok = out->radius > 0.0f && out->half_w > 0.0f && out->a1 > out->a0 &&
+              (fill_ns == 0u ? speed >= 0.1f && speed <= 100.0f : speed == 0.0f && fill_ns >= UI_SYS_FILL_MIN_NS && fill_ns <= UI_SYS_FILL_MAX_NS);
+    for (int i = 0; i < 4; i++) ok = ok && out->ink[i] >= 0.0f && out->ink[i] <= 1.0f;
+    if (!ok) r->bad = true;
+    return ok;
+}
+
 // The name becomes one component of a path the receiver chose.
 static inline bool sys_file_name_ok(UiSysStr name) {
     return name.len > 0u && name.len <= 255u && !memchr(name.ptr, '/', name.len) &&
@@ -379,7 +408,7 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
     if (key == UI_SYS_FIELD_TEXT) return len <= UI_SYS_FIELD_TEXT_MAX;
     if (key == UI_SYS_CARET_MOVED || key == UI_SYS_FORGET_TEXTS) return len == 0u;
     if (key == UI_SYS_TEXT_AREA) return len == 8u || len >= 32u; // The area itself checks the rest, against the text it has.
-    if (len == 0u) return (key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE) || key == UI_SYS_FRAME_LOG;
+    if (len == 0u) return (key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE) || key == UI_SYS_FRAME_LOG || key == UI_SYS_SPINS;
     // A name for the user's settings: letters, digits, '.', '-' and '_'.
     if (key == UI_SYS_FRAME_NAME) {
         UiSysStr name = ui_sys_str(&r);
@@ -421,6 +450,12 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
                 for (uint32_t i = 0u; i < n; i++) if (seen[i] == sf.slot) return false;
                 seen[n++] = sf.slot;
             }
+            return !r.bad;
+        }
+        case UI_SYS_SPINS: {
+            UiSysSpin sp;
+            uint32_t n = 0u;
+            while (ui_sys_spin(&r, &sp)) if (++n > UI_SYS_MAX_SPINS) return false;
             return !r.bad;
         }
         case UI_SYS_FOCUS_SURFACE:

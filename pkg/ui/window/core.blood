@@ -210,6 +210,17 @@ pub struct ShellCore {
     surfaces_unsent: bool = false
     /// True when the host itself keeps a native view in every visible slot in step with the frame.
     host_places: bool = false
+    /// The host moves spinners and rings by itself (`SYS_SPINS`); those of the last frame, and the same if
+    /// they may be handed over.
+    takes_spins: bool = false
+    spins: Vec<ui.engine.Spin> = []
+    spins_before: Vec<ui.engine.Spin> = []
+    /// The host shows them, or will once it has heard of it; frames since that Blood drew them in too; and
+    /// whether Blood no longer does.
+    spins_told: bool = false
+    spins_unsent: bool = false
+    spins_beside: u32 = 0u32
+    spins_out: bool = false
     /// The item the app carries over this window; empty for none.
     carry: str = ""
     /// Reused bytes of the `SYS_SURFACES` message.
@@ -341,6 +352,7 @@ pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown:
     c.presented = c.presented + 1u64
     c.last_kind = kind
     let surf_changed = ui.engine.surfaces_differ(c.last_surfaces.view_of(), shown.surfaces.view_of())
+    let sync = c.hand_spins(decl, shown)
     if surf_changed {
         c.last_surfaces.clear()
         for sp in shown.surfaces { c.last_surfaces.push(sp) }
@@ -349,12 +361,12 @@ pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown:
     c.pending_onscreen = PendingSubmit {
         pending: true
         kind: if c.pending_onscreen.pending { c.pending_onscreen.kind.join(kind) } else { kind }
-        sync_surfaces: c.pending_onscreen.sync_surfaces || surf_changed
+        sync_surfaces: c.pending_onscreen.sync_surfaces || surf_changed || sync
     }
     c.pending_offscreen = PendingSubmit {
         pending: true
         kind: if c.pending_offscreen.pending { c.pending_offscreen.kind.join(kind) } else { kind }
-        sync_surfaces: c.pending_offscreen.sync_surfaces || surf_changed
+        sync_surfaces: c.pending_offscreen.sync_surfaces || surf_changed || sync
     }
 }
 
@@ -503,6 +515,10 @@ pub fn ShellCore.sync_moving_run_loose(mut c: ui.engine.ShellCore, active: bool)
     c.has_auto_loose = any_auto
     c.loose_applied = any_auto
 }
+
+/// Whether some text still stands between pixels, where motion left it: one more frame settles it.
+@budget(max_heap_allocs: 0)
+pub fn ShellCore.text_unsettled(c: ui.engine.ShellCore) -> bool { c.has_auto_loose }
 
 /// The frame's a11y tree, counted only when it changed.
 pub fn ShellCore.note_access(mut c: ui.engine.ShellCore, a: ui.engine.Access) {

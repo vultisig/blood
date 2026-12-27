@@ -1,0 +1,61 @@
+/// `ui.Backdrops`: one switch for every surface, and the system's settings above it.
+namespace ui.backdrop_tests
+
+priv fn all(glass: bool, look: ui.Appearance, blurs: bool) -> ui.Backdrops { ui.Backdrops { glass, look, blurs } }
+priv fn made(b: ui.Backdrops, kind: ui.Backdrop) -> ui.Style {
+    b.style(kind, ui.Color.srgb(18u8, 13u8, 8u8, 1.0), ui.Color.srgb(243u8, 227u8, 209u8, 1.0), ui.Style { radius: 14.0, pad: ui.Insets.all(8.0) })
+}
+priv fn alpha(s: ui.Style) -> f32 { if s.bg is .Some(c) { c.a } else { 0.0 } }
+priv fn kinds() -> [ui.Backdrop; 3] { [ui.Backdrop.Solid, ui.Backdrop.Thin, ui.Backdrop.Regular] }
+
+test "without glass a surface is what the screen named" {
+    let b = all(false, ui.Appearance { dark: true }, true)
+    let solid = made(b, .Solid)
+    assert alpha(solid) == 1.0f32 && solid.frost == 0.0f32 && !solid.overlay
+    let thin = made(b, .Thin)
+    let regular = made(b, .Regular)
+    assert thin.frost == 1.0f32 && thin.overlay && !thin.blocks_input && thin.glass == ui.Glass.Flat
+    assert alpha(thin) < alpha(regular) && alpha(regular) < 1.0
+    assert thin.radius == 14.0f32 && thin.pad.left == 8.0f32
+}
+
+test "the switch turns every surface to glass and back" {
+    for kind in kinds() {
+        let s = made(all(true, ui.Appearance {}, true), kind)
+        assert s.glass == ui.Glass.Surface && s.glass_rim is .Some(_) && s.frost == 1.0f32 && alpha(s) < 0.5
+        assert made(all(false, ui.Appearance {}, true), kind).glass == ui.Glass.Flat
+    }
+}
+
+test "less transparency: every surface is opaque, blurs nothing, and stays out of the overlay" {
+    for glass in [false, true] {
+        for kind in kinds() {
+            let s = made(all(glass, ui.Appearance { reduce_transparency: true }, true), kind)
+            assert alpha(s) == 1.0f32 && s.frost == 0.0f32 && s.glass == ui.Glass.Flat && s.glass_rim is .None && !s.overlay
+        }
+    }
+}
+
+test "more contrast: an edge in the text's colour, a dense tint, and no play of light" {
+    for glass in [false, true] {
+        for kind in kinds() {
+            let s = made(all(glass, ui.Appearance { increase_contrast: true }, true), kind)
+            assert s.border is .Some(_) && s.border_w >= 1.0 && alpha(s) >= 0.85 && s.glass == ui.Glass.Flat
+        }
+    }
+}
+
+test "a host that blurs nothing gets a tint that text can be read on" {
+    for glass in [false, true] {
+        for kind in kinds() {
+            let s = made(all(glass, ui.Appearance {}, false), kind)
+            assert alpha(s) >= 0.9 && s.frost == 0.0f32 && s.glass == ui.Glass.Flat
+        }
+    }
+}
+
+test "a sheet that blocks input goes on blocking it" {
+    let base = ui.Style { overlay: true, blocks_input: true }
+    let s = all(true, ui.Appearance {}, true).style(.Regular, ui.Color.srgb(0u8, 0u8, 0u8, 1.0), ui.Color.srgb(255u8, 255u8, 255u8, 1.0), base)
+    assert s.overlay && s.blocks_input
+}

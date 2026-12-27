@@ -55,6 +55,7 @@ pub struct Shell<WinId, Msg> {
     ats: Vec<AtDecl> = []
     fds: Vec<FdDecl> = []
     hint: ui.Wakeup = .Idle
+    frame_msg: Option<u64> = .None
     system: ui.app.SystemDecls = ui.app.SystemDecls {}
     priv system_ev: Option<ui.SystemEvent> = .None
     priv last_win: Option<u64> = .None
@@ -77,6 +78,7 @@ pub fn Shell.clear<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
     sh.ats.clear()
     sh.fds.clear()
     sh.hint = .Idle
+    sh.frame_msg = .None
     sh.last_win = .None
     sh.probe = .None
     sh.probe_win = .None
@@ -272,7 +274,18 @@ pub fn Shell.fd<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, fd: i32, move msg:
     sh.fds.push(FdDecl { fd, msg_idx: m })
 }
 
-/// Requests an immediate wake on the next turn.
+/// Sends `msg` once for each refresh of the display that shows the front window, for motion that
+/// `update` works out itself: a simulation, a scroll by script. `Cmds.now_ns` gives `update` the
+/// time to step to. Declare it only while something moves, since the display link runs as long as
+/// it is declared. `View.spring` and `Style.transition` need none of this.
+pub fn Shell.each_frame<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, move msg: Msg) {
+    if !(sh.probe is .None) { return }
+    let m = push_msg(mut sh, move msg)
+    sh.frame_msg = .Some(m)
+}
+
+/// Requests an immediate wake on the next turn: the loop then runs as fast as it can, and is not
+/// held to the display. For motion use `Shell.each_frame`.
 pub fn Shell.frame<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
     if !(sh.probe is .None) { return }
     sh.hint = .Now

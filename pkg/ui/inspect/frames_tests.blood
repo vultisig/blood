@@ -111,6 +111,33 @@ test "frames: a frame never shown is lost and its time joins the next interval" 
     assert s.over_120 == 1u64 && s.over_60 == 0u64
 }
 
+test "frames: one that showed nothing new is neither lost nor late, and one without a time is not judged" {
+    let l = ui.FrameLog.new()
+    l.start(16u64)
+    let hz: u64 = 8_333_333u64
+    let t: u64 = 500u64 * MS
+    put(mut l, 1u64, t, t, true)
+    put(mut l, 2u64, t + hz, t + hz, true)
+    put(mut l, 3u64, ui.FRAME_UNCHANGED, t + 2u64 * hz, true)
+    put(mut l, 4u64, t + 3u64 * hz, t + 3u64 * hz, true)
+    // Presented with the window's transaction: Metal names no time.
+    put(mut l, 5u64, 0u64, t + 4u64 * hz, true)
+    put(mut l, 6u64, t + 5u64 * hz, t + 5u64 * hz, true)
+    put(mut l, 7u64, t + 6u64 * hz, t + 6u64 * hz, true)
+    let s = l.summary()
+    assert s.unchanged == 1u64 && s.lost == 0u64 && s.over_120 == 0u64
+    assert s.intervals == 2u64 && s.interval.most == hz && s.latency.most < 100u64 * MS
+    // Where no frame has a time, as in a scene that only resizes, the hand-over stands in.
+    let r = ui.FrameLog.new()
+    r.start(16u64)
+    for i in 0u64..4u64 { put(mut r, i + 1u64, 0u64, t + i * hz, true) }
+    let q = r.summary()
+    assert !q.on_display && q.lost == 0u64 && q.intervals == 3u64
+    // Of the same scene, whatever was not handed over says no more than that.
+    put(mut r, 5u64, ui.FRAME_UNCHANGED, t + 4u64 * hz, true)
+    assert !r.summary().on_display && r.summary().unchanged == 1u64
+}
+
 test "frames: spread by nearest rank" {
     let v: Vec<u64> = []
     assert ui.Spread.of(mut v) == ui.Spread {}
@@ -127,7 +154,7 @@ test "frames: text, and packed numbers that come back the same" {
     put(mut l, 1u64, 10u64 * MS, 9u64 * MS, true)
     put(mut l, 2u64, ui.FRAME_NEVER_SHOWN, 9u64 * MS, true)
     let t = l.summary().text()
-    assert t.starts_with("frames 2 lost 1 intervals 0 (display)\n") && t.contains("over-8.3ms 0")
+    assert t.starts_with("frames 2 lost 1 unchanged 0 intervals 0 (display)\n") && t.contains("over-8.3ms 0")
     let b: Vec<u8> = []
     l.pack(0u64, 9u64, mut b)
     assert b.len() == 2u64 * ui.FRAME_PACKED * 8u64
