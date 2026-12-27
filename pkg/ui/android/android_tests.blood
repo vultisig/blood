@@ -2264,3 +2264,57 @@ test "Android reads the password name and paints its example separately" {
     for i in 0u64..8u64 { assert tree.curr.name_bytes()[node.label_at.to_u64() + i] == "Password".byte(i) }
     assert node.value_len == 0u32
 }
+
+priv enum TypedMsg { Pw { change: ui.FieldChange }, Clock }
+priv struct TypedApp { secrets: ui.Secrets, pw: ui.SecretText, clocks: u64 = 0u64 }
+priv fn typed_draw(s: TypedApp, mut v: ui.View<TypedMsg>) {
+    v.col("root", ui.Box {}) { mut v => v.secret_field("pw", "Password", s.pw, false, ui.FieldSpec {}, |move c| TypedMsg.Pw { change: move c }) }
+}
+priv fn typed_on(mut s: TypedApp, move msg: TypedMsg, move cmds: ui.Cmds<TypedMsg>) -> ui.Cmds<TypedMsg> {
+    match move msg { .Pw { change } => { let _ = s.pw.apply_change(change) }, .Clock => s.clocks += 1u64 }
+    cmds
+}
+priv fn typed_is(s: TypedApp, want: str) -> bool { s.pw.with_bytes(|b: [u8]| -> bool { (std.text.from_utf8_slice(b) ?? "") == want }) ?? false }
+
+test "what the keyboard sends goes into the secret field that has the focus, however many pieces come before a frame" {
+    provide { ui.WindowHost } {
+        let secrets = ui.Secrets.new()
+        let pw = secrets.text()
+        let app = TypedApp { secrets: move secrets, pw }
+        let s = ui.android.Surface.new<TypedMsg>(64u64, ui.tokens.Theme.Light)
+        ui.android.route_with(mut s.inner.window, mut app, ev(ui.engine.EV_RESIZE, 400 * 16, 300 * 16, 1u64), typed_draw, typed_on)
+        s.frame_with(app, 0u64, typed_draw)
+        assert s.typing() == ui.android.TYPING_NONE
+        s.inner.window.input_with(mut app, .Focus { id: ui.key("root").child("pw") }, typed_draw, typed_on)
+        s.frame_with(app, 0u64, typed_draw)
+        assert s.typing() == ui.android.TYPING_SECRET
+        // Three pieces and no frame between them.
+        for piece in ["ab", " ", "é"] {
+            ui.android.route_text_with(mut s.inner.window, mut app, ev(ui.engine.EV_COMMIT, 0, 0, 2u64), std.bytes.of_str(piece), typed_draw, typed_on)
+        }
+        assert typed_is(app, "ab é")
+        // The app's own message, right before the frame, and typing goes on after it.
+        s.inner.send_with(mut app, .Clock, { mut a, move m, mut c => c = typed_on(mut a, move m, move c) })
+        s.frame_with(app, 0u64, typed_draw)
+        assert app.clocks == 1u64
+        ui.android.route_text_with(mut s.inner.window, mut app, ev(ui.engine.EV_COMMIT, 0, 0, 3u64), std.bytes.of_str("9"), typed_draw, typed_on)
+        assert typed_is(app, "ab é9")
+    }
+}
+
+test "View.within is what a screen is told, and the root keeps the surface when it is put back" {
+    let app = DummyApp {}
+    let w = ui.Scene.open<DummyMsg>(32, 240.0, 400.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, { _a, mut v =>
+        v.col("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 40.0, right: 0.0, bottom: 160.0 } }) }) { mut v =>
+            v.within(ui.Size { w: 240.0, h: 200.0 })
+            assert v.vp().h == 200.0
+            v.col("in", ui.Box { w: .Fill, min_h: v.vp().h, h: .Fill }) { _v => () }
+            v.within(ui.Size { w: 240.0, h: 400.0 })
+        }
+    })
+    let .Some(root) = w.rect_of(ui.key("root")) else { assert false; return }
+    let .Some(inside) = w.rect_of(ui.key("root").child("in")) else { assert false; return }
+    assert root.h == 400.0 && inside.y == 40.0 && inside.h == 200.0
+}

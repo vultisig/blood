@@ -488,12 +488,12 @@ priv fn finish_frame<Msg>(mut s: Surface<Msg>, handle: u64, max_run_dp: f32, max
     let text_out: [u8] = if use_expanded && s.expanded_text.len() > 0u64 { s.expanded_text.view_of() } else { frame_text }
     let runs_out: [ui.engine.TextRun] = if use_expanded { s.expanded_runs.view_of() } else { fb.runs.view_of() }
     // A revealed secret is in the frame's text for the length of one present, in the place of its stand-ins, and wiped.
-    let shown_secrets = s.window.slab.v.decl.secrets.len() > 0u64
-    if shown_secrets { ui.put_secrets(s.window.slab.v.decl.secrets, text_out, mut s.revealed) }
+    let secret = s.window.slab.v.decl.secrets.len() > 0u64
+    if secret { ui.put_secrets(s.window.slab.v.decl.secrets, text_out, mut s.revealed); text_out = s.revealed.view_of() }
     let _ = ui.WindowHost.present_frame(handle, fb.quads.view_of(), fb.tris.view_of(), fb.icons.view_of(),
-        runs_out, if shown_secrets { s.revealed.view_of() } else { text_out }, fb.strokes.view_of(), fb.images.view_of(),
+        runs_out, text_out, fb.strokes.view_of(), fb.images.view_of(),
         fb.clips.view_of(), 0, 0)
-    if shown_secrets { std.crypto.Wipe.wipe_in_place(mut s.revealed) }
+    if secret { std.crypto.Wipe.wipe_in_place(mut s.revealed) }
     s.shell.core.restore_auto_loose()
 }
 

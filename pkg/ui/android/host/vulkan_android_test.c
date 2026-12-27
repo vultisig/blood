@@ -32,6 +32,8 @@ typedef FakeObject *jobject;
 typedef jobject jclass;
 typedef jobject jstring;
 typedef jobject jintArray;
+typedef jobject jbyteArray;
+typedef int8_t jbyte;
 typedef jobject jfloatArray;
 typedef int32_t jint;
 typedef int32_t jsize;
@@ -81,6 +83,9 @@ struct JNINativeInterface_ {
     void (*GetIntArrayRegion)(JNIEnv *, jintArray, jsize, jsize, jint *);
     jfloatArray (*NewFloatArray)(JNIEnv *, jsize);
     void (*GetFloatArrayRegion)(JNIEnv *, jfloatArray, jsize, jsize, jfloat *);
+    jboolean (*CallStaticBooleanMethod)(JNIEnv *, jclass, jmethodID, ...);
+    jsize (*GetArrayLength)(JNIEnv *, jobject);
+    void (*GetByteArrayRegion)(JNIEnv *, jbyteArray, jsize, jsize, jbyte *);
 };
 
 #include "text_android.h"
@@ -120,6 +125,8 @@ typedef enum FakeMethod {
     FM_BITMAP_RECYCLE,
     FM_CANVAS_INIT,
     FM_CANVAS_DRAW_TEXT,
+    FM_VIEW_HAS_SYMBOL,
+    FM_VIEW_DRAW_SYMBOL,
 } FakeMethod;
 
 typedef enum FakeField {
@@ -163,7 +170,9 @@ static FakeObject g_default_typeface = { .kind = FK_TYPEFACE, .immortal = true }
 static FakeObject g_sans_typeface = { .kind = FK_TYPEFACE, .immortal = true };
 static FakeObject g_mono_typeface = { .kind = FK_TYPEFACE, .immortal = true };
 static FakeObject g_argb_config = { .kind = FK_CONFIG, .immortal = true };
+static FakeObject g_view_class = { .kind = FK_CLASS, .immortal = true };
 static FakeObject *g_fake_paint = NULL;
+static int g_symbol_asks = 0;
 static JNIEnv g_fake_env;
 static jint g_created_paint_flags = 0;
 static jint g_bounds_left = 0;
@@ -261,7 +270,8 @@ static jmethodID fake_GetStaticMethodID(
     JNIEnv *env, jclass cls, const char *name, const char *sig) {
     (void)env;
     (void)cls;
-    (void)name;
+    if (strcmp(name, "hasSymbol") == 0) return (jmethodID)(uintptr_t)FM_VIEW_HAS_SYMBOL;
+    if (strcmp(name, "drawSymbol") == 0) return (jmethodID)(uintptr_t)FM_VIEW_DRAW_SYMBOL;
     FakeMethod id = strcmp(sig, "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;") == 0
         ? FM_BITMAP_CREATE
         : (strstr(sig, "Ljava/lang/String;") != NULL ? FM_TYPEFACE_CREATE_FAMILY : FM_TYPEFACE_CREATE_WEIGHT);
@@ -360,11 +370,42 @@ static jobject fake_CallStaticObjectMethod(JNIEnv *env, jclass cls, jmethodID mi
                 o = NULL;
             }
         }
+    } else if ((FakeMethod)(uintptr_t)mid == FM_VIEW_DRAW_SYMBOL) {
+        // The mask counts its pixels up, so that a wrong place shows.
+        (void)va_arg(ap, jobject);
+        jint px = va_arg(ap, jint);
+        o = fake_new(FK_INT_ARRAY);
+        if (o != NULL) {
+            o->as.array.len = px * px;
+            o->as.array.values = (jint *)calloc((size_t)(px * px), sizeof(jint));
+            for (jint i = 0; i < px * px; i++) o->as.array.values[i] = i & 255;
+        }
     } else {
         o = fake_new(FK_TYPEFACE);
     }
     va_end(ap);
     return o;
+}
+
+// The app has a drawable for a name of nine letters ("lock.fill").
+static jboolean fake_CallStaticBooleanMethod(JNIEnv *env, jclass cls, jmethodID mid, ...) {
+    (void)env;
+    va_list ap;
+    va_start(ap, mid);
+    FakeObject *name = va_arg(ap, FakeObject *);
+    va_end(ap);
+    g_symbol_asks++;
+    return cls == &g_view_class && (FakeMethod)(uintptr_t)mid == FM_VIEW_HAS_SYMBOL && name->as.string.len == 9;
+}
+
+static jsize fake_GetArrayLength(JNIEnv *env, jobject array) {
+    (void)env;
+    return array->as.array.len;
+}
+
+static void fake_GetByteArrayRegion(JNIEnv *env, jbyteArray array, jsize start, jsize len, jbyte *out) {
+    (void)env;
+    for (jsize i = 0; i < len; i++) out[i] = (jbyte)array->as.array.values[start + i];
 }
 
 static jobject applied;
@@ -617,6 +658,9 @@ static const struct JNINativeInterface_ g_fake_env_table = {
     .GetIntArrayRegion = fake_GetIntArrayRegion,
     .NewFloatArray = fake_NewFloatArray,
     .GetFloatArrayRegion = fake_GetFloatArrayRegion,
+    .CallStaticBooleanMethod = fake_CallStaticBooleanMethod,
+    .GetArrayLength = fake_GetArrayLength,
+    .GetByteArrayRegion = fake_GetByteArrayRegion,
 };
 static const struct JNIInvokeInterface_ g_fake_vm_table = {
     .GetEnv = fake_GetEnv,
@@ -773,6 +817,26 @@ static int run_android_text_tests(void) {
     CHECK(blood_android_text_rasterize(text, sample, sizeof sample - 1, 14, 16, NULL, 0, 1, UINT32_MAX, &overhang));
     CHECK(applied == loaded);
     blood_android_text_free_bitmap(&overhang);
+
+    // Symbols: none before the View has said how to ask, then the app's own, asked for once.
+    CHECK(!blood_android_symbol_known(text, (const uint8_t *)"lock.fill", 9));
+    blood_android_symbols_bind(&g_fake_env, &g_view_class);
+    CHECK(blood_android_symbol_known(text, (const uint8_t *)"lock.fill", 9));
+    CHECK(blood_android_symbol_known(text, (const uint8_t *)"lock.fill", 9));
+    CHECK(g_symbol_asks == 1);
+    CHECK(!blood_android_symbol_known(text, (const uint8_t *)"no.such", 7));
+    CHECK(!blood_android_symbol_known(text, (const uint8_t *)"lock.fill", 0));
+    const uint8_t lock[] = "\1lock.fill";
+    CHECK(nearf(blood_android_text_measure(text, lock, 10, 20, 0, NULL, 0), 20));
+    BloodAndroidTextBitmap mark;
+    CHECK(blood_android_text_rasterize(text, lock, 10, 20, 0, NULL, 0, 2, UINT32_MAX, &mark));
+    CHECK(mark.width == 40 && mark.height == 40 && mark.argb == NULL && mark.alpha != NULL);
+    CHECK(mark.alpha[0] == 0 && mark.alpha[41] == 41 && nearf(mark.advance_dp, 20));
+    // Its middle lies where a capital's middle does.
+    float capital[4];
+    CHECK(blood_android_text_font_metrics(text, 20, 0, capital));
+    CHECK(mark.baseline_y == lroundf((40 + capital[3] * 2) * 0.5f));
+    blood_android_text_free_bitmap(&mark);
     blood_android_text_destroy(text);
     blood_android_fonts_close(&fonts, &g_fake_env);
     CHECK(g_live_objects == 0);
@@ -987,6 +1051,11 @@ void blood_android_text_destroy(BloodAndroidText *t) {
     g_text_destroy_seq = ++g_seq;
     g_text_destroy_calls++;
     free(t);
+}
+
+bool blood_android_symbol_known(BloodAndroidText *t, const uint8_t *name, uint64_t len) {
+    (void)t; (void)name; (void)len;
+    return false;
 }
 
 float blood_android_text_measure(
@@ -2257,6 +2326,11 @@ void blood_vk_text_commit_submit(BloodVkText *vt, bool had_upload) {
     g_commit_submit_calls++;
     g_commit_vt = vt;
     g_commit_had_upload = had_upload;
+}
+
+bool blood_vk_text_symbol(BloodVkText *vt, const uint8_t *name, uint64_t len) {
+    (void)vt; (void)name; (void)len;
+    return false;
 }
 
 float blood_vk_text_measure(
