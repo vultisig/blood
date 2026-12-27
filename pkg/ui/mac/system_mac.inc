@@ -9,6 +9,7 @@
 @property(nonatomic) uint32_t key;
 @property(nonatomic) uint32_t rev;
 @property(nonatomic, strong) NSMutableIndexSet *disabled;
+@property(nonatomic, weak) NSMenuItem *at_point; // a pop-up menu opens with it at its point
 @end
 
 @implementation UiSysMenuTarget
@@ -130,6 +131,7 @@ static NSMenu *sys_build_menu(UiSysReader *r, UiSysMenuTarget *target, NSString 
         item.representedObject = target;
         item.tag = (NSInteger)it.id;
         item.state = (it.flags & UI_SYS_ITEM_CHECKED) != 0u ? NSControlStateValueOn : NSControlStateValueOff;
+        if ((it.flags & UI_SYS_ITEM_AT_POINT) != 0u && depth == 0u && !target.at_point) target.at_point = item;
         if ((it.flags & UI_SYS_ITEM_ENABLED) == 0u) [target.disabled addIndex:(NSUInteger)it.id];
         if (it.symbol.len > 0u) {
             item.image = [NSImage imageWithSystemSymbolName:sys_nsstring(it.symbol) accessibilityDescription:nil];
@@ -249,14 +251,15 @@ static uint64_t sys_popup(uint64_t host, const uint8_t *data, uint64_t len) {
     uint32_t rev = ui_sys_u32(&r);
     float x = ui_sys_f32(&r);
     float y = ui_sys_f32(&r);
-    NSMenu *menu = sys_build_menu(&r, sys_menu_target(UI_SYS_POPUP_MENU, rev), @"", false);
+    UiSysMenuTarget *target = sys_menu_target(UI_SYS_POPUP_MENU, rev);
+    NSMenu *menu = sys_build_menu(&r, target, @"", false);
     // AppKit tracks a menu in a loop of its own. Opened from the main queue it runs inside the
     // shell's event wait, where a frame can still be drawn, and not inside Blood's update.
     dispatch_async(dispatch_get_main_queue(), ^{
         if (view.window) {
             bool was = tl_live_poll.in_appkit_send;
             tl_live_poll.in_appkit_send = true;
-            [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(x * scale, y * scale) inView:view];
+            [menu popUpMenuPositioningItem:target.at_point atLocation:NSMakePoint(x * scale, y * scale) inView:view];
             tl_live_poll.in_appkit_send = was;
             sys_release_buttons(host);
         }
@@ -1109,6 +1112,104 @@ static uint64_t sys_set_countdowns(uint64_t host, const uint8_t *data, uint64_t 
     return 1u;
 }
 
+// ---- Alerts ----
+
+@interface UiAlertField : NSTextField <NSTextFieldDelegate>
+@property(nonatomic) uint32_t rev;
+@end
+
+@implementation UiAlertField
+- (void)tell {
+    const char *text = self.stringValue.UTF8String;
+    if (text) (void)ui_system_emit_alert_text(self.rev, (const uint8_t *)text, strlen(text));
+}
+- (void)controlTextDidChange:(NSNotification *)n {
+    (void)n;
+    [self tell];
+}
+@end
+
+static void sys_enable_buttons(MacShell *s, uint32_t enabled) {
+    NSArray<NSButton *> *buttons = s->alert.buttons;
+    for (NSUInteger i = 0; i < buttons.count && i < UI_SYS_MAX_ALERT_BUTTONS; i++) buttons[i].enabled = (enabled >> s->alert_order[i] & 1u) != 0u;
+}
+
+static void sys_end_alert(MacShell *s) {
+    NSAlert *old = s->alert;
+    s->alert = nil; // first: its handler then says nothing
+    if (old && s->window.attachedSheet == old.window) [s->window endSheet:old.window returnCode:NSModalResponseStop];
+}
+
+static uint64_t sys_set_alert(uint64_t host, const uint8_t *data, uint64_t len) {
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || !s->window || !s->metal_view) return 0u;
+    if (len == 0u) {
+        sys_end_alert(s);
+        return 1u;
+    }
+    UiSysReader r = ui_sys_reader(data, len);
+    UiSysAlert al;
+    if (!ui_sys_alert(&r, &al)) return 0u;
+    if (s->alert_rev == al.rev) { // perhaps answered already, and the app has yet to hear it
+        sys_enable_buttons(s, al.enabled);
+        return 1u;
+    }
+    sys_end_alert(s);
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = sys_nsstring(al.title);
+    alert.informativeText = sys_nsstring(al.text);
+    // AppKit puts the first at the right and goes on to the left, where Cancel belongs.
+    uint32_t n = 0u;
+    for (uint32_t pass = 0u; pass < 2u; pass++) {
+        for (uint32_t i = 0u; i < al.buttons; i++) {
+            if ((al.role[i] == UI_SYS_BUTTON_CANCEL) != (pass == 1u)) continue;
+            NSButton *b = [alert addButtonWithTitle:sys_nsstring(al.name[i])];
+            // Its own guess goes by the place and by the English word.
+            const bool enter = al.role[i] == UI_SYS_BUTTON_DEFAULT || (al.buttons == 1u && al.role[i] == UI_SYS_BUTTON_PLAIN);
+            b.keyEquivalent = enter ? @"\r" : al.role[i] == UI_SYS_BUTTON_CANCEL ? @"\033" : @"";
+            if (al.role[i] == UI_SYS_BUTTON_DESTRUCTIVE) b.hasDestructiveAction = YES;
+            s->alert_order[n++] = i;
+        }
+    }
+    if (al.field) {
+        UiAlertField *field = [[UiAlertField alloc] initWithFrame:NSMakeRect(0.0, 0.0, 204.0, 24.0)];
+        field.rev = al.rev;
+        field.stringValue = sys_nsstring(al.value);
+        field.placeholderString = sys_nsstring(al.label);
+        [field setAccessibilityLabel:sys_nsstring(al.label)];
+        field.delegate = field;
+        alert.accessoryView = field;
+        alert.window.initialFirstResponder = field;
+    }
+    s->alert = alert;
+    s->alert_rev = al.rev;
+    sys_enable_buttons(s, al.enabled);
+    const uint32_t rev = al.rev;
+    NSWindow *win = s->window;
+    // Not inside Blood's update: AppKit may run its loop while the sheet comes down.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        {
+            BORROW_SHELL(now, host);
+            if (!now || now->alert != alert) return;
+        }
+        [alert beginSheetModalForWindow:win completionHandler:^(NSModalResponse code) {
+            uint32_t button = UI_SYS_MAX_ALERT_BUTTONS;
+            {
+                BORROW_SHELL(then, host);
+                if (!then || then->alert != alert) return; // the app took it down
+                if (code >= NSAlertFirstButtonReturn && code < NSAlertFirstButtonReturn + (NSModalResponse)then->alert.buttons.count)
+                    button = then->alert_order[code - NSAlertFirstButtonReturn];
+                then->alert = nil;
+            }
+            if (button == UI_SYS_MAX_ALERT_BUTTONS) return;
+            // What an input method still held is in the field by now.
+            if ([alert.accessoryView isKindOfClass:[UiAlertField class]]) [(UiAlertField *)alert.accessoryView tell];
+            (void)ui_system_emit_alert(rev, button);
+        }];
+    });
+    return 1u;
+}
+
 // ---- The caret at rest ----
 
 static void sys_caret_key(MacShell *s, bool key) {
@@ -1556,6 +1657,7 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
             case UI_SYS_SURFACES:      return sys_set_surfaces(host, data, len);
             case UI_SYS_SPINS:         return sys_set_spins(host, data, len);
             case UI_SYS_COUNTDOWNS:    return sys_set_countdowns(host, data, len);
+            case UI_SYS_ALERT:         return sys_set_alert(host, data, len);
             case UI_SYS_CARET:         return sys_set_caret(host, data, len);
             case UI_SYS_FRAME_NAME:    return sys_frame_name(host, data, len);
             case UI_SYS_FOCUS_SURFACE: return sys_focus_surface(host, data, len);

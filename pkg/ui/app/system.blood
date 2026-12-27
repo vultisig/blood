@@ -31,6 +31,18 @@ struct SystemDecls {
     frames: Vec<(u64, str)> = []
     /// Window, slot, day and label.
     dates: Vec<(u64, u32, ui.Day, str)> = []
+    alert: AlertDecl = AlertDecl {}
+}
+
+/// The alert declared this turn. `about` is what makes it this question and no other.
+priv struct AlertDecl {
+    on: bool = false
+    win: u64 = 0u64
+    about: Vec<u8> = []
+    value: str = ""
+    /// A bit for each button.
+    enabled: u32 = 0u32
+    msgs: Vec<u64> = []
 }
 
 /// A date field as the desktop has it.
@@ -59,6 +71,16 @@ struct SystemState<Msg> {
     next_ev: Option<(u64, ui.engine.HostEvent)> = .None
     focus: Option<(u64, u32)> = .None
     dates: Vec<DateShown> = []
+    /// The alert on screen: its window, number, `about` and enabled buttons, and their messages as last declared.
+    alert_host: u64 = 0u64
+    alert_rev: u32 = 0u32
+    alert: Vec<u8> = []
+    alert_enabled: u32 = 0u32
+    alert_msgs: Vec<Msg>
+    /// Answered, or never shown: it stays away until the app declares another one or none.
+    alert_done: bool = true
+    /// The answer, held until what was typed before it has reached the app.
+    alert_answer: Vec<Msg>
     buf: Vec<u8> = []
     out: Vec<u8> = []
     queue: Vec<ui.SystemEvent> = []
@@ -76,6 +98,10 @@ fn SystemDecls.clear(mut d: SystemDecls) {
     if !d.carry.is_empty() { d.carry = "" }
     d.frames.clear()
     d.dates.clear()
+    d.alert.on = false
+    d.alert.about.clear()
+    d.alert.msgs.clear()
+    if !d.alert.value.is_empty() { d.alert.value = "" }
 }
 
 priv fn clear_menu(mut m: MenuDecl) {
@@ -106,7 +132,7 @@ priv fn put_item(mut m: MenuDecl, title: str, how: ui.MenuItem, at: u64) {
         | (if how.mods.opt { 4u8 } else { 0u8 }) | (if how.mods.ctrl { 8u8 } else { 0u8 })
     m.bytes.push(ui.engine.SYS_OP_ITEM)
     ui.engine.sys_put_u32(mut m.bytes, m.msgs.len().to_u32())
-    m.bytes.push((if how.enabled { 1u8 } else { 0u8 }) | (if how.checked { 2u8 } else { 0u8 }))
+    m.bytes.push((if how.enabled { 1u8 } else { 0u8 }) | (if how.checked { 2u8 } else { 0u8 }) | (if how.at_point { 4u8 } else { 0u8 }))
     m.bytes.push(mods)
     ui.engine.sys_put_u32(mut m.bytes, key)
     ui.engine.sys_put_str(mut m.bytes, how.symbol)
@@ -205,6 +231,32 @@ pub fn Shell.item_with<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, title: str,
         .Bar => put_item(mut sh.system.bar, title, how, at)
         .Status => put_item(mut sh.system.status, title, how, at)
         .Popup => put_item(mut sh.system.popup, title, how, at)
+    }
+}
+
+/// Shows `alert` as the desktop's own, on the most recently declared window, for as long as it is declared:
+/// give the same one to `View.alert` for desktops without. See [[ui.Alert]]. The window behind takes no
+/// clicks or keys meanwhile. One at a time: a second in the same turn takes the first one's place.
+pub fn Shell.alert<WinId, Msg: std.Clone>(mut sh: ui.app.Shell<WinId, Msg>, alert: ui.Alert<Msg>) {
+    if probing(sh) || alert.buttons.is_empty() || alert.buttons.len() > ui.engine.SYS_MAX_ALERT_BUTTONS || alert.title.is_empty() { return }
+    let .Some(ix) = sh.last_win else { return }
+    sh.system.alert.on = true
+    sh.system.alert.win = ix
+    sh.system.alert.about.clear()
+    sh.system.alert.msgs.clear()
+    sh.system.alert.enabled = 0u32
+    ui.engine.sys_put_str(mut sh.system.alert.about, alert.title)
+    ui.engine.sys_put_str(mut sh.system.alert.about, alert.text)
+    sh.system.alert.about.push(if alert.field is .Some(_) { 1u8 } else { 0u8 })
+    ui.engine.sys_put_str(mut sh.system.alert.about, if alert.field is .Some(f) { f.label.clone() } else { "" })
+    sh.system.alert.value = if alert.field is .Some(f) { f.value.clone() } else { "" }
+    sh.system.alert.about.push(alert.buttons.len().to_u8())
+    for i in 0u64..alert.buttons.len() {
+        sh.system.alert.about.push(match alert.buttons[i].role { .Plain => 0u8, .Default => 1u8, .Cancel => 2u8, .Destructive => 3u8 })
+        ui.engine.sys_put_str(mut sh.system.alert.about, alert.buttons[i].title)
+        if alert.buttons[i].enabled { sh.system.alert.enabled = sh.system.alert.enabled | (1u32 << i.to_u32()) }
+        let at = push_msg(mut sh, alert.buttons[i].msg.clone())
+        sh.system.alert.msgs.push(at)
     }
 }
 
@@ -350,6 +402,7 @@ fn reconcile_system<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runn
     let _ = send_menu(0u64, ui.engine.SYS_MENU_BAR, r.sh.system.bar.on, r.sh.system.bar.bytes, mut r.system.bar, mut r.system.out, mut r.system.rev, mut r.system.bar_rev)
     let _ = send_menu(0u64, ui.engine.SYS_STATUS_ITEM, r.sh.system.status.on, r.sh.system.status.bytes, mut r.system.status, mut r.system.out, mut r.system.rev, mut r.system.status_rev)
     reconcile_popup(mut r)
+    reconcile_alert(mut r)
     reconcile_drag(mut r)
     reconcile_accepts(mut r)
     // Before the focus, which may be meant for a field that is new.
@@ -378,6 +431,7 @@ fn reconcile_system<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runn
 fn retire_system<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     if r.headless { return }
     ui.forget_pictures()
+    if !r.system.alert_done { let _ = ui.WindowHost.system_set(r.system.alert_host, ui.engine.SYS_ALERT, []) }
     let _ = send_menu(0u64, ui.engine.SYS_MENU_BAR, false, [], mut r.system.bar, mut r.system.out, mut r.system.rev, mut r.system.bar_rev)
     let _ = send_menu(0u64, ui.engine.SYS_STATUS_ITEM, false, [], mut r.system.status, mut r.system.out, mut r.system.rev, mut r.system.status_rev)
 }
@@ -486,6 +540,39 @@ priv fn reconcile_popup<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.
         queue_popup_closed(mut r)
     }
 }
+
+priv fn reconcile_alert<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
+    if !r.sh.system.alert.on {
+        if !r.system.alert_done { let _ = ui.WindowHost.system_set(r.system.alert_host, ui.engine.SYS_ALERT, []) }
+        r.system.alert_done = true
+        r.system.alert.clear()
+        r.system.alert_msgs.clear()
+        return
+    }
+    let host = host_of(r, r.sh.system.alert.win)
+    let same = host == r.system.alert_host && !r.system.alert.is_empty() && bytes_eq(r.system.alert.view_of(), r.sh.system.alert.about.view_of())
+    if same && r.system.alert_done { return }
+    r.system.alert_msgs.clear()
+    for at in r.sh.system.alert.msgs { r.system.alert_msgs.push(r.sh.msgs[at].clone()) }
+    if same && r.system.alert_enabled == r.sh.system.alert.enabled { return }
+    if !same {
+        if !r.system.alert_done && host != r.system.alert_host { let _ = ui.WindowHost.system_set(r.system.alert_host, ui.engine.SYS_ALERT, []) }
+        r.system.alert_host = host
+        copy_bytes(r.sh.system.alert.about.view_of(), mut r.system.alert)
+        r.system.alert_rev = if r.system.alert_rev == std.u32.MAX { 1u32 } else { r.system.alert_rev + 1u32 }
+    }
+    r.system.alert_enabled = r.sh.system.alert.enabled
+    r.system.out.clear()
+    ui.engine.sys_put_u32(mut r.system.out, r.system.alert_rev)
+    ui.engine.sys_put_u32(mut r.system.out, r.system.alert_enabled)
+    ui.engine.sys_put_str(mut r.system.out, r.sh.system.alert.value)
+    for b in r.system.alert { r.system.out.push(b) }
+    // Where there is none, `View.alert` draws it.
+    r.system.alert_done = ui.WindowHost.system_set(host, ui.engine.SYS_ALERT, r.system.out.view_of()) == 0u64
+}
+
+/// The answer to an alert, once every letter typed before it was delivered.
+fn SystemState.take_answer<Msg>(mut s: SystemState<Msg>) -> Option<Msg> { vec_pop_opt(mut s.alert_answer) }
 
 priv fn queue_popup_closed<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
     let closed = vec_pop_opt(mut r.system.popup_msgs)
@@ -622,6 +709,12 @@ fn take_system<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, move got
         }
         .PopupClosed { rev } => { if rev == r.system.popup_rev { queue_popup_closed(mut r) } }
         .App { ev } => r.system.queue.push(move ev)
+        .Alert { rev, button } => {
+            if rev != r.system.alert_rev || r.system.alert_done || button.to_u64() >= r.system.alert_msgs.len() { return }
+            r.system.alert_done = true
+            r.system.alert_answer.push(r.system.alert_msgs[button.to_u64()].clone())
+        }
+        .AlertText { rev, text } => { if rev == r.system.alert_rev && !r.system.alert_done { r.system.queue.push(.AlertText { text }) } }
         .Surface { host, slot, focused } => native_focus(mut r, host, slot, focused)
         .Date { host, slot, day } => {
             // One that was taken away meanwhile no longer speaks for the app.

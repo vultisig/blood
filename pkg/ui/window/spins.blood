@@ -38,7 +38,7 @@ priv fn style_shows(st: ui.Style) -> bool {
     let d = ui.Style {}
     ui.Style {
         direction: d.direction, pad: d.pad, radius: d.radius, radii: d.radii, squircle: d.squircle, corners: d.corners
-        color: d.color, hover_color: d.hover_color, pressed_color: d.pressed_color, caret_ink: d.caret_ink, font: d.font
+        color: d.color, hover_color: d.hover_color, pressed_color: d.pressed_color, caret_ink: d.caret_ink, selection_ink: d.selection_ink, font: d.font
         text_align: d.text_align, text_trim: d.text_trim, skip_text_measure: d.skip_text_measure
         scale: d.scale, anchor_x: d.anchor_x, anchor_y: d.anchor_y
         opacity: d.opacity, hover_opacity: d.hover_opacity, pressed_opacity: d.pressed_opacity, inherit_hover: d.inherit_hover

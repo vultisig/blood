@@ -1,0 +1,124 @@
+/// `View.alert`, the stand-in for the desktop's own alert, and the colour of a field's selection.
+namespace ui.alert_tests
+
+@derive(Eq, Show)
+priv enum Msg { Deleted, Kept, Third, Typed { text: str }, Name { text: str } }
+priv struct App { kind: u32 = 1u32, typed: str = "", name: str = "abc", got: Vec<Msg> = [], pale: bool = false }
+
+priv fn question(s: App) -> ui.Alert<Msg> {
+    match s.kind {
+        1u32 => ui.Alert<Msg> {
+            title: "Delete vault", text: "Only a backup brings it back."
+            buttons: [ui.AlertButton { title: "Delete", role: .Destructive, enabled: s.typed == "DELETE", msg: .Deleted }, ui.AlertButton { title: "Cancel", role: .Cancel, msg: .Kept }]
+            field: .Some(ui.AlertField { label: "Type DELETE", value: s.typed.clone() })
+        }
+        2u32 => ui.Alert<Msg> { title: "Error", buttons: [ui.AlertButton { title: "OK", msg: .Kept }] }
+        _ => ui.Alert<Msg> { title: "Which?", buttons: [ui.AlertButton { title: "One", role: .Default, msg: .Deleted }, ui.AlertButton { title: "Two", msg: .Third }, ui.AlertButton { title: "Cancel", role: .Cancel, msg: .Kept }] }
+    }
+}
+
+priv fn draw(s: App, mut v: ui.View<Msg>) {
+    v.stack("page", ui.Box.fill()) { mut v =>
+        let own = v.style(ui.Style { selection_ink: if s.pale { .Some(ui.Color.srgb(200u8, 180u8, 120u8, 0.5)) } else { .None } })
+        v.col("in", ui.Box.fill()) { mut v => v.field("name", "Name", s.name, ui.FieldSpec { style: own }) { move text => .Name { text } } }
+        if s.kind != 0u32 {
+            let q = question(s)
+            v.alert(move q, .Dark) { move text => .Typed { text } }
+        }
+    }
+}
+priv fn on(mut s: App, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if m is .Typed { text } { s.typed = text.clone() }
+    if m is .Name { text } { s.name = text.clone() }
+    s.got.push(move m)
+    c
+}
+
+priv struct Rig { w: ui.Scene<Msg>, sh: ui.Window, s: App, t: u64 = 1_000_000_000u64 }
+priv fn rig(move s: App) -> Rig {
+    let r = Rig { w: ui.Scene.new<Msg>(500.0, 400.0), sh: ui.Window.headless(.Dark), s: move s }
+    r.w.prefer(.Instant)
+    r.frame()
+    r
+}
+priv fn Rig.frame(mut r: Rig) {
+    r.t += 8_333_333u64
+    r.w.now_ns = r.t
+    r.w.pending = .Rebuild(.Msg)
+    let _ = r.w.step_outline_with(r.s, mut r.sh, ui.OutlineText {}, draw)
+}
+priv fn Rig.send(mut r: Rig, i: ui.Input) { r.w.input_with(mut r.s, i, draw, on); r.frame() }
+priv fn Rig.press(mut r: Rig, id: ui.Id) {
+    let .Some(at) = r.w.rect_of(id) else { assert false; return }
+    r.send(.Down { x: at.x + at.w * 0.5, y: at.y + at.h * 0.5 })
+    r.send(.Up { x: at.x + at.w * 0.5, y: at.y + at.h * 0.5 })
+}
+priv fn panel() -> ui.Id { ui.key("page").child("ui.alert").child("middle").child("panel") }
+
+test "the stand-in for an alert is answered by its buttons, its keys and nothing behind it" {
+    let r = rig(App {})
+    let at = r.w.rect_of(panel()) ?? ui.Rect.zero()
+    assert at.w == 260.0 && at.x == 120.0 && at.y > 0.0 && at.y + at.h < 400.0
+    let buttons = panel().child("buttons")
+    let (del, keep) = (r.w.rect_of(buttons.child("b0")) ?? ui.Rect.zero(), r.w.rect_of(buttons.child("b1")) ?? ui.Rect.zero())
+    assert keep.x < del.x && keep.w == 112.0 && del.w == 112.0 && keep.h == 30.0
+    // Delete may not be pressed yet, by the mouse or by Return, which chooses nothing that destroys.
+    r.press(buttons.child("b0"))
+    r.send(.Key { key: .Enter })
+    assert r.s.got.is_empty()
+    // A click beside it, on the field of the page, goes nowhere.
+    r.send(.Down { x: 20.0, y: 15.0 })
+    r.send(.Up { x: 20.0, y: 15.0 })
+    assert r.w.eph.focus != ui.key("page").child("in").child("name")
+    r.press(panel().child("words").child("field"))
+    r.send(.Commit { text: "DELETE" })
+    assert r.s.typed == "DELETE"
+    r.press(buttons.child("b0"))
+    assert r.s.got.len() == 2u64 && r.s.got[1u64] == .Deleted
+    r.send(.Key { key: .Escape })
+    assert r.s.got[r.s.got.len() - 1u64] == .Kept
+}
+
+test "an alert with one button takes Return and Esc, and one with three stands them in a column" {
+    let r = rig(App { kind: 2u32 })
+    r.send(.Key { key: .Enter })
+    r.send(.Key { key: .Escape })
+    assert r.s.got.len() == 2u64 && r.s.got[0u64] == .Kept
+    let r = rig(App { kind: 3u32 })
+    let b = panel().child("buttons")
+    let (one, two, no) = (r.w.rect_of(b.child("b0")) ?? ui.Rect.zero(), r.w.rect_of(b.child("b1")) ?? ui.Rect.zero(), r.w.rect_of(b.child("b2")) ?? ui.Rect.zero())
+    assert one.w == 230.0 && one.y < two.y && two.y < no.y
+    r.send(.Key { key: .Enter })
+    r.press(b.child("b1"))
+    r.send(.Key { key: .Escape })
+    assert r.s.got.len() == 3u64 && r.s.got[0u64] == .Deleted && r.s.got[1u64] == .Third && r.s.got[2u64] == .Kept
+}
+
+test "where the desktop shows alerts itself nothing is drawn, in an inner scope either" {
+    let r = rig(App {})
+    assert r.w.rect_of(panel()) is .Some(_)
+    r.w.slab.v.host_alerts = true
+    r.w.draft.host_alerts = true
+    r.frame()
+    r.frame()
+    assert r.w.rect_of(panel()) is .None
+}
+
+priv fn ground(r: Rig) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for q in r.sh.core.fb.quads { if q.flags & ui.engine.QUAD_FIELD_MARK != 0u32 { for v in std.simd.f16x4.to_array(q.fill) { out.push(v.to_f32()) } } }
+    out
+}
+
+test "a field's selection has the colour its style names, and the blue without one" {
+    let r = rig(App { kind: 0u32 })
+    r.send(.Down { x: 20.0, y: 15.0 })
+    r.send(.Up { x: 20.0, y: 15.0 })
+    r.send(.Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+    let blue = ground(r)
+    assert blue.len() == 4u64 && blue[2u64] > blue[0u64]
+    r.s.pale = true
+    r.frame()
+    let pale = ground(r)
+    assert pale.len() == 4u64 && pale[0u64] > pale[2u64] && (pale[3u64] - 0.5).abs() < 0.01
+}

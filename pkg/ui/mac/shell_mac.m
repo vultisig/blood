@@ -166,6 +166,10 @@ typedef struct MacShell {
     NSView *caret_view;
     NSTextInsertionIndicator *caret;
     NSData *caret_told;
+    // The app's question (UI_SYS_ALERT) while it is a sheet on the window.
+    NSAlert *alert;
+    uint32_t alert_rev;
+    uint32_t alert_order[UI_SYS_MAX_ALERT_BUTTONS]; // which of the app's buttons each of the alert's is
     // Native glass and frost behind the whole window, made the first time blood_ui_set_glass asks
     // for them; glass_native says glass_view is an NSGlassEffectView rather than its fallback.
     NSView            *glass_view;
@@ -2484,6 +2488,7 @@ static void detach_appkit(MacShell *s) {
     s->caret_view = nil;
     s->caret = nil;
     s->caret_told = nil;
+    s->alert = nil;
     ui_system_forget_host(s->handle);
     s->metal_view = nil;
     s->vibrancy = nil;
@@ -3349,6 +3354,14 @@ static uint64_t blood_ui_poll_impl(
                     dst = borrow_shell_for_nswindow([NSApp keyWindow], &dst_handle);
                 }
                 if (!dst) {
+                    tl_live_poll.in_appkit_send = true;
+                    [NSApp sendEvent:e];
+                    tl_live_poll.in_appkit_send = false;
+                } else if (dst->window.attachedSheet && t != NSEventTypeFlagsChanged) {
+                    // A sheet is over it: AppKit knows what the window behind may still get, and Blood
+                    // must not take it first.
+                    end_shell_borrow(dst);
+                    dst = NULL;
                     tl_live_poll.in_appkit_send = true;
                     [NSApp sendEvent:e];
                     tl_live_poll.in_appkit_send = false;

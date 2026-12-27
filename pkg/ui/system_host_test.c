@@ -72,6 +72,9 @@ static int queue_checks(void) {
     CHECK(ui_system_emit_caret(0x0000000100000005uLL, 9u) && next(out, sizeof(out)) == 13u);
     const uint8_t taken[13] = { 11, 9, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0 };
     CHECK(memcmp(out, taken, 13u) == 0);
+    CHECK(ui_system_emit_alert(9u, 1u) && next(out, sizeof(out)) == 9u && out[0] == 12u && out[1] == 9u && out[5] == 1u);
+    CHECK(ui_system_emit_alert_text(9u, (const uint8_t *)"abc", 3u) && next(out, sizeof(out)) == 12u && out[0] == 13u && out[5] == 3u && out[11] == 'c');
+    CHECK(ui_system_emit_alert_text(9u, (const uint8_t *)"", 0u) && next(out, sizeof(out)) == 9u && out[5] == 0u);
     CHECK(ui_system_emit_reopen(true) && next(out, sizeof(out)) == 2u && out[0] == 8u && out[1] == 1u);
     CHECK(ui_system_emit_quit() && next(out, sizeof(out)) == 1u && out[0] == 9u);
     return 0;
@@ -260,6 +263,7 @@ static bool is_key(uint64_t key) {
         case UI_SYS_SPINS:
         case UI_SYS_COUNTDOWNS:
         case UI_SYS_CARET:
+        case UI_SYS_ALERT:
         case UI_SYS_MENU_BAR:
         case UI_SYS_STATUS_ITEM:
         case UI_SYS_POPUP_MENU:

@@ -225,6 +225,8 @@ pub struct ShellCore {
     counts: ui.engine.Countdowns = ui.engine.Countdowns {}
     /// Who shows the caret at rest (`SYS_CARET`).
     caret: ui.engine.CaretHand = ui.engine.CaretHand {}
+    /// The host shows alerts of its own (`SYS_ALERT`).
+    takes_alerts: bool = false
     /// The item the app carries over this window; empty for none.
     carry: str = ""
     /// Reused bytes of the `SYS_SURFACES` message.

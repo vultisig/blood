@@ -21,6 +21,7 @@ pub const SYS_DRAG_PICTURE: u64 = 11u64
 pub const SYS_PICTURE: u64 = 12u64
 pub const SYS_PICTURE_FORGET: u64 = 13u64
 pub const SYS_DATE_FIELD: u64 = 14u64
+pub const SYS_ALERT: u64 = 15u64
 pub const SYS_FIELD_TEXT: u64 = 32u64
 pub const SYS_CARET_MOVED: u64 = 33u64
 /// Drop the words that the text caches of a window hold.
@@ -54,6 +55,8 @@ pub const SYS_OP_HELP: u8 = 6u8
 pub const SYS_MAX_BYTES: u64 = 1048576u64
 /// Placed `View.surface` slots one window tells its host about.
 pub const SYS_MAX_SURFACES: u64 = 64u64
+/// Buttons of one `ui.Alert`.
+pub const SYS_MAX_ALERT_BUTTONS: u64 = 4u64
 
 namespace ui
 
@@ -133,6 +136,8 @@ pub enum SystemEvent {
     Appearance { look: ui.Appearance }
     /// A link of a scheme the app registered. Treat it as untrusted: any program can open one.
     OpenLink { link: str }
+    /// The text of the field of [[ui.Alert]] on screen, each time it changes.
+    AlertText { text: str }
     /// A file the user opened with the app.
     OpenFile { path: str }
     /// The place where a file from `Shell.drag_file(id, ..)` was dropped wants it: write it to
@@ -299,6 +304,9 @@ pub struct MenuItem {
     pub checked: bool = false
     /// The name of a system symbol drawn before the title, such as `"lock"`; empty for none.
     pub symbol: str = ""
+    /// In a pop-up menu: it opens with this item at the point in place of its corner, as a picker lays
+    /// the chosen one over its button. Not for an item of a submenu; the first such item counts.
+    pub at_point: bool = false
 }
 
 namespace ui.engine
@@ -374,6 +382,9 @@ pub enum SysRecord {
     Date { host: u64, slot: u32, day: ui.Day }
     /// The host shows the caret of place `rev` itself.
     Caret { host: u64, rev: u32 }
+    /// Button `button` of the alert `rev`.
+    Alert { rev: u32, button: u32 }
+    AlertText { rev: u32, text: str }
     /// Asked to quit with no window open.
     Quit
 }
@@ -417,6 +428,14 @@ pub fn sys_decode(data: [u8]) -> Option<ui.engine.SysRecord> {
             let host = low | (r.word(data).to_u64() << 32u64)
             if !day.is_real() { return .None }
             .Date { host, slot, day }
+        }
+        12u8 => {
+            let rev = r.word(data)
+            .Alert { rev, button: r.word(data) }
+        }
+        13u8 => {
+            let rev = r.word(data)
+            .AlertText { rev, text: r.text(data) }
         }
         11u8 => {
             let rev = r.word(data)

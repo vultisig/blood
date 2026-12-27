@@ -8,6 +8,7 @@ priv const STATUS: str = "00000000050000004e6f7465730b0000005a7765690a5a65696c65
 priv const POPUP: str = "000048410000a04201000000000101000000000000000004000000436f7079"
 priv const DRAG: str = "070000000b000000c3bc206e6f74652e747874110000007075626c69632e706c61696e2d74657874"
 
+priv const ALERT: str = "07000000020000000300000044454c0c00000044656c657465207661756c741d0000004f6e6c792061206261636b7570206272696e6773206974206261636b2e010b000000547970652044454c45544502030c00000044656c657465207661756c74020600000043616e63656c"
 priv const DATE: str = "03000000ef070000070000000800000006000000c39c62657221"
 
 priv fn unhex(s: str) -> Vec<u8> {
@@ -69,10 +70,20 @@ test "the hosts' C passes its own checks and a fuzz run, and accepts what Blood 
         assert h_accepts(bin, dir, ui.engine.SYS_DATE_FIELD, date)?
         date.truncate(4u64)
         assert h_accepts(bin, dir, ui.engine.SYS_DATE_FIELD, date)?
+        let alert = unhex(ALERT)
+        assert h_accepts(bin, dir, ui.engine.SYS_ALERT, alert)?
+        // A third button that is not there cannot be enabled.
+        alert[4u64] = 4u8
+        assert !h_accepts(bin, dir, ui.engine.SYS_ALERT, alert)?
+        let said: [u8; 12] = [13u8, 9u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 97u8, 98u8, 99u8]
+        assert ui.engine.sys_decode(said) == .Some(.AlertText { rev: 9u32, text: "abc" })
+        let answer: [u8; 9] = [12u8, 9u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+        assert ui.engine.sys_decode(answer) == .Some(.Alert { rev: 9u32, button: 1u32 }) && ui.engine.sys_decode(answer[0u64..8u64]) is .None
         // The bar is not a status item, and a message cut by one byte is none.
         assert !h_accepts(bin, dir, ui.engine.SYS_MENU_BAR, popup)?
-        for i in 0u64..4u64 {
+        for i in 0u64..5u64 {
             let (key, m): (u64, Vec<u8>) = match i {
+                4u64 => (ui.engine.SYS_ALERT, unhex(ALERT))
                 0u64 => (ui.engine.SYS_MENU_BAR, bar.clone())
                 1u64 => (ui.engine.SYS_STATUS_ITEM, status.clone())
                 2u64 => (ui.engine.SYS_POPUP_MENU, popup.clone())
@@ -148,6 +159,20 @@ test "a countdown crosses as the hosts read it" {
         // Period and last the wrong way round.
         ui.engine.sys_encode_countdowns([ui.engine.RunningCountdown { period: 5u32, last: 30u32, ..one }], mut m)
         assert !h_accepts(bin, dir, ui.engine.SYS_COUNTDOWNS, m)?
+    }
+}
+
+test "the Mac host asks no more than one question at a time, keeps the window behind it still, and hears no answer to one taken down" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let inc = std.sys.Fs.read_text("pkg/ui/mac/system_mac.inc")?
+        assert inc.contains("    s->alert = nil; // first: its handler then says nothing\n")
+        assert inc.contains("if (!then || then->alert != alert) return; // the app took it down")
+        // What was typed last is said before the button.
+        let told = inc.find("[(UiAlertField *)alert.accessoryView tell];") ?? inc.len()
+        assert told < (inc.find("(void)ui_system_emit_alert(rev, button);") ?? 0u64)
+        assert inc.contains("popUpMenuPositioningItem:target.at_point atLocation")
+        let shell = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        assert shell.contains("} else if (dst->window.attachedSheet && t != NSEventTypeFlagsChanged) {")
     }
 }
 

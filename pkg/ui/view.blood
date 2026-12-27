@@ -85,6 +85,8 @@ pub struct View<Msg> {
     priv memo_uncached: bool = false
     /// Process-unique nonzero token stamped on `ui.Group` handles for this view and draw/scope.
     priv group_gen: u64 = 0u64
+    /// The desktop shows `ui.app.Shell.alert` itself, so `View.alert` draws nothing.
+    host_alerts: bool = false
 }
 
 @budget(max_heap_allocs: 0)
@@ -1202,6 +1204,7 @@ priv fn scope_enter<Msg, Child>(mut v: ui.View<Msg>, key: str, start_open: u64, 
         measure_fill_rev: v.measure_fill_rev
         edit_gen: v.edit_gen
         memo_uncached: true
+        host_alerts: v.host_alerts
         group_gen: next_group_gen()
     }
 }

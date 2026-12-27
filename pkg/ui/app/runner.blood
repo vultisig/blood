@@ -222,6 +222,9 @@ priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, ix: u64,
     lw.pace.stepped()
     lw.session.scene.eph.spins_out = lw.sh.core.spins_out
     lw.session.scene.eph.counts_due = lw.sh.core.counts.due()
+    // Both, as each turn draws into the other one.
+    lw.session.scene.slab.v.host_alerts = lw.sh.core.takes_alerts
+    lw.session.scene.draft.host_alerts = lw.sh.core.takes_alerts
     // The encoded frame stays pending; the next one joins it. The poll tells the host the focus.
     if slot_holds(lw, pace) { return }
     let real = !(kind is ui.engine.FrameKind.Idle) || lw.sh.has_pending_submit()
@@ -493,7 +496,7 @@ priv fn new_runner<WinId, Msg>(headless: bool, scale: ui.BackingScale) -> ui.app
         ev_buf: std.buf.filled<ui.engine.HostEvent>(PER_WINDOW_EVENT_CAP, z)
         ev_win: []
         carried_wakes: []
-        system: ui.app.SystemState<Msg> { popup_msgs: [] }
+        system: ui.app.SystemState<Msg> { popup_msgs: [], alert_msgs: [], alert_answer: [] }
     }
 }
 
@@ -1028,6 +1031,8 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
                         has_change: decl_has_change
                         last_info: .None
                     }
+                    lw.session.scene.slab.v.host_alerts = lw.sh.core.takes_alerts
+                    lw.session.scene.draft.host_alerts = lw.sh.core.takes_alerts
                     copy_bytes(shell_title_slice(r.sh, di), mut lw.title_bytes)
                     apply_initial_props(mut lw, r.fonts)
                     if position_first {
@@ -2015,6 +2020,11 @@ priv fn advance_shell<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>) ->
                 if r.system.begin_probe(mut r.sh) {
                     r.phase = .ShellProbe
                     return .ShellSystem
+                }
+                let answer = r.system.take_answer()
+                if move answer is .Some(msg) {
+                    r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .None, msg: move msg })
+                    continue
                 }
                 if r.shell_then_step && !r.shell_dirty {
                     r.shell_then_step = false
