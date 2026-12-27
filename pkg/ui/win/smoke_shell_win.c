@@ -21,6 +21,9 @@
 #define COBJMACROS
 #endif
 #include <windows.h>
+#include <ole2.h>
+#include <shellapi.h>
+#include <shlobj.h>
 #include <dwmapi.h>
 #include <objbase.h>
 #include <oleauto.h>
@@ -1212,6 +1215,106 @@ static bool test_watch_handle(void) {
     return ok;
 }
 
+// Of ../ui_system.h, whose functions are the shell's alone.
+enum { UI_SYS_ACCEPT_FILES = 4, UI_SYS_DROP_PATHS = 18, UI_DROP_OVER = 0, UI_DROP_LEAVE = 1, UI_DROP_FILES = 2 };
+
+// A drag of files as another program makes it: OLE itself carries it to the window. The source lets go at its third question, or gives up there.
+typedef struct { IDataObject data; IDropSource source; bool files, give_up; int asked; DWORD last; } TestDrag;
+#define DRAG_OF(p) ((TestDrag *)((char *)(p) - offsetof(TestDrag, source)))
+static ULONG STDMETHODCALLTYPE td_ref(IDataObject *s) { (void)s; return 1u; }
+static HRESULT STDMETHODCALLTYPE td_query(IDataObject *s, REFIID i, void **o) { if (IsEqualIID(i, &IID_IUnknown) || IsEqualIID(i, &IID_IDataObject)) { *o = s; return S_OK; } *o = NULL; return E_NOINTERFACE; }
+static HRESULT STDMETHODCALLTYPE td_has(IDataObject *s, FORMATETC *f) { return ((TestDrag *)s)->files && f->cfFormat == CF_HDROP && (f->tymed & TYMED_HGLOBAL) != 0u ? S_OK : DV_E_FORMATETC; }
+static HRESULT STDMETHODCALLTYPE td_get(IDataObject *s, FORMATETC *f, STGMEDIUM *m) {
+    static const wchar_t names[] = L"C:\\Users\\a b\\\x00FC\x4E2D.txt\0\\\\?\\C:\\long\\x.png\0C:\\bad\xD800.txt\0\\\\server\\share\\Taxes\0";
+    if (td_has(s, f) != S_OK) return DV_E_FORMATETC;
+    HGLOBAL g = GlobalAlloc(GHND, sizeof(DROPFILES) + sizeof(names));
+    if (!g) return E_OUTOFMEMORY;
+    DROPFILES *d = GlobalLock(g);
+    d->pFiles = sizeof(*d); d->fWide = TRUE;
+    memcpy(d + 1, names, sizeof(names));
+    GlobalUnlock(g);
+    *m = (STGMEDIUM){ .tymed = TYMED_HGLOBAL, .hGlobal = g };
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE td_here(IDataObject *s, FORMATETC *f, STGMEDIUM *m) { (void)s; (void)f; (void)m; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE td_canon(IDataObject *s, FORMATETC *f, FORMATETC *g) { (void)s; (void)f; g->ptd = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE td_set(IDataObject *s, FORMATETC *f, STGMEDIUM *m, BOOL r) { (void)s; (void)f; (void)m; (void)r; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE td_enum(IDataObject *s, DWORD dir, IEnumFORMATETC **e) {
+    FORMATETC f = { .cfFormat = CF_HDROP, .dwAspect = DVASPECT_CONTENT, .lindex = -1, .tymed = TYMED_HGLOBAL };
+    return dir == DATADIR_GET ? SHCreateStdEnumFmtEtc(((TestDrag *)s)->files ? 1u : 0u, &f, e) : E_NOTIMPL;
+}
+static HRESULT STDMETHODCALLTYPE td_advise(IDataObject *s, FORMATETC *f, DWORD a, IAdviseSink *k, DWORD *c) { (void)s; (void)f; (void)a; (void)k; (void)c; return OLE_E_ADVISENOTSUPPORTED; }
+static HRESULT STDMETHODCALLTYPE td_unadvise(IDataObject *s, DWORD c) { (void)s; (void)c; return OLE_E_ADVISENOTSUPPORTED; }
+static HRESULT STDMETHODCALLTYPE td_advises(IDataObject *s, IEnumSTATDATA **e) { (void)s; (void)e; return OLE_E_ADVISENOTSUPPORTED; }
+static IDataObjectVtbl g_td_data = { td_query, td_ref, td_ref, td_get, td_here, td_has, td_canon, td_set, td_enum, td_advise, td_unadvise, td_advises };
+static ULONG STDMETHODCALLTYPE ts_ref(IDropSource *s) { (void)s; return 1u; }
+static HRESULT STDMETHODCALLTYPE ts_query(IDropSource *s, REFIID i, void **o) { if (IsEqualIID(i, &IID_IUnknown) || IsEqualIID(i, &IID_IDropSource)) { *o = s; return S_OK; } *o = NULL; return E_NOINTERFACE; }
+static HRESULT STDMETHODCALLTYPE ts_go_on(IDropSource *s, BOOL esc, DWORD keys) { (void)esc; (void)keys; TestDrag *d = DRAG_OF(s); return ++d->asked < 3 ? S_OK : d->give_up ? DRAGDROP_S_CANCEL : DRAGDROP_S_DROP; }
+static HRESULT STDMETHODCALLTYPE ts_said(IDropSource *s, DWORD effect) { DRAG_OF(s)->last = effect; return DRAGDROP_S_USEDEFAULTCURSORS; }
+static IDropSourceVtbl g_td_source = { ts_query, ts_ref, ts_ref, ts_go_on, ts_said };
+
+// The effect the source is told, 0 for none; `over`, `leave`, `token`: what the window's events said since.
+typedef struct { DWORD effect; int over, leave, drops; uint32_t token; int32_t x, y; } Dragged;
+static Dragged drag_onto(uint64_t h, HWND w, bool files, bool give_up, DWORD allowed) {
+    TestDrag d = { .data = { &g_td_data }, .source = { &g_td_source }, .files = files, .give_up = give_up };
+    Dragged r = { 0 };
+    POINT at = { 40, 30 };
+    HostEvent evs[32];
+    for (uint64_t n = 1uLL; n != 0uLL;) n = blood_ui_poll(h, 0uLL, evs, 32uLL);
+    ClientToScreen(w, &at);
+    SetCursorPos(at.x, at.y);
+    DWORD effect = 0u;
+    HRESULT hr = DoDragDrop(&d.data, &d.source, allowed, &effect);
+    r.effect = hr == DRAGDROP_S_DROP ? effect : 0u;
+    for (int turn = 0; turn < 4; turn++) {
+        uint64_t n = blood_ui_poll(h, 20uLL, evs, 32uLL);
+        for (uint64_t i = 0uLL; i < n; i++) if (evs[i].kind == UI_EV_DROP) {
+            uint32_t phase = evs[i].mods & 3u;
+            if (phase == UI_DROP_OVER) r.over++;
+            if (phase == UI_DROP_LEAVE) r.leave++;
+            if (phase == UI_DROP_FILES) { r.drops++; r.token = evs[i].mods >> 8; r.x = evs[i].a; r.y = evs[i].b; }
+        }
+    }
+    return r;
+}
+static bool test_drops(void) {
+    static const uint8_t title[] = "Blood Drops";
+    uint64_t h = blood_ui_open(200uLL, 160uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD);
+    HWND w = FindWindowW(NULL, L"Blood Drops");
+    if (!w || FAILED(OleInitialize(NULL))) { printf("smoke_shell_win[drops]: no window -> FAILED\n"); return false; }
+    SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    uint8_t one = 1u, none = 0u, got[512];
+    Dragged before = drag_onto(h, w, true, false, DROPEFFECT_COPY | DROPEFFECT_MOVE);
+    bool shut = before.effect == 0u && before.over + before.drops == 0;                              // it has not said that it takes files
+    bool takes = blood_ui_system_set(h, UI_SYS_ACCEPT_FILES, &one, 1uLL) == 1uLL && blood_ui_system_set(h, UI_SYS_ACCEPT_FILES, &one, 1uLL) == 1uLL;
+    Dragged d = drag_onto(h, w, true, false, DROPEFFECT_COPY | DROPEFFECT_MOVE);
+    static const char *want[3] = { "C:/Users/a b/\xC3\xBC\xE4\xB8\xAD.txt", "\\\\?\\C:\\long\\x.png", "//server/share/Taxes" };
+    uint64_t key = UI_SYS_DROP_PATHS | (uint64_t)d.token << 32, n = blood_ui_system_get(h, key, got, sizeof(got)), at = 0uLL;
+    bool names = d.token != 0u;
+    for (int i = 0; i < 3; i++) {
+        uint32_t len = 0u;
+        if (at + 4uLL <= n) memcpy(&len, got + at, 4u);
+        names &= len == strlen(want[i]) && at + 4uLL + len <= n && memcmp(got + at + 4uLL, want[i], len) == 0;
+        at += 4uLL + len;
+    }
+    names &= at == n && blood_ui_system_get(h, key, got, sizeof(got)) == 0uLL;                       // read once
+    float es = (float)GetDpiForWindow(w) / 96.0f;
+    bool place = abs(d.x - (int32_t)lroundf(40.0f / es * 16.0f)) <= 16 && abs(d.y - (int32_t)lroundf(30.0f / es * 16.0f)) <= 16;
+    bool dropped = d.effect == DROPEFFECT_COPY && d.over > 0 && d.drops == 1 && d.leave == 0;
+    Dragged q = drag_onto(h, w, true, true, DROPEFFECT_COPY), o = drag_onto(h, w, false, false, DROPEFFECT_COPY), m = drag_onto(h, w, true, false, DROPEFFECT_MOVE);
+    bool gave_up = q.over > 0 && q.leave == 1 && q.drops == 0;
+    bool other = o.effect == 0u && o.over + o.leave + o.drops == 0;                                  // no files in it
+    bool moved = m.effect == 0u && m.drops == 0 && m.leave >= 1;                                      // it may only be moved: never taken
+    bool ended = blood_ui_system_set(h, UI_SYS_ACCEPT_FILES, &none, 1uLL) == 1uLL && drag_onto(h, w, true, false, DROPEFFECT_COPY).effect == 0u;
+    ended &= blood_ui_system_set(h, UI_SYS_ACCEPT_FILES, &one, 1uLL) == 1uLL;                        // and it closes while it takes them
+    blood_ui_close(h);
+    OleUninitialize();
+    bool ok = shut && takes && dropped && names && place && gave_up && other && moved && ended;
+    printf("smoke_shell_win[drops]: shut=%d takes=%d dropped=%d(effect=%lu over=%d leave=%d drops=%d) names=%d place=%d gave_up=%d other=%d moved=%d ended=%d -> %s\n",
+           shut, takes, dropped, d.effect, d.over, d.leave, d.drops, names, place, gave_up, other, moved, ended, ok ? "ok" : "FAILED");
+    return ok;
+}
+
 // How often the text lies in this process's memory, in UTF-8 or UTF-16. It is made up byte by byte, so that the program itself holds none.
 static char secret_at(int i) { return (char)(33 + (i * 37 + 11) % 90); }
 enum { SECRET_LEN = 24 };
@@ -2167,6 +2270,7 @@ int main(void) {
     ok &= test_clipboard_utf8();
     ok &= test_secret_clipboard();
     ok &= test_secret_text();
+    ok &= test_drops();
     ok &= test_watch_handle();
     ok &= test_live_hidden_win32_dcomp_and_leaks();
     ok &= test_set_logical_size_clamp();

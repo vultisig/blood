@@ -25,6 +25,8 @@
 #endif
 #include <windows.h>
 #include <objbase.h>
+#include <ole2.h>
+#include <shellapi.h>
 #include <dwmapi.h>
 #include <imm.h>
 #include <limits.h>
@@ -381,6 +383,9 @@ typedef struct WinShell {
     UiGpu            *gpu;
     UiWinA11y        *a11y;
     bool              com_init;
+    struct SysDropTarget *drop_target; // while the window takes files; owner thread
+    bool              drop_known;      // Blood has said whether the view under the drag takes it
+    bool              drop_takes;
 
     // Animation, live --frames limit & headless script
     bool              animating;
@@ -2128,6 +2133,7 @@ static void destroy_shell(WinShell *s, bool save_png) {
         s->gpu = NULL;
     }
 
+    sys_accept_files(s, false);
     if (s->hwnd) {
         DestroyWindow(s->hwnd);
         s->hwnd = NULL;
