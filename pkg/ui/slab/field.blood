@@ -227,7 +227,7 @@ fn refresh_field_chrome_host_text(decl: ui.engine.Decl, fields: [ui.engine.Field
 }
 
 @budget(max_heap_allocs: 0)
-priv fn is_secure_node(decl: ui.engine.Decl, node: u32) -> bool {
+fn is_secure_node(decl: ui.engine.Decl, node: u32) -> bool {
     for mk in decl.marks { if mk.node == node && mk.extra == MARK_SECURE { return true } }
     false
 }

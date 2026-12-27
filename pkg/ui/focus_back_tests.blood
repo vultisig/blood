@@ -2,7 +2,7 @@
 namespace ui.focus_back_tests
 
 @derive(Eq, Copy)
-enum Msg { Sheet, Alert, Close, CloseFor(ui.Id), Page, Edit, None }
+enum Msg { Sheet, Alert, Close, CloseFor(ui.Id), Drop, Page, Edit, None }
 
 struct App { sheet: bool = false, alert: bool = false, page: bool = false }
 
@@ -32,6 +32,7 @@ fn on(mut s: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .Alert => s.alert = true
         .Close => if s.alert { s.alert = false } else { s.sheet = false }
         .CloseFor(id) => { s.sheet = false; c.focus(id) }
+        .Drop => c.focus(ui.Id.none())
         .Page => { s.page = true; s.sheet = false }
         .Edit => ()
         .None => ()
@@ -148,6 +149,51 @@ test "a button that the keyboard pressed has the focus again, one that was click
     assert !q.w.focus_visible()
 }
 
+test "taken away by the app or the host while it was covered: it does not come back" {
+    for by_host in [false, true] {
+        let r = rig()
+        r.focus(search())
+        r.tell(.Sheet)
+        if by_host { r.focus(ui.Id.none()) } else { r.tell(.Drop) }
+        r.tell(.Close)
+        assert r.w.eph.focus.is_none()
+    }
+}
+
+fn Rig.held(mut r: Rig, k: ui.KeyIn, repeat: bool) {
+    let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut r.w, .Key { key: k }, 0u64, ui.engine.InputMeta { repeat })
+    let pump = first
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => { draw(r.app, mut r.w.draft); pump = drv.after_draw(mut r.w) }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut r.w)
+                let back = on(mut r.app, move msg, move sink)
+                ui.dispatch_commit(mut r.w, move back)
+                pump = .Draw
+            }
+        }
+    }
+    r.step(); r.step()
+}
+
+test "a key that is held presses once: not the button that has the focus again" {
+    for k in [ui.KeyIn.Enter, ui.KeyIn.Space] {
+        let r = rig()
+        r.focus(open())
+        r.held(k, false)
+        assert r.app.sheet
+        r.focus(ui.key("root").child("sheet").child("in").child("done"))
+        r.held(k, false)
+        assert !r.app.sheet && r.w.eph.focus == open()
+        r.held(k, true)
+        assert !r.app.sheet && r.w.key_handled
+        r.held(k, false)
+        assert r.app.sheet
+    }
+}
+
 test "with a host that says when a frame is shown it is the same" {
     let r = rig()
     r.w.auto_confirm = false
@@ -229,4 +275,86 @@ test "a secret field has the focus again as the app draws it then: what was hidd
         assert w.eph.focus == pw && w.eph.covered[0] is .None
         assert s.reveal == (how == 2u64) && !letters(w) && !told(w)
     }
+}
+
+/// A plain field, a button and a secret field under a sheet with a secret field, which has two pages.
+struct Desk { store: ui.Secrets, under: ui.SecretText, pw: ui.SecretText, plain: str = "", pressed: u64 = 0u64, sheet: bool = false, busy: bool = false }
+enum Ask { Typed(str), Under { change: ui.FieldChange }, Pw { change: ui.FieldChange }, Press, Sheet(bool), Busy }
+
+fn draw_desk(s: Desk, mut v: ui.View<Ask>) {
+    v.stack("root", ui.Box.fill(), |mut v| {
+        v.col("under", ui.Box.fill(), |mut v| {
+            v.field("plain", "Search", s.plain, ui.FieldSpec {}, |move t| Ask.Typed(t))
+            v.button("press", "Press", .Press)
+            v.secret_field("secret", "Password", s.under, false, ui.FieldSpec {}, |move c| Ask.Under { change: move c })
+        })
+        if s.sheet {
+            let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.3)) })
+            v.stack("sheet", ui.Box { style: st, w: .Fill, h: .Fill }, |mut v| {
+                v.col("in", ui.Box.fill(), |mut v| {
+                    if s.busy { v.text("wait", "Wait", ui.StyleId.none()) }
+                    else { v.secret_field("pw", "Password", s.pw, false, ui.FieldSpec {}, |move c| Ask.Pw { change: move c }) }
+                    v.button("ok", "OK", .Sheet(false))
+                })
+            })
+        }
+    })
+}
+fn on_desk(mut s: Desk, move m: Ask, move cmds: ui.Cmds<Ask>) -> ui.Cmds<Ask> {
+    match move m {
+        .Typed(t) => s.plain = t
+        .Under { change } => { let _ = s.under.apply_change(change) }
+        .Pw { change } => { let _ = s.pw.apply_change(change) }
+        .Press => s.pressed += 1u64
+        .Sheet(on) => { s.sheet = on; s.busy = false }
+        .Busy => s.busy = true
+    }
+    move cmds
+}
+struct DeskRig { w: ui.Scene<Ask>, s: Desk, sh: ui.FakeShell }
+fn desk() -> DeskRig {
+    let store = ui.Secrets.new()
+    let r = DeskRig { w: ui.Scene.open<Ask>(64, 400.0, 300.0), s: Desk { store, under: store.text(), pw: store.text() }, sh: ui.FakeShell {} }
+    r.step()
+    r
+}
+fn DeskRig.step(mut r: DeskRig) { for _ in 0u64..2u64 { let _ = r.w.step_with(r.s, mut r.sh, ui.OutlineText {}, draw_desk) } }
+fn DeskRig.tell(mut r: DeskRig, move m: Ask) { ui.dispatch_with(mut r.w, mut r.s, move m, draw_desk, on_desk); r.step() }
+fn DeskRig.focus(mut r: DeskRig, id: ui.Id) { r.w.input_with(mut r.s, .Focus { id }, draw_desk, on_desk); r.step() }
+fn DeskRig.keys(mut r: DeskRig) { for k in [ui.KeyIn.Char { ch: 115u32 }, ui.KeyIn.Space, ui.KeyIn.Char { ch: 116u32 }] { r.w.input_with(mut r.s, .Key { key: k }, draw_desk, on_desk); r.step() } }
+fn low(k: str) -> ui.Id { ui.key("root").child("under").child(k) }
+fn high(k: str) -> ui.Id { ui.key("root").child("sheet").child("in").child(k) }
+
+test "the rest of a secret, typed when its sheet has gone by itself, is in no plain field and presses nothing" {
+    for busy in [false, true] {
+        for k in ["plain", "press"] {
+            let r = desk()
+            r.focus(low(k))
+            r.tell(.Sheet(true))
+            r.focus(high("pw"))
+            r.keys()
+            assert r.s.pw.len() == 3u64
+            // The sheet may first show another page, where nothing has the focus.
+            if busy { r.tell(.Busy); assert r.w.eph.focus.is_none() }
+            r.tell(.Sheet(false))
+            r.keys()
+            assert r.w.eph.focus.is_none() && r.s.plain == "" && r.s.pressed == 0u64
+        }
+    }
+}
+
+test "after a secret field another secret one has the focus again, and a plain one when something else had it last" {
+    let r = desk()
+    r.focus(low("secret"))
+    r.tell(.Sheet(true))
+    r.focus(high("pw"))
+    r.tell(.Sheet(false))
+    assert r.w.eph.focus == low("secret")
+    let q = desk()
+    q.focus(low("plain"))
+    q.tell(.Sheet(true))
+    q.focus(high("pw"))
+    q.focus(high("ok"))
+    q.tell(.Sheet(false))
+    assert q.w.eph.focus == low("plain")
 }

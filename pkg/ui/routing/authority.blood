@@ -581,10 +581,12 @@ pub fn node_occluded_by(d: Decl, s: Shown, i: u64, backdrops: [u32]) -> bool {
     false
 }
 
-/// Clears focus, caret, selection, and focus owner on `eph`.
+/// Clears focus, caret, selection, and focus owner on `eph`: it was lost, nobody took it away.
 @budget(max_heap_allocs: 0)
 fn clear_focus_state(mut eph: Ephemera) {
+    let secret = eph.secret_focus
     let _ = eph.focus_to(ui.Id.none())
+    eph.secret_focus = secret
     eph.caret = .None
     eph.selection = .None
     eph.focus_owner = .None
@@ -681,7 +683,8 @@ pub fn Scene.release_occluded<Msg>(mut w: Scene<Msg>) -> bool {
 }
 
 /// Gives the focus back to what had it before a shade came over it, once the shade is gone. Whatever has the
-/// focus by then, or is waiting for it, keeps it. Call after `commit` and `release_occluded`.
+/// focus by then, or is waiting for it, keeps it. After a secret field only another one gets it: the rest of
+/// what is being typed must not end up in plain sight, or press a button. Call after `commit` and `release_occluded`.
 @budget(max_heap_allocs: 0)
 fn Scene.uncover_focus<Msg>(mut w: Scene<Msg>) {
     let at: u64 = 4u64
@@ -691,12 +694,25 @@ fn Scene.uncover_focus<Msg>(mut w: Scene<Msg>) {
         let id = ui.Id { bits: owner.key }
         if w.authority.right(owner.key) is .Some(r) && r.enabled && r.target.owner == owner {
             if ui.engine.focus_occluded(w.slab.v.decl, w.slab.shown, id) { return }
-            if w.eph.focus.is_none() && w.pending_focus is .None && w.routing.staged.focus is .None { w.pending_focus = .Some(r.target) }
+            if w.eph.focus.is_none() && w.pending_focus is .None && w.routing.staged.focus is .None
+                && (w.eph.secret_focus.is_none() || w.is_secret_field(id)) { w.pending_focus = .Some(r.target) }
         }
         // Gone with its page, or another has the focus: nothing is owed any more.
         w.eph.covered[at] = .None
     }
 }
+
+/// Whether `id` is a field that shows dots, of the toolkit (`secret_field`) or described as one by the app.
+@budget(max_heap_allocs: 0)
+fn Scene.is_secret_field<Msg>(w: Scene<Msg>, id: ui.Id) -> bool {
+    if id.is_none() { return false }
+    for f in w.slab.v.fields { if f.id == id { return f.secret is .Some(_) || ui.engine.is_secure_node(w.slab.v.decl, f.node) } }
+    if w.slab.v.decl.find(id) is .Some(node) { ui.engine.is_secure_node(w.slab.v.decl, node) } else { false }
+}
+
+/// The app took the focus away: nothing is owed to what a shade covers.
+@budget(max_heap_allocs: 0)
+fn Scene.forget_covered<Msg>(mut w: Scene<Msg>) { w.eph.covered = [Option<ui.authority.Owner>.None; 4] }
 
 /// Remove capture, hover and focus synchronously (unmounted/retired or occluded
 /// by an active modal backdrop). Prefer `release_unmounted` before `commit` and
