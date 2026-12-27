@@ -607,10 +607,13 @@ test "an alert's answer comes after what was typed before it, once, and an old a
         shown(mut r, s)
         r.system.alert_done = true
         let now = r.system.alert_rev
+        // Not for a button that may be pressed now, either.
+        s.typed = "DELETE"
+        r.system.out.clear()
         r.sh.clear()
         a_declare(s, mut r.sh)
         reconcile_alert(mut r)
-        assert r.system.alert_rev == now && r.system.alert_done
+        assert r.system.alert_rev == now && r.system.alert_done && r.system.out.is_empty()
     }
 }
 

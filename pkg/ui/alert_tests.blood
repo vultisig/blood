@@ -73,6 +73,8 @@ test "the stand-in for an alert is answered by its buttons, its keys and nothing
     r.press(panel().child("words").child("field"))
     r.send(.Commit { text: "DELETE" })
     assert r.s.typed == "DELETE"
+    r.send(.Key { key: .Enter })
+    assert r.s.got.len() == 1u64
     r.press(buttons.child("b0"))
     assert r.s.got.len() == 2u64 && r.s.got[1u64] == .Deleted
     r.send(.Key { key: .Escape })
