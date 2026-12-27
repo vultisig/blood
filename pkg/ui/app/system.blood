@@ -63,8 +63,13 @@ struct SystemState<Msg> {
     rev: u32 = 0u32
     bar_rev: u32 = 0u32
     status_rev: u32 = 0u32
-    /// Window, `SYS_TAKES_*`, and whether the view under the drag takes it.
-    accepts: Vec<(u64, u8, bool)> = []
+    /// Window, `SYS_TAKES_*`, and whether the view under the drag takes it, as last said of this drag.
+    accepts: Vec<(u64, u8, Option<bool>)> = []
+    /// Windows over which files moved, and that they left or were dropped on, among the events being routed.
+    drag_over: Vec<u64> = []
+    drag_gone: Vec<u64> = []
+    /// The window whose `View.on_drag` got a motion the app has not declared anything for yet; 0 for none.
+    moved: u64 = 0u64
     /// Set once the carried item was let go or given up, until the app stops declaring it.
     carry_over: bool = false
     /// An event of the runner's own to route next, with its window's sequence id.
@@ -437,6 +442,7 @@ fn retire_system<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.Window
 }
 
 priv fn reconcile_carry<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    r.system.moved = 0u64
     let on = !r.sh.system.carry.is_empty()
     if !on { r.system.carry_over = false }
     let wi: u64 = 0u64
@@ -474,6 +480,13 @@ fn next_routed<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> Option<(u64, ui.
     let quits = ev.kind == ui.engine.EV_BLUR
     if !(moves || drops || quits) { return .Some((seq, ev)) }
     let .Some(ix) = find_live_seq(r, seq) else { return .Some((seq, ev)) }
+    // A quick hand: the motion that began the drag and the release came together, and the app is yet to
+    // say what it carries. The release waits for the turn after that.
+    if drops && r.system.moved == seq && r.live[ix].sh.core.carry.is_empty() {
+        r.system.moved = 0u64
+        r.ev_i -= 1u64
+        return .None
+    }
     if r.live[ix].sh.core.carry.is_empty() || r.system.carry_over { return .Some((seq, ev)) }
     if moves {
         r.system.next_ev = .Some((seq, carry_event(ui.engine.DROP_OVER, ev.a, ev.b, ev.t_ns)))
@@ -652,28 +665,40 @@ priv fn reconcile_accepts<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<Wi
             if want != 0u8 { r.system.out.push(want) }
             let _ = ui.WindowHost.system_set(r.live[wi].sh.host_handle(), ui.engine.SYS_ACCEPT_FILES, r.system.out.view_of())
             if at is .Some(j) { let _ = vec_swap_remove_opt(mut r.system.accepts, j) }
-            if want != 0u8 { r.system.accepts.push((seq, want, false)) }
+            if want != 0u8 { r.system.accepts.push((seq, want, .None)) }
         }
         wi += 1u64
     }
 }
 
-/// Tells the desktop whether the view under the dragged files takes them, and overwrites pictures
-/// that were dropped where none did.
+/// Tells the desktop whether the view under the dragged files takes them, once for each drag and when
+/// it changes, and overwrites pictures that were dropped where none did.
 fn send_drop_verdict<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) needs { ui.WindowHost } {
     if ix >= r.live.len() { return }
     for p in r.live[ix].session.scene.eph.pictures_lost { p.forget() }
     r.live[ix].session.scene.eph.pictures_lost.clear()
     let takes = r.live[ix].session.scene.eph.files_over is .Some(_) && !r.live[ix].session.scene.eph.files_item
     let seq = r.live[ix].seq
+    let (over, gone) = (has_seq(r.system.drag_over, seq), has_seq(r.system.drag_gone, seq))
     for j in 0u64..r.system.accepts.len() {
-        if r.system.accepts[j].0 == seq && r.system.accepts[j].2 != takes {
-            r.system.accepts[j] = (seq, r.system.accepts[j].1, takes)
+        if r.system.accepts[j].0 != seq { continue }
+        if gone { r.system.accepts[j] = (seq, r.system.accepts[j].1, .None) }
+        if over && r.system.accepts[j].2 != .Some(takes) {
+            r.system.accepts[j] = (seq, r.system.accepts[j].1, .Some(takes))
             r.system.out.clear()
             r.system.out.push(if takes { 1u8 } else { 0u8 })
             let _ = ui.WindowHost.system_set(r.live[ix].sh.host_handle(), ui.engine.SYS_DROP_VERDICT, r.system.out.view_of())
         }
     }
+}
+
+priv fn has_seq(all: Vec<u64>, seq: u64) -> bool { for x in all { if x == seq { return true } }; false }
+
+/// Notes what an event about to be routed says of a drag. After [[send_drop_verdict]] it is forgotten.
+fn note_drag<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, seq: u64, ev: ui.engine.HostEvent) {
+    if ev.kind != ui.engine.EV_DROP { return }
+    if (ev.mods & 3u32) == ui.engine.DROP_OVER { if !has_seq(r.system.drag_over, seq) { r.system.drag_over.push(seq) } }
+    else if !has_seq(r.system.drag_gone, seq) { r.system.drag_gone.push(seq) }
 }
 
 /// Reads everything the desktop has queued for the app.

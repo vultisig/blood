@@ -2137,6 +2137,8 @@ priv fn finish_routing<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.R
             send_drop_verdict(mut r, ix)
             ix += 1u64
         }
+        r.system.drag_over.clear()
+        r.system.drag_gone.clear()
         let _ = prune_carried_changes(mut r)
         queue_carried_changes(mut r)
         queue_window_changes(mut r)
@@ -2237,8 +2239,10 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
             queue_window_change_for(mut r, ix)
         }
         r.live[ix].sh.frames.enter(.Update)
+        note_drag(mut r, seq, ev)
         let (rd, pump) = ui.engine.RouteDriver.begin_step(mut r.live[ix].sh, ev, mut r.live[ix].session.scene)
         r.live[ix].sh.frames.leave()
+        if ev.kind == ui.engine.EV_MOVE && r.live[ix].session.scene.eph.drag is .Some(_) { r.system.moved = seq }
         if !(pump is .Done) {
             r.route = move rd
             r.cur_slot = ix

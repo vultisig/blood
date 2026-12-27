@@ -162,6 +162,24 @@ test "the Mac host fades a slot with its box, lets nothing reach it while it lea
     }
 }
 
+test "the Mac host takes a drop let go at once, through what lies over the page, and starts a drag with the press, not with whatever came last" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let inc = std.sys.Fs.read_text("pkg/ui/mac/system_mac.inc")?
+        assert inc.contains("return s && (s->drop_takes || !s->drop_known) ? NSDragOperationCopy : NSDragOperationNone;")
+        assert inc.contains("                s->drop_known = true;\n")
+        for (name, n) in [("SYS_HANDS_DRAGS_ON\n", 2u64), ("NSEvent *e = g_sys_press;", 2u64), ("isKindOfClass:[UiMetalView class]]) return N", 2u64), ("[self sysNewDrag];", 3u64)] {
+            let k = 0u64
+            for line in inc.lines() { if "$line\n".contains(name) && !line.contains("#define") { k += 1u64 } }
+            assert "$name $k" == "$name $n"
+        }
+        assert !inc.contains("= [NSApp currentEvent]")
+        // Everything that can lie over the page, whenever it comes and whenever the app changes its mind.
+        assert inc.contains("        sys_take_drags(s, box);\n") && inc.contains("if (s->overlay_metal_view) sys_take_drags(s, s->overlay_metal_view);")
+        assert inc.contains("for (NSNumber *slot in s->surface_boxes) sys_take_drags(s, s->surface_boxes[slot]);")
+        assert std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?.contains("        sys_take_drags(s, fresh);\n")
+    }
+}
+
 test "a countdown crosses as the hosts read it" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         if std.os.target_os() == 2u8 { return }
