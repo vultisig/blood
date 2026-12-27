@@ -336,7 +336,7 @@ test "VolatileLoad and VolatileStore append after BufPushWithinCap on the same w
 }
 
 test "LayoutQuery.FieldOffset preserves Size/Align wire bytes, round-trips, and leaves field index unremapped" {
-    assert WIRE_VERSION == 31
+    assert WIRE_VERSION == 32
     let sz_b = std.buf.new<u8>()
     let al_b = std.buf.new<u8>()
     bind.Pack.pack(LayoutQuery.Size, mut sz_b)
