@@ -1418,6 +1418,8 @@ priv fn flush_ime(mut sh: ui.Window) needs { ui.WindowHost } {
         sh.core.cancel_ime = false
         sh.core.ime_dirty = sh.core.ime_cursor.active != 0u32
     }
+    // The caret's offsets count in this part of the text: in another part the same ones are another place.
+    let other_part = sh.core.ime_text_dirty
     if sh.core.ime_text_dirty {
         // Before the caret, whose offsets count in it. Hosts that have no use for it answer 0.
         let _ = ui.WindowHost.system_set(sh.core.host_handle(), ui.engine.SYS_FIELD_TEXT, sh.core.ime_text.view_of())
@@ -1425,7 +1427,7 @@ priv fn flush_ime(mut sh: ui.Window) needs { ui.WindowHost } {
     }
     if sh.core.ime_dirty && sh.set_ime_cursor(sh.ime_to_send()) {
         sh.core.ime_dirty = false
-        if ui.engine.caret_moved(sh.core.ime_sent, sh.core.ime_cursor) { let _ = ui.WindowHost.system_set(sh.core.host_handle(), ui.engine.SYS_CARET_MOVED, []) }
+        if ui.engine.caret_moved(sh.core.ime_sent, sh.core.ime_cursor, other_part) { let _ = ui.WindowHost.system_set(sh.core.host_handle(), ui.engine.SYS_CARET_MOVED, []) }
         sh.core.ime_sent = sh.core.ime_cursor
     }
 }

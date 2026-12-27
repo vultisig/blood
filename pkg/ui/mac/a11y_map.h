@@ -135,6 +135,15 @@ static inline bool ui_ax_is_shown(const UiA11yNode *nodes, uint64_t count, uint6
     return true;
 }
 
+// ---- the caret ----
+
+// The action that puts a caret, or a selection's end, at a place of a text of `units`.
+static inline uint32_t ui_ax_place_event(uint32_t action, uint64_t place, uint64_t units) {
+    if (place > units) place = units;
+    if (place > UI_A11Y_ACT_ROW_MAX) place = UI_A11Y_ACT_ROW_MAX;
+    return action | ((uint32_t)place << UI_A11Y_ACT_ROW_SHIFT);
+}
+
 // ---- rows that are not built ----
 
 // Above this many rows only the built ones and their neighbours are listed.
