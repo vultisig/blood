@@ -192,6 +192,8 @@ pub struct ShellCore {
     /// The focused field's text as the host's input method was last told it.
     ime_text: Vec<u8>
     ime_text_dirty: bool = false
+    /// The caret as the host was last told it.
+    ime_sent: ui.ImeCursor = ui.ImeCursor.inactive()
     a11y_updates: u64
     last_kind: ui.engine.FrameKind
     /// Flags passed to the most recent `WindowHost.present_frame` submission.
@@ -308,6 +310,12 @@ pub fn ShellCore.close_host(mut c: ui.engine.ShellCore) -> bool needs { ui.Windo
 /// Read-only view of the opaque generation-tagged host handle (`0` when headless or closed).
 @budget(max_heap_allocs: 0)
 pub fn ShellCore.host_handle(c: ui.engine.ShellCore) -> u64 { c.handle }
+
+/// Whether caret or selection moved inside a plain field. Of a secret field nothing is said.
+@budget(max_heap_allocs: 0)
+fn caret_moved(was: ui.ImeCursor, now: ui.ImeCursor) -> bool {
+    was.active == 1u32 && now.active == 1u32 && (was.sel_start != now.sel_start || was.sel_end != now.sel_end)
+}
 
 /// Longer texts are not told: no input method needs a page to convert a word.
 pub const IME_TEXT_MAX: u64 = 4096

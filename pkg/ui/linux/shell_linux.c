@@ -5,6 +5,10 @@
 // wayland_linux.c (Wayland xdg-shell + text-input-v3) and x11_linux.c (XCB + RandR).
 #define _POSIX_C_SOURCE 200809L
 #include "ui_linux.h"
+#if UI_LINUX_HAS_SHELL
+static uint64_t linux_forget_texts(uint64_t host);
+#define UI_SYSTEM_FORGET_TEXTS linux_forget_texts
+#endif
 #include "../ui_ime.h"
 #include "../ui_inbox.h"
 #include "../ui_system.h"
@@ -1275,6 +1279,24 @@ static void *linux_ensure_buf(void *ptr, size_t *cap, size_t need, size_t elem_s
     return grown;
 }
 
+// Room for `need` bytes of the frame's text behind the `used` that are there.
+static bool linux_ensure_text(LinuxShell *s, size_t used, size_t need) {
+    if (need <= s->icon_text_cap) return true;
+    size_t next = s->icon_text_cap ? s->icon_text_cap : 256u;
+    while (next < need) {
+        if (next > SIZE_MAX / 2u) { next = need; break; }
+        next *= 2u;
+    }
+    uint8_t *grown = malloc(next);
+    if (!grown) return false;
+    if (used > 0u) memcpy(grown, s->icon_text, used);
+    if (used > 0u) ui_ime_wipe(s->icon_text, used);
+    free(s->icon_text);
+    s->icon_text = grown;
+    s->icon_text_cap = next;
+    return true;
+}
+
 static bool linux_utf8_valid(const uint8_t *s, size_t len) {
     return ui_utf8_clamp(s, len, len) == len;
 }
@@ -1545,9 +1567,7 @@ static void linux_lower_icons(
         s->icon_runs = nr;
 
         if (gl > 0u) {
-            uint8_t *nt = (uint8_t *)linux_ensure_buf(s->icon_text, &s->icon_text_cap, out_tlen + gl, 1u);
-            if (!nt) break;
-            s->icon_text = nt;
+            if (!linux_ensure_text(s, copied_text ? out_tlen : 0u, out_tlen + gl)) break;
         }
 
         if (need_synth_clip) {
@@ -1574,6 +1594,7 @@ static void linux_lower_icons(
             tr.byte_off = (uint32_t)out_tlen;
             tr.byte_len = (uint32_t)gl;
             out_tlen += gl;
+            s->icon_text_len = out_tlen;
         }
         s->icon_runs[ic_out++] = tr;
     }
@@ -1697,6 +1718,9 @@ static uint64_t present_scene(
         eff_strokes, eff_sn, eff_images, eff_in, eff_clips, eff_cn, (float)sidebar_w_milli / 256.0f
     );
     linux_oob_filter_free(&oob_owned);
+    // The frame's text went in there with the characters of the secrets it shows.
+    ui_linux_wipe(s->icon_text, s->icon_text_len);
+    s->icon_text_len = 0u;
     // No frame, no commit: the compositor will never answer this request.
     if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
     if (us > 0) s->wl_scale_pending = false;
@@ -1824,6 +1848,23 @@ static int cmp_u64(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+// Drops the words that this window's text caches hold. On the thread that presents, between two frames.
+static uint64_t linux_forget_texts(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead) return 0uLL;
+    if (s->gpu) ui_text_forget_words(ui_gpu_text(s->gpu));
+    ui_text_forget_measured();
+#if UI_LINUX_HAS_TEXT_INPUT
+    // Behind what is being composed now lies what was composed before.
+    pthread_mutex_lock(&s->mu);
+    ui_linux_wipe(s->ime_preedit + s->ime_preedit_len, sizeof(s->ime_preedit) - s->ime_preedit_len);
+    ui_linux_wipe(s->ti_preedit_pend + s->ti_preedit_pend_len, sizeof(s->ti_preedit_pend) - s->ti_preedit_pend_len);
+    ui_linux_wipe(s->ti_commit_pend + s->ti_commit_pend_len, sizeof(s->ti_commit_pend) - s->ti_commit_pend_len);
+    pthread_mutex_unlock(&s->mu);
+#endif
+    return 1uLL;
+}
+
 static void destroy_shell(LinuxShell *s, bool save_png) {
     if (!s) return;
     if (save_png && s->kind == UI_SURFACE_HEADLESS && s->gpu && !s->headless_daemon && s->png_path) {
@@ -1867,6 +1908,8 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
     free(s->icon_text);
     free(s->icon_clips);
     if (s->mu_init) pthread_mutex_destroy(&s->mu);
+    ui_text_forget_measured();
+    ui_linux_wipe(s, sizeof(*s)); // What was composed and committed.
     free(s);
 }
 

@@ -29,6 +29,13 @@ struct UiLinuxA11y {
     char              title[256];
 };
 
+// The words of an element that is gone or says something else.
+static void drop_words(char *s) {
+    if (!s) return;
+    ui_linux_wipe(s, strlen(s));
+    free(s);
+}
+
 static char *dup_utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, uint32_t len) {
     if (!bytes || len == 0u) return NULL;
     uint64_t start = (uint64_t)at;
@@ -138,8 +145,8 @@ bool ui_linux_a11y_update(
         if (ix >= 0) {
             uint32_t u = (uint32_t)ix;
             format_node_path(path, sizeof(path), a->entries[u].node.parent);
-            free(a->entries[u].label);
-            free(a->entries[u].value);
+            drop_words(a->entries[u].label);
+            drop_words(a->entries[u].value);
             a->entries[u] = a->entries[a->len - 1u];
             a->len--;
             (void)emit_atspi_signal(a->bus, path, "ChildrenChanged", "remove", (dbus_int32_t)u, 0);
@@ -172,8 +179,8 @@ bool ui_linux_a11y_update(
         bool was_checked = !added && (e->node.flags & UI_A11Y_FLAG_CHECKED) != 0u;
         bool was_mixed = !added && !was_checked && e->value && strcmp(e->value, "mixed") == 0;
         bool is_checked = (n->flags & UI_A11Y_FLAG_CHECKED) != 0u;
-        free(e->label);
-        free(e->value);
+        drop_words(e->label);
+        drop_words(e->value);
         e->node = *n;
         e->label = dup_utf8_slice(text_bytes, text_len, n->label_at, n->label_len);
         e->value = dup_utf8_slice(text_bytes, text_len, n->value_at, n->value_len);
@@ -223,15 +230,15 @@ bool ui_linux_a11y_announce(UiLinuxA11y *a, const uint8_t *text, uint64_t text_l
     if (!msg) return false;
     bool sent = emit_atspi_signal(a->bus, "/org/a11y/atspi/accessible/root", "Announcement", msg, polite ? 1 : 2, 0);
     if (sent) dbus_connection_flush(a->bus);
-    free(msg);
+    drop_words(msg);
     return sent;
 }
 
 void ui_linux_a11y_destroy(UiLinuxA11y *a) {
     if (!a) return;
     for (uint32_t i = 0; i < a->len; i++) {
-        free(a->entries[i].label);
-        free(a->entries[i].value);
+        drop_words(a->entries[i].label);
+        drop_words(a->entries[i].value);
     }
     free(a->entries);
     if (a->bus) dbus_connection_unref(a->bus);

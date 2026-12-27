@@ -68,6 +68,8 @@ bool       ui_mac_a11y_update(
     const uint8_t *text_bytes, uint64_t text_len,
     uint64_t focus_id, bool focus_changed
 );
+// The caret or the selection of the focused plain field moved: VoiceOver then asks what is there.
+bool       ui_mac_a11y_caret_moved(UiMacA11y *a);
 bool       ui_mac_a11y_announce(UiMacA11y *a, const uint8_t *text, uint64_t text_len, bool polite);
 void       ui_mac_a11y_reset_cursor_rects(UiMacA11y *a);
 void       ui_mac_a11y_set_cursor_override(UiMacA11y *a, bool active);
@@ -121,6 +123,7 @@ void     ui_metal_release_image(UiMetal *m, uint32_t image);
 bool     ui_metal_set_external(UiMetal *m, uint32_t slot, uint32_t kind, void *object, uint32_t flags);
 bool     ui_metal_upload_external(UiMetal *m, uint32_t slot, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes, uint32_t order);
 bool     ui_metal_clear_external(UiMetal *m, uint32_t slot);
+void     ui_metal_forget_texts(UiMetal *m);
 uint64_t ui_metal_evict_icon(UiMetal *m, const uint8_t *key, uint64_t key_len);
 void     ui_metal_set_icon_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx);
 void     ui_metal_set_shader_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx);

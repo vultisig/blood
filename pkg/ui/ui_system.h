@@ -28,7 +28,7 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 
 // Taken numbers. Add a new one here first, in the range of its topic; `set` and `get` share them.
 //   Keys    1..31  system: 1..14 set, 16..21 get; 15 and 22..31 are free
-//           32..63 accessibility and input: 32
+//           32..63 accessibility and input: 32, 33
 //           64..95 frame recorder: 64..67
 //           96..127 motion that the host carries out: 96
 //   Records (UI_SYS_EV_*) 1..10
@@ -57,6 +57,8 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_DATE_FIELD    14u // u32 slot, u32 year, u32 month, u32 day, str label; the slot alone takes it away
 #define UI_SYS_FIELD_TEXT    32u // UTF-8: the focused field's text, for the input method; never a secure field's
 #define UI_SYS_FIELD_TEXT_MAX 4096u
+#define UI_SYS_FORGET_TEXTS  34u // no data: drop the words that the text caches hold
+#define UI_SYS_CARET_MOVED   33u // no data: caret or selection of the focused field moved, for a screen reader; never a secret field's
 
 // Keys of blood_ui_system_get: returns the full length, and copies only when `cap` holds it all.
 #define UI_SYS_NEXT_EVENT 16u // taken off the queue once copied
@@ -395,6 +397,7 @@ static inline bool ui_system_check(uint64_t key, const uint8_t *data, uint64_t l
     UiSysReader r = ui_sys_reader(data, len);
     if (r.bad) return false;
     if (key == UI_SYS_FIELD_TEXT) return len <= UI_SYS_FIELD_TEXT_MAX;
+    if (key == UI_SYS_CARET_MOVED || key == UI_SYS_FORGET_TEXTS) return len == 0u;
     if (len == 0u) return (key >= UI_SYS_MENU_BAR && key <= UI_SYS_FOCUS_SURFACE) || key == UI_SYS_FRAME_LOG || key == UI_SYS_SPINS;
     // A name for the user's settings: letters, digits, '.', '-' and '_'.
     if (key == UI_SYS_FRAME_NAME) {
@@ -869,8 +872,12 @@ uint64_t blood_ui_system_get(uint64_t host, uint64_t key, uint8_t *out, uint64_t
 
 #ifndef UI_SYSTEM_HAS_PLATFORM
 // Linux and Windows have no native half yet: every request answers 0, and no event is ever queued.
+// A host whose text caches can be emptied names the function that does it.
 static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_t *data, uint64_t len) {
     (void)host; (void)key; (void)data; (void)len;
+#ifdef UI_SYSTEM_FORGET_TEXTS
+    if (key == UI_SYS_FORGET_TEXTS) return UI_SYSTEM_FORGET_TEXTS(host);
+#endif
     return 0u;
 }
 static bool ui_system_platform_look(uint32_t *bits_out) { (void)bits_out; return false; }

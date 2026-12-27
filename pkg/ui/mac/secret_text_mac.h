@@ -1,4 +1,4 @@
-// Core Text lines of a secret for metal_mac.m (macOS only): the strings made here are wiped when
+// Strings of words on the screen, and Core Text lines of them (macOS only): the strings made here are wiped when
 // they are freed. What Core Text allocates for itself while it shapes is out of reach.
 #pragma once
 #include <CoreFoundation/CoreFoundation.h>
@@ -29,6 +29,10 @@ static void *mac_wiped_realloc(void *p, CFIndex size, CFOptionFlags hint, void *
     return q;
 }
 
+static inline void *mac_wiped_grow(void *p, size_t size) {
+    return p ? mac_wiped_realloc(p, (CFIndex)size, 0u, NULL) : malloc(size);
+}
+
 // Never released: objects point at it. NULL, the default allocator, only when out of memory.
 static CFAllocatorRef mac_wiped_allocator(void) {
     static CFAllocatorRef one;
@@ -41,10 +45,10 @@ static CFAllocatorRef mac_wiped_allocator(void) {
 }
 
 // Both objects from the one allocator: with another, the attributed string would copy the text.
-static CFStringRef mac_secret_string(const uint8_t *text, uint64_t len) {
+static inline CFStringRef mac_secret_string(const uint8_t *text, uint64_t len) {
     return CFStringCreateWithBytes(mac_wiped_allocator(), text, (CFIndex)len, kCFStringEncodingUTF8, false);
 }
 
-static CFAttributedStringRef mac_secret_attributed(CFStringRef str, CFDictionaryRef attrs) {
+static inline CFAttributedStringRef mac_secret_attributed(CFStringRef str, CFDictionaryRef attrs) {
     return CFAttributedStringCreate(mac_wiped_allocator(), str, attrs);
 }

@@ -97,12 +97,14 @@ pub fn Role.basic(r: ui.engine.Role) -> ui.engine.Role {
 priv fn declared_role(raw: u32) -> Option<ui.engine.Role> {
     match raw {
         0u32 => .Some(.Group)
+        1u32 => .Some(.Grid)
         2u32 => .Some(.ScrollView)
         3u32 => .Some(.List)
         4u32 => .Some(.ListItem)
         5u32 => .Some(.Heading)
         6u32 => .Some(.Label)
         7u32 => .Some(.Button)
+        8u32 => .Some(.TextField)
         9u32 => .Some(.Switch)
         10u32 => .Some(.Dialog)
         12u32 => .Some(.RadioButton)
@@ -272,6 +274,21 @@ priv fn clear_tree(mut t: ui.engine.SemTree) {
     t.nodes.clear()
     t.ids.clear()
     t.bytes.clear()
+}
+
+/// Overwrites the texts of the tree before this one and what this one's block still holds of others.
+fn Access.wipe_old_texts(mut a: ui.engine.Access) {
+    std.crypto.Wipe.wipe_in_place(mut a.was.bytes)
+    clear_tree(mut a.was)
+    a.was.index.fill(a.was.ids)
+    std.crypto.wipe_spare(mut a.curr.bytes)
+}
+
+fn Access.wipe_all_texts(mut a: ui.engine.Access) {
+    a.wipe_old_texts()
+    std.crypto.Wipe.wipe_in_place(mut a.curr.bytes)
+    clear_tree(mut a.curr)
+    seal(mut a.curr)
 }
 
 priv fn seal(mut t: ui.engine.SemTree) { t.index.fill(t.ids) }
@@ -797,6 +814,16 @@ priv fn a11y_node_area(
     }
 }
 
+/// What is told of a node whose height would say how much it holds (`MARK_IN_VIEW`): the part inside
+/// its clip and the window. Scrolled out of view it is one row high, so that it can still be reached.
+@budget(max_heap_allocs: 0)
+fn a11y_part_in_view(clip: ui.Rect, area: ui.Rect, row_h: f32, vh: f32) -> ui.Rect {
+    let window = ui.Rect.new(area.x, 0.0, area.w, vh)
+    let seen = ui.engine.clip_to(window, if ui.engine.is_no_clip(clip) { area } else { ui.engine.clip_to(clip, area) })
+    if seen.w > 0.0 && seen.h > 0.0 { return seen }
+    ui.Rect.new(area.x, area.y, area.w, std.num.min<f32>(area.h, row_h))
+}
+
 /// Hash of which declared nodes are visible this frame, so a paint-only frame
 /// that fades/clips/covers a control rebuilds the tree without repainting layout.
 @budget(max_heap_allocs: 0)
@@ -1020,6 +1047,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         let is_image = false
         let is_secure = false
         let is_combined = false
+        let rows = Option<(f32, f32)>.None
         let said_role = Option<ui.engine.Role>.None
         let said_name = Option<(u32, u32)>.None
         let help = (0u32, 0u32)
@@ -1084,6 +1112,8 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                     tag = (mk.value_at, mk.value_len)
                 } else if mk.extra == MARK_LEVEL {
                     level = mk.aux0
+                } else if mk.extra == MARK_IN_VIEW {
+                    rows = .Some((std.f32.from_bits(mk.aux0), std.f32.from_bits(mk.aux1)))
                 } else if mk.extra == MARK_COMBINE {
                     is_combined = is_container(k)
                 } else if mk.extra == MARK_ACTIONS {
@@ -1204,7 +1234,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         let pending_ix: u32 = ui.NO_NODE
         if role is .Some(value) {
             let p = decl.parent[i]
-            let r = area
+            let r = if rows is .Some((row_h, vh)) { a11y_part_in_view(shown.clip[i], area, row_h, vh) } else { area }
             let (sem_parent, o) = if p == ui.NO_NODE {
                 (ui.Id.none(), ui.Rect.zero())
             } else if i >= origins.overflow_until {
@@ -1512,7 +1542,7 @@ priv fn pack_bytes(mut dst: Vec<u8>, src: Vec<u8>, at: u32, len: u32) -> (u32, u
         return (0u32, 0u32)
     }
     let start = dst_len.to_u32()
-    dst.reserve(n)
+    std.crypto.reserve_wiping(mut dst, n)
     std.buf.copy_from_slice(mut dst.items, dst_len, src, from, n)
     (start, len)
 }

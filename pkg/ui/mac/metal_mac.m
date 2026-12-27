@@ -1111,7 +1111,7 @@ static void txb_frame_cache_clear(UiMetal *m) {
     os_unfair_lock_lock(&m->txb_frame_mu);
     for (uint32_t i = 0; i < CTFRAME_CACHE_SIZE; i++) {
         if (m->txb_frames[i].frame) CFRelease(m->txb_frames[i].frame);
-        if (m->txb_frames[i].text) free(m->txb_frames[i].text);
+        if (m->txb_frames[i].text) mac_wiped_free(m->txb_frames[i].text, NULL);
         m->txb_frames[i] = (CTFrameCacheEntry){ 0 };
     }
     os_unfair_lock_unlock(&m->txb_frame_mu);
@@ -1131,14 +1131,19 @@ static void evict_cached_fonts_locked(UiMetal *m, uint8_t face) {
     m->font_count = kept;
 }
 
+static void clear_widths(UiMetal *m) {
+    os_unfair_lock_lock(&m->width_mu);
+    memset(m->width_cache, 0, sizeof(m->width_cache));
+    __asm__ __volatile__("" : : "r"(m->width_cache) : "memory"); // Keeps the store.
+    m->width_gen++;
+    os_unfair_lock_unlock(&m->width_mu);
+}
+
 // Clears shaped frame/width caches and schedules a glyph-atlas/label/cp_glyph reset next frame.
 // Caller must not hold font_mu.
 static void invalidate_face_caches(UiMetal *m) {
     txb_frame_cache_clear(m);
-    os_unfair_lock_lock(&m->width_mu);
-    memset(m->width_cache, 0, sizeof(m->width_cache));
-    m->width_gen++;
-    os_unfair_lock_unlock(&m->width_mu);
+    clear_widths(m);
     atomic_fetch_or_explicit(&m->atlas_reset_bits, ATLAS_RESET_OTHER, memory_order_release);
 }
 
@@ -1407,7 +1412,7 @@ static void txb_frame_cache_store(UiMetal *m, const uint8_t *text, uint32_t len,
     }
     CTFrameCacheEntry *dst = &m->txb_frames[slot];
     if (dst->frame) CFRelease(dst->frame);
-    if (dst->text) free(dst->text);
+    if (dst->text) mac_wiped_free(dst->text, NULL);
     CFRetain(frame);
     *dst = (CTFrameCacheEntry){
         .hash = h, .width_milli = width_milli, .height_milli = height_milli,
@@ -2485,18 +2490,31 @@ uint32_t ui_metal_test_overlay_state(UiMetal *m) {
 }
 #endif
 
-static void clear_font_ids(UiMetal *m) {
-    // This is the render-thread reset after a face rebind or scale change,
-    // and also runs on teardown. No line may outlive its font generation.
+static void clear_labels(UiMetal *m) {
     for (size_t s = 0; s < LABEL_SETS; s++) {
         for (size_t i = 0; i < LABEL_WAYS; i++) {
             Label *l = &m->labels[s][i];
             if (l->line) CFRelease(l->line);
             if (l->trunc) CFRelease(l->trunc);
-            free(l->bytes);
+            mac_wiped_free(l->bytes, NULL);
         }
     }
     memset(m->labels, 0, sizeof(m->labels));
+}
+
+// Drops the words that the caches hold: shaped labels and paragraphs, measured widths. The atlas
+// stays: single glyphs, in no order of a text. On the thread that renders, between two frames.
+void ui_metal_forget_texts(UiMetal *m) {
+    if (!m) return;
+    clear_labels(m);
+    txb_frame_cache_clear(m);
+    clear_widths(m);
+}
+
+static void clear_font_ids(UiMetal *m) {
+    // This is the render-thread reset after a face rebind or scale change,
+    // and also runs on teardown. No line may outlive its font generation.
+    clear_labels(m);
     if (m->cp_glyphs) {
         memset(m->cp_glyphs, 0, (size_t)CP_GLYPH_SETS * CP_GLYPH_WAYS * sizeof(CpGlyphEntry));
     }
@@ -3455,7 +3473,7 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
         // Own the key before touching CoreText: an allocation failure just skips the cache.
         if (slot->cap < len) {
             uint32_t cap = len < 32u ? 32u : len;
-            uint8_t *grown = (uint8_t *)realloc(slot->bytes, cap);
+            uint8_t *grown = (uint8_t *)mac_wiped_grow(slot->bytes, cap);
             if (grown) { slot->bytes = grown; slot->cap = cap; } else { slot = NULL; }
         }
     }
@@ -3463,12 +3481,12 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
     // The caller lends its text only until present returns. A cached CTLine
     // may keep its attributed string, so it needs a copy even on ASCII input.
     CFStringRef str = secret ? mac_secret_string(text, len) : slot
-        ? CFStringCreateWithBytes(NULL, text, len, kCFStringEncodingUTF8, false)
+        ? mac_secret_string(text, len)
         : CFStringCreateWithBytesNoCopy(NULL, text, len, kCFStringEncodingUTF8, false, kCFAllocatorNull);
     if (!str) return NULL;
     CFDictionaryRef attrs = font_attrs_for_ctfont(m, font);
     CFAttributedStringRef astr = !attrs ? NULL
-        : secret ? mac_secret_attributed(str, attrs) : CFAttributedStringCreate(NULL, str, attrs);
+        : secret || slot ? mac_secret_attributed(str, attrs) : CFAttributedStringCreate(NULL, str, attrs);
     CTLineRef line = astr ? CTLineCreateWithAttributedString(astr) : NULL;
     if (line && __builtin_expect(m->trace.enabled, 0)) m->trace.cur.line_builds++;
 #ifdef UI_METAL_TEST
@@ -3810,8 +3828,7 @@ static bool shape_runs_to_glyphs(
             if (!frame) {
                 // The caller lends its text only until present returns. A cached CTFrame
                 // keeps its attributed string, so it needs an owning copy even on ASCII input.
-                CFStringRef str = CFStringCreateWithBytes(NULL, run_text, run_len,
-                                                          kCFStringEncodingUTF8, false);
+                CFStringRef str = mac_secret_string(run_text, run_len);
                 if (!str) continue;
                 // Match Blood layout's line box: ascent + descent + leading (1.0x metric
                 // height) with no paragraph spacing. CoreText's natural line height rounds up,
@@ -7240,6 +7257,7 @@ void ui_metal_destroy(UiMetal *m) {
         m->icon_mu_init = false;
     }
     clear_font_ids(m);
+    clear_widths(m);
     free(m->cp_glyphs);
     m->cp_glyphs = NULL;
     for (uint32_t i = 0; i < m->font_count; i++) {

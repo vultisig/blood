@@ -508,3 +508,130 @@ test "a box that reads as one does not tell how long a secret in it is" {
         app.store.close()
     }
 }
+
+// ---- boxes that take input but are no stop ----
+
+priv fn stops_draw(_s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        for i in 0u64..2u64 {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 30.0 } }) { mut v => v.button("b", "Row", .Row { row: i }) }
+            v.on_input { move e => match e.kind { .Wheel { dy: _, .. } => ui.Reply.Send(Msg.Menu), _ => ui.Reply.Pass } }
+            if i == 0u64 { v.no_tab_stop() }
+        }
+    }
+}
+
+test "Tab passes over a box that says so, both ways, and it still takes the wheel and the focus" {
+    let app = app_of(1)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 100.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, stops_draw)
+    let r = root()
+    let order: [ui.Id; 3] = [r.index(0u64).child("b"), r.index(1u64), r.index(1u64).child("b")]
+    for turn in 0u64..7u64 {
+        w.input_with(mut app, .Key { key: .Tab }, stops_draw, on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, stops_draw)
+        assert w.focused() == order[turn % 3u64]
+    }
+    for turn in 0u64..5u64 {
+        w.input_with(mut app, .Key { key: .Tab, mods: ui.Mods { shift: true } }, stops_draw, on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, stops_draw)
+        assert w.focused() == order[(5u64 - turn) % 3u64]
+    }
+    w.input_with(mut app, .Focus { id: r.index(0u64) }, stops_draw, on)
+    assert w.focused() == r.index(0u64)
+    // From there Tab goes on, into the box.
+    w.input_with(mut app, .Key { key: .Tab }, stops_draw, on)
+    assert w.focused() == order[0]
+    w.input_with(mut app, .Wheel { x: 5.0, y: 5.0, dy: 3.0 }, stops_draw, on)
+    assert app.menus == 1u64
+}
+
+test "no two kinds of mark have one number" {
+    let all: [u8; 15] = [ui.engine.MARK_RADIO, ui.engine.MARK_IMAGE, ui.engine.MARK_RANGE, ui.engine.MARK_RANGE_ADJ, ui.engine.MARK_SLIDER, ui.engine.MARK_ROLE, ui.engine.MARK_SECURE, ui.engine.MARK_NAME, ui.engine.MARK_HELP, ui.engine.MARK_LEVEL, ui.engine.MARK_COMBINE, ui.engine.MARK_ACTIONS, ui.engine.MARK_TAG, ui.engine.MARK_IN_VIEW, ui.engine.MARK_NO_TAB]
+    for i in 0u64..all.len() { for j in 0u64..i { assert all[i] != all[j] } }
+}
+
+// ---- each role, and Return in a field ----
+
+/// The role after `r`: a new one does not compile until it is put in here.
+priv fn after(r: ui.engine.Role) -> Option<ui.engine.Role> {
+    match r {
+        .Group => .Some(.Grid)
+        .Grid => .Some(.ScrollView)
+        .ScrollView => .Some(.List)
+        .List => .Some(.ListItem)
+        .ListItem => .Some(.Heading)
+        .Heading => .Some(.Label)
+        .Label => .Some(.Button)
+        .Button => .Some(.TextField)
+        .TextField => .Some(.Switch)
+        .Switch => .Some(.Dialog)
+        .Dialog => .Some(.Embed)
+        .Embed => .Some(.RadioButton)
+        .RadioButton => .Some(.Image)
+        .Image => .Some(.Link)
+        .Link => .Some(.CheckBox)
+        .CheckBox => .Some(.Tab)
+        .Tab => .Some(.TabList)
+        .TabList => .Some(.Menu)
+        .Menu => .Some(.MenuItem)
+        .MenuItem => .Some(.Slider)
+        .Slider => .Some(.Progress)
+        .Progress => .Some(.SecureField)
+        .SecureField => .Some(.PopUpButton)
+        .PopUpButton => .None
+    }
+}
+
+struct Said { role: ui.engine.Role }
+
+priv fn said_draw(s: Said, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        v.row("it", ui.Box { h: .Fixed { pt: 20.0 } }) { mut v => v.text("t", "Text", ui.StyleId.none()); v.decorative() }
+        v.on_input { move _e => ui.Reply.Pass }
+        v.describe_role(s.role)
+        v.describe_name("Name")
+        v.describe(0u8, "Text")
+    }
+}
+
+test "every role that can be said is told, and the two that cannot are not" {
+    let next: Option<ui.engine.Role> = .Some(.Group)
+    let count = 0u64
+    while next is .Some(role) {
+        next = after(role)
+        count += 1u64
+        let w = ui.Scene.open<Msg>(64, 300.0, 100.0)
+        let _ = w.step_with(Said { role }, mut ui.FakeShell {}, ui.OutlineText {}, said_draw)
+        let .Some(n) = w.a11y.node(root().child("it")) else { assert false; return }
+        assert n.role == (if role is .SecureField | .Embed { ui.engine.Role.Group } else { role })
+    }
+    assert count == 24u64
+}
+
+struct Typed { store: ui.Secrets, pw: ui.SecretText, name: ui.TextField = ui.TextField {}, sent: u64 = 0 }
+
+priv fn typed_draw(s: Typed, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        v.key(.Enter, ui.Mods {}, .Menu)
+        v.text_field("name", "Name", s.name, ui.FieldSpec {}, |move _c| Msg.Nothing)
+        v.secret_field("pw", "Password", s.pw, false, ui.FieldSpec {}, |move _c| Msg.Nothing)
+    }
+}
+
+test "Return in a plain and in a secret field is the key of the box round it" {
+    let store = ui.Secrets.new()
+    let app = Typed { store, pw: store.text() }
+    let w = ui.Scene.open<Msg>(64, 300.0, 200.0)
+    let _ = w.step_with(app, mut ui.FakeShell {}, ui.OutlineText {}, typed_draw)
+    for key in ["name", "pw"] {
+        w.input_with(mut app, .Focus { id: root().child(key) }, typed_draw, |mut _s, move _m, move c| c)
+        let _ = w.step_with(app, mut ui.FakeShell {}, ui.OutlineText {}, typed_draw)
+        assert w.focused() == root().child(key)
+        w.input_with(mut app, .Key { key: .Enter }, typed_draw, |mut s, move m, move c| { if m is .Menu { s.sent += 1 }; c })
+        let _ = w.step_with(app, mut ui.FakeShell {}, ui.OutlineText {}, typed_draw)
+    }
+    assert app.sent == 2
+    app.store.close()
+}
