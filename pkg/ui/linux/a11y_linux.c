@@ -873,7 +873,7 @@ static DBusConnection *join_bus(UiLinuxA11y *a) {
 static DBusHandlerResult on_session(DBusConnection *c, DBusMessage *m, void *ctx) {
     (void)c;
     bool *look = ctx;
-    if (dbus_message_get_type(m) == DBUS_MESSAGE_TYPE_SIGNAL) *look = true;
+    if (dbus_message_is_signal(m, I_PROPS, "PropertiesChanged") || dbus_message_is_signal(m, DBUS_INTERFACE_DBUS, "NameOwnerChanged")) *look = true;
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
 }
 
