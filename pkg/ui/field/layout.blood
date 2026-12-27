@@ -51,8 +51,10 @@ fn FieldLine.shape(mut line: FieldLine, text: str, host: u64, font: FieldFont) n
     let count = line.bytes.len()
     if host != 0 && text.len > 0 && clean.size > 0.0 {
         let xs: Vec<f32> = []
-        let raw: [u8] = text
-        if ui.host_field_offsets(host, raw, clean.size, clean.text_font().measure_key().to_u64(), line.bytes, mut xs) == count {
+        let raw = std.bytes.of_str(text)
+        let got = ui.host_field_offsets(host, raw, clean.size, clean.text_font().measure_key().to_u64(), line.bytes, mut xs)
+        std.crypto.Wipe.wipe_in_place(mut raw)
+        if got == count {
             for i in 0..count {
                 if xs[i] < line.width { line.ordered = false }
                 if xs[i] > line.width { line.width = xs[i] }

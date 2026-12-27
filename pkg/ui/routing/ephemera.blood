@@ -386,7 +386,9 @@ fn set_marked(mut e: Ephemera, field: ui.Id, utf8: [u8], cursor_start: u32, curs
     if e.preedit is .Some(value) && value == next && std.bytes.eq(e.preedit_bytes.view_of(), utf8) {
         return false
     }
-    std.crypto.reserve_wiping(mut e.preedit_bytes, utf8.len)
+    // The block that a longer composition leaves is overwritten.
+    let had = e.preedit_bytes.len()
+    if utf8.len > had { std.crypto.reserve_wiping(mut e.preedit_bytes, utf8.len - had) }
     e.preedit_bytes.clear()
     if len.to_u64() == utf8.len {
         e.preedit_bytes.push_bytes(utf8)
