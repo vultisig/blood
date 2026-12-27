@@ -913,7 +913,7 @@ fn field_selection_text<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<str> {
     let hi = if a < b { b } else { a }
     if hi <= lo { return .None }
     let base = span.0.to_u64()
-    .Some(std.text.from_utf8_lossy(bytes[base + lo..base + hi]))
+    .Some(ui.rich_str(bytes[base + lo..base + hi]))
 }
 
 /// Upper bound on a single `host_clipboard_read` allocation (64 MiB, matching
@@ -944,8 +944,11 @@ priv fn read_clipboard_text(host: u64) -> Option<str> needs { ClipboardReadHost 
             let out: [u8] = std.slice.new<u8>(needed, 0)
             let got = ClipboardReadHost.read(host, mut out)
             if got == needed {
-                return .Some(std.text.from_utf8_lossy(out[0u64..needed]))
+                let text = ui.rich_str(out[0u64..needed])
+                std.mem.volatile_zero(mut out)
+                return .Some(move text)
             }
+            std.mem.volatile_zero(mut out)
         }
     }
     .None
@@ -1053,7 +1056,7 @@ pub fn sync_field_clipboard_in<Msg>(mut w: ui.Scene<Msg>, host: u64, ev: ui.engi
             w.clipboard_dirty = false
             match host_clipboard_read(host) {
                 .Some(sys_text) => { std.text.zeroize(mut w.clipboard); w.clipboard = move sys_text; w.host_clip = .Read }
-                .None => { w.clipboard = ""; w.host_clip = .Rejected }
+                .None => { std.text.zeroize(mut w.clipboard); w.clipboard = ""; w.host_clip = .Rejected }
             }
         }
         // A part of a secret goes at the end of the turn, by the way of `Cmds.copy_secret`.

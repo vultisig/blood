@@ -169,9 +169,9 @@ pub fn View.begin<Msg>(mut v: ui.View<Msg>) {
     v.msgs.clear()
     v.fields.clear()
     v.field_stops.clear()
-    v.request = .None
+    v.drop_request()
     v.drag_request = .None
-    v.input_request = .None
+    v.drop_input_request()
     v.input_reply = 0u8
     v.is_probe = false
     v.probe_prune = .Off
@@ -1120,6 +1120,26 @@ priv fn clone_field_request(req: Option<ui.engine.FieldRequest>) -> Option<ui.en
     }
 }
 
+/// Texts on their way are overwritten where they end: what is freed as it is stays in the memory.
+fn View.drop_request<Msg>(mut v: View<Msg>) {
+    wipe_field_request(std.mem.replace(mut v.request, .None))
+}
+priv fn wipe_field_request(move old: Option<ui.engine.FieldRequest>) { if old is .Some(r) { std.text.zeroize(mut r.change.text) } }
+
+fn View.drop_input_request<Msg>(mut v: View<Msg>) {
+    wipe_input_request(std.mem.replace(mut v.input_request, .None))
+}
+priv fn wipe_input_request(move old: Option<ui.engine.InputRequest>) { if old is .Some(r) { wipe_input_kind(mut r.event.kind) } }
+
+priv fn wipe_input_kind(mut k: ui.InputKind) {
+    let old = std.mem.replace(mut k, .Mods)
+    match move old {
+        .Text { text } => { let t = move text; std.text.zeroize(mut t) }
+        .Composing { text, .. } => { let t = move text; std.text.zeroize(mut t) }
+        _ => ()
+    }
+}
+
 priv fn clone_input_kind(k: ui.InputKind) -> ui.InputKind {
     match k {
         .Text { text } => .Text { text: text.clone() }
@@ -1286,6 +1306,8 @@ priv fn scope_rollback<Msg>(
     if v.field_stops.len() > start_stops { v.field_stops.truncate(start_stops) }
     if !had_reply {
         v.reply = .None
+        v.drop_request()
+        v.drop_input_request()
         v.request = move saved_request
         v.drag_request = saved_drag_request
         v.input_request = move saved_input_request
@@ -1441,6 +1463,8 @@ pub fn View.scope<Msg, Child>(
     if child_last_closed != ui.NO_NODE && child_last_closed.to_u64() >= start_nodes {
         v.last_closed = child_last_closed
     }
+    wipe_field_request(std.mem.replace(mut saved_request, .None))
+    wipe_input_request(std.mem.replace(mut saved_input_request, .None))
     committed = true
 }
 
