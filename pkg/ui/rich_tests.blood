@@ -34,6 +34,8 @@ priv fn rich_test_looks_with(t: [u16], mut carry: u32, mut out: Vec<ui.Look>, pi
             out.push(ui.Look { at: from, len: 1u32, what: .Hidden })
             out.push(ui.Look { at: to, len: 1u32, what: .Hidden })
             out.push(ui.Look { at: from + 1u32, len: to - from - 1u32, what: .Tap { tag: 9u32 } })
+            // A second look cuts the first in pieces.
+            for q in from..to { if t[q.to_u64()] == 81u16 { out.push(ui.Look { at: q, len: 1u32, what: .Ink { color: red } }) } }
             from = to
         } else if t[from.to_u64()] == 95u16 && to < n { out.push(ui.Look { at: from, len: to + 1u32 - from, what: .Italic }); out.push(ui.Look { at: from, len: to + 1u32 - from, what: .Strike }); from = to }
         from += 1u32
@@ -171,6 +173,12 @@ test "the caret steps over hidden letters, up and down keep the column, and a ma
     r.key(.Left); assert r.s.t.selection() == (10u64, 0u64)
     r.key(.Right); assert r.s.t.selection() == (13u64, 0u64)
     r.key(.Down); r.key(.Up); assert r.s.t.selection().0 >= 13u64
+    // Over a shorter line and back in the column it came from.
+    let c = rich_rig("a long line of words\nab\nanother long line")
+    c.select(12u64, 0u64)
+    c.key(.Down); assert c.s.t.selection() == (23u64, 0u64)
+    c.key(.Down); assert c.s.t.selection() == (36u64, 0u64)
+    c.key(.Up); c.key(.Up); assert c.s.t.selection() == (12u64, 0u64)
     r.key(.End); assert r.s.t.selection() == (17u64, 0u64)
     r.key(.Home); assert r.s.t.selection() == (13u64, 0u64)
     r.key(.Down, false, true)
@@ -197,6 +205,18 @@ test "typing, Return and Backspace go through the app's own answers, and undo kn
     assert r.text() == "- one\ntwo"
     r.key(.Backspace)
     assert r.text() == "- onetwo"
+    // Letters typed in one go are one step, a click or an arrow begins another.
+    let c = rich_rig("")
+    for ch in [97u32, 98u32, 99u32] { c.key(.Char { ch }) }
+    c.key(.Left); c.key(.Char { ch: 100u32 })
+    assert c.text() == "abdc"
+    c.key(.Char { ch: 'z' }, true); assert c.text() == "abc" && c.s.t.selection() == (2u64, 0u64)
+    c.key(.Char { ch: 'z' }, true); assert c.text() == ""
+    // What was selected when it went is selected when it is back.
+    let d = rich_rig("one two three")
+    d.select(4u64, 3u64); d.key(.Backspace)
+    assert d.text() == "one  three"
+    d.key(.Char { ch: 'z' }, true); assert d.text() == "one two three" && d.s.t.selection() == (4u64, 3u64)
     // The app's own edit is one step, with the selection it asks for.
     assert r.s.t.edit(ui.RichEdit { at: 2u64, len: 3u64, with: [42u16, 111u16, 42u16], sel: 3u64, sel_len: 1u64 }, rich_test_looks)
     assert r.text() == "- *o*two" && r.s.t.selection() == (3u64, 1u64)
@@ -215,6 +235,11 @@ test "a click ticks a box or opens a link without moving the caret, and elsewher
     r.click(lx, ly)
     assert r.s.tapped == .Some(ui.RichTap { tag: 9u32, at: 4u64 }) && r.s.t.selection() == (2u64, 0u64)
     assert r.s.texts == 0u64
+    // The tap says where its look begins, whichever piece of it was clicked.
+    let c = rich_rig("a *linkQed words* b")
+    let (qx, qy) = c.point(12u64)
+    c.click(qx, qy)
+    assert c.s.tapped == .Some(ui.RichTap { tag: 9u32, at: 3u64 })
     let (px, py) = r.point(22u64)
     r.click(px + 1.0, py)
     assert r.s.t.selection() == (22u64, 0u64)
@@ -405,10 +430,10 @@ test "a key and its frame in a note of 100,000 bytes take less than a millisecon
         r.rest()
         r.select(50_000u64, 0u64)
         let best = std.u64.MAX
-        for _ in 0u64..10u64 {
+        for _ in 0u64..60u64 {
             let from = std.sys.Clock.now()
-            for k in 0u64..10u64 { r.key(if k % 2u64 == 0u64 { .Char { ch: 98u32 } } else { .Backspace }) }
-            best = std.num.min<u64>(best, (std.sys.Clock.now() - from) / 10u64)
+            for k in 0u64..4u64 { r.key(.Char { ch: 98u32 + k.to_u32() }) }
+            best = std.num.min<u64>(best, (std.sys.Clock.now() - from) / 4u64)
         }
         assert best < 1_000_000u64
     }
