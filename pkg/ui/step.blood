@@ -2829,7 +2829,7 @@ priv fn accept_input_down<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, grip: I
     if prev_drag is .Some(pd) && drag_grip_live(w.authority, w.members, pd) {
         let (px, py) = ui.finite_drag_pt(prev_x, prev_y, pd.start_x, pd.start_y, pd)
         d.phase = .AfterDragDraw
-        ui.begin_drag_request(mut w, DragRequest { key: pd.owner.key, event: ui.DragEvent { kind: .Cancel, x: px, y: py, start_x: pd.start_x, start_y: pd.start_y, dx: px - pd.start_x, dy: py - pd.start_y, rect: pd.rect } })
+        ui.begin_drag_request(mut w, DragRequest { key: pd.owner.key, event: ui.DragEvent { kind: .Cancel, x: px, y: py, start_x: pd.start_x, start_y: pd.start_y, dx: px - pd.start_x, dy: py - pd.start_y, rect: pd.rect, pulled: pd.pulled } })
         return .Draw
     }
     .Done
@@ -4112,6 +4112,22 @@ enum InputAction<Msg> {
     Caret { unit: ui.CaretUnit, right: bool, shift: bool }
 }
 
+/// How far from its press the pointer goes, in points, before a drag is a pull and no longer a click.
+priv const PULL_FROM_PT: f32 = 4.0
+
+@budget(max_heap_allocs: 0)
+fn far_from_press(dg: ui.engine.DragGrip, x: f32, y: f32) -> bool {
+    let (dx, dy) = (x - dg.start_x, y - dg.start_y)
+    dx * dx + dy * dy > PULL_FROM_PT * PULL_FROM_PT
+}
+
+/// Whether what lies under the pointer is still the pressed control, as a click without a drag asks.
+@budget(max_heap_allocs: 0)
+fn let_go_on<Msg>(w: Scene<Msg>, dg: ui.engine.DragGrip, x: f32, y: f32) -> bool {
+    w.pick(.Control, x, y) is .Some(up) && up.target.owner == dg.owner
+        && up.target.window == dg.window && up.target.epoch == dg.epoch
+}
+
 @budget(max_heap_allocs: 0)
 fn finite_drag_pt(x: f32, y: f32, fb_x: f32, fb_y: f32, dg: ui.engine.DragGrip) -> (f32, f32) {
     if std.f32.is_finite(x) && std.f32.is_finite(y) { (x, y) }
@@ -4431,6 +4447,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
                         start_x: dg.start_x, start_y: dg.start_y,
                         dx: px - dg.start_x, dy: py - dg.start_y,
                         rect: dg.rect,
+                        pulled: dg.pulled || far_from_press(dg, px, py) || !let_go_on(w, dg, x, y),
                     }
                     return .Ready { need: up_need, action: .Drag { key: dg.owner.key, event: drag_ev } }
                 }
@@ -4471,11 +4488,13 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             }
             if w.eph.drag is .Some(dg) {
                 if ui.engine.drag_grip_live(w.authority, w.members, dg) {
+                    let pulled = dg.pulled || far_from_press(dg, x, y)
+                    if pulled != dg.pulled { w.eph.drag = .Some(ui.engine.DragGrip { pulled, ..dg }) }
                     let drag_ev = ui.DragEvent {
                         kind: .Move, x, y,
                         start_x: dg.start_x, start_y: dg.start_y,
                         dx: x - dg.start_x, dy: y - dg.start_y,
-                        rect: dg.rect,
+                        rect: dg.rect, pulled,
                     }
                     return .Ready { need: hover_need, action: .Drag { key: dg.owner.key, event: drag_ev } }
                 }
@@ -4527,7 +4546,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
                     kind: .Cancel, x: px, y: py,
                     start_x: prev.start_x, start_y: prev.start_y,
                     dx: px - prev.start_x, dy: py - prev.start_y,
-                    rect: prev.rect,
+                    rect: prev.rect, pulled: prev.pulled,
                 }
                 return .Ready { need: down_need, action: .Drag { key: prev.owner.key, event: cancel_ev, next: next_grip } }
             }
@@ -4558,7 +4577,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
                     kind: .Cancel, x: px, y: py,
                     start_x: dg.start_x, start_y: dg.start_y,
                     dx: px - dg.start_x, dy: py - dg.start_y,
-                    rect: dg.rect,
+                    rect: dg.rect, pulled: dg.pulled,
                 }
                 return .Ready { need, action: .Drag { key: dg.owner.key, event: drag_ev } }
             }
