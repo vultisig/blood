@@ -2569,7 +2569,10 @@ fn apply_input_plan<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, move plan: ui
                     let field = pending.field
                     let owner = pending.owner_before
                     let prev = pending.prev_decl
-                    if ui.begin_edit_field(mut w, field, pending.change) {
+                    let begun = ui.begin_edit_field(mut w, field, pending.change)
+                    // The request has a copy of its own; this one would be freed with the letters in it.
+                    std.text.zeroize(mut pending.change.text)
+                    if begun {
                         d.phase = .AfterEditDraw
                         d.edit_field = field
                         d.edit_op = op
@@ -2588,7 +2591,10 @@ fn apply_input_plan<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, move plan: ui
                     let owner = pending.owner_before
                     let prev = pending.prev_decl
                     if had { d.flags = d.flags | DRV_COMMIT_HAD }
-                    if ui.begin_edit_field(mut w, field, pending.change) {
+                    let begun = ui.begin_edit_field(mut w, field, pending.change)
+                    // The request has a copy of its own; this one would be freed with the letters in it.
+                    std.text.zeroize(mut pending.change.text)
+                    if begun {
                         d.phase = .AfterCommitDraw
                         d.edit_field = field
                         d.edit_op = op
