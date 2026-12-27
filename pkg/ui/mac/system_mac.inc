@@ -883,8 +883,14 @@ static UiSpinView *sys_spin_view(MacShell *s, const UiSysSpin *sp) {
     turn.toValue = fills ? @1.0 : @((sp->rad_per_s < 0.0f ? -2.0 : 2.0) * M_PI * (double)way);
     turn.duration = whole;
     turn.repeatCount = HUGE_VALF;
+    // Each picture costs the window server alike. Sixty a second are twice what AppKit's own spinner has.
+    if (!fills) turn.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, 60.0f, 60.0f);
     turn.removedOnCompletion = NO;
-    turn.beginTime = [arc convertTime:floor(CACurrentMediaTime() / whole) * whole fromLayer:nil];
+    // Blood's frames reach the display some refreshes after the time they are drawn for. As late as they
+    // are, this arc lies on Blood's while both show, and nothing jumps when one of them goes. The last
+    // beginning that has passed: before its beginning a ring would be whole.
+    const double behind = ui_metal_behind_s(s->metal);
+    turn.beginTime = [arc convertTime:floor((CACurrentMediaTime() - behind) / whole) * whole + behind fromLayer:nil];
     [v.layer addSublayer:arc];
     [arc addAnimation:turn forKey:@"turn"];
     return v;

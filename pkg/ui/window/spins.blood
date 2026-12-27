@@ -185,6 +185,10 @@ fn ShellCore.hand_spins(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown:
     had
 }
 
+/// Whether the host shows the arcs and Blood still draws them too.
+@budget(max_heap_allocs: 0)
+fn ShellCore.spins_beside_still(c: ui.engine.ShellCore) -> bool { c.spins_told && !c.spins_unsent && !c.spins_out }
+
 priv fn same_spins_as(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown: ui.engine.Shown) -> bool {
     spins_of(decl, shown, mut c.spins) && same_spins(c.spins, c.spins_before)
 }

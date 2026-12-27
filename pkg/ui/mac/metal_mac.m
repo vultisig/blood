@@ -2640,14 +2640,39 @@ static CFDictionaryRef font_attrs_for_ctfont(UiMetal *m, CTFontRef font) {
     return NULL;
 }
 
-// No atlas allocation in windows without text. The private texture is cleared
-// to zero on the GPU before first use and after each atlas reset so
-// uninitialized 1 px gutters cannot bleed along glyph edges.
+// Whether the CPU writes new glyphs into the atlas itself. A copy pass in the frame that shows them
+// costs some 130 MB of the driver's memory for as long as frames follow (measured), and these
+// textures lie in memory that both share. A glyph goes only where nothing was since the last reset,
+// so no frame under way reads there; a reset waits until none is.
+static inline bool atlas_by_cpu(const UiMetal *m) {
+    return cpu_tex_storage_mode(m->device) == MTLStorageModeShared;
+}
+
+static void atlas_for_cpu(MTLTextureDescriptor *d) {
+    d.storageMode = MTLStorageModeShared;
+    // Packed, neighbours share memory, and the GPU could read one while the other is written.
+    d.allowGPUOptimizedContents = NO;
+}
+
+// Only while no frame under way reads `tex`.
+static void zero_atlas(id<MTLTexture> tex, NSUInteger side, NSUInteger bpp) {
+    enum { ROWS = 64 };
+    uint8_t *none = tex ? calloc(ROWS, side * bpp) : NULL;
+    if (!none) return;
+    for (NSUInteger y = 0; y < side; y += ROWS)
+        [tex replaceRegion:MTLRegionMake2D(0, y, side, MIN((NSUInteger)ROWS, side - y)) mipmapLevel:0 withBytes:none bytesPerRow:side * bpp];
+    free(none);
+}
+
+// No atlas allocation in windows without text. The texture is cleared to zero, by the CPU or in a
+// pass, before first use and after each atlas reset so uninitialized 1 px gutters cannot bleed
+// along glyph edges.
 static bool ensure_glyph_atlas(UiMetal *m) {
     if (m->atlas_tex) return true;
     MTLTextureDescriptor *ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:ATLAS_SIZE height:ATLAS_SIZE mipmapped:NO];
     ad.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     ad.storageMode = MTLStorageModePrivate;
+    if (atlas_by_cpu(m)) atlas_for_cpu(ad);
     id<MTLTexture> atlas = [m->device newTextureWithDescriptor:ad];
     MTLTextureDescriptor *fd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:16 height:24 mipmapped:NO];
     fd.usage = MTLTextureUsageShaderRead;
@@ -2659,7 +2684,8 @@ static bool ensure_glyph_atlas(UiMetal *m) {
         if (x == 1 || x == 14 || y == 1 || y == 22 || x == 1 + y / 2) box[y * 16 + x] = 255;
     [fallback replaceRegion:MTLRegionMake2D(0, 0, 16, 24) mipmapLevel:0 withBytes:box bytesPerRow:16];
     m->atlas_tex = atlas;
-    m->atlas_needs_clear = true;
+    m->atlas_needs_clear = !atlas_by_cpu(m);
+    if (!m->atlas_needs_clear) zero_atlas(atlas, ATLAS_SIZE, 1u);
     m->glyph_fallback_tex = fallback;
     return true;
 }
@@ -2672,10 +2698,12 @@ static bool ensure_color_glyph_atlas(UiMetal *m) {
                                                                               mipmapped:NO];
     ad.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     ad.storageMode = MTLStorageModePrivate;
+    if (atlas_by_cpu(m)) atlas_for_cpu(ad);
     id<MTLTexture> atlas = [m->device newTextureWithDescriptor:ad];
     if (!atlas) return false;
     m->color_atlas_tex = atlas;
-    m->color_atlas_needs_clear = true;
+    m->color_atlas_needs_clear = !atlas_by_cpu(m);
+    if (!m->color_atlas_needs_clear) zero_atlas(atlas, COLOR_ATLAS_SIZE, 4u);
     return true;
 }
 
@@ -2987,20 +3015,24 @@ miss:;
         m->large_glyph_bytes += bytes;
         texture = (uint16_t)m->large_glyph_count | (is_color ? GLYPH_COLOR_BIT : 0u);
     } else {
-        // Stage into this frame's GPU-idle ring buffer and blit before the render pass so we
-        // never CPU-write atlas tiles while earlier command buffers are still sampling them.
-        uint32_t stage_off = 0u;
-        if (!glyph_stage_reserve(m, (uint16_t)gw, (uint16_t)gh, (uint32_t)bpp, &stage_off)) {
-            // Transient per-frame staging limit: skip caching GLYPH_FALLBACK so the next frame retries without wiping the atlas.
-            m->glyph_stage_short = true;
-            return glyph_fallback(m);
+        if (atlas_by_cpu(m)) {
+            [(is_color ? m->color_atlas_tex : m->atlas_tex) replaceRegion:MTLRegionMake2D(ax, ay, (NSUInteger)gw, (NSUInteger)gh)
+                                                              mipmapLevel:0 withBytes:src bytesPerRow:scratch_stride];
+        } else {
+            // Stage into this frame's GPU-idle ring buffer and blit before the render pass.
+            uint32_t stage_off = 0u;
+            if (!glyph_stage_reserve(m, (uint16_t)gw, (uint16_t)gh, (uint32_t)bpp, &stage_off)) {
+                // Transient per-frame staging limit: skip caching GLYPH_FALLBACK so the next frame retries without wiping the atlas.
+                m->glyph_stage_short = true;
+                return glyph_fallback(m);
+            }
+            uint8_t *dst = m->glyph_stage_dst + stage_off;
+            for (int y = 0; y < gh; y++) memcpy(dst + (size_t)y * row_bytes, src + (size_t)y * scratch_stride, row_bytes);
+            m->glyph_blits[m->glyph_blit_n++] = (GlyphBlit){
+                .x = ax, .y = ay, .w = (uint16_t)gw, .h = (uint16_t)gh, .off = stage_off, .color = is_color,
+            };
+            m->glyph_stage_used = stage_off + (uint32_t)bytes;
         }
-        uint8_t *dst = m->glyph_stage_dst + stage_off;
-        for (int y = 0; y < gh; y++) memcpy(dst + (size_t)y * row_bytes, src + (size_t)y * scratch_stride, row_bytes);
-        m->glyph_blits[m->glyph_blit_n++] = (GlyphBlit){
-            .x = ax, .y = ay, .w = (uint16_t)gw, .h = (uint16_t)gh, .off = stage_off, .color = is_color,
-        };
-        m->glyph_stage_used = stage_off + (uint32_t)bytes;
         if (is_color) {
             m->color_shelf_x = next_sx;
             m->color_shelf_y = next_sy;
@@ -6187,6 +6219,12 @@ void ui_metal_note_tick(UiMetal *m, double at_s, double period_s) {
     m->period_s = period_s;
 }
 
+double ui_metal_behind_s(UiMetal *m) {
+    if (!m || m->headless) return 0.0;
+    const double period = m->period_s > 0.0 ? m->period_s : 1.0 / 120.0;
+    return ui_drain_behind(&m->drain) * period;
+}
+
 bool ui_metal_should_let_tick_pass(UiMetal *m) {
     if (!m || m->headless) return false;
     uint32_t came = atomic_exchange(&m->async_state->came, 0u);
@@ -6281,8 +6319,13 @@ uint64_t ui_metal_render_frame(
                 memset(m->glyph_map, 0, sizeof(m->glyph_map));
                 m->shelf_x = 1; m->shelf_y = 1; m->shelf_h = 0;
                 m->color_shelf_x = 1; m->color_shelf_y = 1; m->color_shelf_h = 0;
-                if (m->atlas_tex) m->atlas_needs_clear = true;
-                if (m->color_atlas_tex) m->color_atlas_needs_clear = true;
+                if (atlas_by_cpu(m)) {
+                    zero_atlas(m->atlas_tex, ATLAS_SIZE, 1u);
+                    zero_atlas(m->color_atlas_tex, COLOR_ATLAS_SIZE, 4u);
+                } else {
+                    if (m->atlas_tex) m->atlas_needs_clear = true;
+                    if (m->color_atlas_tex) m->color_atlas_needs_clear = true;
+                }
                 clear_font_ids(m);
                 txb_frame_cache_clear(m);
                 m->glyph_blit_n = 0;

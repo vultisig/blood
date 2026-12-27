@@ -60,6 +60,8 @@ priv struct Desk {
     got: Typed = Typed {}
     /// Nobody takes the frames, as without a display.
     alone: bool = false
+    /// Others cover the window: the display asks for nothing.
+    covered: bool = false
 }
 
 priv fn desk(paced: bool, secret: bool, hop: bool) -> Desk {
@@ -97,7 +99,7 @@ priv fn Desk.turn_with(mut d: Desk, keys: u64, named: i32, pointer: Vec<(u32, i3
     d.r.ev_n = 0u64
     d.r.ev_win.clear()
     while d.next_tick + HZ120 <= d.now { d.next_tick += HZ120 }
-    if d.r.live[0u64].sh.link_on() && d.next_tick > d.ticked {
+    if !d.covered && d.r.live[0u64].sh.link_on() && d.next_tick > d.ticked {
         d.ticked = d.next_tick
         d.push(ui.engine.EV_TICK, 0i32, 0i32, 0u32, d.next_tick + HZ120)
     }
@@ -400,6 +402,28 @@ test "a spinner that the host turns costs no frame, and one that Blood draws cos
             for _ in 0u64..1_000u64 { d.turn(0u64) }
             assert d.got.frames == 2u64 && !d.r.live[0u64].sh.core.spins_told && !slot_link(d.r.live[0u64], 0u64, pace_of(d.r))
         }
+    }
+}
+
+test "a window that gets covered while a spinner changes hands ends with one arc, and rests" {
+    provide { ui.WindowHost } {
+        let d = desk(true, false, false)
+        defer { d.s.store.close(); d.r.close() }
+        d.r.live[0u64].sh.core.takes_spins = true
+        d.begin()
+        d.s.waits = true
+        d.r.live[0u64].session.scene.pending = .Rebuild(.Msg)
+        let turns: u64 = 0u64
+        while !d.r.live[0u64].sh.core.spins_beside_still() && turns < 1_000u64 { d.turn(0u64); turns += 1u64 }
+        assert turns < 1_000u64
+        d.covered = true
+        d.got = Typed {}
+        // Ticks that are merely late are waited for.
+        for _ in 0u64..200u64 { d.turn(0u64) }
+        assert !d.r.live[0u64].sh.core.spins_out
+        for _ in 0u64..300u64 { d.turn(0u64) }
+        assert d.r.live[0u64].sh.core.spins_out && d.got.frames <= 2u64
+        assert !slot_link(d.r.live[0u64], 0u64, pace_of(d.r)) && !d.r.live[0u64].session.has_work()
     }
 }
 

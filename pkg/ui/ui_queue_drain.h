@@ -46,6 +46,12 @@ static inline bool ui_drain_note(UiQueueDrain *d, uint32_t refreshes, bool waite
     return true;
 }
 
+// Refreshes from the time that a frame is drawn for, which is the one after its tick, to the one that
+// shows it. Before any frame told: three from the tick, as measured on a Mac at 120 Hz.
+static inline uint32_t ui_drain_behind(const UiQueueDrain *d) {
+    return d->best == 0u ? 2u : d->best - 1u;
+}
+
 // The frames stopped: the display takes what is queued. What was learnt stays.
 static inline void ui_drain_rest(UiQueueDrain *d) {
     d->late = 0u;

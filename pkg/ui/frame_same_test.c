@@ -77,6 +77,12 @@ static int drain_checks(void) {
     uint32_t passed = 0;
     for (uint32_t i = 0; i < 30000u; i++) if (ui_drain_note(&d, i < 100u ? 3u : 4u, false)) passed++;
     CHECK(passed == 2u);
+    d = (UiQueueDrain){ 0 };
+    CHECK(ui_drain_behind(&d) == 2u);
+    (void)ui_drain_note(&d, 4u, false);
+    CHECK(ui_drain_behind(&d) == 3u);
+    (void)ui_drain_note(&d, 1u, false);
+    CHECK(ui_drain_behind(&d) == 0u);
     // Reports that make no sense, and a pause in the middle.
     d = (UiQueueDrain){ 0 };
     CHECK(!ui_drain_note(&d, 0u, true) && !ui_drain_note(&d, 17u, true) && d.best == 0u);
