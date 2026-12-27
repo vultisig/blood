@@ -244,11 +244,17 @@ priv fn vault_draw(s: Vault, mut v: ui.View<Msg>) {
 
 test "a reader hears that the caret moved in a plain field, and nothing of a secret one's" {
     let at: fn(u32, u32, u32) -> ui.ImeCursor = { active, a, b => ui.ImeCursor { sel_start: a, sel_end: b, active, ..ui.ImeCursor.inactive() } }
-    assert ui.engine.caret_moved(at(1u32, 3u32, 3u32), at(1u32, 4u32, 4u32)) && ui.engine.caret_moved(at(1u32, 3u32, 3u32), at(1u32, 3u32, 5u32))
-    assert !ui.engine.caret_moved(at(1u32, 3u32, 3u32), at(1u32, 3u32, 3u32)) && !ui.engine.caret_moved(at(0u32, 0u32, 0u32), at(1u32, 3u32, 3u32))
+    assert ui.engine.caret_moved(at(1u32, 3u32, 3u32), at(1u32, 4u32, 4u32), false) && ui.engine.caret_moved(at(1u32, 3u32, 3u32), at(1u32, 3u32, 5u32), false)
+    assert !ui.engine.caret_moved(at(1u32, 3u32, 3u32), at(1u32, 3u32, 3u32), false) && !ui.engine.caret_moved(at(0u32, 0u32, 0u32), at(1u32, 3u32, 3u32), false)
     for x in [ui.IME_SECURE, 0u32] {
-        assert !ui.engine.caret_moved(at(x, 3u32, 3u32), at(x, 4u32, 4u32)) && !ui.engine.caret_moved(at(1u32, 3u32, 3u32), at(x, 4u32, 4u32)) && !ui.engine.caret_moved(at(x, 3u32, 3u32), at(1u32, 4u32, 4u32))
+        assert !ui.engine.caret_moved(at(x, 3u32, 3u32), at(x, 4u32, 4u32), false) && !ui.engine.caret_moved(at(1u32, 3u32, 3u32), at(x, 4u32, 4u32), false) && !ui.engine.caret_moved(at(x, 3u32, 3u32), at(1u32, 4u32, 4u32), false)
     }
+}
+
+test "the same offsets in another part of a long text are another place, but never for a secret" {
+    let at: fn(u32) -> ui.ImeCursor = { active => ui.ImeCursor { sel_start: 2048u32, sel_end: 2048u32, active, ..ui.ImeCursor.inactive() } }
+    assert ui.engine.caret_moved(at(1u32), at(1u32), true) && !ui.engine.caret_moved(at(1u32), at(1u32), false)
+    for x in [ui.IME_SECURE, 0u32] { assert !ui.engine.caret_moved(at(x), at(x), true) && !ui.engine.caret_moved(at(1u32), at(x), true) && !ui.engine.caret_moved(at(x), at(1u32), true) }
 }
 
 priv fn lines_draw(s: Vault, mut v: ui.View<Msg>) {

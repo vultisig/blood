@@ -151,6 +151,9 @@ int main(void) {
     ui_ax_row_span(1000000u, 10u, 20u, &a, &b); CHECK(a == 9u && b == 21u);
     ui_ax_row_span(1000000u, 1u, 1000000u, &a, &b); CHECK(a == 1u && b == 1000000u);
     CHECK(ui_ax_row_event(0u) == 0u && ui_ax_row_event(1u) == UI_A11Y_ACT_REVEAL_ROW);
+    CHECK(ui_ax_place_event(UI_A11Y_ACT_CARET, 3u, 9u) == (UI_A11Y_ACT_CARET | (3u << UI_A11Y_ACT_ROW_SHIFT)));
+    CHECK(ui_ax_place_event(UI_A11Y_ACT_SELECT_TO, 12u, 9u) >> UI_A11Y_ACT_ROW_SHIFT == 9u);
+    CHECK(ui_ax_place_event(UI_A11Y_ACT_CARET, UINT64_MAX, UINT64_MAX) >> UI_A11Y_ACT_ROW_SHIFT == UI_A11Y_ACT_ROW_MAX);
     CHECK((ui_ax_row_event(4242u) >> UI_A11Y_ACT_ROW_SHIFT) == 4241u && (ui_ax_row_event(4242u) & 0xFFu) == UI_A11Y_ACT_REVEAL_ROW);
     CHECK(ui_ax_row_event(UI_A11Y_ACT_ROW_MAX + 1u) != 0u && ui_ax_row_event(UI_A11Y_ACT_ROW_MAX + 2u) == 0u);
     CHECK(ui_ax_row_y(12u, 10u, 5.0f, 20.0f) == 45.0f && ui_ax_row_y(1u, 3u, 0.0f, 20.0f) == -40.0f && ui_ax_row_y(9u, 3u, 7.0f, NAN) == 7.0f);

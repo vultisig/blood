@@ -132,6 +132,10 @@
 // Bring a row of a list into being: the id is the list's, and the row, from 0, is in the bits above.
 #define UI_A11Y_ACT_REVEAL_ROW 8u
 #define UI_A11Y_ACT_ROW_SHIFT  8u
+// Put the caret of the focused field at a place, or move the end of its selection there. The place, in
+// UTF-16 units from the start of the whole text, is in the bits above. A secret field takes neither.
+#define UI_A11Y_ACT_CARET      9u
+#define UI_A11Y_ACT_SELECT_TO  10u
 #define UI_A11Y_ACT_ROW_MAX    0xFFFFFFu
 // UiImeCursor.active while a secret field has the focus (ui.IME_SECURE in pkg/ui/host/abi.blood):
 // no input method, and secure keyboard input where the system has it and the window is key.

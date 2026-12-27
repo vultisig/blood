@@ -856,6 +856,26 @@ fn field_select_utf16<Msg>(w: ui.Scene<Msg>, start: u32, end: u32) -> Option<Pen
     .Some(field_change_at(w, f.id, ui.FieldOperation.Select, "", clamp_field_selection(w, f.id, sel), f.text_rev))
 }
 
+/// What `Input.MoveCaret` asks of field `id`. Not of a secret, whose places would tell its length, and
+/// not while something is composed there.
+fn field_move_caret<Msg>(w: ui.Scene<Msg>, id: ui.Id, unit: u32, extend: bool) -> Option<PendingField> {
+    let f = focused_single_field(w)?
+    if f.id != id || f.secret is .Some(_) { return .None }
+    if is_secure_node(if w.staged { w.draft.decl } else { w.slab.v.decl }, f.node) { return .None }
+    if w.eph.preedit is .Some(p) && p.field == id { return .None }
+    let was = input_selection(w, id, f)
+    let to = if f.rich is .Some(t) {
+        t.ask(was.caret, |s: ui.RichBook| -> u64 { let at = s.snap(s.byte_of(unit.to_u64())); if extend { at } else { s.settle_caret(at, was.caret) } })
+    } else {
+        let span = current_span(w, id)?
+        let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+        ui.edit_byte_at(bytes, span.0.to_u64(), field_span_avail(bytes, span.0, span.1).to_u64(), unit.to_u64())
+    }
+    let sel = clamp_field_selection(w, id, ui.FieldSelection { anchor: if extend { was.anchor } else { to }, caret: to })
+    if sel.anchor == was.anchor && sel.caret == was.caret { return .None }
+    .Some(field_change_at(w, id, ui.FieldOperation.Select, "", sel, f.text_rev))
+}
+
 fn field_undo<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, redo: bool) -> Option<PendingField> {
     if field_secret(w, field) is .Some(_) { return .None }
     let op = if redo { ui.FieldOperation.Redo } else { ui.FieldOperation.Undo }
@@ -939,8 +959,9 @@ pub fn host_clipboard_read(host: u64) -> Option<str> needs { ui.WindowHost } {
 
 pub fn host_clipboard_write(host: u64, text: str) -> bool needs { ui.WindowHost } {
     if host == 0u64 { return false }
-    let bytes = std.bytes.of_str(text)
-    ui.WindowHost.clipboard_write(host, bytes.view_of()) == 1u64
+    // Read where it is: a copy (`std.bytes.of_str`) would be freed with the words in it. So below.
+    let bytes: [u8] = text
+    ui.WindowHost.clipboard_write(host, bytes) == 1u64
 }
 
 fn host_write_selection<Msg>(mut w: ui.Scene<Msg>, host: u64, id: ui.Id) -> ui.HostClip needs { ui.WindowHost } {
@@ -1159,14 +1180,15 @@ fn field_preedit<Msg>(mut w: ui.Scene<Msg>, text: str, cursor_start: u32, cursor
     if f.secret is .Some(_) { return w.eph.clear_preedit() }
     if f.rich is .Some(_) {
         if text.len == 0u64 { return w.eph.clear_preedit() }
-        return w.eph.set_preedit(f.id, std.bytes.of_str(text).view_of(), cursor_start, cursor_end)
+        let raw: [u8] = text
+        return w.eph.set_preedit(f.id, raw, cursor_start, cursor_end)
     }
     let (clean, cs, ce) = field_single_line_with_cursors(text, cursor_start, cursor_end)
     if clean.len == 0u64 {
         return w.eph.clear_preedit()
     }
-    let bytes = std.bytes.of_str(clean)
-    w.eph.set_preedit(f.id, bytes.view_of(), cs, ce)
+    let bytes: [u8] = clean
+    w.eph.set_preedit(f.id, bytes, cs, ce)
 }
 
 fn field_commit<Msg>(mut w: ui.Scene<Msg>, text: str, composed: bool) -> CommitPrep {
