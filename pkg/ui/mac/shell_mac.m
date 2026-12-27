@@ -48,6 +48,7 @@
 #include "../ui_ime.h"
 #include "../ui_inbox.h"
 #include "secret_mac.h"
+#include "start_mac.h"
 #include "../ui_key_hold.h"
 #define UI_SYSTEM_HAS_PLATFORM 1
 #include "../ui_system.h"
@@ -2633,13 +2634,16 @@ static bool menu_bar_perform_key(NSEvent *e, bool skip_close_key) {
 static void ensure_app_initialized(NSString *title) {
     if (g_app_inited) return;
     [NSApplication sharedApplication];
+    START_STEP("the application object");
     NSWindow.allowsAutomaticWindowTabbing = NO;
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     g_app_delegate = [[UiAppDelegate alloc] init];
     [NSApp setDelegate:g_app_delegate];
     g_app_title = [title copy];
     build_native_menus(g_app_delegate, title);
+    START_STEP("Blood's own menus");
     [NSApp finishLaunching];
+    START_STEP("launching finished");
     // Install after finishLaunching so AppKit does not replace it with its default quit handler.
     [[NSAppleEventManager sharedAppleEventManager]
         setEventHandler:g_app_delegate
@@ -2652,8 +2656,10 @@ static void ensure_app_initialized(NSString *title) {
         ![front.bundleIdentifier isEqualToString:@"com.apple.loginwindow"]) {
         g_launch_prev_pid = (int32_t)front.processIdentifier;
     }
+    START_STEP("which program was in front");
     g_app_inited = true;
     sys_start();
+    START_STEP("the system's look, and watching it");
 }
 
 static NSWindowLevel ns_window_level(uint64_t level) {
@@ -2682,6 +2688,7 @@ static void print_percentiles(const char *label, uint64_t *arr, uint32_t n) {
 }
 
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
+    START_STEP("the app asked for a window");
     MacShell *s = calloc(1, sizeof(MacShell));
     if (!s) return 0;
     if (pthread_mutex_init(&s->mu, NULL) != 0) { free(s); return 0; }
@@ -2851,6 +2858,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         win.ignoresMouseEvents = s->ignores_mouse ? YES : NO;
         win.delegate = del;
         [win center];
+        START_STEP("the window");
 
         NSView *root = [[NSView alloc] initWithFrame:rect];
         root.wantsLayer = YES;
@@ -2866,6 +2874,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         vev.appearance = [NSAppearance appearanceNamed:start_light ? NSAppearanceNameVibrantLight : NSAppearanceNameVibrantDark];
         vev.autoresizingMask = NSViewHeightSizable;
         [root addSubview:vev];
+        START_STEP("the vibrancy view");
 
         // Strictly opaque backing behind non-overlay content panes, so the desktop cannot bleed
         // through; OverlayHud windows stay transparent so rounded Metal pills clip cleanly.
@@ -2889,6 +2898,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         mv.wantsLayer = YES;
         mv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         [root addSubview:mv];
+        START_STEP("the page's view");
 
         s->window = win;
         s->vibrancy = vev;
@@ -2932,6 +2942,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
                 }
             }
         }
+        START_STEP("accessibility and the display's clock");
     }
     if (!start_hidden) blood_ui_set_visible(handle, 1);
     return handle;
@@ -2966,6 +2977,7 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
             [NSApp activateIgnoringOtherApps:YES];
         }
         if (visible && !s->no_key && s->metal_view) [s->window makeFirstResponder:s->metal_view];
+        if (visible) START_STEP("the window is ordered front");
     }
     return 1;
 }
