@@ -3016,6 +3016,13 @@ static void record_ax_place(void *ctx, uint32_t action, uint64_t node) {
     p->node = node;
 }
 
+// AppKit says "settable" of AXSelectedTextRange for what has this setter of its own, whatever
+// isAccessibilitySelectorAllowed: answers (macOS 26.6).
+static bool ax_sets_selection(NSAccessibilityElement *el) {
+    SEL set = @selector(setAccessibilitySelectedTextRange:);
+    return class_getMethodImplementation(object_getClass(el), set) != class_getMethodImplementation([NSAccessibilityElement class], set);
+}
+
 // A reader puts the caret into a plain field, and into no other.
 static bool verify_a11y_selection(void) {
     AxPlaces got = {0};
@@ -3037,6 +3044,7 @@ static bool verify_a11y_selection(void) {
         NSAccessibilityElement *plain = roots[0];
         for (NSUInteger i = 0; i < 6; i++) {
             ok = ok && [roots[i] isAccessibilitySelectorAllowed:@selector(setAccessibilitySelectedTextRange:)] == (i == 0)
+                && ax_sets_selection(roots[i]) == (i == 0)
                 && ![roots[i] isAccessibilitySelectorAllowed:@selector(setAccessibilityValue:)]
                 && ![roots[i] isAccessibilitySelectorAllowed:@selector(setAccessibilitySelectedText:)];
             if (i > 0) [roots[i] setAccessibilitySelectedTextRange:NSMakeRange(0, 1)];
@@ -3056,6 +3064,12 @@ static bool verify_a11y_selection(void) {
         ok = ok && got.count == 3u && got.action[0] == (UI_A11Y_ACT_CARET | (6u << UI_A11Y_ACT_ROW_SHIFT))
             && got.action[1] == (UI_A11Y_ACT_CARET | (4u << UI_A11Y_ACT_ROW_SHIFT))
             && got.action[2] == (UI_A11Y_ACT_SELECT_TO | (6u << UI_A11Y_ACT_ROW_SHIFT));
+        // The same element, once it is a password's and plain again.
+        for (int back = 0; back < 2; back++) {
+            tree[0].role = back ? UI_A11Y_ROLE_TEXT_FIELD : UI_A11Y_ROLE_SECURE_FIELD;
+            ok = ok && ui_mac_a11y_update(ax, tree, 1, NULL, 0, (const uint8_t *)text, sizeof(text) - 1u, 0, false)
+                && ax_sets_selection(plain) == (back == 1);
+        }
     }
     ui_mac_a11y_destroy(ax);
     return ok;
