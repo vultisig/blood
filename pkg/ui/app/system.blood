@@ -477,7 +477,7 @@ fn next_routed<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> Option<(u64, ui.
     r.ev_i += 1u64
     let moves = ev.kind == ui.engine.EV_MOVE
     let drops = ev.kind == ui.engine.EV_UP && ui.engine.button_from_mods(ev.mods) is .Left
-    let quits = ev.kind == ui.engine.EV_BLUR
+    let quits = ev.kind == ui.engine.EV_BLUR && ev.mods != ui.engine.BLUR_HELD
     if !(moves || drops || quits) { return .Some((seq, ev)) }
     let .Some(ix) = find_live_seq(r, seq) else { return .Some((seq, ev)) }
     // A quick hand: the motion that began the drag and the release came together, and the app is yet to
@@ -682,9 +682,11 @@ fn send_drop_verdict<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) need
     let (over, gone) = (has_seq(r.system.drag_over, seq), has_seq(r.system.drag_gone, seq))
     for j in 0u64..r.system.accepts.len() {
         if r.system.accepts[j].0 != seq { continue }
+        let tell = over && (gone || r.system.accepts[j].2 != .Some(takes))
+        // A drag that ended in this turn leaves nothing said, also when its last motion came in the same turn.
         if gone { r.system.accepts[j] = (seq, r.system.accepts[j].1, .None) }
-        if over && r.system.accepts[j].2 != .Some(takes) {
-            r.system.accepts[j] = (seq, r.system.accepts[j].1, .Some(takes))
+        if tell {
+            if !gone { r.system.accepts[j] = (seq, r.system.accepts[j].1, .Some(takes)) }
             r.system.out.clear()
             r.system.out.push(if takes { 1u8 } else { 0u8 })
             let _ = ui.WindowHost.system_set(r.live[ix].sh.host_handle(), ui.engine.SYS_DROP_VERDICT, r.system.out.view_of())

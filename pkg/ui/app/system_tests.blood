@@ -382,6 +382,48 @@ test "an item carried inside the window reaches the view under the pointer, and 
     }
 }
 
+/// The window loses the keys in the middle of a press, or the press is lost, as the Mac host says it.
+priv fn c_blur(mut r: ui.app.Runner<SWin, SMsg>, mut s: SApp, mods: u32) needs { ui.WindowHost } {
+    ensure_ev_buf(mut r, 1u64)
+    r.ev_win.clear()
+    r.ev_i = 0u64
+    r.ev_n = 1u64
+    r.ev_buf.set(0u64, ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods, a: 0i32, b: 0i32, t_ns: r.last_now_ns + 1u64 })
+    r.ev_win.push(1u64)
+    let _ = r.next(mut s, c_shell, c_draw, late_update)
+}
+
+test "a pull goes on when another program takes the keys, right after the press or while something is carried" {
+    provide { ui.WindowHost } {
+        let (down, move_to, up) = (ui.engine.EV_DOWN, ui.engine.EV_MOVE, ui.engine.EV_UP)
+        for late in [false, true] {
+            let r = c_open()
+            defer r.close()
+            let s = SApp {}
+            let _ = r.next(mut s, c_shell, c_draw, late_update)
+            r.live[0u64].focused = true
+            let _ = c_burst(mut r, mut s, [(down, 10i32)])
+            if late { let _ = c_burst(mut r, mut s, [(move_to, 90i32)]) }
+            c_blur(mut r, mut s, ui.engine.BLUR_HELD)
+            assert !r.live[0u64].focused && r.live[0u64].session.scene.is_dragging()
+            let _ = c_burst(mut r, mut s, [(move_to, 100i32), (up, 100i32)])
+            assert c_log(s).ends_with("put:file-7 end ") && !c_log(s).contains("cancel")
+        }
+        // Without a release to come it is given up, and only that where the keys stay.
+        for mods in [0u32, ui.engine.BLUR_POINTER] {
+            let r = c_open()
+            defer r.close()
+            let s = SApp {}
+            let _ = r.next(mut s, c_shell, c_draw, late_update)
+            r.live[0u64].focused = true
+            let _ = c_burst(mut r, mut s, [(down, 10i32)])
+            c_blur(mut r, mut s, mods)
+            assert c_log(s) == "start cancel " && !r.live[0u64].session.scene.is_dragging()
+            assert r.live[0u64].focused == (mods != 0u32)
+        }
+    }
+}
+
 /// Like a list: it knows what it carries once the pointer has moved, not at the press.
 priv fn late_update(mut s: SApp, move msg: SMsg, mut _c: ui.Cmds<SMsg>) {
     if msg is .Drag { kind } {
@@ -453,6 +495,10 @@ test "the desktop is told of each drag anew whether files may be dropped, and no
         assert said(mut r, ui.engine.DROP_OVER) == .Some(false) && said(mut r, ui.engine.DROP_OVER) is .None
         for ends in [ui.engine.DROP_LEAVE, ui.engine.DROP_FILES] {
             assert said(mut r, ends) is .None && said(mut r, ui.engine.DROP_OVER) == .Some(false)
+            // The last motion and the end in one turn, as a real drop gives them: the next drag is told too.
+            r.system.drag_over.push(1u64)
+            let _ = said(mut r, ends)
+            assert said(mut r, ui.engine.DROP_OVER) == .Some(false) && said(mut r, ui.engine.DROP_OVER) is .None
         }
     }
 }

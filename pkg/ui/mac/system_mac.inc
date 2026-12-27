@@ -431,6 +431,24 @@ static void sys_push_drop(uint64_t host, NSView *view, NSPoint win_pt, uint32_t 
     post_wakeup_event();
 }
 
+// Whether the point lies on something that lets no input through to the page, as Blood last drew it.
+static bool sys_under_sheet(MacShell *s, NSPoint win_pt) {
+    NSView *page = s->metal_view;
+    if (!page) return false;
+    double k = s->ui_scale > 0.0f ? (double)s->ui_scale : 1.0;
+    NSPoint pt = [page convertPoint:win_pt fromView:nil];
+    double x = pt.x / k, y = pt.y / k;
+    bool under = false;
+    pthread_mutex_lock(&s->mu);
+    const UiOverlayRect *rects = shell_overlay_rects_locked(s);
+    for (uint32_t i = 0u; s->overlay_hits_explicit && i < s->overlay_hits_blocking; i++) {
+        UiOverlayRect r = rects[i];
+        if (x >= (double)r.x && y >= (double)r.y && x <= (double)r.x + (double)r.w && y <= (double)r.y + (double)r.h) { under = true; break; }
+    }
+    pthread_mutex_unlock(&s->mu);
+    return under;
+}
+
 // Picture data a pasteboard can hold, the formats as made before the one AppKit converts to.
 static NSArray<NSString *> *sys_picture_types(void) {
     static NSArray<NSString *> *types = nil;
@@ -477,14 +495,15 @@ static UiSysPromise *g_sys_dragged = nil; // the drag going on; main thread
 }
 // Blood answers a turn later whether the view at the pointer takes the files; AppKit asks again
 // all the time while a drag is over the window, moving or not. Until the first answer it is a yes: AppKit
-// asks a last time as the button is let go, and with a no a quick drop would fly back.
+// asks a last time as the button is let go, and with a no a quick drop would fly back. Not on a sheet, where
+// hardly a view takes files: what is accepted there and dropped on nobody would be lost without a word.
 - (NSDragOperation)sysOver:(id<NSDraggingInfo>)info {
     // What this window gives is for others.
     if ([(id)info.draggingSource isKindOfClass:[UiMetalView class]]) return NSDragOperationNone;
     uint32_t what = [self sysPictures:info] ? UI_DROP_PICTURES : 0u;
     sys_push_drop(self.shellHandle, self, info.draggingLocation, UI_DROP_OVER | what);
     BORROW_SHELL(s, self.shellHandle);
-    return s && (s->drop_takes || !s->drop_known) ? NSDragOperationCopy : NSDragOperationNone;
+    return s && (s->drop_known ? s->drop_takes : !sys_under_sheet(s, info.draggingLocation)) ? NSDragOperationCopy : NSDragOperationNone;
 }
 - (void)sysNewDrag {
     BORROW_SHELL(s, self.shellHandle);
