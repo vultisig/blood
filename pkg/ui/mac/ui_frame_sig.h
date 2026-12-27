@@ -25,19 +25,21 @@ static inline uint64_t ui_frame_sig(
     uint64_t h = ui_sig_mix(1u, &sidebar_w_pt, sizeof sidebar_w_pt);
     h = ui_sig_mix(h, quads, quads ? quad_count * sizeof(QuadInst) : 0u);
     h = ui_sig_mix(h, tris, tris ? tri_count * sizeof(TriInst) : 0u);
-    h = ui_sig_mix(h, icons, icons ? icon_count * sizeof(IconRun) : 0u);
-    h = ui_sig_mix(h, runs, runs ? run_count * sizeof(TextRun) : 0u);
-    if (!frame_has_secret(runs, run_count)) {
-        h = ui_sig_mix(h, text_bytes, text_bytes ? (size_t)text_len : 0u);
-    } else if (text_bytes) {
-        for (uint32_t i = 0; i < run_count; i++) {
-            if ((runs[i].align & 3u) == UI_RUN_SECRET || runs[i].byte_off > text_len) continue;
-            h = ui_sig_mix(h, text_bytes + runs[i].byte_off, (size_t)ui_sig_least(runs[i].byte_len, text_len - runs[i].byte_off));
-        }
-        for (uint32_t i = 0; icons && i < icon_count; i++) {
-            if (icons[i].byte_off > text_len) continue;
-            h = ui_sig_mix(h, text_bytes + icons[i].byte_off, (size_t)ui_sig_least(icons[i].byte_len, text_len - icons[i].byte_off));
-        }
+    // The bytes that are drawn, and not where they lie: among them are texts for a screen reader alone,
+    // the seconds left for one, which change while the picture does not.
+    for (uint32_t i = 0; runs && i < run_count; i++) {
+        TextRun r = runs[i];
+        r.byte_off = 0u;
+        h = ui_sig_mix(h, &r, sizeof r);
+        if (!text_bytes || (r.align & 3u) == UI_RUN_SECRET || runs[i].byte_off > text_len) continue;
+        h = ui_sig_mix(h, text_bytes + runs[i].byte_off, (size_t)ui_sig_least(r.byte_len, text_len - runs[i].byte_off));
+    }
+    for (uint32_t i = 0; icons && i < icon_count; i++) {
+        IconRun r = icons[i];
+        r.byte_off = 0u;
+        h = ui_sig_mix(h, &r, sizeof r);
+        if (!text_bytes || icons[i].byte_off > text_len) continue;
+        h = ui_sig_mix(h, text_bytes + icons[i].byte_off, (size_t)ui_sig_least(r.byte_len, text_len - icons[i].byte_off));
     }
     h = ui_sig_mix(h, strokes, strokes ? stroke_count * sizeof(StrokeInst) : 0u);
     h = ui_sig_mix(h, images, images ? image_count * sizeof(ImageInst) : 0u);

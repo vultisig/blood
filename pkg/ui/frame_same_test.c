@@ -170,4 +170,29 @@ static int secret_checks(void) {
     return 0;
 }
 
-int main(void) { return same_checks() || drain_checks() || hold_checks() || secret_checks(); }
+static uint64_t sig_of(const char *text, uint32_t run_at, uint32_t run_len, uint32_t icon_at) {
+    TextRun run;
+    IconRun icon;
+    memset(&run, 0, sizeof run);
+    memset(&icon, 0, sizeof icon);
+    run.byte_off = run_at;
+    run.byte_len = run_len;
+    icon.byte_off = icon_at;
+    icon.byte_len = 4u;
+    return ui_frame_sig(NULL, 0u, NULL, 0u, &icon, 1u, &run, 1u, (const uint8_t *)text, strlen(text), NULL, 0u, NULL, 0u, NULL, 0u, 0.0f);
+}
+
+// A line, a text that only a screen reader gets, and the name of a mark.
+static int unseen_checks(void) {
+    const uint64_t h = sig_of("a line.10 leftlock", 0u, 7u, 14u);
+    // The unseen text says something else, or is shorter, so that all behind it lies elsewhere.
+    CHECK(sig_of("a line.17 leftlock", 0u, 7u, 14u) == h && sig_of("a line.9 leftlock", 0u, 7u, 13u) == h);
+    CHECK(sig_of("10 lefta line.lock", 7u, 7u, 14u) == h && sig_of("9 lefta line.lock", 6u, 7u, 13u) == h);
+    // What is seen counts: the line, its length, the mark; and so does which of them says what.
+    CHECK(sig_of("a word.10 leftlock", 0u, 7u, 14u) != h && sig_of("a line.10 leftlock", 0u, 6u, 14u) != h);
+    CHECK(sig_of("a line.10 leftopen", 0u, 7u, 14u) != h);
+    CHECK(sig_of("lineopen", 0u, 4u, 4u) != sig_of("openline", 0u, 4u, 4u));
+    return 0;
+}
+
+int main(void) { return unseen_checks() || same_checks() || drain_checks() || hold_checks() || secret_checks(); }
