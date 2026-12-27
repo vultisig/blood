@@ -168,3 +168,65 @@ fn shown(mut r: Rig, mut fence: u64) {
     let receipt = ui.authority.Submission { stamp, device_gen: 0, fence }
     if r.w.submit_present(receipt) { let _ = r.w.confirm_present(receipt, .Displayed) }
 }
+
+struct Vault { store: ui.Secrets, pw: ui.SecretText, reveal: bool = false, over: bool = false }
+enum Do { Pw { change: ui.FieldChange }, Over(bool), Hide, Wipe }
+
+fn draw_vault(s: Vault, mut v: ui.View<Do>) {
+    v.stack("root", ui.Box.fill(), |mut v| {
+        v.col("form", ui.Box.fill(), |mut v| { v.secret_field("pw", "Password", s.pw, s.reveal, ui.FieldSpec {}, |move c| Do.Pw { change: move c }) })
+        if s.over {
+            let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.3)) })
+            v.stack("sheet", ui.Box { style: st, w: .Fill, h: .Fill }, |mut v| { v.button("ok", "OK", .Over(false)) })
+        }
+    })
+}
+fn on_vault(mut s: Vault, move m: Do, move cmds: ui.Cmds<Do>) -> ui.Cmds<Do> {
+    match move m {
+        .Pw { change } => { let _ = s.pw.apply_change(change) }
+        .Over(on) => s.over = on
+        .Hide => { s.reveal = false; s.over = false }
+        .Wipe => { s.store.wipe_all(); s.reveal = false; s.over = false }
+    }
+    move cmds
+}
+
+fn vault_step(mut w: ui.Scene<Do>, s: Vault, mut sh: ui.FakeShell) { let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_vault) }
+
+/// Letters of the secret in what is declared or drawn: it is dots there also while it is revealed, as the toolkit draws those out of its store.
+fn letters(w: ui.Scene<Do>) -> bool {
+    for t in [w.slab.shown.field_text.view_of(), w.slab.v.decl.bytes.view_of()] {
+        if t.len >= 4u64 { for i in 0u64..t.len - 3u64 { if std.bytes.eq(t[i..i + 4u64], "test") { return true } } }
+    }
+    false
+}
+fn told(w: ui.Scene<Do>) -> bool {
+    for n in w.a11y.curr.nodes { if w.a11y.speak(n.id).contains("test") || (n.role is .SecureField && n.value_len > 0u32) { return true } }
+    false
+}
+
+test "a secret field has the focus again as the app draws it then: what was hidden or wiped under the sheet stays so" {
+    for how in 0u64..3u64 {
+        let store = ui.Secrets.new()
+        let s = Vault { store, pw: store.text() }
+        let (w, sh) = (ui.Scene.open<Do>(64, 400.0, 300.0), ui.FakeShell {})
+        let pw = ui.key("root").child("form").child("pw")
+        vault_step(mut w, s, mut sh)
+        w.input_with(mut s, .Focus { id: pw }, draw_vault, on_vault)
+        vault_step(mut w, s, mut sh)
+        for c in [116u32, 101u32, 115u32, 116u32] { w.input_with(mut s, .Key { key: .Char { ch: c } }, draw_vault, on_vault); vault_step(mut w, s, mut sh) }
+        s.reveal = true
+        w.input_with(mut s, .Key { key: .Char { ch: 97u32 }, mods: ui.Mods { cmd: true } }, draw_vault, on_vault)
+        w.invalidate()
+        vault_step(mut w, s, mut sh)
+        ui.dispatch_with(mut w, mut s, .Over(true), draw_vault, on_vault)
+        for _ in 0u64..2u64 { vault_step(mut w, s, mut sh) }
+        assert s.pw.len() == 4u64
+        assert w.eph.focus.is_none() && w.eph.covered[0] is .Some(_)
+        // Closed with the secret hidden, with it wiped, or as it was.
+        ui.dispatch_with(mut w, mut s, if how == 0u64 { Do.Hide } else if how == 1u64 { Do.Wipe } else { Do.Over(false) }, draw_vault, on_vault)
+        for _ in 0u64..2u64 { vault_step(mut w, s, mut sh) }
+        assert w.eph.focus == pw && w.eph.covered[0] is .None
+        assert s.reveal == (how == 2u64) && !letters(w) && !told(w)
+    }
+}
