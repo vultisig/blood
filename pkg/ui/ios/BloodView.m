@@ -336,7 +336,8 @@ uint64_t blood_ui_clipboard_forget(uint64_t h) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGSize size = CGSizeMake(floor(self.bounds.size.width), floor(self.bounds.size.height));
-    CGFloat scale = self.window.screen.nativeScale;
+    // The scale of the screen the view is on now: a phone that folds has two.
+    CGFloat scale = self.traitCollection.displayScale;
     if (_dead || _away || !self.window || size.width < 1 || size.height < 1 || scale <= 0) return;
     if (_handle && _renderer && CGSizeEqualToSize(_size, size) && _scale == scale) { [self edges]; return; }
     [self letGo];
@@ -430,7 +431,9 @@ uint64_t blood_ui_clipboard_forget(uint64_t h) {
 
 - (void)edges {
     if (!_handle) return;
-    CALayer *now = _above.layer.presentationLayer ?: _above.layer;
+    // Where the keyboard is on the glass while it moves; otherwise where the layout has just put the guide. What is on the glass is a frame
+    // behind: after the view's room changed (a phone that folds open) it still said the room of before, and no frame followed to say otherwise.
+    CALayer *now = CACurrentMediaTime() < _keyboardMoves ? (_above.layer.presentationLayer ?: _above.layer) : _above.layer;
     CGFloat covered = MAX(self.bounds.size.height - CGRectGetMaxY(now.frame), 0);
     UIEdgeInsets safe = self.safeAreaInsets;
     // With no keyboard the guide stops at the safe area, which is said already.
