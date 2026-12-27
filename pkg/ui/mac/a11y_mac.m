@@ -375,9 +375,14 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
     return st ? [st screenFrameForElement:self] : NSZeroRect;
 }
 
+// Nothing can be done to a disabled control, or to a row that is not built.
+- (BOOL)takesActions {
+    return self.nodeId != 0uLL && (self.flagsRaw & UI_A11Y_FLAG_DISABLED) == 0u;
+}
+
 - (BOOL)ask:(uint32_t)action if:(BOOL)allowed {
     UiA11yStore *st = self.store;
-    if (!allowed || !st || self.nodeId == 0uLL || (self.flagsRaw & UI_A11Y_FLAG_DISABLED) != 0u) return NO;
+    if (!allowed || !st || ![self takesActions]) return NO;
     [st emitAction:action nodeId:self.nodeId];
     return YES;
 }
@@ -401,10 +406,10 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 // Only what a node can do is offered: without this every element would claim every action whose
 // method exists above.
 - (BOOL)isAccessibilitySelectorAllowed:(SEL)selector {
-    if (selector == @selector(accessibilityPerformPress)) return ui_ax_can_press(self.roleRaw);
-    if (selector == @selector(accessibilityPerformIncrement)) return (self.actionBits & UI_A11Y_CAN_INCREMENT) != 0u;
-    if (selector == @selector(accessibilityPerformDecrement)) return (self.actionBits & UI_A11Y_CAN_DECREMENT) != 0u;
-    if (selector == @selector(accessibilityPerformShowMenu)) return (self.actionBits & UI_A11Y_CAN_SHOW_MENU) != 0u;
+    if (selector == @selector(accessibilityPerformPress)) return [self takesActions] && ui_ax_can_press(self.roleRaw);
+    if (selector == @selector(accessibilityPerformIncrement)) return [self takesActions] && (self.actionBits & UI_A11Y_CAN_INCREMENT) != 0u;
+    if (selector == @selector(accessibilityPerformDecrement)) return [self takesActions] && (self.actionBits & UI_A11Y_CAN_DECREMENT) != 0u;
+    if (selector == @selector(accessibilityPerformShowMenu)) return [self takesActions] && (self.actionBits & UI_A11Y_CAN_SHOW_MENU) != 0u;
     return [super isAccessibilitySelectorAllowed:selector];
 }
 
@@ -416,13 +421,20 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 // Scrolling to an element has no method in the NSAccessibility protocol, only this action name,
-// which VoiceOver sends as its cursor moves. The two methods are the older interface to actions.
+// which VoiceOver sends as its cursor moves. The methods are the older interface to actions. AppKit
+// declares it for every object, but NSAccessibilityElement does not implement it: a call to super
+// here raises, and the element then answers with an error instead of its actions.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #pragma clang diagnostic ignored "-Wdeprecated-implementations"
 - (NSArray<NSAccessibilityActionName> *)accessibilityActionNames {
-    NSArray<NSAccessibilityActionName> *names = [super accessibilityActionNames] ?: @[];
-    return [names containsObject:kScrollToVisible] ? names : [names arrayByAddingObject:kScrollToVisible];
+    NSMutableArray<NSAccessibilityActionName> *names = [NSMutableArray array];
+    if ([self isAccessibilitySelectorAllowed:@selector(accessibilityPerformPress)]) [names addObject:NSAccessibilityPressAction];
+    if ([self isAccessibilitySelectorAllowed:@selector(accessibilityPerformIncrement)]) [names addObject:NSAccessibilityIncrementAction];
+    if ([self isAccessibilitySelectorAllowed:@selector(accessibilityPerformDecrement)]) [names addObject:NSAccessibilityDecrementAction];
+    if ([self isAccessibilitySelectorAllowed:@selector(accessibilityPerformShowMenu)]) [names addObject:NSAccessibilityShowMenuAction];
+    [names addObject:kScrollToVisible];
+    return names;
 }
 
 - (NSString *)accessibilityActionDescription:(NSAccessibilityActionName)action {
@@ -431,7 +443,10 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 
 - (void)accessibilityPerformAction:(NSAccessibilityActionName)action {
     if ([action isEqualToString:kScrollToVisible]) [self scrollToVisible];
-    else [super accessibilityPerformAction:action];
+    else if ([action isEqualToString:NSAccessibilityPressAction]) [self accessibilityPerformPress];
+    else if ([action isEqualToString:NSAccessibilityIncrementAction]) [self accessibilityPerformIncrement];
+    else if ([action isEqualToString:NSAccessibilityDecrementAction]) [self accessibilityPerformDecrement];
+    else if ([action isEqualToString:NSAccessibilityShowMenuAction]) [self accessibilityPerformShowMenu];
 }
 #pragma clang diagnostic pop
 
