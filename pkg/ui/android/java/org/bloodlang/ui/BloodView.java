@@ -79,6 +79,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private final Object insetsLock = new Object();
     private int insetsSeq;
     private int pendingEdgesFont;
+    private boolean pendingEdgesRound;
     private long pendingEdgesNs;
     private byte[] pendingEdges;
     private boolean hasPendingIme;
@@ -597,14 +598,15 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (Build.VERSION.SDK_INT >= 30) putEdges(data, current, imeHoldPx);
         else putLegacyEdges(data, current);
         int fontScale = Math.round(getResources().getConfiguration().fontScale * 1000);
-        queueEdges(fontScale, System.nanoTime(), data.array());
+        queueEdges(fontScale, current.isRound(), System.nanoTime(), data.array());
     }
 
-    private void queueEdges(int fontScale, long ns, byte[] data) {
+    private void queueEdges(int fontScale, boolean round, long ns, byte[] data) {
         Handler owner = worker;
         if (owner == null) return;
         synchronized (insetsLock) {
             pendingEdgesFont = fontScale;
+            pendingEdgesRound = round;
             pendingEdgesNs = ns;
             pendingEdges = data;
             insetsSeq++;
@@ -630,6 +632,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private int drainInsets(Handler owner, boolean request) {
         byte[] edgeBytes;
         int edgeFont;
+        boolean edgeRound;
         long edgeNs;
         boolean ime;
         int imePhase, imeHeight, imeLow;
@@ -639,6 +642,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         synchronized (insetsLock) {
             edgeBytes = pendingEdges;
             edgeFont = pendingEdgesFont;
+            edgeRound = pendingEdgesRound;
             edgeNs = pendingEdgesNs;
             pendingEdges = null;
             ime = hasPendingIme;
@@ -652,7 +656,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             seq = insetsSeq;
         }
         if (worker != owner || token == 0) return seq;
-        if (edgeBytes != null) dispatch(owner, EDGES, 0, edgeFont, 0, edgeNs, edgeBytes, request);
+        if (edgeBytes != null) dispatch(owner, EDGES, 0, edgeFont, edgeRound ? 1 : 0, edgeNs, edgeBytes, request);
         if (ime) dispatch(owner, IME, imePhase, imeHeight, imeLow, imeNs, imeUpper, request);
         return seq;
     }

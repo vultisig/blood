@@ -2934,3 +2934,26 @@ test "View.within is what a screen is told, and the root keeps the surface when 
     let .Some(inside) = w.rect_of(ui.key("root").child("in")) else { assert false; return }
     assert root.h == 400.0 && inside.y == 40.0 && inside.h == 200.0
 }
+
+test "ViewBounds keeps the display shape and insets together across resizes" {
+    let b = ui.android.ViewBounds {}
+    let data: [u8; 64] = [0u8; 64]
+    std.bytes.store_u32_le_slice(mut data, 4u64, 64u32)
+    std.bytes.store_u32_le_slice(mut data, 28u64, 128u32)
+    std.bytes.store_u32_le_slice(mut data, 44u64, 224u32)
+    let crown = ui.engine.HostEvent { kind: ui.android.EV_EDGES, mods: 0, a: 1250, b: 1, t_ns: 0 }
+    let size = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, a: 3072, b: 3072, ..crown }
+    assert b.update(crown, data)
+    assert b.round && b.insets.top == 4.0 && b.insets.bottom == 14.0
+    assert b.update(size, [])
+    assert b.width == 192.0 && b.height == 192.0 && b.round
+    assert !b.update(size, [])
+    let phone = ui.engine.HostEvent { b: 0, ..crown }
+    assert !b.update(phone, data[0u64..63u64]) && b.round
+    assert b.update(phone, data)
+    assert !b.round && b.insets.bottom == 14.0
+    assert b.update(ui.engine.HostEvent { a: 5768, b: 12800, ..size }, [])
+    assert b.width == 360.5 && b.height == 800.0 && !b.round
+    assert !b.update(ui.engine.HostEvent { a: -1, ..size }, [])
+    assert b.width == 360.5
+}

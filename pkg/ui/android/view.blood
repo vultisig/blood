@@ -29,7 +29,7 @@ pub const EV_EXTERNAL: u32 = 265u32
 pub const EV_TEXT_SCALE: u32 = 266u32
 /// Animated keyboard height above navigation, with lower and upper bounds.
 pub const EV_IME: u32 = 268u32
-/// a is the system font scale in thousandths.
+/// a is the system font scale in thousandths. b is 1 on a round display, 0 otherwise.
 pub const EV_EDGES: u32 = 257u32
 /// Relative scale in mods (IEEE f32 bits), focus in a,b (sixteenths of a dp).
 pub const EV_PINCH: u32 = 259u32
@@ -74,6 +74,32 @@ priv fn cover(a: Insets, b: Insets) -> Insets {
 /// IME, cutout and bars can overlap. Avoid reserving the same space twice.
 pub fn Edges.combined(e: Edges) -> Insets {
     cover(cover(e.status, e.navigation), cover(e.cutout, e.ime))
+}
+
+/// Full view size and overlapping system insets in dp. Apply insets once,
+/// after computing the outline of a round screen from the full size.
+@derive(Copy, Eq, Show)
+pub struct ViewBounds {
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub round: bool = false
+    pub insets: Insets = Insets.zero()
+}
+
+/// Observe resize and edge events in either order. True when layout changed.
+/// The caller still routes resize to the scene and handles font scale changes.
+pub fn ViewBounds.update(mut bounds: ViewBounds, ev: ui.engine.HostEvent, data: [u8]) -> bool {
+    let before = bounds
+    if ev.kind == ui.engine.EV_RESIZE {
+        if ev.a < 0 || ev.b < 0 { return false }
+        bounds.width = ev.a.to_f32() / 16.0
+        bounds.height = ev.b.to_f32() / 16.0
+    } else if ev.kind == EV_EDGES {
+        let .Some(edges) = Edges.decode(data) else { return false }
+        bounds.round = ev.b == 1
+        bounds.insets = edges.combined()
+    }
+    bounds != before
 }
 
 /// Convert a size in sp to dp with the system font curve reported by the View.

@@ -128,6 +128,15 @@ x and y (1/16 dp). Apply this even when the ratio is 1. Lifting a finger
 ends the pair; the remaining finger cannot tap. Handle these two events
 before routing common window events.
 
+For watch layouts, keep a `ui.android.ViewBounds {}` in the model. Call
+`bounds.update(ev, data)` on resize and edge events. It returns true when
+geometry changes. Continue routing resize to the scene. The full width,
+height and combined insets are in dp. On a round screen, use the shorter
+full dimension as the diameter and intersect the layout with the insets
+once, including any chin. The center of a non-square surface may be offset.
+The `EV_EDGES` payload stays 64 bytes. The font scale remains in `a`,
+and `b` is 1 for round screens or 0 for rectangular screens and older hosts.
+
 During a keyboard animation on API 30+, `ui.android.EV_IME` reports each
 Android sample. `a` is the current height, `b` the lower bound and the
 payload a little-endian u32 upper bound, all above navigation in sixteenths
@@ -284,7 +293,8 @@ The dynamic symbol table contains `ANativeActivity_onCreate`. Android `cdylib`s 
 ## Check & test
 
 ```sh
-sh pkg/ui/android/tests/rotary.sh  # JVM fixture, JDK 17+
+sh pkg/ui/android/tests/rotary.sh  # JVM fixtures, JDK 17+
+sh pkg/ui/android/tests/round-insets.sh
 clang -std=c23 -Wall -Wextra -Werror -x c-header -fsyntax-only pkg/ui/android/AndroidApp.h
 CC="/path/to/ndk/toolchains/llvm/prebuilt/<host-tag>/bin/aarch64-linux-android28-clang"
 "$CC" -std=c23 -Wall -Wextra -Werror -x c-header -fsyntax-only -I pkg/ui pkg/ui/android/host/android_renderer.h
