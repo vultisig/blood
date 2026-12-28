@@ -90,12 +90,13 @@ priv fn ts_all_fixtures() -> Vec<TargetSpecFixture> {
             .Darwin, .Default, .DarwinError, "__error",
         ),
         ts_posix_fixture(TargetId.Aarch64Android, LlvmTarget.Aarch64Android, ParsedEnv.Android, "aarch64-unknown-linux-android28", PosixLibc.Bionic, TlsDialect.Default, ErrnoKind.BionicErrno, "__errno"),
+        ts_posix_fixture(TargetId.X86_64Android, LlvmTarget.X86_64Android, ParsedEnv.Android, "x86_64-unknown-linux-android28", PosixLibc.Bionic, TlsDialect.Default, ErrnoKind.BionicErrno, "__errno"),
     ]
 }
 
-test "TARGET_SPECS matches the declarative fixture for all 20 supported targets" {
+test "TARGET_SPECS matches the declarative fixture for all 21 supported targets" {
     let fixtures = ts_all_fixtures()
-    assert TARGET_SPECS.len() == 20u64
+    assert TARGET_SPECS.len() == 21u64
     assert fixtures.len() == TARGET_SPECS.len()
     let gnu2_count: u64 = 0u64
     for i in 0u64..TARGET_SPECS.len() {
@@ -143,7 +144,7 @@ test "TARGET_SPECS matches the declarative fixture for all 20 supported targets"
     assert !(errno_provider(target_spec(TargetId.Wasm32Unknown).runtime) is ErrnoProvider.Host(_))
 }
 
-test "target_id_from_parsed agrees with triple_env_matches across all 108 target/env pairs" {
+test "target_id_from_parsed agrees with triple_env_matches across all 114 target/env pairs" {
     let envs: [ParsedEnv; 6] = [
         ParsedEnv.Darwin,
         ParsedEnv.Gnu,

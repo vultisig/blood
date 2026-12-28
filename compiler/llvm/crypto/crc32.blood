@@ -401,7 +401,7 @@ priv fn push_crc32_ieee_helpers(target: LlvmTarget, isa: SimdIsa, attrs: TargetC
         return "@__blood_crc32_ieee_sw"
     }
     match target {
-        LlvmTarget.X86_64Linux | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => {
+        LlvmTarget.X86_64Linux | LlvmTarget.X86_64Android | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => {
             traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw", crc32_sw_ir(), true))
             push_x86_pclmul_decl(mut traps)
             traps.sites.push(target_feature_attr_row("#3", "+pclmul", attrs))

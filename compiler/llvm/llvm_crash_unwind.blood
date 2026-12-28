@@ -74,6 +74,13 @@ priv fn posix_crash_target_layout(target: LlvmTarget) -> Option<CrashTargetLayou
             fp_off: 416, sp_off: 432, pc_off: 440, lr_off: .Some(424), ret_sub: 4, map_anon: 32,
             ss_disable: 2,
         })
+        // The same `struct sigaction`; the kernel's x86-64 `ucontext_t`, as on Linux.
+        LlvmTarget.X86_64Android => .Some(CrashTargetLayout {
+            sigbus: 7, sig_unblock: 1, sa_size: 32, sa_handler_off: 8, sa_flags_off: 0, sa_flags: LINUX_SA_FLAGS,
+            st_size_off: 16, st_flags_off: 8, si_addr_off: 16, mc_ptr_off: .None,
+            fp_off: 120, sp_off: 160, pc_off: 168, lr_off: .None, ret_sub: 1, map_anon: 32,
+            ss_disable: 2,
+        })
         LlvmTarget.X86_64Windows
         | LlvmTarget.Aarch64Windows
         | LlvmTarget.Wasm32Unknown

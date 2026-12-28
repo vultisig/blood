@@ -10,7 +10,7 @@ priv const C_TARGET_INT_MAX_DEPTH: u32 = 24u32
 /// High-bit tag separating nominal `def` ids from `BirModule.types` indices in [[DepthCache]].
 priv const C_TARGET_INT_DEF_TAG: u64 = 0x1_0000_0000u64
 
-/// Whether every [[CTargetIntKind]] is 64 bits wide on `t` (Linux LP64; excludes `Aarch64Android`
+/// Whether every [[CTargetIntKind]] is 64 bits wide on `t` (Linux LP64; excludes Android,
 /// because Bionic `nfds_t` is 32-bit `unsigned int`).
 @inline
 priv fn c_target_int_all_64(t: LlvmTarget) -> bool {

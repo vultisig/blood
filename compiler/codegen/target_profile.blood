@@ -1,4 +1,4 @@
-/// Single source of truth for Blood's eighteen machine profiles.
+/// Single source of truth for Blood's nineteen machine profiles.
 ///
 /// Every target fact lives once in `TARGET_PROFILES` using pure `copy enum` fields (zero `str`
 /// fields, zero heap allocation, `@budget(max_heap_allocs: 0)` lookup). Both `compiler` (LLVM
@@ -202,6 +202,7 @@ pub enum LlvmTarget {
     Aarch64Watchos,
     Aarch64WatchosSimulator,
     Aarch64Android,
+    X86_64Android,
 }
 
 /// The instruction set a target's emitted code runs on.
@@ -290,7 +291,7 @@ pub enum Endian {
 /// fieldless enum tags of those widths) in LLVM IR.
 ///
 /// Apple Darwin (every macOS and arm64 app row in `TARGET_PROFILES`), x86-64 System V
-/// (`X86_64Linux`), and WebAssembly (`Wasm32Unknown`, `Wasm32Wasi`) require `signext`/`zeroext`
+/// (`X86_64Linux`, `X86_64Android`), and WebAssembly (`Wasm32Unknown`, `Wasm32Wasi`) require `signext`/`zeroext`
 /// to 32 bits; standard AAPCS64 (`Aarch64Linux`, `Aarch64Android`, `Aarch64Windows`) and Win64
 /// (`X86_64Windows`) leave upper register bits unspecified (`None`). On WebAssembly,
 /// `compiler/llvm/runtime/libc.blood` keeps `signext`/`zeroext` on outgoing values and leaves
@@ -361,7 +362,11 @@ priv fn wasm_profile(target: LlvmTarget, os: TargetOsKind, blame_section: BlameS
     TargetProfile { target, arch: TargetArch.Wasm32, os, ptr_width: PtrWidth.B32, c_abi: CAbi.Wasm32, c_narrow_int_ext: CNarrowIntExt.SignZeroExt, c_bool_ext: CBoolExt.ZeroExt, obj_format: ObjFormat.Wasm, weak_strategy: WeakStrategy.WasmWeak, blame_section, errno: ErrnoKind.GlibcLocation, endian: Endian.Little }
 }
 
-pub const TARGET_PROFILES: [TargetProfile; 18] = [
+priv fn android_profile(target: LlvmTarget, base: TargetProfile) -> TargetProfile {
+    TargetProfile { target, os: TargetOsKind.Android, errno: ErrnoKind.BionicErrno, ..base }
+}
+
+pub const TARGET_PROFILES: [TargetProfile; 19] = [
     apple_arm64_profile(LlvmTarget.Aarch64MacOs, TargetOsKind.MacOs),
     TargetProfile { target: LlvmTarget.X86_64MacOs, arch: TargetArch.X86_64, c_abi: CAbi.SysV64, ..apple_arm64_profile(LlvmTarget.Aarch64MacOs, TargetOsKind.MacOs) },
     linux_profile(LlvmTarget.X86_64Linux, TargetArch.X86_64, CAbi.SysV64, CNarrowIntExt.SignZeroExt, CBoolExt.ZeroExt),
@@ -379,7 +384,8 @@ pub const TARGET_PROFILES: [TargetProfile; 18] = [
     apple_arm64_profile(LlvmTarget.Aarch64XrosSimulator, TargetOsKind.VisionOsSimulator),
     apple_arm64_profile(LlvmTarget.Aarch64Watchos, TargetOsKind.WatchOs),
     apple_arm64_profile(LlvmTarget.Aarch64WatchosSimulator, TargetOsKind.WatchOsSimulator),
-    TargetProfile { target: LlvmTarget.Aarch64Android, arch: TargetArch.Aarch64, os: TargetOsKind.Android, ptr_width: PtrWidth.B64, c_abi: CAbi.Aapcs64, c_narrow_int_ext: CNarrowIntExt.None, c_bool_ext: CBoolExt.None, obj_format: ObjFormat.Elf, weak_strategy: WeakStrategy.ElfComdat, blame_section: BlameSection.DotBloodBlame, errno: ErrnoKind.BionicErrno, endian: Endian.Little },
+    android_profile(LlvmTarget.Aarch64Android, linux_profile(LlvmTarget.Aarch64Linux, TargetArch.Aarch64, CAbi.Aapcs64, CNarrowIntExt.None, CBoolExt.None)),
+    android_profile(LlvmTarget.X86_64Android, linux_profile(LlvmTarget.X86_64Linux, TargetArch.X86_64, CAbi.SysV64, CNarrowIntExt.SignZeroExt, CBoolExt.ZeroExt)),
 ]
 
 /// The zero-based index of `t` in `TARGET_PROFILES`.
@@ -404,6 +410,7 @@ priv fn target_profile_index(t: LlvmTarget) -> u64 {
         LlvmTarget.Aarch64Watchos => 15u64,
         LlvmTarget.Aarch64WatchosSimulator => 16u64,
         LlvmTarget.Aarch64Android => 17u64,
+        LlvmTarget.X86_64Android => 18u64,
     }
 }
 
@@ -434,6 +441,7 @@ priv fn target_names(t: LlvmTarget) -> (str, str) {
         LlvmTarget.Aarch64WatchosSimulator =>
             ("watchos-sim-arm64", "arm64-apple-watchos10.4-simulator"),
         LlvmTarget.Aarch64Android => ("android-arm64", "aarch64-unknown-linux-android28"),
+        LlvmTarget.X86_64Android => ("android-x64", "x86_64-unknown-linux-android28"),
     }
 }
 
