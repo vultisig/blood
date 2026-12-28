@@ -21,6 +21,9 @@
 #define COBJMACROS
 #endif
 #include <windows.h>
+#include <ole2.h>
+#include <shellapi.h>
+#include <shlobj.h>
 #include <dwmapi.h>
 #include <imm.h>
 #include <objbase.h>
@@ -1158,6 +1161,255 @@ static bool test_clipboard_utf8(void) {
     printf("smoke_shell_win[clipboard]: set=%d len=%llu match=%d -> %s\n",
            set_ok, (unsigned long long)got, match, match ? "ok" : "FAILED");
     return match;
+}
+
+static void pump_for(uint64_t h, uint64_t ms) {
+    HostEvent evs[64];
+    for (ULONGLONG end = GetTickCount64() + ms, now; (now = GetTickCount64()) < end;) (void)blood_ui_poll(h, end - now, evs, 64uLL);
+}
+// A secret copy: marked, there, gone in time; not taken off when something else was copied since; refused without a text or a time.
+static bool test_secret_clipboard(void) {
+    static const uint8_t title[] = "Blood Secret Owner", secret[] = "s\xC3\xA9" "cret-1", other[] = "other";
+    uint64_t h = blood_ui_open(128uLL, 96uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+    uint8_t out[64] = { 0 };
+    bool refused = blood_ui_clipboard_write_secret(h, secret, 0uLL, 1000uLL) == 0uLL && blood_ui_clipboard_write_secret(h, secret, 9uLL, 0uLL) == 0uLL
+        && blood_ui_clipboard_write_secret(h, (const uint8_t *)"\xFF\xFE", 2uLL, 1000uLL) == 0uLL;
+    size_t n = sizeof(secret) - 1u;
+    bool put = blood_ui_clipboard_write_secret(h, secret, n, 400uLL) == 2uLL;
+    bool there = ui_win_clipboard_get_utf8(h, out, sizeof(out)) == n && memcmp(out, secret, n) == 0;
+    bool marks = IsClipboardFormatAvailable(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"))
+        && IsClipboardFormatAvailable(RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"))
+        && IsClipboardFormatAvailable(RegisterClipboardFormatW(L"CanUploadToCloudClipboard"));
+    pump_for(h, 1000uLL);
+    bool in_time = !IsClipboardFormatAvailable(CF_UNICODETEXT);
+    bool put2 = blood_ui_clipboard_write_secret(h, secret, n, 400uLL) == 2uLL && ui_win_clipboard_set_utf8(h, other, 5uLL);
+    pump_for(h, 1000uLL);
+    memset(out, 0, sizeof(out));
+    bool kept = put2 && ui_win_clipboard_get_utf8(h, out, sizeof(out)) == 5uLL && memcmp(out, other, 5u) == 0;
+    // The first copy's time must not end the second one.
+    bool twice = blood_ui_clipboard_write_secret(h, secret, n, 500uLL) == 2uLL && blood_ui_clipboard_write_secret(h, secret, n, 60000uLL) == 2uLL;
+    pump_for(h, 1000uLL);
+    twice = twice && IsClipboardFormatAvailable(CF_UNICODETEXT);
+    bool forgot = blood_ui_clipboard_forget(h) == 1uLL && !IsClipboardFormatAvailable(CF_UNICODETEXT) && blood_ui_clipboard_forget(h) == 0uLL;
+    (void)blood_ui_close(h);
+    bool ok = refused && put && there && marks && in_time && kept && twice && forgot;
+    printf("smoke_shell_win[secret]: refused=%d put=%d there=%d marks=%d in_time=%d kept=%d twice=%d forgot=%d -> %s\n",
+           refused, put, there, marks, in_time, kept, twice, forgot, ok ? "ok" : "FAILED");
+    return ok;
+}
+
+static DWORD WINAPI set_soon(LPVOID ev) { Sleep(150u); return (DWORD)SetEvent((HANDLE)ev); }
+static bool next_of_kind(uint64_t h, uint32_t kind, int32_t a, uint64_t ms) {
+    HostEvent evs[64];
+    for (ULONGLONG end = GetTickCount64() + ms;;) {
+        ULONGLONG now = GetTickCount64();
+        uint64_t n = blood_ui_poll(h, now < end ? end - now : 0uLL, evs, 64uLL);
+        for (uint64_t i = 0uLL; i < n; i++) if (evs[i].kind == kind && evs[i].a == a) return true;
+        if (now >= end) return false;
+    }
+}
+// An event of the kernel's wakes the window from another thread, once, until it is armed again; and no more when it is not watched.
+static bool test_watch_handle(void) {
+    static const uint8_t title[] = "Blood Watch";
+    uint64_t h = blood_ui_open(128uLL, 96uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    int32_t fd = (int32_t)(LONG_PTR)ev;
+    const uint32_t KIND = 0x7Bu;
+    bool refused = blood_ui_watch_fd(h, 0, KIND) == 0uLL && blood_ui_watch_fd(h, -1, KIND) == 0uLL && blood_ui_watch_fd(0uLL, fd, KIND) == 0uLL
+        && blood_ui_watch_fd(h, 0x7FFFFFF0, KIND) == 0uLL;
+    uint64_t w = blood_ui_watch_fd(h, fd, KIND);
+    bool quiet = w != 0uLL && !next_of_kind(h, KIND, fd, 200uLL);
+    HANDLE t = CreateThread(NULL, 0u, set_soon, ev, 0u, NULL);
+    ULONGLONG t0 = GetTickCount64();
+    bool woke = next_of_kind(h, KIND, fd, 1900uLL);
+    ULONGLONG took = GetTickCount64() - t0;
+    bool once = !next_of_kind(h, KIND, fd, 200uLL);              // still signalled, and it does not ring twice
+    bool level = blood_ui_rearm_fd(w) == 1uLL && next_of_kind(h, KIND, fd, 1000uLL);
+    ResetEvent(ev);
+    bool rearmed = blood_ui_rearm_fd(w) == 1uLL && !next_of_kind(h, KIND, fd, 200uLL) && SetEvent(ev) && next_of_kind(h, KIND, fd, 1000uLL);
+    ResetEvent(ev);
+    bool ended = blood_ui_rearm_fd(w) == 1uLL && blood_ui_unwatch_fd(w) == 1uLL && blood_ui_unwatch_fd(w) == 0uLL && blood_ui_rearm_fd(w) == 0uLL
+        && SetEvent(ev) && !next_of_kind(h, KIND, fd, 200uLL);
+    uint64_t many[300]; uint32_t got = 0u;
+    for (int i = 0; i < 300; i++) if ((many[got] = blood_ui_watch_fd(h, fd, KIND)) != 0uLL) got++;
+    bool full = got == 256u;
+    while (got > 0u) full &= blood_ui_unwatch_fd(many[--got]) == 1uLL;
+    WaitForSingleObject(t, INFINITE); CloseHandle(t); CloseHandle(ev);
+    (void)blood_ui_close(h);
+    bool ok = refused && quiet && woke && took < 1000u && once && level && rearmed && ended && full;
+    printf("smoke_shell_win[watch]: refused=%d quiet=%d woke=%d in %llu ms once=%d level=%d rearmed=%d ended=%d full=%d -> %s\n",
+           refused, quiet, woke, (unsigned long long)took, once, level, rearmed, ended, full, ok ? "ok" : "FAILED");
+    return ok;
+}
+
+// Of ../ui_system.h, whose functions are the shell's alone.
+enum { UI_SYS_ACCEPT_FILES = 4, UI_SYS_DROP_PATHS = 18, UI_DROP_OVER = 0, UI_DROP_LEAVE = 1, UI_DROP_FILES = 2 };
+
+// A drag of files as another program makes it: OLE itself carries it to the window. The source lets go at its third question, or gives up there.
+typedef struct { IDataObject data; IDropSource source; bool files, give_up; int asked; DWORD last; } TestDrag;
+#define DRAG_OF(p) ((TestDrag *)((char *)(p) - offsetof(TestDrag, source)))
+static ULONG STDMETHODCALLTYPE td_ref(IDataObject *s) { (void)s; return 1u; }
+static HRESULT STDMETHODCALLTYPE td_query(IDataObject *s, REFIID i, void **o) { if (IsEqualIID(i, &IID_IUnknown) || IsEqualIID(i, &IID_IDataObject)) { *o = s; return S_OK; } *o = NULL; return E_NOINTERFACE; }
+static HRESULT STDMETHODCALLTYPE td_has(IDataObject *s, FORMATETC *f) { return ((TestDrag *)s)->files && f->cfFormat == CF_HDROP && (f->tymed & TYMED_HGLOBAL) != 0u ? S_OK : DV_E_FORMATETC; }
+static HRESULT STDMETHODCALLTYPE td_get(IDataObject *s, FORMATETC *f, STGMEDIUM *m) {
+    static const wchar_t names[] = L"C:\\Users\\a b\\\x00FC\x4E2D.txt\0\\\\?\\C:\\long\\x.png\0C:\\bad\xD800.txt\0\\\\server\\share\\Taxes\0";
+    if (td_has(s, f) != S_OK) return DV_E_FORMATETC;
+    HGLOBAL g = GlobalAlloc(GHND, sizeof(DROPFILES) + sizeof(names));
+    if (!g) return E_OUTOFMEMORY;
+    DROPFILES *d = GlobalLock(g);
+    d->pFiles = sizeof(*d); d->fWide = TRUE;
+    memcpy(d + 1, names, sizeof(names));
+    GlobalUnlock(g);
+    *m = (STGMEDIUM){ .tymed = TYMED_HGLOBAL, .hGlobal = g };
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE td_here(IDataObject *s, FORMATETC *f, STGMEDIUM *m) { (void)s; (void)f; (void)m; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE td_canon(IDataObject *s, FORMATETC *f, FORMATETC *g) { (void)s; (void)f; g->ptd = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE td_set(IDataObject *s, FORMATETC *f, STGMEDIUM *m, BOOL r) { (void)s; (void)f; (void)m; (void)r; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE td_enum(IDataObject *s, DWORD dir, IEnumFORMATETC **e) {
+    FORMATETC f = { .cfFormat = CF_HDROP, .dwAspect = DVASPECT_CONTENT, .lindex = -1, .tymed = TYMED_HGLOBAL };
+    return dir == DATADIR_GET ? SHCreateStdEnumFmtEtc(((TestDrag *)s)->files ? 1u : 0u, &f, e) : E_NOTIMPL;
+}
+static HRESULT STDMETHODCALLTYPE td_advise(IDataObject *s, FORMATETC *f, DWORD a, IAdviseSink *k, DWORD *c) { (void)s; (void)f; (void)a; (void)k; (void)c; return OLE_E_ADVISENOTSUPPORTED; }
+static HRESULT STDMETHODCALLTYPE td_unadvise(IDataObject *s, DWORD c) { (void)s; (void)c; return OLE_E_ADVISENOTSUPPORTED; }
+static HRESULT STDMETHODCALLTYPE td_advises(IDataObject *s, IEnumSTATDATA **e) { (void)s; (void)e; return OLE_E_ADVISENOTSUPPORTED; }
+static IDataObjectVtbl g_td_data = { td_query, td_ref, td_ref, td_get, td_here, td_has, td_canon, td_set, td_enum, td_advise, td_unadvise, td_advises };
+static ULONG STDMETHODCALLTYPE ts_ref(IDropSource *s) { (void)s; return 1u; }
+static HRESULT STDMETHODCALLTYPE ts_query(IDropSource *s, REFIID i, void **o) { if (IsEqualIID(i, &IID_IUnknown) || IsEqualIID(i, &IID_IDropSource)) { *o = s; return S_OK; } *o = NULL; return E_NOINTERFACE; }
+static HRESULT STDMETHODCALLTYPE ts_go_on(IDropSource *s, BOOL esc, DWORD keys) { (void)esc; (void)keys; TestDrag *d = DRAG_OF(s); return ++d->asked < 3 ? S_OK : d->give_up ? DRAGDROP_S_CANCEL : DRAGDROP_S_DROP; }
+static HRESULT STDMETHODCALLTYPE ts_said(IDropSource *s, DWORD effect) { DRAG_OF(s)->last = effect; return DRAGDROP_S_USEDEFAULTCURSORS; }
+static IDropSourceVtbl g_td_source = { ts_query, ts_ref, ts_ref, ts_go_on, ts_said };
+
+// The effect the source is told, 0 for none; `over`, `leave`, `token`: what the window's events said since.
+typedef struct { DWORD effect; int over, leave, drops; uint32_t token; int32_t x, y; } Dragged;
+static Dragged drag_onto(uint64_t h, HWND w, bool files, bool give_up, DWORD allowed) {
+    TestDrag d = { .data = { &g_td_data }, .source = { &g_td_source }, .files = files, .give_up = give_up };
+    Dragged r = { 0 };
+    POINT at = { 40, 30 };
+    HostEvent evs[32];
+    for (uint64_t n = 1uLL; n != 0uLL;) n = blood_ui_poll(h, 0uLL, evs, 32uLL);
+    ClientToScreen(w, &at);
+    SetCursorPos(at.x, at.y);
+    DWORD effect = 0u;
+    HRESULT hr = DoDragDrop(&d.data, &d.source, allowed, &effect);
+    r.effect = hr == DRAGDROP_S_DROP ? effect : 0u;
+    for (int turn = 0; turn < 4; turn++) {
+        uint64_t n = blood_ui_poll(h, 20uLL, evs, 32uLL);
+        for (uint64_t i = 0uLL; i < n; i++) if (evs[i].kind == UI_EV_DROP) {
+            uint32_t phase = evs[i].mods & 3u;
+            if (phase == UI_DROP_OVER) r.over++;
+            if (phase == UI_DROP_LEAVE) r.leave++;
+            if (phase == UI_DROP_FILES) { r.drops++; r.token = evs[i].mods >> 8; r.x = evs[i].a; r.y = evs[i].b; }
+        }
+    }
+    return r;
+}
+static bool test_drops(void) {
+    static const uint8_t title[] = "Blood Drops";
+    uint64_t h = blood_ui_open(200uLL, 160uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD);
+    HWND w = FindWindowW(NULL, L"Blood Drops");
+    if (!w || FAILED(OleInitialize(NULL))) { printf("smoke_shell_win[drops]: no window -> FAILED\n"); return false; }
+    SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    uint8_t one = 1u, none = 0u, got[512];
+    Dragged before = drag_onto(h, w, true, false, DROPEFFECT_COPY | DROPEFFECT_MOVE);
+    bool shut = before.effect == 0u && before.over + before.drops == 0;                              // it has not said that it takes files
+    bool takes = blood_ui_system_set(h, UI_SYS_ACCEPT_FILES, &one, 1uLL) == 1uLL && blood_ui_system_set(h, UI_SYS_ACCEPT_FILES, &one, 1uLL) == 1uLL;
+    Dragged d = drag_onto(h, w, true, false, DROPEFFECT_COPY | DROPEFFECT_MOVE);
+    static const char *want[3] = { "C:/Users/a b/\xC3\xBC\xE4\xB8\xAD.txt", "\\\\?\\C:\\long\\x.png", "//server/share/Taxes" };
+    uint64_t key = UI_SYS_DROP_PATHS | (uint64_t)d.token << 32, n = blood_ui_system_get(h, key, got, sizeof(got)), at = 0uLL;
+    bool names = d.token != 0u;
+    for (int i = 0; i < 3; i++) {
+        uint32_t len = 0u;
+        if (at + 4uLL <= n) memcpy(&len, got + at, 4u);
+        names &= len == strlen(want[i]) && at + 4uLL + len <= n && memcmp(got + at + 4uLL, want[i], len) == 0;
+        at += 4uLL + len;
+    }
+    names &= at == n && blood_ui_system_get(h, key, got, sizeof(got)) == 0uLL;                       // read once
+    float es = (float)GetDpiForWindow(w) / 96.0f;
+    bool place = abs(d.x - (int32_t)lroundf(40.0f / es * 16.0f)) <= 16 && abs(d.y - (int32_t)lroundf(30.0f / es * 16.0f)) <= 16;
+    bool dropped = d.effect == DROPEFFECT_COPY && d.over > 0 && d.drops == 1 && d.leave == 0;
+    Dragged q = drag_onto(h, w, true, true, DROPEFFECT_COPY), o = drag_onto(h, w, false, false, DROPEFFECT_COPY), m = drag_onto(h, w, true, false, DROPEFFECT_MOVE);
+    bool gave_up = q.over > 0 && q.leave == 1 && q.drops == 0;
+    bool other = o.effect == 0u && o.over + o.leave + o.drops == 0;                                  // no files in it
+    bool moved = m.effect == 0u && m.drops == 0 && m.leave >= 1;                                      // it may only be moved: never taken
+    bool ended = blood_ui_system_set(h, UI_SYS_ACCEPT_FILES, &none, 1uLL) == 1uLL && drag_onto(h, w, true, false, DROPEFFECT_COPY).effect == 0u;
+    ended &= blood_ui_system_set(h, UI_SYS_ACCEPT_FILES, &one, 1uLL) == 1uLL;                        // and it closes while it takes them
+    blood_ui_close(h);
+    OleUninitialize();
+    bool ok = shut && takes && dropped && names && place && gave_up && other && moved && ended;
+    printf("smoke_shell_win[drops]: shut=%d takes=%d dropped=%d(effect=%lu over=%d leave=%d drops=%d) names=%d place=%d gave_up=%d other=%d moved=%d ended=%d -> %s\n",
+           shut, takes, dropped, d.effect, d.over, d.leave, d.drops, names, place, gave_up, other, moved, ended, ok ? "ok" : "FAILED");
+    return ok;
+}
+
+// How often the text lies in this process's memory, in UTF-8 or UTF-16. It is made up byte by byte, so that the program itself holds none.
+static char secret_at(int i) { return (char)(33 + (i * 37 + 11) % 90); }
+enum { SECRET_LEN = 24 };
+static int copies_in_memory(int *on_stack) {
+    int found = 0;
+#if defined(__x86_64__)
+    // A copy of the text goes through these registers, and a system call may put them in memory (Wine does, above its own stack): no one's copy.
+    __asm__ volatile("pxor %%xmm0,%%xmm0; pxor %%xmm1,%%xmm1; pxor %%xmm2,%%xmm2; pxor %%xmm3,%%xmm3; pxor %%xmm4,%%xmm4; pxor %%xmm5,%%xmm5; pxor %%xmm6,%%xmm6; pxor %%xmm7,%%xmm7;"
+                     "pxor %%xmm8,%%xmm8; pxor %%xmm9,%%xmm9; pxor %%xmm10,%%xmm10; pxor %%xmm11,%%xmm11; pxor %%xmm12,%%xmm12; pxor %%xmm13,%%xmm13; pxor %%xmm14,%%xmm14; pxor %%xmm15,%%xmm15"
+                     ::: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+#endif
+    ULONG_PTR low, high;
+    GetCurrentThreadStackLimits(&low, &high);
+    *on_stack = 0;
+    MEMORY_BASIC_INFORMATION m;
+    for (uint8_t *p = NULL; VirtualQuery(p, &m, sizeof(m)) != 0u; p = (uint8_t *)m.BaseAddress + m.RegionSize) {
+        if (m.State != MEM_COMMIT || (m.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) == 0u || (m.Protect & PAGE_GUARD) != 0u) continue;
+        static uint8_t page[4096 + 64];   // a page and the start of the next
+        for (uint8_t *q = m.BaseAddress, *end = q + m.RegionSize; q < end; q += 4096) {
+            SIZE_T want = (SIZE_T)(end - q) < sizeof(page) ? (SIZE_T)(end - q) : sizeof(page), got = 0u;
+            if (q + 4096 > page && q < page + sizeof(page)) continue;
+            if (!ReadProcessMemory(GetCurrentProcess(), q, page, want, &got)) continue;
+            for (SIZE_T at = 0u; at < 4096u && at < got; at++) {
+                for (int step = 1; step <= 2; step++) {
+                    int i = 0;
+                    while (i < SECRET_LEN / 2 && at + (SIZE_T)(i * step) < got && page[at + (SIZE_T)(i * step)] == (uint8_t)secret_at(i)
+                           && (step == 1 || (at + (SIZE_T)(i * 2) + 1u < got && page[at + (SIZE_T)(i * 2) + 1u] == 0u))) i++;
+                    if (i != SECRET_LEN / 2) continue;
+                    if ((ULONG_PTR)q >= low && (ULONG_PTR)q < high) (*on_stack)++;
+                    else found++;
+                }
+            }
+        }
+        SecureZeroMemory(page, sizeof(page));
+    }
+    return found;
+}
+
+// A shown secret is drawn like any other text, and nothing of it stays: not when it is drawn, not when a caret is looked for in it. The control, the same
+// text as an ordinary run, must be found; and is gone when the texts are to be forgotten.
+static bool test_secret_text(void) {
+    UiText *t = ui_text_create(2.0f);
+    GlyphInst *g = calloc(256u, sizeof(*g)), *h = calloc(256u, sizeof(*h));
+    if (!t || !g || !h) return false;
+    uint8_t text[SECRET_LEN];
+    for (int i = 0; i < SECRET_LEN; i++) text[i] = (uint8_t)secret_at(i);
+    TextRun run = { .rect = { 4.0f, 4.0f, 600.0f, 20.0f }, .size_milli = 14u * 16u, .rgba = { 0u, 0u, 0u, 255u }, .byte_len = SECRET_LEN, .align = UI_RUN_SECRET };
+    ClipRect clips[8] = { 0 };
+    uint32_t cn = 0u, n = ui_text_shape(t, &run, 1u, text, SECRET_LEN, false, g, 0u, 256u, clips, &cn, 8u, 0u);
+    uint64_t at[4] = { 0uLL, 1uLL, 12uLL, SECRET_LEN };
+    float x[4] = { 9.0f, 9.0f, 9.0f, 9.0f };
+    bool stops = ui_text_secret_offsets(t, text, SECRET_LEN, 14.0f, 0u, at, 4uLL, x, 4uLL) == 4uLL && x[0] == 0.0f && x[1] > 0.0f && x[2] > x[1] && x[3] > x[2];
+    SecureZeroMemory(text, sizeof(text));
+    int dead = 0, dead2 = 0, dead3 = 0, left = copies_in_memory(&dead);
+    for (int i = 0; i < SECRET_LEN; i++) text[i] = (uint8_t)secret_at(i);
+    run.align = 0u; cn = 0u;
+    uint32_t plain = ui_text_shape(t, &run, 1u, text, SECRET_LEN, false, h, 0u, 256u, clips, &cn, 8u, 0u);
+    bool same = n == plain && n > 0u && memcmp(g, h, n * sizeof(*g)) == 0;
+    float all = ui_text_measure(t, 2.0f, text, SECRET_LEN, 14.0f, 0u, NULL, 0u);
+    bool width = fabsf(all - x[3]) < 0.01f;
+    SecureZeroMemory(text, sizeof(text));
+    int control = copies_in_memory(&dead2);
+    ui_text_forget(t);
+    int forgotten = copies_in_memory(&dead3);
+    ui_text_destroy(t); free(g); free(h);
+    bool ok = stops && left == 0 && same && width && control > 0 && forgotten == 0;
+    printf("smoke_shell_win[secret_text]: stops=%d left=%d (%d in dead frames) same=%d width=%d control=%d forgotten=%d -> %s\n", stops, left, dead, same, width, control, forgotten, ok ? "ok" : "FAILED");
+    return ok;
 }
 
 // -----------------------------------------------------------------------------
@@ -3361,6 +3613,61 @@ static bool test_shell_polish(void) {
     return ok;
 }
 
+// A surface shows the pixels of its slot over the frame, the middle of them where the shape is another, within its clip and its round corners; and a window
+// that shows one draws again when they change.
+static uint8_t g_shot[320u * 200u * 4u];
+static bool shot_is(uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b) { const uint8_t *p = g_shot + (y * 320u + x) * 4u; return abs(p[2] - r) < 12 && abs(p[1] - g) < 12 && abs(p[0] - b) < 12; }
+static bool shot(uint64_t h) {
+    QuadInst q = make_quad(0.0f, 0.0f, 320.0f, 200.0f, 20u, 22u, 26u);
+    (void)blood_ui_present_frame(h, &q, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, UI_PRESENT_OFFSCREEN | 2uLL, 0uLL);
+    return blood_ui_read_pixels(h, g_shot, sizeof(g_shot)) == sizeof(g_shot);
+}
+static uint64_t place(uint64_t h, uint32_t flags, float x, float y, float w, float hh, float radius, float cx, float cy, float cw, float ch) {
+    uint32_t head[2] = { 7u, flags };
+    float body[11] = { x, y, w, hh, radius, cx, cy, cw, ch, 1.0f, 1.0f };
+    uint8_t m[52];
+    memcpy(m, head, 8u);
+    memcpy(m + 8, body, 44u);
+    return blood_ui_system_set(h, 6uLL, m, sizeof(m));
+}
+static bool test_surfaces(void) {
+    static const uint8_t title[] = "Blood Surfaces";
+    // Red, green, blue and white, side by side.
+    static const uint8_t ink[4][4] = { { 255, 0, 0, 255 }, { 0, 255, 0, 255 }, { 0, 0, 255, 255 }, { 255, 255, 255, 255 } };
+    static uint8_t px[40 * 40 * 4];
+    for (uint32_t i = 0u; i < 1600u; i++) memcpy(px + i * 4u, ink[i % 40u / 10u], 4u);
+    uint64_t h = blood_ui_open(320uLL, 200uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+    bool told = place(h, 1u, 20.0f, 20.0f, 160.0f, 160.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f) == 1uLL;
+    bool empty = shot(h) && shot_is(100u, 100u, 20u, 22u, 26u);                                      // no pixels yet
+    bool there = blood_ui_upload_external_pixels(h, 7uLL, px, sizeof(px), 40uLL, 40uLL, 160uLL, PixelOrder_Rgba8) == 1uLL && shot(h);
+    bool whole = there && shot_is(30u, 100u, 255u, 0u, 0u) && shot_is(80u, 100u, 0u, 255u, 0u) && shot_is(120u, 100u, 0u, 0u, 255u) && shot_is(170u, 100u, 255u, 255u, 255u) && shot_is(10u, 100u, 20u, 22u, 26u) && shot_is(190u, 100u, 20u, 22u, 26u);
+    // Half as wide as high: the two in the middle.
+    (void)place(h, 5u, 20.0f, 20.0f, 80.0f, 160.0f, 20.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    bool middle = shot(h) && shot_is(35u, 100u, 0u, 255u, 0u) && shot_is(85u, 100u, 0u, 0u, 255u), round = shot_is(21u, 21u, 20u, 22u, 26u) && shot_is(98u, 178u, 20u, 22u, 26u) && shot_is(45u, 22u, 0u, 255u, 0u);
+    (void)place(h, 3u, 20.0f, 20.0f, 160.0f, 160.0f, 0.0f, 100.0f, 0.0f, 40.0f, 200.0f);
+    bool cut = shot(h) && shot_is(95u, 100u, 20u, 22u, 26u) && shot_is(120u, 100u, 0u, 0u, 255u) && shot_is(145u, 100u, 20u, 22u, 26u);
+    (void)place(h, 0u, 20.0f, 20.0f, 160.0f, 160.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    bool hidden = shot(h) && shot_is(100u, 100u, 20u, 22u, 26u);
+    (void)place(h, 1u, 20.0f, 20.0f, 160.0f, 160.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    bool gone = blood_ui_clear_external_texture(h, 7uLL) == 1uLL && shot(h) && shot_is(100u, 100u, 20u, 22u, 26u);
+    blood_ui_close(h);
+    HostEvent evs[32];
+    h = blood_ui_open(200uLL, 160uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD);
+    for (int i = 0; i < 10; i++) (void)blood_ui_poll(h, 10uLL, evs, 32uLL);
+    int calm = 0, again = 0;
+    (void)place(h, 0u, 0.0f, 0.0f, 100.0f, 100.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    (void)blood_ui_upload_external_pixels(h, 7uLL, px, sizeof(px), 40uLL, 40uLL, 160uLL, PixelOrder_Rgba8);
+    for (uint64_t i = 0uLL, n = blood_ui_poll(h, 10uLL, evs, 32uLL); i < n; i++) calm += evs[i].kind == 2u;
+    (void)place(h, 1u, 0.0f, 0.0f, 100.0f, 100.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    for (int i = 0; i < 3; i++) (void)blood_ui_upload_external_pixels(h, 7uLL, px, sizeof(px), 40uLL, 40uLL, 160uLL, PixelOrder_Rgba8);
+    for (uint64_t i = 0uLL, n = blood_ui_poll(h, 10uLL, evs, 32uLL); i < n; i++) again += evs[i].kind == 2u && evs[i].a == 200 * 16 && evs[i].b == 160 * 16;
+    blood_ui_close(h);
+    bool ok = told && empty && whole && middle && round && cut && hidden && gone && calm == 0 && again == 1;
+    printf("smoke_shell_win[surfaces]: told=%d empty=%d whole=%d middle=%d round=%d cut=%d hidden=%d gone=%d calm=%d again=%d -> %s\n",
+           told, empty, whole, middle, round, cut, hidden, gone, calm, again, ok ? "ok" : "FAILED");
+    return ok;
+}
+
 int main(void) {
     g_pre_open_appear_n = blood_win_system_appearance(g_pre_open_appear, BLOOD_WIN_APPEARANCE_WORDS);
     bool ok = true;
@@ -3369,6 +3676,11 @@ int main(void) {
     ok &= test_clamp_rect_to_work();
     ok &= test_uia_provider_com();
     ok &= test_clipboard_utf8();
+    ok &= test_secret_clipboard();
+    ok &= test_secret_text();
+    ok &= test_drops();
+    ok &= test_surfaces();
+    ok &= test_watch_handle();
     ok &= test_live_hidden_win32_dcomp_and_leaks();
     ok &= test_set_logical_size_clamp();
     ok &= test_pointer_leave_and_wheel();

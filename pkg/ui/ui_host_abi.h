@@ -322,14 +322,15 @@ static inline uint8_t ui_a11y_basic_role(uint8_t role) {
 //   index it; the host appends its own text and icon clips after it).
 // - blood_ui_clipboard_write_secret: a copy marked for clipboard managers to leave alone, kept on this
 //   computer, and cleared after `ms` (1..3600000) unless something else was copied. Returns 0 when
-//   nothing was copied or unsupported (Linux, Windows), 1 when it is cleared even if the program
+//   nothing was copied or unsupported (Linux), 1 when it is cleared even if the program
 //   dies, 2 when only the running program will clear it.
 // - blood_ui_clipboard_forget: clears that copy now; 0 when it is not there any more.
 // - blood_ui_font_metrics: out[0..4] = ascent, descent (positive), leading, cap height in points;
 //   returns slots written, 0 if none.
 // - blood_ui_gpu_fence: pending token or zero if complete; zero selects the most recent submission.
 // - blood_ui_watch_fd: registers a one-shot read-readiness watcher (macOS GCD dispatch source, Linux poll;
-//   returns 0 when unsupported, e.g. Windows, or on invalid host/fd/capacity).
+//   on Windows `fd` is a waitable kernel handle, such as an event, not a file or socket number;
+//   returns 0 when unsupported or on invalid host/fd/capacity).
 // - blood_ui_font_features: sets comma-separated OpenType features on face (0..255; empty clears); returns 1 on success, 0 on invalid syntax or when unsupported (Linux/Windows).
 // - blood_ui_wait: waits up to wait_ms (capped at 2000 ms per call) for app-level wakeups when
 //   zero windows are open; returns immediately on wait_ms == 0, inside a live-poll callback, in

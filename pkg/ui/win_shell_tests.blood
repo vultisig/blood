@@ -571,7 +571,7 @@ test "the native Windows Win32/DirectComposition/IMM32/UIA shell passes live off
             "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
             "pkg/ui/win/uia_win.c", "pkg/ui/win/smoke_shell_win.c",
             "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
-            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
+            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32", "-ladvapi32", "-lshell32", "-luuid",
             "-o", exe.clone(),
         ]
         let built = run_cmd(argv)?
@@ -934,7 +934,7 @@ int main(void) {
             "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
             "pkg/ui/win/uia_win.c", cpath,
             "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
-            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
+            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32", "-ladvapi32", "-lshell32", "-luuid",
             "-o", exe.clone(),
         ]
         let built = run_cmd(argv)?
@@ -1693,7 +1693,7 @@ int main(void) {
             "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
             "pkg/ui/win/uia_win.c", cpath,
             "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
-            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
+            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32", "-ladvapi32", "-lshell32", "-luuid",
             "-o", exe.clone(),
         ]
         let built = run_cmd(argv)?
@@ -1826,7 +1826,7 @@ int main(void) {
             "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
             "pkg/ui/win/uia_win.c", cpath,
             "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
-            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
+            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32", "-ladvapi32", "-lshell32", "-luuid",
             "-o", exe.clone(),
         ]
         let built = run_cmd(argv)?
