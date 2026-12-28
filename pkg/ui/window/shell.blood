@@ -1174,9 +1174,19 @@ priv fn fill_secret_scratch(mut sh: ui.Window, bytes: [u8], extra: u64) {
 
 /// The frame's text with its shown secrets put in the place of their dots.
 fn stage_secret_runs(mut sh: ui.Window, text: [u8]) {
-    fill_secret_scratch(mut sh, text, 0u64)
     let out = std.mem.replace(mut sh.secret_scratch, [])
-    for r in sh.secret_runs {
+    put_secrets(sh.secret_runs, text, mut out)
+    sh.secret_scratch = move out
+}
+
+/// Internal to `pkg/ui`: `text` into `out`, with the secrets of `runs` in the place of their stand-ins.
+/// `out` is wiped first and is the caller's to wipe.
+fn put_secrets(runs: Vec<ui.engine.SecretRun>, text: [u8], mut out: Vec<u8>) {
+    std.crypto.Wipe.wipe_in_place(mut out)
+    // All the room before anything secret is in it: no block that grew is left behind.
+    out.reserve(text.len())
+    out.push_bytes(text)
+    for r in runs {
         let _ = r.text.with_bytes(|bytes: [u8]| {
             let from = r.from.to_u64()
             let at = r.at.to_u64()
@@ -1186,7 +1196,6 @@ fn stage_secret_runs(mut sh: ui.Window, text: [u8]) {
             }
         })
     }
-    sh.secret_scratch = move out
 }
 
 /// The accessibility text followed by the secrets that are read out, with their nodes' values
