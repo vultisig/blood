@@ -3150,7 +3150,7 @@ static VkSemaphore g_sems[1];
 static VkFence g_img_fences[1];
 static VkQuadGpu g_vb_storage[2][9];
 static uint32_t draw_first[8], draw_vertices[8];
-static bool saw_icon;
+static bool saw_icon, saw_named_icon;
 
 BloodVkText *blood_vk_text_create(
     JavaVM *vm, float scale, uint32_t max_image_dim_2d,
@@ -3191,6 +3191,9 @@ bool blood_vk_text_prepare(
     BloodVkTextFramePrep *out) {
     (void)vt; (void)frame_idx; (void)runs; (void)nr;
     (void)bytes; (void)nb; (void)clips; (void)nc;
+    if (nr == 2 && runs[0].byte_len == 10 && runs[0].byte_off == 9 && nb == 19) {
+        saw_named_icon = bytes[9] == BLOOD_ANDROID_SYMBOL && !memcmp(bytes + 10, "lock.fill", 9);
+    }
     if (nr == 2 && runs[0].byte_len == 3 && runs[0].byte_off + 3 <= nb) {
         saw_icon = !memcmp(bytes + runs[0].byte_off, "★", 3) && runs[1].byte_off == 0 &&
             ui_run_band(runs) == 2 && nc == 2 && clips[1].rect[2] == 40;
@@ -4390,10 +4393,21 @@ static int run_scene_tests(void) {
         CHECK(prev_runs && prev_bytes && prev_clips);
         // The next icon can be a drawable name plus its tag, longer than a UTF-8 glyph.
         CHECK(r.text_byte_scratch_bytes >= 9u + VK_SYMBOL_BYTES);
+        saw_named_icon = false;
         CHECK(blood_vk_present(&r, &q, 1, tri, 2, &icon, 1, &text, 1, (const uint8_t *)"lock.fill", 9,
                                lines, 2, &image, 1, &clip, 1, false));
-        CHECK(r.text_byte_scratch == prev_bytes && prev_bytes[9] == BLOOD_ANDROID_SYMBOL);
-        CHECK(memcmp(prev_bytes + 10, "lock.fill", 9) == 0);
+        CHECK(r.text_byte_scratch == prev_bytes && saw_named_icon);
+        for (size_t i = 0; i < 19; i++) CHECK(prev_bytes[i] == 0);
+        // The caller retains its bytes, including on a failed frame.
+        uint8_t input[] = "lock.fill";
+        QuadInst marker = {0};
+        BloodVkTextFramePrep prep = {0};
+        g_text_ok = false;
+        saw_named_icon = false;
+        CHECK(!vk_prepare_text(&r, &icon, 1, &text, 1, input, 9, &clip, 1, &marker, &prep));
+        CHECK(saw_named_icon && !memcmp(input, "lock.fill", 9));
+        for (size_t i = 0; i < 19; i++) CHECK(prev_bytes[i] == 0);
+        g_text_ok = true;
         saw_icon = false;
         CHECK(blood_vk_present(&r, &q, 1, tri, 2, &icon, 1, &text, 1, (const uint8_t *)"star.fill", 9,
                                lines, 2, &image, 1, &clip, 1, false));

@@ -2036,7 +2036,12 @@ static bool vk_prepare_text(BloodAndroidRenderer *r, const IconRun *icons, uint3
         merged[count++] = tr;
     }
     if (nr) memcpy(merged + count, runs, nr * sizeof(TextRun));
-    return blood_vk_text_prepare(r->text_pass, r->frame_index, merged, count + nr, text, len, slots, used, prep);
+    bool ok = blood_vk_text_prepare(r->text_pass, r->frame_index, merged, count + nr, text, len, slots, used, prep);
+    // Shaping has consumed the input. Reuse the allocation without keeping a
+    // second copy of the frame's text, including on a failed upload.
+    volatile uint8_t *copy = text;
+    for (size_t i = 0; i < len; i++) copy[i] = 0;
+    return ok;
 }
 
 static uint64_t blood_vk_present(
