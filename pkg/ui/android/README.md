@@ -153,6 +153,14 @@ the bit clear elsewhere so the enclosing list can scroll.
 
 `Surface.requests` reports an active `View.on_drag` gesture (such as `ui.kit.slider`) in `REQ_DRAGGING` (`BLOOD_ANDROID_REQ_DRAGGING`). When that bit is set on press, sideways movement past touch slop stays with the control as `EV_MOVE` / `EV_UP`, while vertical movement still scrolls the enclosing list. Touch-down on a plain text field defers focus until release so starting a scroll on a field never focuses it or opens the soft keyboard.
 
+### Rotary input
+
+Give `BloodView` focus to receive rotary encoder events. A crown has no pointer,
+so place the watch's scrolling content under the center of the view. The view
+uses `AXIS_SCROLL` with the same sign and scale as `AXIS_VSCROLL`, falling
+back to the wheel axes when the rotary delta is zero. Mouse input retains
+the pointer position and both wheel axes.
+
 ## Keys and Back
 
 Arrow keys, Enter, Tab, Escape and Backspace reach the app from a keyboard, a TV remote or a gamepad. A remote's select button (`AKEYCODE_DPAD_CENTER`) and a gamepad's A button arrive as Enter, so they press whatever the arrows focused.
@@ -276,6 +284,7 @@ The dynamic symbol table contains `ANativeActivity_onCreate`. Android `cdylib`s 
 ## Check & test
 
 ```sh
+sh pkg/ui/android/tests/rotary.sh  # JVM fixture, JDK 17+
 clang -std=c23 -Wall -Wextra -Werror -x c-header -fsyntax-only pkg/ui/android/AndroidApp.h
 CC="/path/to/ndk/toolchains/llvm/prebuilt/<host-tag>/bin/aarch64-linux-android28-clang"
 "$CC" -std=c23 -Wall -Wextra -Werror -x c-header -fsyntax-only -I pkg/ui pkg/ui/android/host/android_renderer.h

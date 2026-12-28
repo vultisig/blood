@@ -15,6 +15,7 @@ import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.Choreographer;
 import android.view.DisplayCutout;
+import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -1854,9 +1855,16 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     @Override public boolean onGenericMotionEvent(MotionEvent e) {
         if (e.getActionMasked() != MotionEvent.ACTION_SCROLL) return super.onGenericMotionEvent(e);
         long ns = e.getEventTime() * 1000000L;
-        send(MOVE, 0, dp(e.getX()), dp(e.getY()), ns, null);
-        send(SCROLL, 0, dp(-e.getAxisValue(MotionEvent.AXIS_HSCROLL) * config.getScaledHorizontalScrollFactor()),
-                dp(e.getAxisValue(MotionEvent.AXIS_VSCROLL) * config.getScaledVerticalScrollFactor()), ns, null);
+        // A crown has no pointer. Target the center of the focused view, not
+        // the event's (0, 0), which is outside a round screen. Positive scroll
+        // moves content down, as with a positive vertical wheel delta.
+        boolean rotary = e.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER);
+        float axis = rotary ? e.getAxisValue(MotionEvent.AXIS_SCROLL) : 0;
+        float dx = axis != 0 ? 0 : -e.getAxisValue(MotionEvent.AXIS_HSCROLL);
+        float dy = axis != 0 ? axis : e.getAxisValue(MotionEvent.AXIS_VSCROLL);
+        send(MOVE, 0, dp(rotary ? getWidth() / 2f : e.getX()), dp(rotary ? getHeight() / 2f : e.getY()), ns, null);
+        send(SCROLL, 0, dp(dx * config.getScaledHorizontalScrollFactor()),
+                dp(dy * config.getScaledVerticalScrollFactor()), ns, null);
         return true;
     }
 }
