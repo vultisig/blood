@@ -1905,10 +1905,12 @@ static void blood_vk_resize(BloodAndroidRenderer *r, uint32_t w_px, uint32_t h_p
     if (r->text_pass != NULL && !r->text_disabled) blood_vk_text_set_scale(r->text_pass, scale);
 }
 
-// Use the same Unicode fallback as Linux. Rasterize at the current display scale
+enum { VK_SYMBOL_BYTES = 64 };
+
+// The app's own drawable of that name, or the same Unicode fallback as Linux. Rasterize at the current display scale
 // through Paint, so a density change invalidates symbols along with regular text.
 static bool vk_icon_run(BloodAndroidRenderer *r, const IconRun *ic, const uint8_t *bytes,
-    uint64_t nb, uint32_t nc, TextRun *tr, const char **glyph) {
+    uint64_t nb, uint32_t nc, TextRun *tr, const char **glyph, char named[VK_SYMBOL_BYTES]) {
     uint8_t kind = ic->kind & UI_ICON_KIND_MASK;
     if (kind == UI_ICON_PREWARM || !ic->rgba[3] || !ic->byte_len ||
         (uint64_t)ic->byte_off + ic->byte_len > nb || ic->byte_len > BLOOD_ANDROID_ATLAS_MAX_KEY_BYTES ||
@@ -1931,12 +1933,17 @@ static bool vk_icon_run(BloodAndroidRenderer *r, const IconRun *ic, const uint8_
     if (kind == UI_ICON_FILE) {
         *glyph = ui_icon_is_folder(name, ic->byte_len) ? "■" : "□";
     } else if (kind == UI_ICON_SYMBOL && name[0] < 128 && !ui_is_ascii_keycap(name, ic->byte_len)) {
-        *glyph = ui_lookup_symbol(name, ic->byte_len);
+        if (ic->byte_len < VK_SYMBOL_BYTES - 1u && blood_vk_text_symbol(r->text_pass, name, ic->byte_len)) {
+            named[0] = BLOOD_ANDROID_SYMBOL;
+            memcpy(named + 1, name, ic->byte_len);
+            named[ic->byte_len + 1u] = 0;
+            *glyph = named;
+        } else *glyph = ui_lookup_symbol(name, ic->byte_len);
     }
     if (*glyph) tr->byte_len = (uint32_t)strlen(*glyph);
     float side = fminf(ic->rect[2], ic->rect[3]);
     float pt = side * (kind == UI_ICON_EMOJI ? 0.65f : 0.8f);
-    if (kind == UI_ICON_SYMBOL && ic->size_milli) pt = fminf(ic->size_milli / 16.0f, side * 0.95f);
+    if (kind == UI_ICON_SYMBOL && ic->size_milli) pt = *glyph == named ? fminf(ic->size_milli / 16.0f * 1.25f, side) : fminf(ic->size_milli / 16.0f, side * 0.95f);
     pt = fminf(pt, 4095.9375f);
     float advance = blood_vk_text_measure(r->text_pass, *glyph ? (const uint8_t *)*glyph : name,
                                           tr->byte_len, pt, 0, NULL, 0);
@@ -1976,14 +1983,14 @@ static bool vk_prepare_text(BloodAndroidRenderer *r, const IconRun *icons, uint3
     if (nc > UI_CLIP_CAP) nc = UI_CLIP_CAP;
     uint32_t cap = ni < UI_CLIP_CAP - nc ? nc + ni : UI_CLIP_CAP;
     const size_t max_run_bytes = (size_t)BLOOD_ANDROID_ATLAS_MAX_RUNS * sizeof(TextRun);
-    const size_t max_text_bytes = max_input_bytes + (size_t)BLOOD_ANDROID_ATLAS_MAX_RUNS * 4u;
+    const size_t max_text_bytes = max_input_bytes + (size_t)BLOOD_ANDROID_ATLAS_MAX_RUNS * VK_SYMBOL_BYTES;
     const size_t max_clip_bytes = (size_t)UI_CLIP_CAP * sizeof(ClipRect);
     TextRun *merged = vk_grow_scratch(r->text_run_scratch, &r->text_run_scratch_bytes,
         (size_t)ni + nr, sizeof(TextRun), max_run_bytes);
     if (!merged) return false;
     r->text_run_scratch = merged;
     uint8_t *text = vk_grow_scratch(r->text_byte_scratch, &r->text_byte_scratch_bytes,
-        (size_t)nb + (size_t)ni * 4u, 1u, max_text_bytes);
+        (size_t)nb + (size_t)ni * VK_SYMBOL_BYTES, 1u, max_text_bytes);
     if (!text) return false;
     r->text_byte_scratch = text;
     ClipRect *slots = vk_grow_scratch(r->text_clip_scratch, &r->text_clip_scratch_bytes,
@@ -1997,7 +2004,8 @@ static bool vk_prepare_text(BloodAndroidRenderer *r, const IconRun *icons, uint3
     for (uint32_t i = 0; i < ni; i++) {
         TextRun tr;
         const char *glyph;
-        if (!vk_icon_run(r, &icons[i], bytes, nb, nc, &tr, &glyph)) continue;
+        char named[VK_SYMBOL_BYTES];
+        if (!vk_icon_run(r, &icons[i], bytes, nb, nc, &tr, &glyph, named)) continue;
         uint32_t band = ui_icon_band(&icons[i]);
         if (marker->kind && band >= ui_draw_band(marker->flags) && band <= marker->clip[3] &&
             !!(icons[i].kind & UI_ICON_OVERLAY) == !!(marker->flags & UI_FLAG_OVERLAY)) {
@@ -2020,7 +2028,7 @@ static bool vk_prepare_text(BloodAndroidRenderer *r, const IconRun *icons, uint3
             memcpy(&tr.clip, lanes, sizeof(lanes));
         }
         if (glyph) {
-            if (tr.byte_len > 4) continue;
+            if (tr.byte_len >= VK_SYMBOL_BYTES) continue;
             tr.byte_off = (uint32_t)len;
             memcpy(text + len, glyph, tr.byte_len);
             len += tr.byte_len;

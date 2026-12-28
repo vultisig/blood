@@ -205,6 +205,12 @@ pub fn View.begin<Msg>(mut v: ui.View<Msg>) {
     v.group_gen = next_group_gen()
 }
 
+/// From here on `View.vp` answers `size`: what is left of the surface inside a phone's bars, cutout and
+/// keyboard, whose room the caller has taken off by padding around what follows. The root is laid out by it
+/// too: put the surface's own size back when what stands inside is declared.
+@budget(max_heap_allocs: 0)
+pub fn View.within<Msg>(mut v: ui.View<Msg>, size: ui.Size) { v.vw = size.w; v.vh = size.h }
+
 /// The viewport's size without marking the frame viewport-dependent, so resizes can relayout.
 @budget(max_heap_allocs: 0)
 pub fn View.vp<Msg>(v: ui.View<Msg>) -> ui.Size {
