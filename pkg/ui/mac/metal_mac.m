@@ -42,8 +42,8 @@
 
 // C23 embeds the guarded types followed by the shaders as one NUL-terminated MSL string.
 #include "shaders_msl.h"
-#if TARGET_OS_OSX
 #import <CommonCrypto/CommonDigest.h>
+#if TARGET_OS_OSX
 #include "shaders_metallib.inc"
 #endif
 
@@ -5122,6 +5122,29 @@ static bool open_ui_pipelines(id<MTLDevice> dev, UiMetalPipelines *p, bool *meta
             *metallib = true;
             return true;
         }
+    }
+#elif TARGET_OS_IOS
+    // An app may carry the library made from this same text when it was built (ios/build-metallib.sh): a file
+    // of its bundle whose name holds the text's SHA-256. One made from another text has another name, so it is
+    // not found; a file that is not there, or that this device's Metal refuses, leaves the text to be compiled.
+    {
+        static const char hex[] = "0123456789abcdef";
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        char name[sizeof("blood-ui-shaders-") + 2 * sizeof(digest)] = "blood-ui-shaders-";
+        CC_SHA256(ui_shaders_msl, (CC_LONG)(sizeof(ui_shaders_msl) - 1), digest);
+        char *w = name + sizeof("blood-ui-shaders-") - 1;
+        for (size_t i = 0; i < sizeof(digest); i++) { *w++ = hex[digest[i] >> 4]; *w++ = hex[digest[i] & 15]; }
+        *w = '\0';
+        NSURL *made = [NSBundle.mainBundle URLForResource:@(name) withExtension:@"metallib"];
+        START_STEP("Metal: the shaders' file looked for");
+        if (made) p->library = [dev newLibraryWithURL:made error:NULL];
+        if (p->library && build_pipeline(p, PIPE_QUAD, diag, cap)) {
+            START_STEP("Metal: the first pipeline, from the file");
+            *metallib = true;
+            return true;
+        }
+        p->library = nil;
+        if (diag && cap) diag[0] = '\0';
     }
 #endif
     p->library = source_library(dev, ui_shaders_msl, sizeof(ui_shaders_msl) - 1, diag, cap);
