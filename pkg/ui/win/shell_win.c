@@ -1329,8 +1329,27 @@ static uint64_t win_caption_frame_cap_bytes(const WinCaptionFrame *cf) {
          + (uint64_t)cf->clips_cap * sizeof(ClipRect);
 }
 
+// Replay needs the current text until the frame is replaced or invalidated. Clear it before
+// reuse (including realloc) so a shorter frame cannot leave an earlier frame's suffix behind.
+static void win_clear_caption_text(WinCaptionFrame *cf) {
+    if (cf->tlen > 0u) SecureZeroMemory(cf->text, cf->tlen);
+    cf->tlen = 0u;
+}
+
+static void win_invalidate_caption(WinShell *s) {
+    s->cap_frame.valid = false;
+    // A window message can invalidate a frame while the renderer still borrows the text.
+    if (!s->in_present) win_clear_caption_text(&s->cap_frame);
+}
+
+static void win_finish_present(WinShell *s) {
+    s->in_present = false;
+    if (!s->cap_frame.valid) win_clear_caption_text(&s->cap_frame);
+}
+
 static void win_caption_frame_free(WinCaptionFrame *cf) {
     if (!cf) return;
+    win_clear_caption_text(cf);
     free(cf->quads);
     free(cf->tris);
     free(cf->runs);
@@ -1717,7 +1736,7 @@ static uint64_t toggle_fullscreen_shell(WinShell *s) {
         s->fullscreen = true;
         s->nc_hover = 0;
         s->nc_pressed = 0;
-        s->cap_frame.valid = false;
+        win_invalidate_caption(s);
     } else {
         SetWindowLongPtrW(s->hwnd, GWL_STYLE, (LONG_PTR)s->saved_style);
         if (ui_shell_core_is_closing(&s->core) || !s->hwnd) return 0uLL;
@@ -1731,14 +1750,14 @@ static uint64_t toggle_fullscreen_shell(WinShell *s) {
         s->fullscreen = false;
         s->nc_hover = 0;
         s->nc_pressed = 0;
-        s->cap_frame.valid = false;
+        win_invalidate_caption(s);
     }
     return 1uLL;
 }
 
 static void resize_gpu_for_shell(WinShell *s) {
     if (!s || !s->gpu) return;
-    s->cap_frame.valid = false;
+    win_invalidate_caption(s);
     (void)ui_gpu_resize(s->gpu, s->w_pt, s->h_pt, effective_scale(s));
     (void)sync_dcomp_swapchain(s);
 }
@@ -3475,7 +3494,7 @@ uint32_t blood_win_set_titlebar(
     if (custom_changed) {
         win_notify_caption_change(s);
         if ((flags & BLOOD_WIN_TITLEBAR_CUSTOM_BUTTONS) != 0u) {
-            s->cap_frame.valid = false;
+            win_invalidate_caption(s);
         }
     }
     return 1u;
@@ -3905,7 +3924,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->buttons_down = 0u;
     s->nc_hover = 0;
     s->nc_pressed = 0;
-    s->cap_frame.valid = false;
+    win_invalidate_caption(s);
     HWND adopt_hwnd = s->headless ? NULL : s->hwnd;
     s->pending_high_surrogate = 0u;
     s->consumed_keys = 0u;
@@ -5138,7 +5157,7 @@ static void win_prepare_caption_frame(
     bool retain_for_replay
 ) {
     WinCaptionFrame *cf = &s->cap_frame;
-    cf->valid = false;
+    win_invalidate_caption(s);
 
     uint32_t qn = (*eff_quads && *eff_qn > 0u) ? *eff_qn : 0u;
     uint32_t rn = (*eff_runs && *eff_rn > 0u) ? *eff_rn : 0u;
@@ -5252,7 +5271,7 @@ static void win_redraw_caption(WinShell *s) {
         cf->sidebar_w_pt,
         cf->flags
     );
-    s->in_present = false;
+    win_finish_present(s);
     if (win_shell_alive(s) && s->uses_dcomp) {
         (void)sync_dcomp_swapchain(s);
     }
@@ -5362,7 +5381,7 @@ uint64_t blood_ui_present_frame(
             true
         );
     } else if (!offscreen_only && !want_caption) {
-        s->cap_frame.valid = false;
+        win_invalidate_caption(s);
     }
     s->in_present = true;
     uint64_t us = ui_gpu_render(
@@ -5376,10 +5395,10 @@ uint64_t blood_ui_present_frame(
         sidebar_w_pt,
         flags
     );
-    s->in_present = false;
+    win_finish_present(s);
     if (!offscreen_only) {
         if (us == 0uLL) {
-            s->cap_frame.valid = false;
+            win_invalidate_caption(s);
         }
         if (win_caption_frame_cap_bytes(&s->cap_frame) > (uint64_t)WIN_CAPTION_CACHE_MAX_BYTES) {
             win_caption_frame_free(&s->cap_frame);
@@ -5494,7 +5513,7 @@ uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint
 uint64_t blood_ui_image_release(uint64_t host, uint64_t image) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || image == 0uLL || image > UINT32_MAX) return 0uLL;
-    s->cap_frame.valid = false;
+    win_invalidate_caption(s);
     ui_gpu_release_image(s->gpu, (uint32_t)image);
     return 1uLL;
 }
@@ -5643,7 +5662,7 @@ uint64_t blood_ui_upload_external_pixels(
 uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || slot == 0uLL || slot > UI_MAX_EXTERNAL) return 0uLL;
-    s->cap_frame.valid = false;
+    win_invalidate_caption(s);
     return ui_gpu_clear_external_texture(s->gpu, (uint32_t)slot) ? 1uLL : 0uLL;
 }
 
