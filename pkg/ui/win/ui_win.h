@@ -191,6 +191,8 @@ bool     ui_gpu_upload_external_pixels(
     uint32_t w, uint32_t h, uint32_t row_bytes, uint32_t order
 );
 bool     ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot);
+// Its width and height; false: the slot is empty.
+bool     ui_gpu_external_size(UiGpu *g, uint32_t slot, uint32_t *w, uint32_t *h);
 UiText  *ui_gpu_text(UiGpu *g);
 // Pixel size query & offscreen readback: dst == NULL || dst_cap == 0 returns ((px_w << 32) | px_h)
 // (even on a live windowed surface before offscreen render); otherwise copies tight BGRA8 rows

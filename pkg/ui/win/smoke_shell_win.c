@@ -2261,6 +2261,61 @@ static bool test_pointer_leave_and_wheel(void) {
     return ok;
 }
 
+// A surface shows the pixels of its slot over the frame, the middle of them where the shape is another, within its clip and its round corners; and a window
+// that shows one draws again when they change.
+static uint8_t g_shot[320u * 200u * 4u];
+static bool shot_is(uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b) { const uint8_t *p = g_shot + (y * 320u + x) * 4u; return abs(p[2] - r) < 12 && abs(p[1] - g) < 12 && abs(p[0] - b) < 12; }
+static bool shot(uint64_t h) {
+    QuadInst q = make_quad(0.0f, 0.0f, 320.0f, 200.0f, 20u, 22u, 26u);
+    (void)blood_ui_present_frame(h, &q, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, UI_PRESENT_OFFSCREEN | 2uLL, 0uLL);
+    return blood_ui_read_pixels(h, g_shot, sizeof(g_shot)) == sizeof(g_shot);
+}
+static uint64_t place(uint64_t h, uint32_t flags, float x, float y, float w, float hh, float radius, float cx, float cy, float cw, float ch) {
+    uint32_t head[2] = { 7u, flags };
+    float body[11] = { x, y, w, hh, radius, cx, cy, cw, ch, 1.0f, 1.0f };
+    uint8_t m[52];
+    memcpy(m, head, 8u);
+    memcpy(m + 8, body, 44u);
+    return blood_ui_system_set(h, 6uLL, m, sizeof(m));
+}
+static bool test_surfaces(void) {
+    static const uint8_t title[] = "Blood Surfaces";
+    // Red, green, blue and white, side by side.
+    static const uint8_t ink[4][4] = { { 255, 0, 0, 255 }, { 0, 255, 0, 255 }, { 0, 0, 255, 255 }, { 255, 255, 255, 255 } };
+    static uint8_t px[40 * 40 * 4];
+    for (uint32_t i = 0u; i < 1600u; i++) memcpy(px + i * 4u, ink[i % 40u / 10u], 4u);
+    uint64_t h = blood_ui_open(320uLL, 200uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+    bool told = place(h, 1u, 20.0f, 20.0f, 160.0f, 160.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f) == 1uLL;
+    bool empty = shot(h) && shot_is(100u, 100u, 20u, 22u, 26u);                                      // no pixels yet
+    bool there = blood_ui_upload_external_pixels(h, 7uLL, px, sizeof(px), 40uLL, 40uLL, 160uLL, PixelOrder_Rgba8) == 1uLL && shot(h);
+    bool whole = there && shot_is(30u, 100u, 255u, 0u, 0u) && shot_is(80u, 100u, 0u, 255u, 0u) && shot_is(120u, 100u, 0u, 0u, 255u) && shot_is(170u, 100u, 255u, 255u, 255u) && shot_is(10u, 100u, 20u, 22u, 26u) && shot_is(190u, 100u, 20u, 22u, 26u);
+    // Half as wide as high: the two in the middle.
+    (void)place(h, 5u, 20.0f, 20.0f, 80.0f, 160.0f, 20.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    bool middle = shot(h) && shot_is(35u, 100u, 0u, 255u, 0u) && shot_is(85u, 100u, 0u, 0u, 255u), round = shot_is(21u, 21u, 20u, 22u, 26u) && shot_is(98u, 178u, 20u, 22u, 26u) && shot_is(45u, 22u, 0u, 255u, 0u);
+    (void)place(h, 3u, 20.0f, 20.0f, 160.0f, 160.0f, 0.0f, 100.0f, 0.0f, 40.0f, 200.0f);
+    bool cut = shot(h) && shot_is(95u, 100u, 20u, 22u, 26u) && shot_is(120u, 100u, 0u, 0u, 255u) && shot_is(145u, 100u, 20u, 22u, 26u);
+    (void)place(h, 0u, 20.0f, 20.0f, 160.0f, 160.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    bool hidden = shot(h) && shot_is(100u, 100u, 20u, 22u, 26u);
+    (void)place(h, 1u, 20.0f, 20.0f, 160.0f, 160.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    bool gone = blood_ui_clear_external_texture(h, 7uLL) == 1uLL && shot(h) && shot_is(100u, 100u, 20u, 22u, 26u);
+    blood_ui_close(h);
+    HostEvent evs[32];
+    h = blood_ui_open(200uLL, 160uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD);
+    for (int i = 0; i < 10; i++) (void)blood_ui_poll(h, 10uLL, evs, 32uLL);
+    int calm = 0, again = 0;
+    (void)place(h, 0u, 0.0f, 0.0f, 100.0f, 100.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    (void)blood_ui_upload_external_pixels(h, 7uLL, px, sizeof(px), 40uLL, 40uLL, 160uLL, PixelOrder_Rgba8);
+    for (uint64_t i = 0uLL, n = blood_ui_poll(h, 10uLL, evs, 32uLL); i < n; i++) calm += evs[i].kind == 2u;
+    (void)place(h, 1u, 0.0f, 0.0f, 100.0f, 100.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    for (int i = 0; i < 3; i++) (void)blood_ui_upload_external_pixels(h, 7uLL, px, sizeof(px), 40uLL, 40uLL, 160uLL, PixelOrder_Rgba8);
+    for (uint64_t i = 0uLL, n = blood_ui_poll(h, 10uLL, evs, 32uLL); i < n; i++) again += evs[i].kind == 2u && evs[i].a == 200 * 16 && evs[i].b == 160 * 16;
+    blood_ui_close(h);
+    bool ok = told && empty && whole && middle && round && cut && hidden && gone && calm == 0 && again == 1;
+    printf("smoke_shell_win[surfaces]: told=%d empty=%d whole=%d middle=%d round=%d cut=%d hidden=%d gone=%d calm=%d again=%d -> %s\n",
+           told, empty, whole, middle, round, cut, hidden, gone, calm, again, ok ? "ok" : "FAILED");
+    return ok;
+}
+
 int main(void) {
     bool ok = true;
     ok &= test_offscreen_shell_and_43_symbols();
@@ -2271,6 +2326,7 @@ int main(void) {
     ok &= test_secret_clipboard();
     ok &= test_secret_text();
     ok &= test_drops();
+    ok &= test_surfaces();
     ok &= test_watch_handle();
     ok &= test_live_hidden_win32_dcomp_and_leaks();
     ok &= test_set_logical_size_clamp();

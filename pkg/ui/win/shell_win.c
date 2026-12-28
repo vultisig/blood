@@ -386,6 +386,12 @@ typedef struct WinShell {
     struct SysDropTarget *drop_target; // while the window takes files; owner thread
     bool              drop_known;      // Blood has said whether the view under the drag takes it
     bool              drop_takes;
+    UiSysSurface      surfaces[UI_SYS_MAX_SURFACES]; // where `View.surface`s are in the frame to come; owner thread
+    uint32_t          surface_count;
+    ImageInst        *surface_images;                // the frame's images and those of the surfaces
+    size_t            surface_images_cap;
+    ClipRect         *surface_clips;
+    size_t            surface_clips_cap;
 
     // Animation, live --frames limit & headless script
     bool              animating;
@@ -2153,6 +2159,8 @@ static void destroy_shell(WinShell *s, bool save_png) {
     free(s->icon_runs);
     free(s->icon_text);
     free(s->icon_clips);
+    free(s->surface_images);
+    free(s->surface_clips);
     free(s);
 }
 
@@ -3460,6 +3468,48 @@ static void win_lower_icons(
 }
 
 // 12. blood_ui_present_frame
+// A `View.surface` shows the external texture of its slot (blood_ui_upload_external_pixels), over what else its layer has: filling its place, the middle of a
+// picture of another shape, with the style's round corners. On macOS a native view lies there instead.
+static void win_add_surfaces(WinShell *s, const ImageInst **images, uint32_t *in_n, const ClipRect **clips, uint32_t *cn) {
+    uint32_t more = 0u, tw = 0u, th = 0u;
+    for (uint32_t i = 0u; i < s->surface_count; i++) if ((s->surfaces[i].flags & UI_SYS_SURFACE_VISIBLE) != 0u && ui_gpu_external_size(s->gpu, s->surfaces[i].slot, &tw, &th)) more++;
+    if (more == 0u || (uint64_t)*cn + more > UI_CLIP_CAP) return;
+    ImageInst *ni = (ImageInst *)win_ensure_buf(s->surface_images, &s->surface_images_cap, (size_t)*in_n + more, sizeof(ImageInst));
+    if (!ni) return;
+    s->surface_images = ni;
+    ClipRect *nc = (ClipRect *)win_ensure_buf(s->surface_clips, &s->surface_clips_cap, (size_t)*cn + more, sizeof(ClipRect));
+    if (!nc) return;
+    s->surface_clips = nc;
+    if (*in_n > 0u) memcpy(ni, *images, (size_t)*in_n * sizeof(ImageInst));
+    if (*cn > 0u) memcpy(nc, *clips, (size_t)*cn * sizeof(ClipRect));
+    for (uint32_t i = 0u; i < s->surface_count; i++) {
+        const UiSysSurface *f = &s->surfaces[i];
+        if ((f->flags & UI_SYS_SURFACE_VISIBLE) == 0u || !ui_gpu_external_size(s->gpu, f->slot, &tw, &th)) continue;
+        float x0 = f->rect[0], y0 = f->rect[1], w = f->rect[2], h = f->rect[3], x1 = x0 + w, y1 = y0 + h;
+        if ((f->flags & UI_SYS_SURFACE_CLIPPED) != 0u) {
+            x0 = fmaxf(x0, f->clip[0]); y0 = fmaxf(y0, f->clip[1]);
+            x1 = fminf(x1, f->clip[0] + f->clip[2]); y1 = fminf(y1, f->clip[1] + f->clip[3]);
+        }
+        if (!(x1 > x0 && y1 > y0)) continue;
+        // The part of the picture that has the place's shape.
+        float shape = (w / h) / ((float)tw / (float)th), pu = shape < 1.0f ? shape : 1.0f, pv = shape > 1.0f ? 1.0f / shape : 1.0f;
+        float u = (1.0f - pu) * 0.5f, v = (1.0f - pv) * 0.5f;
+        ImageInst im;
+        memset(&im, 0, sizeof(im));
+        im.rect = (blood_f32x4){ x0, y0, x1 - x0, y1 - y0 };
+        im.uv = (blood_f32x4){ u + (x0 - f->rect[0]) / w * pu, v + (y0 - f->rect[1]) / h * pv, u + (x1 - f->rect[0]) / w * pu, v + (y1 - f->rect[1]) / h * pv };
+        im.tint = ui_f16x4(f->alpha, f->alpha, f->alpha, f->alpha);
+        im.image = UI_IMAGE_EXTERNAL | f->slot;
+        im.flags = UI_FLAG_CLIP_INDEX | (*cn << 16u) | (UI_MAX_DRAW_BAND << UI_FLAG_DRAW_BAND_SHIFT) | ((f->flags & UI_SYS_SURFACE_OVERLAY) != 0u ? UI_FLAG_OVERLAY : 0u);
+        nc[*cn] = (ClipRect){ .rect = { f->rect[0], f->rect[1], w, h }, .radii = { f->radius, f->radius, f->radius, f->radius } };
+        *cn += 1u;
+        ni[*in_n] = im;
+        *in_n += 1u;
+    }
+    *images = ni;
+    *clips = nc;
+}
+
 uint64_t blood_ui_present_frame(
     uint64_t host, const QuadInst *quads, uint64_t quad_count, const TriInst *tris, uint64_t tri_count,
     const IconRun *icons, uint64_t icon_count, const TextRun *runs, uint64_t run_count,
@@ -3533,6 +3583,7 @@ uint64_t blood_ui_present_frame(
             }
         }
     }
+    win_add_surfaces(s, &eff_images, &eff_in, &eff_clips, &eff_cn);
     uint64_t us = ui_gpu_render(
         s->gpu,
         eff_quads, eff_qn,
@@ -3733,6 +3784,20 @@ uint64_t blood_ui_set_glass(uint64_t host, const GlassKnobs *knobs, uint64_t cou
     return 0uLL;
 }
 
+// A surface that is in the window shows its new pixels in a frame of its own: Blood has none to draw, for nothing of its own changed. A size that is the old one
+// makes it give the frame again; one such waits at most.
+static void win_redraw_surface(WinShell *s, uint32_t slot) {
+    bool there = false;
+    for (uint32_t i = 0u; i < s->surface_count; i++) if (s->surfaces[i].slot == slot && (s->surfaces[i].flags & UI_SYS_SURFACE_VISIBLE) != 0u) there = true;
+    if (!there || s->headless) return;
+    AcquireSRWLockExclusive(&s->mu);
+    bool waits = false;
+    for (uint32_t i = s->head; i != s->tail; i = (i + 1u) % INBOX_CAP) if (s->inbox[i].kind == EV_RESIZE) waits = true;
+    if (!waits) s->queued_resize_synthetic = push_locked(s, (HostEvent){ .kind = EV_RESIZE, .a = (int32_t)(s->w_pt * 16u), .b = (int32_t)(s->h_pt * 16u), .t_ns = mono_ns() });
+    ReleaseSRWLockExclusive(&s->mu);
+    signal_wake(s);
+}
+
 // 26. blood_ui_upload_external_pixels
 uint64_t blood_ui_upload_external_pixels(
     uint64_t host, uint64_t slot, const uint8_t *pixels, uint64_t pixels_len,
@@ -3743,17 +3808,21 @@ uint64_t blood_ui_upload_external_pixels(
         || w > UINT32_MAX || h > UINT32_MAX || row_bytes > UINT32_MAX || order > UINT32_MAX) {
         return 0uLL;
     }
-    return ui_gpu_upload_external_pixels(
+    if (!ui_gpu_upload_external_pixels(
         s->gpu, (uint32_t)slot, pixels, pixels_len,
         (uint32_t)w, (uint32_t)h, (uint32_t)row_bytes, (uint32_t)order
-    ) ? 1uLL : 0uLL;
+    )) return 0uLL;
+    win_redraw_surface(s, (uint32_t)slot);
+    return 1uLL;
 }
 
 // 27. blood_ui_clear_external_texture
 uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || slot == 0uLL || slot > UI_MAX_EXTERNAL) return 0uLL;
-    return ui_gpu_clear_external_texture(s->gpu, (uint32_t)slot) ? 1uLL : 0uLL;
+    if (!ui_gpu_clear_external_texture(s->gpu, (uint32_t)slot)) return 0uLL;
+    win_redraw_surface(s, (uint32_t)slot);
+    return 1uLL;
 }
 
 // 28. blood_ui_evict_icon (UI_CAP_ICONS unset)

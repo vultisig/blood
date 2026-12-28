@@ -242,6 +242,14 @@ static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_
         (void)ui_host_table_for_each(&g_shells, sys_visit_forget, NULL);
         return 1u;
     }
+    if (key == UI_SYS_SURFACES) {
+        BORROW_SHELL(s, host);
+        if (!s) return 0u;
+        UiSysReader r = { .at = data, .end = data + len };
+        s->surface_count = 0u;
+        while (s->surface_count < UI_SYS_MAX_SURFACES && ui_sys_surface(&r, &s->surfaces[s->surface_count])) s->surface_count++;
+        return 1u;
+    }
     if (key == UI_SYS_ACCEPT_FILES || key == UI_SYS_DROP_VERDICT) {
         BORROW_SHELL(s, host);
         if (!s || len != 1u) return 0u;
