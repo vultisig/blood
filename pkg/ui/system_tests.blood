@@ -1,0 +1,314 @@
+namespace ui.system_tests
+
+priv enum Msg { Over { at: u8 }, Left { at: u8 }, Got { at: u8, paths: Vec<str>, x: f32 }, Item { at: u8, item: str, dropped: bool }, ItemLeft { at: u8 }, Pic { at: u8, count: Option<u64> } }
+
+priv struct App { log: Vec<Msg> = [], inner_takes: bool = true, outer_takes: bool = true, show_inner: bool = true }
+
+priv fn reply(takes: bool, at: u8, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    if !takes { return .Pass }
+    match e.kind {
+        .FilesOver => .Send(.Over { at })
+        .FilesLeave => .Send(.Left { at })
+        .FilesDropped { paths } => .Send(.Got { at, paths: paths.clone(), x: e.x })
+        .PicturesOver => .Send(.Pic { at, count: .None })
+        .PicturesDropped { pictures } => .Send(.Pic { at, count: .Some(pictures.len()) })
+        .ItemOver { item } => .Send(.Item { at, item: item.clone(), dropped: false })
+        .ItemDropped { item } => .Send(.Item { at, item: item.clone(), dropped: true })
+        .ItemLeave => .Send(.ItemLeft { at })
+        _ => .Pass
+    }
+}
+
+// An outer box of 200 by 100 holding an inner one of 80 by 40 at its left and a second beside it.
+priv fn draw(s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        v.row("outer", ui.Box { w: .Fixed(200.0), h: .Fixed(100.0) }, |mut v| {
+            if s.show_inner {
+                v.rect("inner", ui.Box { w: .Fixed(80.0), h: .Fixed(40.0) })
+                v.on_input(|move e| reply(s.inner_takes, 1u8, move e))
+            }
+            v.rect("side", ui.Box { w: .Fixed(80.0), h: .Fixed(40.0) })
+            v.on_input(|move e| reply(true, 2u8, move e))
+        })
+        v.on_input(|move e| reply(s.outer_takes, 0u8, move e))
+    })
+}
+
+priv fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { s.log.push(move msg); cmds }
+
+priv fn log_of(s: App) -> str {
+    let out: str = ""
+    for m in s.log {
+        match m {
+            .Over { at } => out.push("o${at} ")
+            .Left { at } => out.push("l${at} ")
+            .Item { at, item, dropped } => out.push("${if dropped { "D" } else { "O" }}${at}${item} ")
+            .ItemLeft { at } => out.push("L${at} ")
+            .Pic { at, count } => out.push(match count { .Some(n) => "P${at}:${n} ", .None => "p${at} " })
+            .Got { at, paths, .. } => out.push("g${at}:${paths.len()} ")
+        }
+    }
+    out
+}
+
+priv fn opened(app: App, mut sh: ui.Window) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(32u64, 300.0, 200.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    w
+}
+
+priv fn drag(mut w: ui.Scene<Msg>, mut app: App, x: f32, y: f32) {
+    w.input_with(mut app, .Files { phase: .Over, x, y }, draw, on)
+}
+
+test "dragged files go to the innermost view that takes them, and the one they left is told" {
+    let sh = ui.Window.headless(.Dark)
+    let app = App {}
+    let w = opened(app, mut sh)
+    drag(mut w, mut app, 10.0, 10.0)
+    assert log_of(app) == "o1 " && w.eph.files_over is .Some(_)
+    drag(mut w, mut app, 12.0, 10.0)
+    assert log_of(app) == "o1 o1 "
+    drag(mut w, mut app, 100.0, 10.0)
+    assert log_of(app) == "o1 o1 o2 l1 "
+    drag(mut w, mut app, 100.0, 80.0)
+    assert log_of(app) == "o1 o1 o2 l1 o0 l2 "
+    drag(mut w, mut app, 250.0, 150.0)
+    assert log_of(app) == "o1 o1 o2 l1 o0 l2 l0 " && w.eph.files_over is .None
+    w.input_with(mut app, .Files { phase: .Leave, x: 0.0, y: 0.0 }, draw, on)
+    assert log_of(app) == "o1 o1 o2 l1 o0 l2 l0 "
+}
+
+test "a view that passes leaves the files to the one around it, and with none the desktop is told no" {
+    let sh = ui.Window.headless(.Dark)
+    let app = App { inner_takes: false }
+    let w = opened(app, mut sh)
+    drag(mut w, mut app, 10.0, 10.0)
+    assert log_of(app) == "o0 " && w.eph.files_over is .Some(_)
+
+    let none = App { inner_takes: false, outer_takes: false }
+    let wn = opened(none, mut sh)
+    drag(mut wn, mut none, 10.0, 10.0)
+    wn.input_with(mut none, .Files { phase: .Dropped, x: 10.0, y: 10.0, paths: ["/a"] }, draw, on)
+    assert log_of(none) == "" && wn.eph.files_over is .None
+}
+
+test "a drop hands over every path at the point inside the view, ends the hover and sends no leave" {
+    let sh = ui.Window.headless(.Dark)
+    let app = App {}
+    let w = opened(app, mut sh)
+    drag(mut w, mut app, 90.0, 10.0)
+    w.input_with(mut app, .Files { phase: .Dropped, x: 90.0, y: 10.0, paths: ["/a b", "/ü.txt"] }, draw, on)
+    assert log_of(app) == "o2 g2:2 " && w.eph.files_over is .None
+    assert app.log[1u64] is .Got { paths, x, .. } && paths[1u64] == "/ü.txt" && x == 10.0
+}
+
+test "a view that disappears under the files is not told they left" {
+    let sh = ui.Window.headless(.Dark)
+    let app = App {}
+    let w = opened(app, mut sh)
+    drag(mut w, mut app, 10.0, 10.0)
+    app.show_inner = false
+    w.pending = .Rebuild { cause: .Msg }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut app, .Files { phase: .Leave, x: 0.0, y: 0.0 }, draw, on)
+    assert log_of(app) == "o1 "
+}
+
+test "an item of the app's own goes the way of files, under its own names, and leaves as an item" {
+    let sh = ui.Window.headless(.Dark)
+    let app = App {}
+    let w = opened(app, mut sh)
+    w.input_with(mut app, .Files { phase: .Over, x: 10.0, y: 10.0, item: "f1" }, draw, on)
+    w.input_with(mut app, .Files { phase: .Over, x: 100.0, y: 10.0, item: "f1" }, draw, on)
+    w.input_with(mut app, .Files { phase: .Dropped, x: 100.0, y: 10.0, item: "f1" }, draw, on)
+    assert log_of(app) == "O1f1 O2f1 L1 D2f1 "
+    // Files after an item: the item leaves as an item although files push it out.
+    app.log.clear()
+    w.input_with(mut app, .Files { phase: .Over, x: 10.0, y: 10.0, item: "f1" }, draw, on)
+    drag(mut w, mut app, 100.0, 10.0)
+    assert log_of(app) == "O1f1 o2 L1 "
+}
+
+priv fn png(size: u64) -> Vec<u8> {
+    let m = bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    while m.len() < size { m.push((m.len() & 255u64).to_u8()) }
+    m
+}
+
+test "pictures go the way of files under their own names, and those nobody took are listed to be overwritten" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let app = App {}
+        let w = opened(app, mut sh)
+        let .Some(p) = ui.Picture.from_bytes(png(40u64)) else { return assert false }
+        w.input_with(mut app, .Files { phase: .Over, x: 10.0, y: 10.0, picture: true }, draw, on)
+        w.input_with(mut app, .Files { phase: .Over, x: 100.0, y: 10.0, picture: true }, draw, on)
+        w.input_with(mut app, .Files { phase: .Dropped, x: 100.0, y: 10.0, picture: true, pictures: [p] }, draw, on)
+        assert log_of(app) == "p1 p2 l1 P2:1 "
+        assert w.eph.pictures_lost.is_empty()
+        w.input_with(mut app, .Files { phase: .Dropped, x: 250.0, y: 150.0, picture: true, pictures: [p] }, draw, on)
+        assert log_of(app) == "p1 p2 l1 P2:1 " && w.eph.pictures_lost.len() == 1u64
+        p.forget()
+    }
+}
+
+test "a picture is told by its bytes, read once, and gone after that or after it was forgotten" {
+    provide { ui.WindowHost } {
+        let want = png(3000u64)
+        let .Some(p) = ui.Picture.from_bytes(want) else { return assert false }
+        assert p.kind is .Png && p.len == 3000u64 && p.kind.extension() == "png"
+        assert p.with_bytes(|b| b.len == 3000u64 && b[2999u64] == 183u8 && b[0u64] == 137u8) == .Some(true)
+        assert p.with_bytes(|b| b.len) is .None
+        let .Some(jpeg) = ui.Picture.from_bytes(bytes([255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1])) else { return assert false }
+        assert jpeg.kind is .Jpeg
+        let .Some(other) = ui.Picture.from_bytes(want) else { return assert false }
+        jpeg.forget()
+        assert jpeg.with_bytes(|b| b.len) is .None
+        assert other.with_bytes(|b| b.len) == .Some(3000u64)
+        // Text, a cut signature and nothing at all are no pictures.
+        assert ui.Picture.from_bytes(std.bytes.of_str("GIF is what this says").view_of()) is .None
+        assert ui.Picture.from_bytes(png(8u64)) is .None && ui.Picture.from_bytes([]) is .None
+        let .Some(a) = ui.Picture.from_bytes(want) else { return assert false }
+        let .Some(b) = ui.Picture.from_bytes(want) else { return assert false }
+        ui.forget_pictures()
+        assert a.with_bytes(|m| m.len) is .None && b.with_bytes(|m| m.len) is .None
+    }
+}
+
+test "EV_DROP says when the drag holds pictures, and a list of them decodes whole or not at all" {
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_DROP, mods: ui.engine.DROP_OVER | ui.engine.DROP_PICTURES, a: 160i32, b: 32i32, t_ns: 1u64 }
+    assert ev.input(0.0, 0.0) is .Some(.Files { phase: .Over, picture: true, .. })
+    let one: [u32; 9] = [7, 0, 0, 0, 2, 0, 1, 0, 0]
+    let got = ui.engine.sys_decode_pictures(bytes(one))
+    assert got.len() == 1u64 && got[0u64].kind is .Jpeg && got[0u64].len == 256u64
+    assert ui.engine.sys_decode_pictures(bytes([7, 0, 0, 0, 2, 0, 1, 0])).is_empty()
+    assert ui.engine.sys_decode_pictures(bytes([7, 0, 0, 0, 9, 0, 1, 0, 0])).is_empty()
+    // A good one does not save the list when the next is cut short.
+    assert ui.engine.sys_decode_pictures(bytes([7, 0, 0, 0, 2, 0, 1, 0, 0, 8, 0, 0, 0, 2, 0, 1])).is_empty()
+    assert ui.engine.sys_decode_pictures(bytes([0, 0, 0, 0, 2, 0, 1, 0, 0])).is_empty()
+}
+
+test "EV_DROP decodes to files over and gone, and a drop whose paths were lost counts as gone" {
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_DROP, mods: ui.engine.DROP_OVER, a: 160i32, b: 32i32, t_ns: 1u64 }
+    assert ev.input(0.0, 0.0) is .Some(.Files { phase: .Over, x, y, .. }) && x == 10.0 && y == 2.0
+    let gone = ui.engine.HostEvent { mods: ui.engine.DROP_LEAVE, ..ev }
+    assert gone.input(0.0, 0.0) is .Some(.Files { phase: .Leave, .. })
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let lost = ui.engine.HostEvent { mods: ui.engine.DROP_FILES | (9u32 << 8u32), ..ev }
+        assert sh.event_input(lost, 0.0, 0.0) is .Some(.Files { phase: .Leave, .. })
+    }
+}
+
+priv fn bytes(v: [u32]) -> Vec<u8> {
+    let m: Vec<u8> = []
+    for i in 0u64..v.len { m.push(v[i].to_u8()) }
+    m
+}
+
+test "records from the host decode whole, and a short, long or unreadable one is refused" {
+    assert ui.engine.sys_decode(bytes([1, 3, 5, 0, 0, 0, 2, 0, 0, 0])) == .Some(.Menu { menu: 3u64, rev: 5u32, id: 2u32 })
+    assert ui.engine.sys_decode(bytes([2, 1, 1, 0, 0])) == .Some(.PopupClosed { rev: 257u32 })
+    let look = ui.Appearance { dark: true, increase_contrast: true }
+    assert ui.engine.sys_decode(bytes([3, 5, 0, 0, 0])) == .Some(.App { ev: .Appearance { look } })
+    assert look.theme() is .Dark && look.motion() is .Full && ui.Appearance.from_bits(2u32).motion() is .Reduced
+    assert ui.engine.sys_decode(bytes([4, 1, 2, 0, 0, 0, 47, 97])) == .Some(.App { ev: .OpenFile { path: "/a" } })
+    assert ui.engine.sys_decode(bytes([4, 0, 1, 0, 0, 0, 97])) == .Some(.App { ev: .OpenLink { link: "a" } })
+    assert ui.engine.sys_decode(bytes([5, 7, 0, 0, 0, 9, 0, 0, 0, 1, 0, 0, 0, 47])) == .Some(.App { ev: .FileWanted { id: 7u32, token: 9u32, path: "/" } })
+    assert ui.engine.sys_decode(bytes([6, 7, 0, 0, 0, 1])) == .Some(.App { ev: .DragEnded { id: 7u32, taken: true } })
+    assert ui.engine.sys_decode(bytes([7, 3, 0, 0, 0, 1, 5, 0, 0, 0, 1, 0, 0, 0])) == .Some(.Surface { host: 4294967301u64, slot: 3u32, focused: true })
+    assert ui.engine.sys_decode(bytes([8, 1])) == .Some(.App { ev: .Reopen { visible: true } })
+    assert ui.engine.sys_decode(bytes([9])) == .Some(.Quit)
+    let day = ui.Day { year: 2031u32, month: 7u32, day: 8u32 }
+    assert ui.engine.sys_decode(bytes([10, 3, 0, 0, 0, 239, 7, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0])) == .Some(.Date { host: 4294967301u64, slot: 3u32, day })
+    assert ui.engine.sys_decode(bytes([10, 3, 0, 0, 0, 239, 7, 0, 0, 2, 0, 0, 0, 30, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0])) is .None
+    assert ui.engine.sys_decode(bytes([])) is .None
+    assert ui.engine.sys_decode(bytes([99])) is .None
+    assert ui.engine.sys_decode(bytes([2, 1, 1, 0])) is .None
+    assert ui.engine.sys_decode(bytes([2, 1, 1, 0, 0, 0])) is .None
+    assert ui.engine.sys_decode(bytes([4, 1, 9, 0, 0, 0, 47])) is .None
+    assert ui.engine.sys_decode(bytes([4, 1, 1, 0, 0, 0, 255])) is .None
+    assert ui.engine.sys_decode_paths(bytes([1, 0, 0, 0, 47, 9, 0, 0, 0])).is_empty()
+}
+
+test "a day is real by the Gregorian calendar, leap years included" {
+    let real = [(2028u32, 2u32, 29u32), (2000u32, 2u32, 29u32), (1u32, 1u32, 1u32), (9999u32, 12u32, 31u32), (2031u32, 4u32, 30u32)]
+    for (year, month, day) in real { assert ui.Day { year, month, day }.is_real() }
+    let none = [(2031u32, 2u32, 29u32), (1900u32, 2u32, 29u32), (0u32, 1u32, 1u32), (10000u32, 1u32, 1u32), (2031u32, 4u32, 31u32), (2031u32, 13u32, 1u32), (2031u32, 0u32, 1u32), (2031u32, 1u32, 0u32), (2031u32, 1u32, 32u32)]
+    for (year, month, day) in none { assert !(ui.Day { year, month, day }.is_real()) }
+}
+
+test "sys_wipe leaves no byte behind" {
+    let m = bytes([1, 2, 3])
+    ui.engine.sys_wipe(mut m)
+    assert m.is_empty()
+}
+
+priv fn draw_sheet(_s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        v.surface("page", 1u32, .Fixed(50.0), .Fixed(20.0))
+        let sheet = v.style(ui.Style { overlay: true, blocks_input: true })
+        v.col("sheet", ui.Box { style: sheet, w: .Fixed(200.0), h: .Fixed(100.0) }, |mut v| {
+            v.col("body", ui.Box { w: .Fill, h: .Fill }, |mut v| { v.surface("camera", 2u32, .Fixed(50.0), .Fixed(20.0)) })
+        })
+    })
+}
+
+test "a native view's slot anywhere inside an overlay box is placed as overlay" {
+    let w = ui.Scene.open<Msg>(32u64, 300.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(App {}, mut sh, ui.OutlineText {}, draw_sheet)
+    assert w.surface(1u32) is .Some(p) && !p.overlay
+    assert w.surface(2u32) is .Some(q) && q.overlay && q.visible
+}
+
+priv fn draw_leaving(s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        if s.show_inner {
+            let sheet = v.style(ui.Style { overlay: true, fade_enter: true, fade_exit: true, scale: 0.5 })
+            v.col("sheet", ui.Box { style: sheet, w: .Fixed(200.0), h: .Fixed(100.0) }, |mut v| { v.surface("note", 2u32, .Fixed(50.0), .Fixed(20.0)) })
+        }
+        if !s.outer_takes { v.surface("elsewhere", 2u32, .Fixed(60.0), .Fixed(30.0)) }
+    })
+}
+
+priv fn turn(mut w: ui.Scene<Msg>, s: App, t: u64, mut sh: ui.Window) {
+    w.now_ns = t
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_leaving)
+}
+
+test "a native view's slot fades in and out with its box, in its own size, and is the live one's once declared again" {
+    let w = ui.Scene.open<Msg>(32u64, 300.0, 200.0)
+    let sh = ui.Window.headless(.Dark)
+    let s = App { show_inner: false }
+    let t = 1_000_000_000u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_leaving)
+    turn(mut w, s, t, mut sh)
+    s.show_inner = true
+    turn(mut w, s, t + 8_000_000u64, mut sh)
+    turn(mut w, s, t + 40_000_000u64, mut sh)
+    assert w.surface(2u32) is .Some(p) && p.alpha > 0.0 && p.alpha < 1.0 && !p.leaving && p.scale == 0.5 && p.rect.w == 25.0
+    turn(mut w, s, t + 3_000_000_000u64, mut sh)
+    assert w.surface(2u32) is .Some(p) && p.alpha == 1.0
+    s.show_inner = false
+    turn(mut w, s, t + 3_008_000_000u64, mut sh)
+    turn(mut w, s, t + 3_050_000_000u64, mut sh)
+    assert w.surface(2u32) is .Some(p) && p.leaving && p.visible && p.alpha > 0.0 && p.alpha < 1.0 && p.scale == 0.5 && p.overlay
+    let before = w.surfaces()[0u64].alpha
+    // A frame that only paints keeps it too.
+    w.now_ns = t + 3_060_000_000u64
+    w.pending = .Paint
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_leaving)
+    assert w.surface(2u32) is .Some(q) && q.leaving && q.alpha < before
+    s.outer_takes = false
+    turn(mut w, s, t + 3_070_000_000u64, mut sh)
+    assert w.surfaces().len() == 1u64 && w.surface(2u32) is .Some(p) && !p.leaving && p.rect.w == 60.0
+    s.outer_takes = true
+    turn(mut w, s, t + 9_000_000_000u64, mut sh)
+    turn(mut w, s, t + 9_010_000_000u64, mut sh)
+    assert w.surfaces().is_empty()
+}

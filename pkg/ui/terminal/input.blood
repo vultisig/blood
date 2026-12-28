@@ -624,6 +624,7 @@ pub fn translate_host_event(
         return .Some(PaneInput.Focus(true))
     }
     if ev.kind == ui.engine.EV_BLUR {
+        if ev.mods == ui.engine.BLUR_POINTER { return .None }
         tracker.tracked_mods = 0u32
         in_clear_active_keys(mut tracker)
         return .Some(PaneInput.Focus(false))

@@ -38,6 +38,8 @@ pub enum Prop {
     OffsetH
     Scale
     Rotation
+    /// How far a box with a `Style.press` is pressed in, 0 to 1.
+    Press
 }
 
 /// Where `p` rests with no track: on the layout target, opaque, any handoff done.
@@ -49,21 +51,21 @@ namespace ui.engine
 
 /// How near its target a settled `p` is: 1/100 pt, or 1/1000 of full opacity or progress.
 fn eps_of(p: ui.Prop) -> f32 {
-    if p is .Scale | .Alpha | .Shared | .Red | .Green | .Blue | .FillAlpha { 0.001 } else { 0.01 }
+    if p is .Scale | .Alpha | .Shared | .Press | .Red | .Green | .Blue | .FillAlpha { 0.001 } else { 0.01 }
 }
 
 pub const NS_PER_S: f32 = 1000000000.0
 priv const MAX_TABLE_CAP: u64 = 1u64 << 61
 priv const MAX_TABLE_SIZE: u64 = 1u64 << 62
-const TRACKS_PER_NODE: u64 = 17u64
+const TRACKS_PER_NODE: u64 = 18u64
 /// Initial reserved track slot count, decoupled from node capacity.
 pub const INITIAL_TRACK_CAP: u64 = 64u64
 /// Props cleared by an explicit `Transition.Snap` (all but `Scroll`, which belongs to `Ephemera`).
-const SNAP_PROPS: [ui.Prop; 16] = [
+const SNAP_PROPS: [ui.Prop; 17] = [
     ui.Prop.X, ui.Prop.Y, ui.Prop.Alpha, ui.Prop.Shared,
     ui.Prop.Width, ui.Prop.Height, ui.Prop.Radius, ui.Prop.Border,
     ui.Prop.Red, ui.Prop.Green, ui.Prop.Blue, ui.Prop.FillAlpha,
-    ui.Prop.OffsetW, ui.Prop.OffsetH, ui.Prop.Scale, ui.Prop.Rotation
+    ui.Prop.OffsetW, ui.Prop.OffsetH, ui.Prop.Scale, ui.Prop.Rotation, ui.Prop.Press
 ]
 
 /// One sprung value: `seg` left at `start_ns` and sits exactly on its target from `end_ns`.
@@ -214,6 +216,15 @@ pub struct Tracks {
     priv sizing_count: u64 = 0u64
     priv styling_count: u64 = 0u64
     priv stretching_count: u64 = 0u64
+    /// Set for a frame that forgets the last one: `pref` is `Instant` then, and a page may still leave as
+    /// an empty box, moving by this.
+    turn_pref: Option<ui.MotionPref> = Option<ui.MotionPref>.None
+    /// The page that fingers hold: a reader is told where it stands when they let it.
+    held: ui.Id = ui.Id { bits: 0u64 }
+    /// The page that a swipe takes away: it goes on to the edge.
+    swiped: ui.Id = ui.Id { bits: 0u64 }
+    /// What was pressed in the last frame.
+    pressed: ui.Id = ui.Id { bits: 0u64 }
     morph: Morph
 }
 
@@ -237,7 +248,7 @@ pub fn Tracks.new(cap: u64) -> ui.engine.Tracks {
 
 priv fn prop_channel(prop: ui.Prop) -> ui.motion.Channel {
     match prop {
-        .Alpha | .Red | .Green | .Blue | .FillAlpha => .Fade
+        .Alpha | .Red | .Green | .Blue | .FillAlpha | .Press => .Fade
         .Scroll => .Scroll
         .X | .Y | .Shared | .Width | .Height | .Radius | .Border | .OffsetW | .OffsetH | .Scale | .Rotation => .Geometry
     }
@@ -278,7 +289,8 @@ priv fn prop_bits(p: ui.Prop) -> u64 {
         .OffsetW => 13,
         .OffsetH => 14,
         .Scale => 15,
-        .Rotation => 16
+        .Rotation => 16,
+        .Press => 17
     }
 }
 
@@ -342,6 +354,20 @@ pub fn Tracks.at(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, t_ns: u64) -> mo
 /// track settles, the declared value takes over without a final-frame jump.
 pub fn Tracks.opacity(t: ui.engine.Tracks, id: ui.Id, rest: f32, t_ns: u64) -> motion.Pose {
     t.value(id, .Alpha, ui.clamp01(rest), t_ns)
+}
+
+/// Whether `prop` of `id` has yet to arrive.
+@budget(max_heap_allocs: 0)
+fn Tracks.under_way(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, t_ns: u64) -> bool {
+    let i = slot(t, id, prop)
+    i < t.items.len() && t.items[i].s.busy(t_ns)
+}
+
+/// Where `prop` of `id` goes, or `rest` when nothing moves it. An app's own animation may end anywhere.
+@budget(max_heap_allocs: 0)
+fn Tracks.end_of(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, rest: f32) -> f32 {
+    let i = slot(t, id, prop)
+    if i < t.items.len() { t.items[i].s.seg.target } else { rest }
 }
 
 pub fn Tracks.has_track(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop) -> bool {
@@ -491,7 +517,7 @@ priv fn track_kind(p: ui.Prop) -> Tracks.Kind {
         .Width | .Height => .Sizing
         .Radius | .Border | .Red | .Green | .Blue | .FillAlpha => .Styling
         .OffsetW | .OffsetH => .Stretching
-        .X | .Y | .Alpha | .Shared | .Scroll | .Scale | .Rotation => .Plain
+        .X | .Y | .Alpha | .Shared | .Scroll | .Scale | .Rotation | .Press => .Plain
     }
 }
 
@@ -665,7 +691,7 @@ priv fn tag_of(shares: Vec<ui.engine.Share>, node: u64) -> ui.Id {
     for s in shares { if s.node.to_u64() == node { break s.tag } } else { ui.Id.none() }
 }
 
-priv fn has_tag(shares: Vec<ui.engine.Share>, tag: ui.Id) -> bool {
+fn has_tag(shares: Vec<ui.engine.Share>, tag: ui.Id) -> bool {
     for s in shares { if s.tag == tag { break true } } else { false }
 }
 
@@ -767,6 +793,8 @@ pub fn start_tracks(decl: ui.engine.Decl, laid: ui.engine.Laid, prev: ui.engine.
     for i in 0..decl.len() {
         let id = decl.id[i]
         if t.dups.len() > 0 && id_duplicated(t, id) { continue }
+        // `start_turns` moves a page.
+        if is_turn(decl.turns, i) { continue }
         let l = laid.target[i]
         let p_node = decl.parent[i]
         let style = decl.style_of(i)
@@ -881,6 +909,10 @@ pub fn start_tracks(decl: ui.engine.Decl, laid: ui.engine.Laid, prev: ui.engine.
                     if enter_dy != 0.0 && !t.is_pinned(id, ui.Prop.Y) {
                         t.transition(id, ui.Prop.Y, motion.Pose { x: enter_dy, v: 0.0 }, 0.0, t_ns, style.transition)
                     }
+                    let es = style.enter_scale
+                    if es != 1.0 && std.f32.is_finite(es) && es >= 0.0 && !t.is_pinned(id, ui.Prop.Scale) {
+                        t.transition(id, ui.Prop.Scale, motion.Pose { x: style.scale * es, v: 0.0 }, style.scale, t_ns, style.transition)
+                    }
                 }
             }
         }
@@ -897,12 +929,18 @@ pub fn hand_off(decl: ui.engine.Decl, t: ui.engine.Tracks, t_ns: u64, mut shown:
             if h.id == decl.id[i] {
                 let p = t.at(h.id, ui.Prop.Shared, t_ns).x
                 let to = shown.presented[i]
+                // Not after a page that is still on its way: that would lead it out over the edge first.
+                if in_turn(decl, i) && i < shown.rest_at.len() {
+                    // The page has arrived by the time that this has.
+                    to.x = shown.rest_at[i].x
+                    to.y = shown.rest_at[i].y
+                }
                 let nx = h.from.x + (to.x - h.from.x) * p
                 let ny = h.from.y + (to.y - h.from.y) * p
                 let nw = ui.nonneg_f32(h.from.w + (to.w - h.from.w) * p)
                 let nh = ui.nonneg_f32(h.from.h + (to.h - h.from.h) * p)
-                let dx = nx - to.x
-                let dy = ny - to.y
+                let dx = nx - shown.presented[i].x
+                let dy = ny - shown.presented[i].y
                 shown.presented[i] = ui.Rect { x: nx, y: ny, w: nw, h: nh }
                 let end = decl.end[i].to_u64()
                 let limit = if end < shown.presented.len() { end } else { shown.presented.len() }
@@ -927,7 +965,7 @@ priv fn faintest_ghost(shown: ui.engine.Shown, from: u64) -> u64 {
     ix
 }
 
-priv fn find_field_slide(slides: Vec<ui.engine.TextSlide>, node: u64, mut cursor: u64) -> Option<ui.engine.TextSlide> {
+fn find_field_slide(slides: Vec<ui.engine.TextSlide>, node: u64, mut cursor: u64) -> Option<ui.engine.TextSlide> {
     let n = slides.len()
     if n == 0u64 { return .None }
     if cursor > 0u64 && (cursor >= n || slides[cursor].node.to_u64() > node) { cursor = 0u64 }
@@ -935,7 +973,7 @@ priv fn find_field_slide(slides: Vec<ui.engine.TextSlide>, node: u64, mut cursor
     if cursor < n && slides[cursor].node.to_u64() == node { .Some(slides[cursor]) } else { .None }
 }
 
-priv fn copy_ghost_payload(
+fn copy_ghost_payload(
     prev: ui.engine.Shown,
     dst_node: u32,
     src_text: u32,
@@ -996,13 +1034,13 @@ priv fn clear_ghost_payload(mut shown: ui.engine.Shown, victim: u64, live_now: u
     }
 }
 
-priv fn find_live_fade_text(prev: ui.engine.Shown, node: u64, mut cursor: u64) -> u32 {
+fn find_live_fade_text(prev: ui.engine.Shown, node: u64, mut cursor: u64) -> u32 {
     let limit = std.num.min<u64>(prev.ghost_texts_from.to_u64(), prev.fade_texts.len())
     while cursor < limit && prev.fade_texts[cursor].node.to_u64() < node { cursor += 1u64 }
     if cursor < limit && prev.fade_texts[cursor].node.to_u64() == node { cursor.to_u32() } else { ui.NO_NODE }
 }
 
-priv fn find_live_fade_icon(prev: ui.engine.Shown, node: u64, mut cursor: u64) -> u32 {
+fn find_live_fade_icon(prev: ui.engine.Shown, node: u64, mut cursor: u64) -> u32 {
     let limit = std.num.min<u64>(prev.ghost_icons_from.to_u64(), prev.fade_icons.len())
     while cursor < limit && prev.fade_icons[cursor].node.to_u64() < node { cursor += 1u64 }
     if cursor < limit && prev.fade_icons[cursor].node.to_u64() == node { cursor.to_u32() } else { ui.NO_NODE }
@@ -1034,6 +1072,7 @@ priv fn ghost(prev: ui.engine.Shown, j: u64, src_text: u32, src_icon: u32, use_p
         shown.alpha.push(alpha)
         shown.state.push(0u8)
         shown.style.push(prev.style[j])
+        if prev.leaves.len() > 0u64 || shown.turns.len() > 0u64 || prev.turns.len() > 0u64 { shown.leaf.push(Leaf {}) }
         if track_payload {
             shown.ghost_payload.push(copy_ghost_payload(prev, dst, src_text, src_icon, use_preedit, fslide, mut shown))
         }
@@ -1041,6 +1080,10 @@ priv fn ghost(prev: ui.engine.Shown, j: u64, src_text: u32, src_icon: u32, use_p
         let victim = faintest_ghost(shown, live_now)
         if alpha > shown.alpha[victim] {
             t.drop(shown.id[victim], ui.Prop.Alpha)
+            if victim - live_now < shown.leaf.len() { shown.leaf[victim - live_now] = Leaf {} }
+            for q in shown.ghost_images_from.to_u64()..shown.fade_images.len() {
+                if shown.fade_images[q].node.to_u64() == victim { shown.fade_images[q].node = ui.NO_NODE }
+            }
             if track_payload { clear_ghost_payload(mut shown, victim, live_now) }
             shown.id[victim] = id
             shown.kind[victim] = prev.kind[j]
@@ -1117,7 +1160,7 @@ priv fn prune_dead_tracks(decl: ui.engine.Decl, shown: ui.engine.Shown, live_now
                 keep = ghost_alive(shown, live_now, it.id)
             }
         }
-        if keep {
+        if keep || leaving(shown, it.id) {
             t.note(it.prop)
             t.items[kept] = it
             kept += 1
@@ -1140,6 +1183,15 @@ pub fn keep_ghosts(decl: ui.engine.Decl, prev: ui.engine.Shown, mut t: ui.engine
     shown.ghost_texts_from = shown.fade_texts.len().to_u32()
     shown.ghost_icons_from = shown.fade_icons.len().to_u32()
     shown.ghost_bytes_from = shown.fade_bytes.len().to_u32()
+    shown.ghost_images_from = shown.fade_images.len().to_u32()
+    let turned = animate && prev.turns.len() > 0u64
+    if t.pref is .Instant && turned && t.turn_pref is .Some(_) {
+        t.was.fill(prev.id)
+        t.now.fill(decl.id)
+        leave_turns(decl, prev, mut t, true, false, t_ns, std.num.max<u64>(shown.ghost_cap, live_now), mut shown)
+        prune_dead_tracks(decl, shown, live_now, mut t)
+        return
+    }
     if t.pref is .Instant {
         if t.items.len() > 0 { t.now.fill(decl.id); prune_dead_tracks(decl, shown, live_now, mut t) }
         return
@@ -1159,7 +1211,10 @@ pub fn keep_ghosts(decl: ui.engine.Decl, prev: ui.engine.Shown, mut t: ui.engine
         && prev.field_text.len() > 0u64
     let track_payload = has_prev_ghost_payload
         || (animate && (prev.fade_texts.len() > 0u64 || prev.fade_icons.len() > 0u64 || prev_preedit_live))
+    let bare = prev.turns.len() > 0u64 && leaves_bare(decl, prev, t)
+    if prev.leaves.len() > 0u64 && !bare && !t.morph.pending { carry_leaves(decl, prev, t, t_ns, mut shown) }
     for j in prev_live..prev.id.len() {
+        if bare { break }
         let back = t.now.find(decl.id, prev.id[j]) is .Some(_)
         if !back && !t.morph.pending {
             let slot = j - prev_live
@@ -1167,15 +1222,19 @@ pub fn keep_ghosts(decl: ui.engine.Decl, prev: ui.engine.Shown, mut t: ui.engine
             let pk = prev.kind[j]
             let src_text = if pk is .Text | .Button { p } else { ui.NO_NODE }
             let src_icon = if pk is .Icon { p } else { ui.NO_NODE }
+            if slot < prev.leaf.len() && prev.leaf[slot].leave != ui.NO_NODE {
+                carry_leaf(prev, j, src_text, src_icon, track_payload, ghost_limit, mut shown)
+                continue
+            }
             ghost(prev, j, src_text, src_icon, false, .None, track_payload, mut t, t_ns, live_now, ghost_limit, mut shown)
         }
     }
-    if animate {
+    if animate && !bare {
         let prev_ti: u64 = 0u64
         let prev_ii: u64 = 0u64
         let prev_fsi: u64 = 0u64
         for j in 0..prev_live {
-            if !prev.style[j].fade_exit { continue }
+            if !prev.style[j].fade_exit || (turned && left_with_turn(decl, prev, t, j)) { continue }
             let k = prev.kind[j]
             if !is_ghostable_kind(k) { continue }
             let id = prev.id[j]
@@ -1212,6 +1271,7 @@ pub fn keep_ghosts(decl: ui.engine.Decl, prev: ui.engine.Shown, mut t: ui.engine
             }
         }
     }
+    if turned && !t.morph.pending { leave_turns(decl, prev, mut t, bare, track_payload, t_ns, ghost_limit, mut shown) }
     prune_dead_tracks(decl, shown, live_now, mut t)
 }
 

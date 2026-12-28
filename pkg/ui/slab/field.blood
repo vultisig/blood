@@ -63,7 +63,7 @@ pub fn ensure_field_text(fields: [ui.engine.FieldBinding], eph: ui.engine.Epheme
         if f.id == pre.field {
             let need = f.value_len.to_u64() + eph.preedit_bytes.len()
             let used = shown.field_text.len()
-            if need > used { shown.field_text.reserve(need - used) }
+            if need > used { std.crypto.reserve_wiping(mut shown.field_text, need - used) }
             return
         }
     }
@@ -132,6 +132,21 @@ fn field_hit_stops(stops: [ui.authority.GlyphStop], first: u32, count: u32, loca
     field_u64_to_u32(stops[f + best_k].byte)
 }
 
+/// The byte of the dots at which the caret nearest to a point is, `x` and `y` from the text's corner.
+@budget(max_heap_allocs: 0)
+fn field_row_hit(f: ui.engine.FieldBinding, x: f32, y: f32) -> u32 {
+    let .Some(t) = f.secret else { return 0u32 }
+    field_u64_to_u32(t.hit(ui.nonneg_f32(y / f.row_h).to_u64(), x / f.cell) * ui.SECRET_DOT_LEN)
+}
+
+/// The caret at `byte` in a field of several lines: its row, and how far along it stands.
+@budget(max_heap_allocs: 0)
+fn field_row_at(f: ui.engine.FieldBinding, byte: u32) -> (u64, f32) {
+    let .Some(t) = f.secret else { return (0u64, 0.0) }
+    let (row, col) = t.place(byte.to_u64() / ui.SECRET_DOT_LEN)
+    (row, col.to_f32() * f.cell)
+}
+
 @budget(max_heap_allocs: 0)
 fn field_text_align(st: ui.Style, font: ui.Font) -> ui.TextAlign {
     match st.text_align {
@@ -159,7 +174,7 @@ fn field_line_width(decl: ui.engine.Decl, laid: Laid, f: ui.engine.FieldBinding,
 }
 
 @budget(max_heap_allocs: 0)
-priv fn field_align_offset(align: ui.TextAlign, box_w: f32, line_w: f32, wide_field: bool) -> f32 {
+fn field_align_offset(align: ui.TextAlign, box_w: f32, line_w: f32, wide_field: bool) -> f32 {
     if wide_field || !(line_w < box_w) { return 0.0 }
     match align {
         .Left => 0.0
@@ -211,6 +226,12 @@ fn refresh_field_chrome_host_text(decl: ui.engine.Decl, fields: [ui.engine.Field
     provide { LiveHostText(text) } { refresh_field_chrome_with(decl, fields, stops, laid, NoText {}, mut shown, eph) }
 }
 
+@budget(max_heap_allocs: 0)
+fn is_secure_node(decl: ui.engine.Decl, node: u32) -> bool {
+    for mk in decl.marks { if mk.node == node && mk.extra == MARK_SECURE { return true } }
+    false
+}
+
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
 @budget(max_heap_allocs: 0)
 fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fields: [ui.engine.FieldBinding], stops: [ui.authority.GlyphStop], laid: Laid, text: T, mut shown: ui.engine.Shown, eph: ui.engine.Ephemera) needs { HostTextOps } {
@@ -219,8 +240,9 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
     shown.field_text.clear()
     shown.field_preedit_node = ui.NO_NODE
     shown.ime_cursor = ui.ImeCursor.inactive()
+    shown.ime_text_at = 0u32
+    shown.ime_text_len = 0u32
     if fields.len == 0 { return }
-    let selection_color = ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
     for f in fields {
         let i = f.node.to_u64()
         if i >= shown.presented.len() || i >= decl.len() || i >= shown.style.len() { continue }
@@ -235,10 +257,12 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         }
         let st = shown.style[i]
         let caret_color = field_caret_color(decl, shown.style.view_of(), i)
+        let selection_color = st.selection_ink ?? ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
         let tr = button_text_rect_in(at, st.pad, laid.is_cell_medium())
         let value_len = f.value_len
         let text_at = decl.text_at[i]
         let bytes: [u8] = decl.bytes.view_of()
+        if f.rich is .Some(_) { refresh_rich(f, at, tr, eph, caret_color, mut shown); continue }
         let caret_at: Option<u32> = match eph.caret {
             .Some(c) => if c.field == f.id { .Some(c.at) } else { .None }
             .None => .None
@@ -258,6 +282,10 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         }
         let sel_lo = clamp_field_offset(bytes, text_at, value_len, (if anchor < head { anchor } else { head }).to_u64())
         let sel_hi = clamp_field_offset(bytes, text_at, value_len, (if anchor < head { head } else { anchor }).to_u64())
+        if f.row_h > 0.0 {
+            refresh_rows(f, at, tr, focused, anchor, head, caret_color, selection_color, mut shown)
+            continue
+        }
         let pre_bytes: [u8] = eph.preedit_text()
         let pre_info: Option<(u32, u32, u32)> = match eph.preedit {
             .Some(p) => {
@@ -343,6 +371,10 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
             let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), lo.to_u64(), lo.to_u64())
             let u16_hi = if lo == hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), hi.to_u64(), hi.to_u64()) }
             shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + oy, 1.5, h), u16_lo, u16_hi)
+            if !is_secure_node(decl, f.node) {
+                shown.ime_text_at = text_at
+                shown.ime_text_len = field_span_avail(bytes, text_at, value_len)
+            }
             continue
         }
         let line_w = field_line_width(decl, laid, f, stops)
@@ -373,15 +405,60 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         }
         let raw_cx = ox + field_x_at(bytes, text_at, value_len, stops, f.first_stop, f.stop_count, head, line_w, scroll)
         let cx = if at.w >= 1.5 && raw_cx > at.w - 1.5 { at.w - 1.5 } else if raw_cx < 0.0 { 0.0 } else { raw_cx }
-        shown.field_paints.push(ui.engine.PaintAt {
-            node: f.node
-            mark: ui.PaintRect { at: ui.Rect.new(cx, oy, 1.5, h), fill: caret_color }
-            caret_ink: true
-        })
+        // A selection has no caret on a Mac.
+        if anchor == head {
+            shown.field_paints.push(ui.engine.PaintAt {
+                node: f.node
+                mark: ui.PaintRect { at: ui.Rect.new(cx, oy, 1.5, h), fill: caret_color }
+                caret_ink: true
+            })
+        }
         let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), sel_lo.to_u64(), sel_lo.to_u64())
         let u16_hi = if sel_lo == sel_hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), sel_hi.to_u64(), sel_hi.to_u64()) }
         shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + oy, 1.5, h), u16_lo, u16_hi)
+        if f.secret is .Some(_) { shown.ime_cursor.active = ui.IME_SECURE }
+        // A secret field never lends its text, whether or not its node says that it is secure.
+        if f.secret is .None && !is_secure_node(decl, f.node) {
+            shown.ime_text_at = text_at
+            shown.ime_text_len = field_span_avail(bytes, text_at, value_len)
+        }
     }
+}
+
+/// Selection and caret of a secret field of several lines.
+@budget(max_heap_allocs: 0)
+priv fn refresh_rows(f: ui.engine.FieldBinding, at: ui.Rect, tr: ui.Rect, focused: bool, anchor: u32, head: u32,
+    caret_color: ui.Color, selection_color: ui.Color, mut shown: ui.engine.Shown) {
+    // The hint stands in the first row, not in the middle.
+    let dy = if f.value_len == 0u32 { (f.row_h - tr.h) / 2.0 } else { 0.0 }
+    shown.field_slides.push(ui.engine.TextSlide { node: f.node, dx: 0.0, dy, fade_y: 0.0, min_w: 0.0 })
+    if !focused { return }
+    let ox = tr.x - at.x
+    let oy = tr.y - at.y
+    if anchor != head {
+        let (row_a, xa) = field_row_at(f, if anchor < head { anchor } else { head })
+        let (row_b, xb) = field_row_at(f, if anchor < head { head } else { anchor })
+        // The rows between are one rectangle.
+        let middle = row_b > row_a + 1u64
+        for part in 0u64..3u64 {
+            let (x0, x1, y0, n) = if part == 0u64 { (xa, if row_a == row_b { xb } else { tr.w }, row_a, 1u64) }
+                else if part == 1u64 { (0.0f32, if middle { tr.w } else { 0.0f32 }, row_a + 1u64, if middle { row_b - row_a - 1u64 } else { 0u64 }) }
+                else { (0.0f32, if row_a == row_b { 0.0f32 } else { xb }, row_b, 1u64) }
+            if x1 > x0 && n > 0u64 {
+                shown.field_paints.push(ui.engine.PaintAt {
+                    node: f.node
+                    mark: ui.PaintRect { at: ui.Rect.new(ox + x0, oy + y0.to_f32() * f.row_h, x1 - x0, n.to_f32() * f.row_h), fill: selection_color }
+                })
+            }
+        }
+    }
+    // Nothing can be typed: no caret, and nothing for an input method.
+    if f.held { return }
+    let (row, x) = field_row_at(f, head)
+    let caret = ui.Rect.new(ox + x, oy + row.to_f32() * f.row_h, 1.5, f.row_h)
+    if anchor == head { shown.field_paints.push(ui.engine.PaintAt { node: f.node, mark: ui.PaintRect { at: caret, fill: caret_color }, caret_ink: true }) }
+    shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + caret.x, at.y + caret.y, 1.5, f.row_h), 0u32, 0u32)
+    shown.ime_cursor.active = ui.IME_SECURE
 }
 
 @budget(max_heap_allocs: 0)
@@ -416,6 +493,10 @@ fn current_field<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<FieldBinding> {
 
 @budget(max_heap_allocs: 0)
 fn current_span<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<(u32, u32)> {
+    // Its mark tells a reader of a text and not of a field: the dots are where the declaration put them.
+    if current_field(w, field) is .Some(f) && f.held {
+        return .Some((if w.staged { w.draft.decl.text_at[f.node.to_u64()] } else { w.slab.v.decl.text_at[f.node.to_u64()] }, f.value_len))
+    }
     if w.staged { field_text_span(w.draft.decl, field) } else { field_text_span(w.slab.v.decl, field) }
 }
 
@@ -451,6 +532,7 @@ fn field_owner<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> ui.authority.Owner {
 
 @budget(max_heap_allocs: 0)
 fn clamp_field_selection<Msg>(w: ui.Scene<Msg>, field: ui.Id, sel: ui.FieldSelection) -> ui.FieldSelection {
+    if field_rich(w, field) is .Some(t) { return rich_snap(t, sel) }
     let .Some(span) = current_span(w, field) else { return sel }
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
     let anchor = clamp_field_offset(bytes, span.0, span.1, sel.anchor).to_u64()
@@ -687,7 +769,30 @@ fn field_change<Msg>(mut w: ui.Scene<Msg>,
     .Some(field_change_at(w, field, operation, move text, sel, f.text_rev))
 }
 
+/// The text a field hands its characters to, when it is a `View.secret_field`.
+@budget(max_heap_allocs: 0)
+fn field_secret<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<ui.SecretText> {
+    let .Some(f) = current_field(w, field) else { return .None }
+    f.secret
+}
+
+@budget(max_heap_allocs: 0)
+fn field_has_rows<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> bool { current_field(w, field) is .Some(f) && f.row_h > 0.0 }
+
+/// The change for what waits in `t`'s inlet: as many dots as there are characters.
+fn secret_change<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, t: ui.SecretText, operation: ui.FieldOperation) -> Option<PendingField> {
+    let n = t.offered()
+    if n == 0u64 { return .None }
+    field_change(mut w, field, operation, ui.secret_dots(n))
+}
+
 fn field_type<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, move text: str) -> Option<PendingField> {
+    if current_field(w, field) is .Some(f) && f.held { return .None }
+    if field_secret(w, field) is .Some(t) {
+        let _ = t.offer(text, field_has_rows(w, field))
+        std.text.zeroize(mut text)
+        return secret_change(mut w, field, t, .Type)
+    }
     field_change(mut w, field, ui.FieldOperation.Type, move text)
 }
 
@@ -700,13 +805,37 @@ fn delete_field<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, forward: bool, unit: ui
     let .Some(f) = current_field(w, field) else { return .None }
     let sel = input_selection(w, field, f)
     if unit is .Grapheme || sel.anchor != sel.caret { return field_change(mut w, field, op, "") }
+    if f.rich is .Some(t) {
+        let to = t.ask(sel.caret, |s: ui.RichBook| -> u64 { s.step(sel.caret, forward, unit) })
+        // From the start of a row it takes the line break before it.
+        if to == sel.caret { return field_change(mut w, field, op, "") }
+        return .Some(field_change_at(w, field, op, "", ui.FieldSelection { anchor: sel.caret, caret: to }, f.text_rev))
+    }
     let .Some(span) = current_span(w, field) else { return .None }
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
     let avail = field_span_avail(bytes, span.0, span.1).to_u64()
     let caret = ui.edit_snap(bytes, span.0.to_u64(), avail, sel.caret)
-    let to = ui.edit_step(bytes, span.0.to_u64(), avail, caret, forward, unit)
+    let to = match secret_unit_step(f, caret.to_u32(), forward, unit) {
+        .Some(at) => at.to_u64()
+        .None => ui.edit_step(bytes, span.0.to_u64(), avail, caret, forward, unit)
+    }
+    // From the start of a row it takes the line break before it.
+    if to == caret && f.row_h > 0.0 { to = ui.edit_step(bytes, span.0.to_u64(), avail, caret, forward, .Grapheme) }
     if to == caret { return .None }
     .Some(field_change_at(w, field, op, "", ui.FieldSelection { anchor: caret, caret: to }, f.text_rev))
+}
+
+/// Where one `unit` from `caret` lands in a field that shows a secret, by the secret's own words and
+/// rows. `.None`: the dots say it.
+@budget(max_heap_allocs: 0)
+priv fn secret_unit_step(f: FieldBinding, caret: u32, right: bool, unit: ui.CaretUnit) -> Option<u32> {
+    let .Some(t) = f.secret else { return .None }
+    let ix = caret.to_u64() / ui.SECRET_DOT_LEN
+    match unit {
+        .Word => if f.by_word { .Some(field_u64_to_u32(t.word_step(ix, right) * ui.SECRET_DOT_LEN)) } else { .None }
+        .Line => if f.row_h > 0.0 { .Some(field_u64_to_u32(t.hit(t.place(ix).0, if right { 1.0e6 } else { 0.0 }) * ui.SECRET_DOT_LEN)) } else { .None }
+        .Grapheme => .None
+    }
 }
 
 fn field_select_all<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField> {
@@ -715,14 +844,77 @@ fn field_select_all<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField>
     .Some(field_change_at(w, field, ui.FieldOperation.Select, "", all, f.text_rev))
 }
 
+fn field_select_utf16<Msg>(w: ui.Scene<Msg>, start: u32, end: u32) -> Option<PendingField> {
+    let f = focused_single_field(w)?
+    if f.rich is .Some(t) {
+        // They count in the part of the text that the input method was told.
+        let sel = t.ask(f.selection, |s: ui.RichBook| -> ui.FieldSelection {
+            let b: [u8] = s.text.view_of()
+            let part: [u8] = b[std.num.min<u64>(s.ime, b.len)..b.len]
+            ui.FieldSelection { anchor: s.snap(s.ime + ui.rich_byte_at(part, start.to_u64())), caret: s.snap(s.ime + ui.rich_byte_at(part, (if end < start { start } else { end }).to_u64())) }
+        })
+        return .Some(field_change_at(w, f.id, ui.FieldOperation.Select, "", sel, f.text_rev))
+    }
+    let span = current_span(w, f.id)?
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let at = span.0.to_u64()
+    let avail = field_span_avail(bytes, span.0, span.1).to_u64()
+    let sel = ui.FieldSelection {
+        anchor: ui.edit_byte_at(bytes, at, avail, start.to_u64())
+        caret: ui.edit_byte_at(bytes, at, avail, (if end < start { start } else { end }).to_u64())
+    }
+    .Some(field_change_at(w, f.id, ui.FieldOperation.Select, "", clamp_field_selection(w, f.id, sel), f.text_rev))
+}
+
+/// What `Input.MoveCaret` asks of field `id`. Not of a secret, whose places would tell its length, and
+/// not while something is composed there.
+fn field_move_caret<Msg>(w: ui.Scene<Msg>, id: ui.Id, unit: u32, extend: bool) -> Option<PendingField> {
+    let f = focused_single_field(w)?
+    if f.id != id || f.secret is .Some(_) { return .None }
+    if is_secure_node(if w.staged { w.draft.decl } else { w.slab.v.decl }, f.node) { return .None }
+    if w.eph.preedit is .Some(p) && p.field == id { return .None }
+    let was = input_selection(w, id, f)
+    let to = if f.rich is .Some(t) {
+        t.ask(was.caret, |s: ui.RichBook| -> u64 { let at = s.snap(s.byte_of(unit.to_u64())); if extend { at } else { s.settle_caret(at, was.caret) } })
+    } else {
+        let span = current_span(w, id)?
+        let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+        ui.edit_byte_at(bytes, span.0.to_u64(), field_span_avail(bytes, span.0, span.1).to_u64(), unit.to_u64())
+    }
+    let sel = clamp_field_selection(w, id, ui.FieldSelection { anchor: if extend { was.anchor } else { to }, caret: to })
+    if sel.anchor == was.anchor && sel.caret == was.caret { return .None }
+    .Some(field_change_at(w, id, ui.FieldOperation.Select, "", sel, f.text_rev))
+}
+
 fn field_undo<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, redo: bool) -> Option<PendingField> {
+    if field_secret(w, field) is .Some(_) { return .None }
     let op = if redo { ui.FieldOperation.Redo } else { ui.FieldOperation.Undo }
     field_change(mut w, field, op, "")
 }
 
+/// The selected part of a secret that is shown, when its store lets it be copied: where it is, not what.
+@budget(max_heap_allocs: 0)
+fn field_secret_part<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<SecretOut> {
+    let .Some(f) = current_field(w, field) else { return .None }
+    let .Some(t) = f.secret else { return .None }
+    let ms = t.copy_ms()
+    let sel = input_selection(w, field, f)
+    if !f.by_word || ms == 0u64 || sel.anchor == sel.caret { return .None }
+    let (from, to) = t.bytes_at(sel.start() / ui.SECRET_DOT_LEN, sel.end() / ui.SECRET_DOT_LEN)
+    if from >= to { return .None }
+    .Some(SecretOut.Part { text: t, rev: t.rev(), from, to, ms })
+}
+
+/// The selected text, for copy and cut. A secret field has none to give here (`field_secret_part`).
 fn field_selection_text<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<str> {
     let .Some(f) = current_field(w, field) else { return .None }
+    if f.secret is .Some(_) { return .None }
     let sel = input_selection(w, field, f)
+    if f.rich is .Some(t) {
+        let at = rich_snap(t, sel)
+        if at.empty() { return .None }
+        return t.with_bytes(|b: [u8]| -> str { ui.rich_str(b[at.start()..at.end()]) })
+    }
     let .Some(span) = current_span(w, field) else { return .None }
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
     let a = clamp_field_offset(bytes, span.0, span.1, sel.anchor).to_u64()
@@ -731,7 +923,7 @@ fn field_selection_text<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<str> {
     let hi = if a < b { b } else { a }
     if hi <= lo { return .None }
     let base = span.0.to_u64()
-    .Some(std.text.from_utf8_lossy(bytes[base + lo..base + hi]))
+    .Some(ui.rich_str(bytes[base + lo..base + hi]))
 }
 
 /// Upper bound on a single `host_clipboard_read` allocation (64 MiB, matching
@@ -762,8 +954,11 @@ priv fn read_clipboard_text(host: u64) -> Option<str> needs { ClipboardReadHost 
             let out: [u8] = std.slice.new<u8>(needed, 0)
             let got = ClipboardReadHost.read(host, mut out)
             if got == needed {
-                return .Some(std.text.from_utf8_lossy(out[0u64..needed]))
+                let text = ui.rich_str(out[0u64..needed])
+                std.mem.volatile_zero(mut out)
+                return .Some(move text)
             }
+            std.mem.volatile_zero(mut out)
         }
     }
     .None
@@ -777,8 +972,9 @@ pub fn host_clipboard_read(host: u64) -> Option<str> needs { ui.WindowHost } {
 
 pub fn host_clipboard_write(host: u64, text: str) -> bool needs { ui.WindowHost } {
     if host == 0u64 { return false }
-    let bytes = std.bytes.of_str(text)
-    ui.WindowHost.clipboard_write(host, bytes.view_of()) == 1u64
+    // Read where it is: a copy (`std.bytes.of_str`) would be freed with the words in it. So below.
+    let bytes: [u8] = text
+    ui.WindowHost.clipboard_write(host, bytes) == 1u64
 }
 
 fn host_write_selection<Msg>(mut w: ui.Scene<Msg>, host: u64, id: ui.Id) -> ui.HostClip needs { ui.WindowHost } {
@@ -787,9 +983,66 @@ fn host_write_selection<Msg>(mut w: ui.Scene<Msg>, host: u64, id: ui.Id) -> ui.H
     if !(r.kind is .SingleLine) { return .Rejected }
     let .Some(sel_text) = field_selection_text(w, id) else { return .Rejected }
     if !host_clipboard_write(host, sel_text) { return .Rejected }
+    std.text.zeroize(mut w.clipboard)
     w.clipboard = move sel_text
     w.clipboard_dirty = false
     .Wrote
+}
+
+/// Where secret characters come from: the oldest committed text and the pasteboard.
+service SecretReadHost {
+    fn commit(host: u64, mut out: [u8]) -> u64
+    fn clipboard(host: u64, mut out: [u8]) -> u64
+}
+
+priv layer SecretReadHost.Live: SecretReadHost needs { ui.WindowHost } {
+    fn commit(host: u64, mut out: [u8]) -> u64 { ui.WindowHost.ime_commit(host, mut out) }
+    fn clipboard(host: u64, mut out: [u8]) -> u64 { ui.WindowHost.clipboard_read(host, mut out) }
+}
+
+priv fn secret_from_clipboard(t: ui.SecretText, host: u64, lines: bool) -> bool needs { ui.WindowHost } {
+    provide { SecretReadHost.Live } { secret_read_clipboard(t, host, lines) }
+}
+
+/// A zeroed block for characters on their way from the host into an inlet. The caller wipes it.
+priv fn secret_passage(bytes: u64) -> Vec<u8> {
+    let n = std.num.max<u64>(bytes, ui.SECRET_ROOM)
+    let buf: Vec<u8> = Vec.with_capacity_u8(n)
+    for _i in 0u64..n { buf.push(0u8) }
+    buf
+}
+
+/// Reads the pasteboard straight into `t`'s inlet. `false` when there is nothing to paste, or more
+/// than a secret text holds.
+fn secret_read_clipboard(t: ui.SecretText, host: u64, lines: bool = false) -> bool needs { SecretReadHost } {
+    t.withdraw()
+    let none: Vec<u8> = []
+    let size = SecretReadHost.clipboard(host, mut none)
+    if size == 0u64 || size > ui.SECRET_CAP { return false }
+    let buf = secret_passage(size)
+    let got = SecretReadHost.clipboard(host, mut buf)
+    let n = if got <= buf.len() { t.offer(buf.view_of()[0u64..got], lines) } else { 0u64 }
+    std.mem.volatile_zero(mut buf)
+    n > 0u64
+}
+
+/// Takes the oldest committed text of the host straight into the focused secret field's inlet.
+/// `false` when the focus is on no such field; then the text is still the host's to hand out.
+fn secret_from_commit<Msg>(w: ui.Scene<Msg>, host: u64, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
+    if host == 0u64 || ev.kind != ui.engine.EV_COMMIT { return false }
+    let .Some(f) = focused_single_field(w) else { return false }
+    let .Some(t) = f.secret else { return false }
+    if f.held { return false }
+    provide { SecretReadHost.Live } { secret_read_commit(t, host, f.row_h > 0.0) }
+    true
+}
+
+/// Reads the oldest committed text straight into `t`'s inlet.
+fn secret_read_commit(t: ui.SecretText, host: u64, lines: bool = false) needs { SecretReadHost } {
+    let buf = secret_passage(0u64)
+    let got = SecretReadHost.commit(host, mut buf)
+    let _ = t.offer(buf.view_of()[0u64..std.num.min<u64>(got, buf.len())], lines)
+    std.mem.volatile_zero(mut buf)
 }
 
 pub fn sync_field_clipboard_in<Msg>(mut w: ui.Scene<Msg>, host: u64, ev: ui.engine.HostEvent) needs { ui.WindowHost } {
@@ -805,21 +1058,60 @@ pub fn sync_field_clipboard_in<Msg>(mut w: ui.Scene<Msg>, host: u64, ev: ui.engi
     let .Some(f) = focused_single_field(w) else { return }
     match edit {
         .Paste => {
+            if f.held { w.host_clip = .Rejected; return }
+            if f.secret is .Some(t) {
+                w.host_clip = if secret_from_clipboard(t, host, f.row_h > 0.0) { .Read } else { .Rejected }
+                return
+            }
             w.clipboard_dirty = false
             match host_clipboard_read(host) {
-                .Some(sys_text) => { w.clipboard = move sys_text; w.host_clip = .Read }
-                .None => { w.clipboard = ""; w.host_clip = .Rejected }
+                .Some(sys_text) => { std.text.zeroize(mut w.clipboard); w.clipboard = move sys_text; w.host_clip = .Read }
+                .None => { std.text.zeroize(mut w.clipboard); w.clipboard = ""; w.host_clip = .Rejected }
             }
         }
-        .Copy | .Cut => { w.host_clip = host_write_selection(mut w, host, f.id) }
+        // A part of a secret goes at the end of the turn, by the way of `Cmds.copy_secret`. A cut has it copied
+        // now: what could not be copied is not deleted.
+        .Copy | .Cut => { w.host_clip = if f.secret is .None { host_write_selection(mut w, host, f.id) } else if edit is .Copy { .Local } else { host_cut_secret(mut w, host, f) } }
         .Pass | .Move | .Delete | .SelectAll | .Undo | .Redo => ()
     }
+}
+
+fn host_cut_secret<Msg>(mut w: ui.Scene<Msg>, host: u64, f: FieldBinding) -> ui.HostClip needs { ui.WindowHost } {
+    if f.held { return .Rejected }
+    let _ = flush_deferred_selection(mut w)
+    let .Some(.Part { text, from, to, ms, .. }) = field_secret_part(w, f.id) else { return .Rejected }
+    w.secret_copy = host_copy_part(host, text, from, to, ms)
+    if w.secret_copy is .Refused { .Rejected } else { .Wrote }
+}
+
+@derive(Copy)
+enum SecretOut { Copy { text: ui.SecretText, ms: u64 }, Part { text: ui.SecretText, rev: u64, from: u64, to: u64, ms: u64 }, Forget }
+
+/// Copies `text` without a `str` in between, by way of one buffer that is wiped.
+fn host_copy_secret(host: u64, text: ui.SecretText, ms: u64) -> ui.SecretCopy needs { ui.WindowHost } { host_copy_part(host, text, 0u64, text.len(), ms) }
+
+fn host_copy_part(host: u64, text: ui.SecretText, from: u64, to: u64, ms: u64) -> ui.SecretCopy needs { ui.WindowHost } {
+    if host == 0u64 || from >= to { return .Refused }
+    let buf: Vec<u8> = Vec.with_capacity_u8(to - from)
+    let _ = text.with_bytes(|bytes: [u8]| { if to <= bytes.len { buf.push_bytes(bytes[from..to]) } })
+    let done = if buf.is_empty() { 0u64 } else { ui.WindowHost.clipboard_write_secret(host, buf.view_of(), ms) }
+    std.crypto.Wipe.wipe_in_place(mut buf)
+    match done { 1u64 => .Guarded, 2u64 => .WhileRunning, _ => .Refused }
 }
 
 /// Flushes once to the host clipboard and always clears `clipboard_dirty`: `WindowHost` has no
 /// clipboard change counter, so retrying later could overwrite newer clipboard data or keep allocating.
 pub fn sync_field_clipboard_out<Msg>(mut w: ui.Scene<Msg>, host: u64) needs { ui.WindowHost } {
     w.host_clip = .Local
+    if w.secret_out is .Some(out) {
+        w.secret_out = .None
+        match out {
+            .Copy { text, ms } => { w.secret_copy = host_copy_secret(host, text, ms) }
+            // The text may have changed, or be wiped, in the same turn.
+            .Part { text, rev, from, to, ms } => { w.secret_copy = if text.rev() == rev { host_copy_part(host, text, from, to, ms) } else { .Refused } }
+            .Forget => { if host != 0u64 { let _ = ui.WindowHost.clipboard_forget(host) } }
+        }
+    }
     if !w.clipboard_dirty { return }
     w.clipboard_dirty = false
     if host != 0u64 && w.clipboard.len > 0u64 {
@@ -833,7 +1125,13 @@ fn field_copy<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> bool {
     if gate is .Wrote { return true }
     if gate is .Rejected { return false }
     let _ = flush_deferred_selection(mut w)
+    if field_secret(w, field) is .Some(_) {
+        let .Some(part) = field_secret_part(w, field) else { return false }
+        w.secret_out = .Some(part)
+        return true
+    }
     let .Some(text) = field_selection_text(w, field) else { return false }
+    std.text.zeroize(mut w.clipboard)
     w.clipboard = move text
     w.clipboard_dirty = true
     true
@@ -843,9 +1141,12 @@ fn field_cut<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField> {
     let gate = w.host_clip
     w.host_clip = .Local
     if gate is .Rejected { return .None }
+    // Deleted like a selection by Backspace: a secret's changes carry no text. Only when the host has the copy.
+    if field_secret(w, field) is .Some(_) { return if gate is .Wrote { field_change(mut w, field, ui.FieldOperation.Backspace, "") } else { .None } }
     if !(gate is .Wrote) {
         let _ = flush_deferred_selection(mut w)
         let .Some(text) = field_selection_text(w, field) else { return .None }
+        std.text.zeroize(mut w.clipboard)
         w.clipboard = move text
         w.clipboard_dirty = true
     }
@@ -855,7 +1156,14 @@ fn field_cut<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField> {
 fn field_paste<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField> {
     let gate = w.host_clip
     w.host_clip = .Local
+    if field_secret(w, field) is .Some(t) {
+        if gate is .Rejected { return .None }
+        if !(gate is .Read) { let _ = t.offer(w.clipboard, field_has_rows(w, field)) }
+        return secret_change(mut w, field, t, .Paste)
+    }
     if gate is .Rejected || w.clipboard.len == 0 { return .None }
+    // Of several lines: the text cleans it.
+    if field_rich(w, field) is .Some(_) { let all = w.clipboard.clone(); return field_change(mut w, field, ui.FieldOperation.Paste, move all) }
     let clean = ui.field_single_line(w.clipboard)
     if clean.len == 0u64 { return .None }
     field_change(mut w, field, ui.FieldOperation.Paste, move clean)
@@ -893,19 +1201,31 @@ priv fn field_single_line_with_cursors(text: str, cursor_start: u32, cursor_end:
 
 fn field_preedit<Msg>(mut w: ui.Scene<Msg>, text: str, cursor_start: u32, cursor_end: u32) -> bool {
     let .Some(f) = focused_single_field(w) else { return false }
+    if f.secret is .Some(_) { return w.eph.clear_preedit() }
+    if f.rich is .Some(_) {
+        if text.len == 0u64 { return w.eph.clear_preedit() }
+        let raw: [u8] = text
+        return w.eph.set_preedit(f.id, raw, cursor_start, cursor_end)
+    }
     let (clean, cs, ce) = field_single_line_with_cursors(text, cursor_start, cursor_end)
     if clean.len == 0u64 {
         return w.eph.clear_preedit()
     }
-    let bytes = std.bytes.of_str(clean)
-    w.eph.set_preedit(f.id, bytes.view_of(), cs, ce)
+    let bytes: [u8] = clean
+    w.eph.set_preedit(f.id, bytes, cs, ce)
 }
 
 fn field_commit<Msg>(mut w: ui.Scene<Msg>, text: str, composed: bool) -> CommitPrep {
     let .Some(f) = focused_single_field(w) else { return CommitPrep { pending: .None, had: false } }
+    if f.held { return CommitPrep { pending: .None, had: false } }
     let field = f.id
     let (had, pre) = w.eph.take_commit_preedit(field)
-    let clean = ui.field_single_line(text)
+    if f.secret is .Some(t) {
+        // An empty text says that `secret_from_commit` took the characters already.
+        if text.len > 0u64 { let _ = t.offer(text, f.row_h > 0.0) }
+        return CommitPrep { pending: secret_change(mut w, field, t, .Type), had }
+    }
+    let clean = if f.rich is .Some(_) { text.clone() } else { ui.field_single_line(text) }
     if clean.len == 0u64 {
         let flushed = flush_deferred_selection(mut w)
         return CommitPrep { pending: .None, had: had || flushed }
@@ -983,6 +1303,7 @@ fn prior_field_sel<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.FieldSelection
     let f = current_field(w, id)?
     if !(f.kind is .SingleLine) { return .None }
     let raw = input_selection(w, id, f)
+    if f.rich is .Some(t) { return .Some(rich_snap(t, raw)) }
     let .Some(span) = current_span(w, id) else { return .Some(f.selection) }
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
     let anchor = clamp_field_offset(bytes, span.0, span.1, raw.anchor).to_u64()
@@ -1015,13 +1336,18 @@ fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui
         return sync_field_eph(mut w, id, fallback) || canceled
     }
     let tr = df.text_rect
+    if f.rich is .Some(t) { return press_rich(mut w, f, t, x - tr.x, w.eph.pointer_y - tr.y, fallback) || canceled }
     let base_x = (x - tr.x) - df.slide_dx
+    if f.row_h > 0.0 {
+        let off = field_row_hit(f, x - tr.x, w.eph.pointer_y - tr.y)
+        return place_pressed(mut w, id, f, off, fallback) || canceled
+    }
     let rstops: [ui.authority.GlyphStop] = if w.routing.pointer_frozen { w.routing.pointer_routes.stops.view_of() } else { w.latch.routes().stops.view_of() }
     if field_stops_valid(rstops, route.first_stop, route.stop_count) {
         let line_w = if df.value_len == 0u32 { 0.0 } else { field_stops_width(rstops, route.first_stop, route.stop_count) }
         let local = base_x - field_align_offset(df.align, tr.w, line_w, df.wide_field)
         let off = if df.value_len == 0u32 { 0u32 } else { field_hit_stops(rstops, route.first_stop, route.stop_count, local) }
-        return sync_field_eph(mut w, id, ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
+        return place_pressed(mut w, id, f, off, fallback) || canceled
     }
     let .Some(span) = current_span(w, id) else { return sync_field_eph(mut w, id, fallback) || canceled }
     if span.1 != df.value_len { return sync_field_eph(mut w, id, fallback) || canceled }
@@ -1029,7 +1355,62 @@ fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui
     let total = if span.1 == 0u32 { 0.0 } else { df.line_w }
     let local = base_x - field_align_offset(df.align, tr.w, total, df.wide_field)
     let off = field_hit_clusters(bytes, span, local, total)
-    sync_field_eph(mut w, id, ui.FieldSelection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
+    place_pressed(mut w, id, f, off, fallback) || canceled
+}
+
+/// How the left button went down: with Shift, and for which time in a row.
+@derive(Copy, Eq)
+struct FieldPress { shift: bool = false, clicks: u32 = 1u32 }
+
+/// What a press at byte `off` of a field selects: nothing, up to there with Shift, the word at the
+/// second click and the line at the third. A secret behind dots has no words: all of it.
+@budget(max_heap_allocs: 0)
+priv fn place_pressed<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, f: FieldBinding, off: u32, before: ui.FieldSelection) -> bool {
+    let at = off.to_u64()
+    let press = w.eph.field_press
+    let sel = if press.clicks >= 2u32 {
+        let (lo, hi) = pressed_run(w, id, f, at, press.clicks == 2u32)
+        ui.FieldSelection { anchor: lo, caret: hi }
+    } else { ui.FieldSelection { anchor: if press.shift { before.anchor } else { at }, caret: at } }
+    sync_field_eph(mut w, id, sel)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pressed_run<Msg>(w: ui.Scene<Msg>, id: ui.Id, f: FieldBinding, at: u64, word: bool) -> (u64, u64) {
+    let all = (0u64, f.value_len.to_u64())
+    if f.secret is .Some(t) {
+        if !f.by_word || (!word && !(f.row_h > 0.0)) { return all }
+        let ix = at / ui.SECRET_DOT_LEN
+        let (lo, hi) = if word { t.run_at(ix) } else { t.line_at(ix) }
+        return (lo * ui.SECRET_DOT_LEN, hi * ui.SECRET_DOT_LEN)
+    }
+    if !word { return all }
+    let .Some(span) = current_span(w, id) else { return all }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    ui.edit_run(bytes, span.0.to_u64(), field_span_avail(bytes, span.0, span.1).to_u64(), at)
+}
+
+/// Extends the selection of the field that the left button went down in to the pointer.
+@budget(max_heap_allocs: 0)
+fn drag_field_select<Msg>(mut w: ui.Scene<Msg>, x: f32) -> bool {
+    let id = w.eph.focus
+    if id.is_none() || w.eph.press != id || w.eph.preedit is .Some(_) { return false }
+    let .Some(g) = w.eph.grip else { return false }
+    if g.target.owner.key != id.bits { return false }
+    let .Some(f) = current_field(w, id) else { return false }
+    if !(f.kind is .SingleLine) || f.read_only { return false }
+    let before = input_selection(w, id, f)
+    // The hit test of a press, and the end it finds.
+    let press = w.eph.field_press
+    w.eph.field_press = FieldPress {}
+    let _ = place_field_hit(mut w, id, x, .Some(before))
+    w.eph.field_press = press
+    let .Some(c) = w.eph.caret else { return false }
+    // After a double click the drag starts from the word's far end.
+    let anchor = if press.clicks >= 2u32 && c.at.to_u64() < before.start() { before.end() } else if press.clicks >= 2u32 { before.start() } else { before.anchor }
+    let _ = if anchor == c.at.to_u64() { w.eph.caret_to(id, c.at) } else { w.eph.select(id, field_u64_to_u32(anchor), c.at) }
+    note_rich_selection(w, id)
+    anchor != before.anchor || c.at.to_u64() != before.caret
 }
 
 @budget(max_heap_allocs: 0)
@@ -1051,11 +1432,16 @@ fn step_caret_key<Msg>(mut w: ui.Scene<Msg>, unit: ui.CaretUnit, go_right: bool,
     let stale = w.pending is .Rebuild { cause } && !(cause is .Motion)
     if (w.latch.routes().stamp.rev != w.routing.revision || stale) && !w.staged { return .Idle }
     if w.authority.right(value.field.bits) is .Some(_) && w.field_route(value.field) is .None { return .Idle }
+    if current_field(w, value.field) is .Some(f) && f.rich is .Some(t) { return step_rich_caret(mut w, f, t, unit, go_right, shift) }
     let .Some(span) = current_span(w, value.field) else { return ui.engine.FrameKind.Idle }
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
     let avail = field_span_avail(bytes, span.0, span.1)
     let caret = field_clamp_u32(value.at, avail)
-    let next = ui.edit_step(bytes, span.0.to_u64(), avail.to_u64(), caret.to_u64(), go_right, unit).to_u32()
+    let own: Option<u32> = match current_field(w, value.field) { .Some(f) => secret_unit_step(f, caret, go_right, unit), .None => .None }
+    let next = match own {
+        .Some(at) => at
+        .None => ui.edit_step(bytes, span.0.to_u64(), avail.to_u64(), caret.to_u64(), go_right, unit).to_u32()
+    }
     if shift {
         let anchor: u32 = match w.eph.selection {
             .Some(sel) => if sel.field == value.field { field_clamp_u32(sel.anchor, avail) } else { caret }
@@ -1072,11 +1458,41 @@ fn step_caret_key<Msg>(mut w: ui.Scene<Msg>, unit: ui.CaretUnit, go_right: bool,
     }
 }
 
+/// Where the caret went by the last Up or Down, and the column it started from: past a shorter row the
+/// next step takes that column again.
+@derive(Copy, Eq)
+struct RowGoal { field: u64 = 0u64, at: u32 = 0u32, x: f32 = 0.0 }
+
+/// Moves the caret of a field of several lines one row up or down, or to the text's start or end from
+/// the first or the last one. `false` when the focus is on no such field.
+@budget(max_heap_allocs: 0)
+fn step_row_key<Msg>(mut w: ui.Scene<Msg>, down: bool, shift: bool) -> bool {
+    let .Some(value) = w.eph.caret else { return false }
+    let .Some(f) = current_field(w, value.field) else { return false }
+    if !(f.row_h > 0.0) || w.eph.focus != f.id { return false }
+    if f.rich is .Some(t) { step_rich_row(mut w, f, t, down, shift); return true }
+    let (row, col) = field_row_at(f, value.at)
+    let goal = w.eph.row_goal
+    let x = if goal.field == f.id.bits && goal.at == value.at { goal.x } else { col }
+    let (last, _) = field_row_at(f, f.value_len)
+    let next = if !down && row == 0u64 { 0u32 } else if down && row == last { f.value_len }
+        else { field_row_hit(f, x, ((if down { row + 1u64 } else { row - 1u64 }).to_f32() + 0.5) * f.row_h) }
+    w.eph.row_goal = RowGoal { field: f.id.bits, at: next, x }
+    let anchor: u32 = match w.eph.selection {
+        .Some(sel) => if sel.field == value.field { sel.anchor } else { value.at }
+        .None => value.at
+    }
+    let _ = if shift && next != anchor { w.eph.select(value.field, anchor, next) } else { w.eph.caret_to(value.field, next) }
+    true
+}
+
 /// Escape collapses a focused field's selection onto its caret; with none it does nothing.
 @budget(max_heap_allocs: 0)
 fn collapse_field_selection<Msg>(mut w: ui.Scene<Msg>) -> ui.engine.FrameKind {
     let .Some(value) = w.eph.caret else { return ui.engine.FrameKind.Idle }
     let .Some(sel) = w.eph.selection else { return ui.engine.FrameKind.Idle }
     if sel.field != value.field || sel.anchor == sel.head { return .Idle }
-    if w.eph.caret_to(value.field, sel.head) { .Paint } else { .Idle }
+    let moved = w.eph.caret_to(value.field, sel.head)
+    note_rich_selection(w, value.field)
+    if moved { .Paint } else { .Idle }
 }

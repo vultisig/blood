@@ -17,6 +17,7 @@
 #error "pkg/ui/mac requires -fobjc-arc"
 #endif
 #import <Foundation/Foundation.h>
+#import <AppKit/NSAccessibility.h>
 #import <AppKit/NSAccessibilityElement.h>
 #import <AppKit/NSCursor.h>
 #import <AppKit/NSEvent.h>
@@ -1082,6 +1083,21 @@ static bool verify_label_cache(void) {
     ok = ok && label_pixels(m, &t, text, after, sizeof(after)) && memcmp(before, after, sizeof(before)) != 0 &&
          label_pixels(m, &t, text, after, sizeof(after)) &&
          ui_metal_test_label_builds(m) == lines && ui_metal_test_label_trunc_builds(m) == cuts + 1;
+    // A secret's run is shaped as an ordinary label is, kerning and all: the same pixels and the
+    // same caret stops. But the cache never has it: each frame builds its line again.
+    static const uint8_t pair[] = "AVATAR To Wa";
+    enum { PAIR = sizeof(pair) - 1 };
+    TextRun plain = run(8, 4, 200, 30, 0, PAIR, 16, 0), hidden = plain;
+    hidden.align = UI_RUN_SECRET;
+    uint64_t at[PAIR + 1];
+    float xs[PAIR + 1] = { 0 }, ys[PAIR + 1] = { 0 };
+    for (uint64_t i = 0; i <= PAIR; i++) at[i] = i;
+    ok = ok && label_pixels(m, &hidden, pair, after, sizeof(after)) && label_pixels(m, &hidden, pair, after, sizeof(after)) &&
+         ui_metal_test_label_builds(m) == lines + 2 && label_pixels(m, &plain, pair, before, sizeof(before)) &&
+         ui_metal_test_label_builds(m) == lines + 3 && memcmp(before, after, sizeof(before)) == 0 &&
+         ui_metal_field_offsets(m, pair, PAIR, 16, 0, at, PAIR + 1, xs, PAIR + 1) == PAIR + 1 &&
+         ui_metal_field_offsets(m, pair, PAIR, 16, UI_FACE_SECRET, at, PAIR + 1, ys, PAIR + 1) == PAIR + 1 &&
+         memcmp(xs, ys, sizeof(xs)) == 0 && xs[PAIR] > 0.0f;
     ui_metal_destroy(m);
     return ok;
 }
@@ -1901,13 +1917,16 @@ static bool verify_glyph_atlas_clear(void) {
     tr.size_milli = 13u * 16u;
     tr.rgba[0] = tr.rgba[1] = tr.rgba[2] = tr.rgba[3] = 255u;
 
-    // First text frame with no rasterized glyphs still clears the newly created private atlas.
+    // First text frame with no rasterized glyphs still clears the newly created atlas, which the CPU
+    // writes where it can.
+    const id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    const uint32_t want_storage = (uint32_t)(dev.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModePrivate);
     tr.byte_len = 1u;
     ok = ok && ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)" ", 1, NULL, 0, NULL, 0, false, 0) > 0;
     const uint32_t want_usage = (uint32_t)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
     ok = ok && ui_metal_test_atlas_state(m, &usage, &storage, &needs_clear, &nz) &&
          (usage & want_usage) == want_usage &&
-         storage == (uint32_t)MTLStorageModePrivate &&
+         storage == want_storage &&
          !needs_clear && nz == 0uLL;
 
     // Populate atlas texels, then trigger an atlas reset via backing-scale change.
@@ -2240,10 +2259,35 @@ static bool verify_glyph_budget_and_atlas_wake(void) {
             ui_metal_set_icon_ready_cb(mf, NULL, NULL);
             ui_metal_destroy(mf);
         }
-        // A text drop burst through SmokeNilDrawableLayer leaves glyph_blit_n > 0, so every
-        // dropped frame converts it to ATLAS_RESET_OTHER before nextDrawable returns nil.
-        // The pre-commit reset must neither cancel the armed wake nor advance the backoff;
-        // the later committing frame resets shift and cancels the wake once.
+        // A frame that has nothing new but its picture, and gets no drawable, comes again by itself:
+        // what it said is not on the display.
+        bool lost_picture_ok = false;
+        {
+            SmokeNilDrawableLayer *lost_layer = [SmokeNilDrawableLayer layer];
+            UiMetal *mp = ui_metal_create((__bridge void *)lost_layer, 64, 32, 1.0f, false);
+            if (mp) {
+                GlyphBudgetWakeProbe pprobe;
+                atomic_init(&pprobe.count, 0);
+                pprobe.sem = nil;
+                ui_metal_set_icon_ready_cb(mp, glyph_budget_wake_cb, &pprobe);
+                ui_metal_test_set_drop_retry_base_ns(mp, 10000uLL * 1000000uLL);
+                QuadInst one = quad(4, 4, 20, 20, 1, 0, 0);
+                bool dropped = ui_metal_render(mp, &one, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0.0f) == 0u;
+                bool comes_again = dropped && ui_metal_test_atlas_wake_armed(mp);
+                lost_layer.allowDrawable = YES;
+                bool shown = ui_metal_render(mp, &one, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0.0f) > 0u;
+                lost_picture_ok = comes_again && shown && !ui_metal_test_atlas_wake_armed(mp);
+                if (!lost_picture_ok) {
+                    fprintf(stderr, "glyph_budget failed: lost picture dropped=%d again=%d shown=%d\n",
+                            dropped ? 1 : 0, comes_again ? 1 : 0, shown ? 1 : 0);
+                }
+                ui_metal_set_icon_ready_cb(mp, NULL, NULL);
+                ui_metal_destroy(mp);
+            }
+        }
+        // A text drop burst through SmokeNilDrawableLayer: each frame gets no drawable. The drops after the
+        // first must neither cancel the armed wake nor advance the backoff; the later committing
+        // frame resets shift and cancels the wake once.
         bool burst_drop_ok = false;
         {
             SmokeNilDrawableLayer *burst_layer = [SmokeNilDrawableLayer layer];
@@ -2289,7 +2333,7 @@ static bool verify_glyph_budget_and_atlas_wake(void) {
                                  ui_metal_test_atlas_wake_gen(mb) == gb_first + 1u &&
                                  ui_metal_test_drop_retry_shift(mb) == 0u &&
                                  atomic_load_explicit(&bprobe.count, memory_order_acquire) == 0;
-                burst_drop_ok = first_ok && burst_drops_ok && commit_ok;
+                burst_drop_ok = first_ok && burst_drops_ok && commit_ok && lost_picture_ok;
                 if (!burst_drop_ok) {
                     fprintf(stderr, "glyph_budget failed: burst drop first=%d/%d drops=%d commit=%d armed=%d shift=%u gen=%llu/%llu count=%d\n",
                             first_drop ? 1 : 0, first_ok ? 1 : 0, burst_drops_ok ? 1 : 0,
@@ -3190,7 +3234,7 @@ static bool verify_a11y_row_updates(void) {
     UiMacA11y *ax = ui_mac_a11y_create(NULL, NULL, NULL);
     if (!ax) return false;
     UiA11yNode tree[] = {
-        {.id = 1, .role = UI_A11Y_ROLE_GROUP},
+        {.id = 1, .role = UI_A11Y_ROLE_GRID},
         {.id = 2, .parent = 1, .role = UI_A11Y_ROLE_LIST},
         {.id = 3, .parent = 2, .role = UI_A11Y_ROLE_LIST_ITEM},
         {.id = 4, .parent = 2, .role = UI_A11Y_ROLE_LIST_ITEM, .flags = UI_A11Y_FLAG_SELECTED},
@@ -3253,6 +3297,136 @@ static bool verify_a11y_row_updates(void) {
     return ok;
 }
 
+typedef struct AxAsked { uint32_t count, action; uint64_t node; } AxAsked;
+
+static void record_ax_action(void *ctx, uint32_t action, uint64_t node) {
+    AxAsked *a = ctx;
+    *a = (AxAsked){ .count = a->count + 1u, .action = action, .node = node };
+}
+
+// macOS reads an element's actions, and sends them, by name through the older interface. It is asked
+// here as macOS asks it: a method that only seems to be inherited raises, and ends this program.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static bool ax_offers(NSAccessibilityElement *el, NSArray<NSString *> *want) {
+    NSArray<NSString *> *names = [el accessibilityActionNames];
+    if (names.count != want.count) return false;
+    for (NSString *name in want) if (![names containsObject:name]) return false;
+    return true;
+}
+
+typedef struct AxPlaces { uint32_t count, action[8]; uint64_t node; } AxPlaces;
+
+static void record_ax_place(void *ctx, uint32_t action, uint64_t node) {
+    AxPlaces *p = ctx;
+    if (p->count < 8u) p->action[p->count] = action;
+    p->count++;
+    p->node = node;
+}
+
+// AppKit says "settable" of AXSelectedTextRange for what has this setter of its own, whatever
+// isAccessibilitySelectorAllowed: answers (macOS 26.6).
+static bool ax_sets_selection(NSAccessibilityElement *el) {
+    SEL set = @selector(setAccessibilitySelectedTextRange:);
+    return class_getMethodImplementation(object_getClass(el), set) != class_getMethodImplementation([NSAccessibilityElement class], set);
+}
+
+// A reader puts the caret into a plain field, and into no other.
+static bool verify_a11y_selection(void) {
+    AxPlaces got = {0};
+    UiMacA11y *ax = ui_mac_a11y_create(NULL, record_ax_place, &got);
+    if (!ax) return false;
+    static const char text[] = "abcdef";
+    UiA11yNode tree[] = {
+        {.id = 1, .role = UI_A11Y_ROLE_TEXT_FIELD, .value_len = 6},
+        {.id = 2, .role = UI_A11Y_ROLE_SECURE_FIELD, .flags = UI_A11Y_FLAG_SECURE},
+        {.id = 3, .role = UI_A11Y_ROLE_TEXT_FIELD, .flags = UI_A11Y_FLAG_READ_ONLY, .value_len = 6},
+        {.id = 4, .role = UI_A11Y_ROLE_TEXT_FIELD, .flags = UI_A11Y_FLAG_DISABLED, .value_len = 6},
+        {.id = 5, .role = UI_A11Y_ROLE_BUTTON},
+        {.id = 6, .role = UI_A11Y_ROLE_TEXT_FIELD, .flags = UI_A11Y_FLAG_SECURE},
+    };
+    bool ok = ui_mac_a11y_update(ax, tree, 6, NULL, 0, (const uint8_t *)text, sizeof(text) - 1u, 0, false);
+    NSArray<NSAccessibilityElement *> *roots = (__bridge NSArray *)ui_mac_a11y_root_children(ax);
+    ok = ok && roots.count == 6;
+    if (ok) {
+        NSAccessibilityElement *plain = roots[0];
+        for (NSUInteger i = 0; i < 6; i++) {
+            ok = ok && [roots[i] isAccessibilitySelectorAllowed:@selector(setAccessibilitySelectedTextRange:)] == (i == 0)
+                && ax_sets_selection(roots[i]) == (i == 0)
+                && ![roots[i] isAccessibilitySelectorAllowed:@selector(setAccessibilityValue:)]
+                && ![roots[i] isAccessibilitySelectorAllowed:@selector(setAccessibilitySelectedText:)];
+            if (i > 0) [roots[i] setAccessibilitySelectedTextRange:NSMakeRange(0, 1)];
+        }
+        [plain setAccessibilitySelectedTextRange:NSMakeRange(7, 0)];
+        [plain setAccessibilitySelectedTextRange:NSMakeRange(NSNotFound, 0)];
+        ok = ok && got.count == 0u;
+        // Without the focus it asks for that first.
+        [plain setAccessibilitySelectedTextRange:NSMakeRange(2, 3)];
+        ok = ok && got.count == 3u && got.node == 1u && got.action[0] == UI_A11Y_ACT_FOCUS
+            && got.action[1] == (UI_A11Y_ACT_CARET | (2u << UI_A11Y_ACT_ROW_SHIFT))
+            && got.action[2] == (UI_A11Y_ACT_SELECT_TO | (5u << UI_A11Y_ACT_ROW_SHIFT));
+        ok = ok && ui_mac_a11y_update(ax, NULL, 0, NULL, 0, NULL, 0, 1, true);
+        got.count = 0u;
+        [plain setAccessibilitySelectedTextRange:NSMakeRange(6, 0)];
+        [plain setAccessibilitySelectedTextRange:NSMakeRange(4, 99)];
+        ok = ok && got.count == 3u && got.action[0] == (UI_A11Y_ACT_CARET | (6u << UI_A11Y_ACT_ROW_SHIFT))
+            && got.action[1] == (UI_A11Y_ACT_CARET | (4u << UI_A11Y_ACT_ROW_SHIFT))
+            && got.action[2] == (UI_A11Y_ACT_SELECT_TO | (6u << UI_A11Y_ACT_ROW_SHIFT));
+        // The same element, once it is a password's and plain again.
+        for (int back = 0; back < 2; back++) {
+            tree[0].role = back ? UI_A11Y_ROLE_TEXT_FIELD : UI_A11Y_ROLE_SECURE_FIELD;
+            ok = ok && ui_mac_a11y_update(ax, tree, 1, NULL, 0, (const uint8_t *)text, sizeof(text) - 1u, 0, false)
+                && ax_sets_selection(plain) == (back == 1);
+        }
+    }
+    ui_mac_a11y_destroy(ax);
+    return ok;
+}
+
+static bool verify_a11y_actions(void) {
+    AxAsked asked = {0};
+    UiMacA11y *ax = ui_mac_a11y_create(NULL, record_ax_action, &asked);
+    if (!ax) return false;
+    UiA11yNode tree[] = {
+        {.id = 1, .role = UI_A11Y_ROLE_BUTTON},
+        {.id = 2, .role = UI_A11Y_ROLE_SLIDER, .range_max = 1.0f, .actions = UI_A11Y_CAN_INCREMENT | UI_A11Y_CAN_DECREMENT},
+        {.id = 3, .role = UI_A11Y_ROLE_LIST_ITEM, .actions = UI_A11Y_CAN_SHOW_MENU},
+        {.id = 4, .role = UI_A11Y_ROLE_LABEL},
+        {.id = 5, .role = UI_A11Y_ROLE_BUTTON, .flags = UI_A11Y_FLAG_DISABLED},
+    };
+    bool ok = ui_mac_a11y_update(ax, tree, 5, NULL, 0, NULL, 0, 0, false);
+    NSArray<NSAccessibilityElement *> *roots = (__bridge NSArray *)ui_mac_a11y_root_children(ax);
+    NSString *scroll = @"AXScrollToVisible";
+    ok = ok && roots.count == 5
+        && ax_offers(roots[0], @[ NSAccessibilityPressAction, scroll ])
+        && ax_offers(roots[1], @[ NSAccessibilityIncrementAction, NSAccessibilityDecrementAction, scroll ])
+        && ax_offers(roots[2], @[ NSAccessibilityPressAction, NSAccessibilityShowMenuAction, scroll ])
+        && ax_offers(roots[3], @[ scroll ])
+        && ax_offers(roots[4], @[ scroll ]);
+    if (ok) {
+        struct { NSUInteger at; NSString *name; uint32_t action; } sent[] = {
+            {0, NSAccessibilityPressAction, UI_A11Y_ACT_PRESS},
+            {1, NSAccessibilityIncrementAction, UI_A11Y_ACT_INCREMENT},
+            {1, NSAccessibilityDecrementAction, UI_A11Y_ACT_DECREMENT},
+            {2, NSAccessibilityShowMenuAction, UI_A11Y_ACT_SHOW_MENU},
+            {3, scroll, UI_A11Y_ACT_REVEAL},
+        };
+        for (uint32_t i = 0; i < sizeof(sent) / sizeof(sent[0]); i++) {
+            [roots[sent[i].at] accessibilityPerformAction:sent[i].name];
+            ok = ok && asked.count == i + 1u && asked.action == sent[i].action && asked.node == tree[sent[i].at].id;
+        }
+        // What is not offered does nothing.
+        [roots[1] accessibilityPerformAction:NSAccessibilityPressAction];
+        [roots[3] accessibilityPerformAction:NSAccessibilityShowMenuAction];
+        [roots[4] accessibilityPerformAction:NSAccessibilityPressAction];
+        [roots[0] accessibilityPerformAction:@"AXConfirm"];
+        ok = ok && asked.count == 5;
+    }
+    ui_mac_a11y_destroy(ax);
+    return ok && verify_a11y_selection();
+}
+#pragma clang diagnostic pop
+
 // Exercises a11y_mac.m strictly headless (hostView == NULL): declaration order (no hash sort),
 // cycle parentId clearing, focus guard on deleted/unknown ids, row count, and single label speech.
 static bool verify_a11y_headless(void) {
@@ -3278,9 +3452,9 @@ static bool verify_a11y_headless(void) {
             && [[roots[1] accessibilityValue] isEqualToString:@"Hello"]
             && [roots[1] accessibilityLabel] == nil
             && [roots[1] accessibilityTitle] == nil
-            && [[roots[2] accessibilityValue] isEqualToString:@"Title"]
+            && [[roots[2] accessibilityTitle] isEqualToString:@"Title"]
             && [roots[2] accessibilityLabel] == nil
-            && [roots[2] accessibilityTitle] == nil;
+            && [roots[2] accessibilityValue] == nil;
 
         // 2. Single-node property update preserves its declaration slot (middle stays middle).
         UiA11yNode upd_mid[1] = {
@@ -3292,7 +3466,7 @@ static bool verify_a11y_headless(void) {
             && [[roots[0] accessibilityTitle] isEqualToString:@"Flag"]
             && [[roots[1] accessibilityLabel] isEqualToString:@"Status"]
             && [[roots[1] accessibilityValue] isEqualToString:@"Online"]
-            && [[roots[2] accessibilityValue] isEqualToString:@"Title"];
+            && [[roots[2] accessibilityTitle] isEqualToString:@"Title"];
 
         // 3. Matching label == value speaks only once (for LABEL and BUTTON).
         UiA11yNode dup_speech[3] = {
@@ -3306,7 +3480,7 @@ static bool verify_a11y_headless(void) {
         ok = ok && roots.count == 4
             && [roots[0] accessibilityLabel] == nil && [[roots[0] accessibilityValue] isEqualToString:@"Same"]
             && [[roots[1] accessibilityTitle] isEqualToString:@"Flag"] && [roots[1] accessibilityValue] == nil
-            && [[roots[2] accessibilityValue] isEqualToString:@"Title"]
+            && [[roots[2] accessibilityTitle] isEqualToString:@"Title"]
             && [[roots[3] accessibilityLabel] isEqualToString:@"Row"] && [roots[3] accessibilityValue] == nil;
 
         // 4. Insert new node before existing node in same batch anchors it before that node.
@@ -3317,8 +3491,8 @@ static bool verify_a11y_headless(void) {
         ok = ok && ui_mac_a11y_update(ax, ins_before, 2u, NULL, 0u, tb, tl, 0uLL, false);
         roots = (__bridge NSArray *)ui_mac_a11y_root_children(ax);
         ok = ok && roots.count == 5
-            && [[roots[2] accessibilityValue] isEqualToString:@"Hello"]
-            && [[roots[3] accessibilityValue] isEqualToString:@"Title"];
+            && [[roots[2] accessibilityTitle] isEqualToString:@"Hello"]
+            && [[roots[3] accessibilityTitle] isEqualToString:@"Title"];
 
         // 5. Focus guard: live focus returns element; unknown/removed focus clears to NULL.
         ok = ok && ui_mac_a11y_focused_element(ax) != NULL;
@@ -3346,13 +3520,13 @@ static bool verify_a11y_headless(void) {
         UiMacA11y *cax = ui_mac_a11y_create(NULL, NULL, NULL);
         if (!cax) return false;
         UiA11yNode cyc[7] = {
-            make_ax_node(3uLL, 5uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
-            make_ax_node(5uLL, 3uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
-            make_ax_node(40uLL, 10uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
-            make_ax_node(10uLL, 20uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
-            make_ax_node(20uLL, 30uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
-            make_ax_node(30uLL, 10uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
-            make_ax_node(7uLL, 7uLL, UI_A11Y_ROLE_GROUP, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
+            make_ax_node(3uLL, 5uLL, UI_A11Y_ROLE_GRID, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
+            make_ax_node(5uLL, 3uLL, UI_A11Y_ROLE_GRID, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
+            make_ax_node(40uLL, 10uLL, UI_A11Y_ROLE_GRID, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
+            make_ax_node(10uLL, 20uLL, UI_A11Y_ROLE_GRID, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
+            make_ax_node(20uLL, 30uLL, UI_A11Y_ROLE_GRID, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
+            make_ax_node(30uLL, 10uLL, UI_A11Y_ROLE_GRID, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
+            make_ax_node(7uLL, 7uLL, UI_A11Y_ROLE_GRID, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
         };
         ok = ok && ui_mac_a11y_update(cax, cyc, 7u, NULL, 0u, NULL, 0u, 0uLL, false);
         NSArray<NSAccessibilityElement *> *croots = (__bridge NSArray *)ui_mac_a11y_root_children(cax);
@@ -3391,7 +3565,7 @@ static bool verify_a11y_headless(void) {
         ok = ok && ui_mac_a11y_update(sax, sw, 3u, NULL, 0u, stb, sizeof(stb) - 1u, 0uLL, false);
         ok = ok && [[sroots[2] accessibilityValue] isEqual:@1];
         ui_mac_a11y_destroy(sax);
-        return ok && verify_a11y_row_updates();
+        return ok && verify_a11y_row_updates() && verify_a11y_actions();
     }
 }
 
@@ -4923,6 +5097,18 @@ static bool verify_overlay_layer_lifecycle(int *out_allocated) {
     NSView *second = (__bridge NSView *)p;
     ok = ok && second != first && second.layer != first.layer && second.superview == root
         && root.subviews.lastObject == second && second.shellHandle == h;
+    // A slot in an overlay box lies above Blood's overlay, whoever was put on top last.
+    Class box_class = NSClassFromString(@"UiSurfaceBox");
+    NSView *over = [[box_class alloc] initWithFrame:NSMakeRect(0, 0, 40, 40)];
+    NSView *under = [[box_class alloc] initWithFrame:NSMakeRect(0, 0, 40, 40)];
+    [over setValue:@YES forKey:@"over"];
+    [root addSubview:over positioned:NSWindowAbove relativeTo:mv];
+    [root addSubview:under positioned:NSWindowAbove relativeTo:second];
+    NSArray *stack = @[ mv, sib, under, second, over ];
+    ok = ok && !ui_shell_test_sync_overlay(h, (__bridge void *)root, (__bridge void *)mv, true, &p) && [root.subviews isEqualToArray:stack];
+    ok = ok && !ui_shell_test_sync_overlay(h, (__bridge void *)root, (__bridge void *)mv, true, &p) && [root.subviews isEqualToArray:stack];
+    [over setValue:@NO forKey:@"over"];
+    ok = ok && !ui_shell_test_sync_overlay(h, (__bridge void *)root, (__bridge void *)mv, true, &p) && root.subviews.lastObject == second;
     bool dismissed = ui_shell_test_sync_overlay(h, (__bridge void *)root, (__bridge void *)mv, false, &p);
     ok = ok && dismissed && p == NULL;
     blood_ui_close(h);

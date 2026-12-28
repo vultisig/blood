@@ -4,7 +4,8 @@ namespace ui
 
 fn field_decode(bytes: [u8], n: u64) -> str {
     if n == 0 || n > bytes.len { return "" }
-    std.text.from_utf8_lossy(bytes[0..n])
+    // In one block of the right size: one that grew would leave the one before with the letters in it.
+    ui.rich_str(bytes[0..n])
 }
 
 fn field_clipboard(mut f: TextField, host: u64, action: FieldAction) -> FieldAction needs { ui.WindowHost } {
@@ -29,17 +30,26 @@ pub fn field_ime_text(host: u64, ev: ui.engine.HostEvent) -> str needs { ui.Wind
         let n = if ev.kind == ui.engine.EV_COMMIT { ui.WindowHost.ime_commit(host, mut out) }
             else if ev.kind == ui.engine.EV_PREEDIT && ev.mods > 0 { ui.WindowHost.ime_preedit(host, mut out) }
             else { 0u64 }
-        field_decode(out, n)
+        // The block goes back to be used again: not with the letters in it.
+        let text = field_decode(out, n)
+        std.mem.volatile_zero(mut out)
+        text
     }
 }
 
 /// Call for the focused field before form shortcuts. Changed means the
 /// committed value changed; Handled includes selection-only and preedit edits.
 pub fn TextField.handle(mut f: TextField, host: u64, ev: ui.engine.HostEvent) -> FieldAction needs { ui.WindowHost } {
-    if ev.kind == ui.engine.EV_BLUR { f.blur(); return .Handled }
+    if ev.kind == ui.engine.EV_BLUR && ev.mods != ui.engine.BLUR_POINTER { f.blur(); return .Handled }
     if ev.kind == ui.engine.EV_PREEDIT {
         f.preedit(ui.field_ime_text(host, ev), ev.a.to_u64(), ev.b.to_u64())
         f.ended_preedit = false
+        return .Handled
+    }
+    if ev.kind == ui.engine.EV_SELECT {
+        if ev.a >= 0 && ev.b >= ev.a {
+            f.select(ui.edit_byte_at(f.value, 0, f.value.len, ev.a.to_u64()), ui.edit_byte_at(f.value, 0, f.value.len, ev.b.to_u64()))
+        }
         return .Handled
     }
     if ev.kind == ui.engine.EV_COMMIT {
@@ -120,7 +130,7 @@ pub fn TextField.describe(f: TextField, mut sh: ui.Window, id: u64, label: str, 
         id, parent: 0, x: r.x, y: r.y, w: r.w, h: r.h,
         label_at: at.to_u32(), label_len: label.len.to_u32(), value_at: (at + label.len).to_u32(),
         value_len: f.value.len.to_u32(), pos_in_set: 0, set_size: 0,
-        role: ui.engine.Role.TextField.raw(), flags: 0, reserved: 0, pad: 0,
+        role: ui.engine.Role.TextField.raw(), flags: 0,
     })
     if focused { sh.a11y_focus = id; sh.a11y_focus_changed = true }
     sh.a11y_dirty = true

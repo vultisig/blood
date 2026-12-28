@@ -390,6 +390,8 @@ pub struct Style {
     pressed_color: Option<ui.Color> = Option.None
     /// Optional direct caret / IME underline ink override; wins over `color` and backdrop contrast.
     caret_ink: Option<ui.Color> = Option.None
+    /// Ground of the selected text in a field, seen under it; blue unless set. Give it some transparency.
+    selection_ink: Option<ui.Color> = Option.None
     /// Typography for `View.text`, `View.text_box`, `View.button_styled`, `View.button_box`,
     /// `View.label_styled`, and `View.text_field_in_styled`. Defaults to `ui.Font.body()`.
     font: ui.Font = ui.Font {}
@@ -437,7 +439,12 @@ pub struct Style {
     snap_children: bool = false
     /// Draw keyboard focus around this shape instead of the larger action box.
     focus_for: ui.Id = ui.NO_KEY
+    /// Points below its place that the node comes from when it appears.
     enter_dy: f32 = 0.0
+    /// Part of its `scale` that the node grows from when it appears, about `anchor_x`/`anchor_y`.
+    enter_scale: f32 = 1.0
+    /// What a press does to this node and all in it.
+    press: ui.Press = ui.Press {}
     vibrancy: bool = false
     /// Clips descendants, local group marks, canvas strokes, and attached triangles to the
     /// presented bounds inset inward by `nonneg_f32(border_w)` with concentric radii.
@@ -550,6 +557,17 @@ pub fn Style.with_focus_for(s: ui.Style, focus_for: ui.Id) -> ui.Style {
 pub fn Style.with_transition(s: ui.Style, transition: ui.Transition) -> ui.Style {
     ui.Style { transition, ..s }
 }
+
+/// Shrinks and fades a box as it is pressed, and lets it out more slowly. Colours and `pressed_opacity`
+/// change at once and add to it. With less motion it only fades.
+@derive(Copy, Eq, Hash)
+pub struct Press { scale: f32 = 1.0, opacity: f32 = 1.0 }
+
+/// The press of a tile or a round button.
+pub fn Press.soft() -> ui.Press { ui.Press { scale: 0.95, opacity: 0.55 } }
+
+pub const PRESS_IN: motion.Spring = motion.Spring { duration: 0.08, bounce: 0.0 }
+pub const PRESS_OUT: motion.Spring = motion.Spring { duration: 0.2, bounce: 0.0 }
 
 /// Opaque 4-byte handle to a deduplicated `ui.Style` in the current frame's `Decl.styles` palette.
 /// `StyleId.none()` (`raw == 0`) refers to slot 0 (`Style.plain()`). Valid only for the frame
@@ -973,6 +991,8 @@ pub struct Decl {
     tracks: Vec<ui.GridTrack>
     lists: Vec<ui.ListAt>
     shares: Vec<ui.engine.Share>
+    /// The pages of this frame's `View.pages` and `View.sheet`, in node order.
+    turns: Vec<ui.engine.Turn> = []
     marks: Vec<ui.engine.Mark>
     slides: Vec<ui.engine.TextSlide>
     live_boxes: Vec<ui.engine.LiveAt> = []
@@ -994,7 +1014,14 @@ pub struct Decl {
     images: Vec<ui.engine.ImageAt>
     icons: Vec<ui.engine.IconAt>
     surfaces: Vec<ui.engine.SurfaceAt> = []
+    countdowns: Vec<ui.engine.CountdownAt> = []
     tris: Vec<ui.engine.TriAt> = []
+    /// Where `bytes` holds dots in place of a shown secret's characters.
+    secrets: Vec<ui.engine.SecretRun> = []
+    /// Pictures and ticks in rich editors, by node.
+    rich_marks: Vec<ui.engine.RichMarkAt> = []
+    /// The rich editors, whose text a screen reader gets from the host's own copy.
+    areas: Vec<ui.engine.RichArea> = []
     keys: Vec<ui.engine.KeyBind>
     has_routes: bool = false
     /// Conservative latch: `true` once any `Style` with `overlay == true` is interned since `clear`.
@@ -1009,13 +1036,38 @@ pub struct Decl {
     owner_gen: Vec<u64>
 }
 
+@derive(Copy)
+pub struct RichArea { id: ui.Id, text: ui.RichText }
+
+/// A picture, or with no image a tick in a round box, in node `node`; `at` is in its own points.
+@derive(Copy)
+pub struct RichMarkAt { node: u32, at: ui.Rect, image: ui.ImageId, radius: f32 = 0.0 }
+
+/// `len` bytes of `Decl.bytes` from `at` are dots that stand for the bytes of `text` from `from`.
+/// The window puts those in for the length of one `WindowHost.present_frame` and wipes them.
+@derive(Eq, Copy)
+pub struct SecretRun {
+    at: u32
+    len: u32
+    from: u32
+    text: ui.SecretText
+    /// The revealed `View.secret_field` these characters stand in, in place of the field's dots, and
+    /// where on its line, in points.
+    field: u32 = ui.NO_NODE
+    x: f32 = 0.0
+    w: f32 = 0.0
+    /// Its row in a field of several lines: how far below the text's top, and how high. 0: one line.
+    y: f32 = 0.0
+    h: f32 = 0.0
+}
+
 /// Node `node` shows uploaded image `image`, stretched over its rect.
 @derive(Eq, Copy)
 pub struct ImageAt { node: u32, image: ui.ImageId }
 
 /// Node `node` carries shared tag `tag`: the node that takes the tag next grows out of its rect.
 @derive(Eq, Copy)
-pub struct Share { node: u32, tag: ui.Id }
+pub struct Share { node: u32, tag: ui.Id, end: u32 = 0u32 }
 
 @budget(max_heap_allocs: 0)
 pub fn sub_cap(cap: u64, floor: u64, scaled: u64) -> u64 {
@@ -1170,6 +1222,7 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
     d.tracks.clear()
     d.lists.clear()
     d.shares.clear()
+    d.turns.clear()
     d.marks.clear()
     d.slides.clear()
     d.live_boxes.clear()
@@ -1184,7 +1237,11 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
     d.images.clear()
     d.icons.clear()
     d.surfaces.clear()
+    d.countdowns.clear()
     d.tris.clear()
+    d.secrets.clear()
+    d.rich_marks.clear()
+    d.areas.clear()
     d.keys.clear()
     d.has_routes = false
     d.has_overlay = false
@@ -1258,12 +1315,12 @@ pub const FADE_TEXT_MULTILINE: u8 = 2u8
 pub const FADE_TEXT_BACKDROP: u8 = 4u8
 
 /// True when a `fade_exit` node of kind `k` may spawn an exit ghost.
-/// `Spacer` renders nothing; `Surface` is a native subview slot whose `SurfacePlacement` carries
-/// no alpha channel and must not stay pinned after unmount or slot reuse.
+/// `Spacer` renders nothing. A `Surface` does: its native view goes on in `Shown.surfaces`, marked as
+/// leaving, until the fade ends or the slot is declared anew.
 @inline(always)
 @budget(max_heap_allocs: 0)
 pub fn is_ghostable_kind(k: ui.engine.Kind) -> bool {
-    !(k is ui.engine.Kind.Spacer | ui.engine.Kind.Surface { slot: _ })
+    !(k is ui.engine.Kind.Spacer)
 }
 
 /// Snapshotted text run payload carried by a live `fade_exit` row or exiting ghost row.
@@ -1335,6 +1392,12 @@ pub struct Shown {
     kind: Vec<ui.engine.Kind>
     laid: Vec<ui.Rect>
     presented: Vec<ui.Rect>
+    /// While something moves, where the live rows will be when nothing does: `presented`, `clip` and
+    /// `alpha` without the tracks. Empty at rest. It is what a screen reader is told (`Shown.swap_rest`).
+    rest_at: Vec<ui.Rect> = []
+    rest_clip: Vec<ui.Rect> = []
+    rest_alpha: Vec<f32> = []
+    rest_scale: Vec<[f32; 2]> = []
     scales: Vec<f32>
     /// Total vertical presentation scale per row (includes ancestor `Overscroll.Stretch`), parallel to `scales`.
     priv scales_y: Vec<f32>
@@ -1377,6 +1440,10 @@ pub struct Shown {
     field_text: Vec<u8> = []
     field_preedit_node: u32 = ui.NO_NODE
     ime_cursor: ui.ImeCursor = ui.ImeCursor.inactive()
+    /// Where the focused field's value is in `Decl.bytes`, for the input method. No bytes for a
+    /// secure field.
+    ime_text_at: u32 = 0u32
+    ime_text_len: u32 = 0u32
     /// Lazy snapshots of `fade_exit` text/button payloads: `0..ghost_texts_from` for live rows,
     /// `ghost_texts_from..` for exiting ghosts (evicted ghost slots set `node = ui.NO_NODE`).
     fade_texts: Vec<ui.engine.FadeText> = []
@@ -1389,6 +1456,14 @@ pub struct Shown {
     /// Per-ghost index into `fade_texts` (`Text`/`Button`) or `fade_icons` (`Icon`), parallel to
     /// rows `exiting_from..` when any `fade_exit` text/icon payload existed; `ui.NO_NODE` for none.
     ghost_payload: Vec<u32> = []
+    /// Pictures on pages that could leave, then from `ghost_images_from` on those that do.
+    fade_images: Vec<ui.engine.ImageAt> = []
+    ghost_images_from: u32 = 0u32
+    turns: Vec<ui.engine.Turn> = []
+    /// Pages on their way out, and per ghost (rows `exiting_from..`) its part of one. `leaf` is empty
+    /// while no page leaves.
+    leaves: Vec<ui.engine.Leave> = []
+    leaf: Vec<ui.engine.Leaf> = []
     ghost_texts_from: u32 = 0u32
     ghost_icons_from: u32 = 0u32
     ghost_bytes_from: u32 = 0u32
@@ -1422,6 +1497,10 @@ pub fn Shown.new(cap: u64) -> ui.engine.Shown {
         kind: Vec.with_capacity<ui.engine.Kind>(rows_cap)
         laid: Vec.with_capacity<ui.Rect>(rows_cap)
         presented: Vec.with_capacity<ui.Rect>(rows_cap)
+        rest_at: Vec.with_capacity<ui.Rect>(rows_cap)
+        rest_clip: Vec.with_capacity<ui.Rect>(rows_cap)
+        rest_alpha: Vec.with_capacity<f32>(rows_cap)
+        rest_scale: Vec.with_capacity<[f32; 2]>(rows_cap)
         scales: Vec.with_capacity<f32>(rows_cap)
         scales_y: Vec.with_capacity<f32>(rows_cap)
         clip: Vec.with_capacity<ui.Rect>(rows_cap)
@@ -1461,6 +1540,10 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.kind.clear()
     s.laid.clear()
     s.presented.clear()
+    s.rest_at.clear()
+    s.rest_clip.clear()
+    s.rest_alpha.clear()
+    s.rest_scale.clear()
     s.scales.clear()
     s.scales_y.clear()
     s.scale_origin_len = 0u64
@@ -1471,6 +1554,11 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.state.clear()
     s.style.clear()
     s.tags.clear()
+    s.turns.clear()
+    s.leaves.clear()
+    s.leaf.clear()
+    s.fade_images.clear()
+    s.ghost_images_from = 0u32
     s.clips.clear()
     s.clip_slot_radii.clear()
     s.live.clear()
@@ -1490,6 +1578,8 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.ghost_bytes_from = 0u32
     s.field_preedit_node = ui.NO_NODE
     s.ime_cursor = ui.ImeCursor.inactive()
+    s.ime_text_at = 0u32
+    s.ime_text_len = 0u32
     s.focus_anchor = ui.NO_NODE
     s.focus_layer_alpha = 1.0
     s.focus_fade_anchor = ui.NO_NODE
@@ -1503,6 +1593,21 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.cell_medium = false
     s.exiting_from = 0u32
     s.fade_exit_count = 0u64
+}
+
+/// Puts where things end in the place of where they are, and with a second call back. Nothing at rest.
+@budget(max_heap_allocs: 0)
+fn Shown.swap_rest(mut s: ui.engine.Shown) {
+    if s.rest_at.len() == 0u64 { return }
+    let at = move s.presented
+    s.presented = move s.rest_at
+    s.rest_at = move at
+    let clip = move s.clip
+    s.clip = move s.rest_clip
+    s.rest_clip = move clip
+    let alpha = move s.alpha
+    s.alpha = move s.rest_alpha
+    s.rest_alpha = move alpha
 }
 
 /// Appends `src[at..at + len]` to `s.fade_bytes` when in bounds and representable as `u32`,

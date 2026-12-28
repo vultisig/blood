@@ -419,3 +419,120 @@ test "on_drag handles double-Down Cancel->Start, press_to(none), dropping on_dra
     })
     assert we.members.ids.len() == 0u64 && !ui.engine.is_member_draggable(we.members, d_owner)
 }
+
+priv struct PullApp {
+    clicks: u64 = 0u64
+    kinds: Vec<ui.DragKind> = []
+    covered: bool = false
+}
+
+priv fn pull_draw(s: PullApp, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(ui.Theme.dark().surface) })
+        v.col("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.button_box("row", "Row", .Fixed(100.0), .Fixed(40.0), st, .Click)
+            v.on_pull(|ev: ui.DragEvent| -> Option<Msg> { .Some(.Drag { tag: 1u8, ev }) })
+            v.rect("box", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0), style: st })
+            v.on_click(.Click)
+            v.on_pull(|ev: ui.DragEvent| -> Option<Msg> { .Some(.Drag { tag: 2u8, ev }) })
+            v.rect("mute", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0), style: st })
+            v.on_pull(|ev: ui.DragEvent| -> Option<Msg> { .Some(.Drag { tag: 3u8, ev }) })
+        }
+        if s.covered { v.button_box("cover", "Cover", .Fill, .Fill, st, .Noop) }
+    }
+}
+
+priv fn pull_on(mut s: PullApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Click => { s.clicks += 1u64 }
+        .Drag { ev, .. } => { s.kinds.push(ev.kind) }
+        _ => ()
+    }
+    cmds
+}
+
+test "on_pull keeps the click of a still or barely moved press and gives it up once pulled" {
+    let w = ui.Scene.open<Msg>(64u64, 300.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let app = PullApp {}
+    let _ = w.step_with(app, mut sh, text, pull_draw)
+
+    // A still press on the button, and on the rect with `on_click`: one click each, no drag heard.
+    for y in [20.0f32, 60.0f32] {
+        app.clicks = 0u64
+        w.input_with(mut app, .Down { x: 50.0, y }, pull_draw, pull_on)
+        assert w.is_dragging() && app.clicks == 0u64
+        w.input_with(mut app, .Up { x: 50.0, y }, pull_draw, pull_on)
+        assert !w.is_dragging() && app.clicks == 1u64 && app.kinds.is_empty()
+    }
+
+    // A hand that shakes: 4 pt is still a click.
+    w.input_with(mut app, .Down { x: 50.0, y: 20.0 }, pull_draw, pull_on)
+    w.input_with(mut app, .Move { x: 54.0, y: 20.0 }, pull_draw, pull_on)
+    w.input_with(mut app, .Up { x: 52.0, y: 22.0 }, pull_draw, pull_on)
+    assert app.clicks == 2u64 && app.kinds.is_empty()
+
+    // Pulled and brought back to where it was pressed: no click.
+    w.input_with(mut app, .Down { x: 50.0, y: 20.0 }, pull_draw, pull_on)
+    w.input_with(mut app, .Move { x: 53.0, y: 24.0 }, pull_draw, pull_on)
+    w.input_with(mut app, .Move { x: 50.0, y: 20.0 }, pull_draw, pull_on)
+    w.input_with(mut app, .Up { x: 50.0, y: 20.0 }, pull_draw, pull_on)
+    assert app.clicks == 2u64 && app.kinds.len() == 3u64
+    assert app.kinds[0] is .Move && app.kinds[1] is .Move && app.kinds[2] is .End
+
+    // Let go far away with no motion told in between: no click, and the end is heard.
+    app.kinds.clear()
+    w.input_with(mut app, .Down { x: 50.0, y: 20.0 }, pull_draw, pull_on)
+    w.input_with(mut app, .Up { x: 90.0, y: 20.0 }, pull_draw, pull_on)
+    assert app.clicks == 2u64 && app.kinds.len() == 1u64 && app.kinds[0] is .End
+
+    // Barely off the control's edge, as without a drag handler: no click.
+    app.kinds.clear()
+    w.input_with(mut app, .Down { x: 99.0, y: 20.0 }, pull_draw, pull_on)
+    w.input_with(mut app, .Up { x: 101.0, y: 20.0 }, pull_draw, pull_on)
+    assert app.clicks == 2u64
+
+    // Taken away before it was pulled: nothing. After: `Cancel`.
+    app.kinds.clear()
+    w.input_with(mut app, .Down { x: 50.0, y: 20.0 }, pull_draw, pull_on)
+    w.input_with(mut app, .Cancel, pull_draw, pull_on)
+    assert app.clicks == 2u64 && app.kinds.is_empty()
+    w.input_with(mut app, .Down { x: 50.0, y: 20.0 }, pull_draw, pull_on)
+    w.input_with(mut app, .Move { x: 80.0, y: 20.0 }, pull_draw, pull_on)
+    w.input_with(mut app, .Cancel, pull_draw, pull_on)
+    assert app.clicks == 2u64 && app.kinds.len() == 2u64 && app.kinds[1] is .Cancel
+
+    // Without a message there is no click to send.
+    app.kinds.clear()
+    w.input_with(mut app, .Down { x: 50.0, y: 100.0 }, pull_draw, pull_on)
+    w.input_with(mut app, .Up { x: 50.0, y: 100.0 }, pull_draw, pull_on)
+    assert app.clicks == 2u64 && app.kinds.is_empty()
+
+    // Something came over it while it was held: the click is not for what was below.
+    w.input_with(mut app, .Down { x: 50.0, y: 20.0 }, pull_draw, pull_on)
+    app.covered = true
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, pull_draw)
+    w.input_with(mut app, .Up { x: 50.0, y: 20.0 }, pull_draw, pull_on)
+    assert app.clicks == 2u64
+    app.covered = false
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, pull_draw)
+
+    // The keyboard's own way is untouched.
+    w.input_with(mut app, .Activate { id: ui.key("root").child("rows").child("row") }, pull_draw, pull_on)
+    assert app.clicks == 3u64
+}
+
+test "on_drag still suppresses the click of a press that never moved, as a slider needs" {
+    let w = ui.Scene.open<Msg>(64u64, 300.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let app = DragApp {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, drag_draw)
+    w.input_with(mut app, .Down { x: 25.0, y: 10.0 }, drag_draw, drag_on)
+    w.input_with(mut app, .Up { x: 25.0, y: 10.0 }, drag_draw, drag_on)
+    assert app.clicks == 0u64 && app.events.len() == 2u64 && app.events[1].kind is .End && !app.events[1].pulled
+}

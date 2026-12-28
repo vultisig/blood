@@ -664,7 +664,7 @@ static IDWriteFontFace *slot_face_for_bucket(FaceSlot *slot, uint32_t bucket) {
 
 static bool resolve_family_in_collection(
     UiText *t, IDWriteFontCollection *col, const WCHAR *family, DWRITE_FONT_WEIGHT weight,
-    bool intern_it, FaceSlot *out
+    DWRITE_FONT_STYLE style, bool intern_it, FaceSlot *out
 ) {
     if (!col || !family || family[0] == 0) return false;
     UINT32 index = 0u;
@@ -675,7 +675,7 @@ static bool resolve_family_in_collection(
     hr = col->lpVtbl->GetFontFamily(col, index, &ff);
     if (FAILED(hr) || !ff) return false;
     IDWriteFont *font = NULL;
-    hr = ff->lpVtbl->GetFirstMatchingFont(ff, weight, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &font);
+    hr = ff->lpVtbl->GetFirstMatchingFont(ff, weight, DWRITE_FONT_STRETCH_NORMAL, style, &font);
     DW_RELEASE(ff);
     if (FAILED(hr) || !font) return false;
     DWRITE_FONT_WEIGHT got_weight = font->lpVtbl->GetWeight(font);
@@ -923,16 +923,20 @@ static bool resolve_font_file(UiText *t, const WCHAR *wpath, DWRITE_FONT_WEIGHT 
     return true;
 }
 
-static bool init_default_slot(UiText *t, uint32_t slot, const WCHAR *primary, const WCHAR *alt, DWRITE_FONT_WEIGHT weight) {
-    if (resolve_family_in_collection(t, t->sys_col, primary, weight, true, &t->slots[slot])) return true;
-    if (alt && resolve_family_in_collection(t, t->sys_col, alt, weight, true, &t->slots[slot])) return true;
+static bool init_slot(UiText *t, uint32_t slot, const WCHAR *primary, const WCHAR *alt, DWRITE_FONT_WEIGHT weight, DWRITE_FONT_STYLE style) {
+    if (resolve_family_in_collection(t, t->sys_col, primary, weight, style, true, &t->slots[slot])) return true;
+    if (alt && resolve_family_in_collection(t, t->sys_col, alt, weight, style, true, &t->slots[slot])) return true;
     return false;
+}
+
+static bool init_default_slot(UiText *t, uint32_t slot, const WCHAR *primary, const WCHAR *alt, DWRITE_FONT_WEIGHT weight) {
+    return init_slot(t, slot, primary, alt, weight, DWRITE_FONT_STYLE_NORMAL);
 }
 
 // Prefer Windows 11's Segoe UI Variable Text (supports continuous wght=300..700 with
 // identical vertical metrics to Segoe UI), falling back to Segoe UI then Arial on Windows 10.
 static bool init_default_sans_slot(UiText *t, uint32_t slot, DWRITE_FONT_WEIGHT weight) {
-    if (resolve_family_in_collection(t, t->sys_col, L"Segoe UI Variable Text", weight, true, &t->slots[slot])) {
+    if (resolve_family_in_collection(t, t->sys_col, L"Segoe UI Variable Text", weight, DWRITE_FONT_STYLE_NORMAL, true, &t->slots[slot])) {
         t->slots[slot].has_opsz = true;
         return true;
     }
@@ -990,6 +994,13 @@ UiText *ui_text_create(float scale) {
     init_default_slot(t, UI_FACE_MONO, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_REGULAR);
     init_default_sans_slot(t, UI_FACE_LIGHT, DWRITE_FONT_WEIGHT_LIGHT);
     init_default_slot(t, UI_FACE_TABULAR_MONO, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_REGULAR);
+    // DirectWrite slants a family that has no slanted face.
+    init_slot(t, UI_FACE_ITALIC, L"Segoe UI", L"Arial", DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STYLE_ITALIC);
+    init_slot(t, UI_FACE_SEMIBOLD_ITALIC, L"Segoe UI", L"Arial", DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_ITALIC);
+    init_slot(t, UI_FACE_BOLD_ITALIC, L"Segoe UI", L"Arial", DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_ITALIC);
+    init_slot(t, UI_FACE_MONO_BOLD, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL);
+    init_slot(t, UI_FACE_MONO_ITALIC, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STYLE_ITALIC);
+    init_slot(t, UI_FACE_MONO_BOLD_ITALIC, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_ITALIC);
     init_default_slot(t, UI_FACE_ICON, L"Segoe Fluent Icons", L"Segoe MDL2 Assets", DWRITE_FONT_WEIGHT_REGULAR);
 
     if (!t->slots[0].set) {
@@ -1127,7 +1138,7 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     if (spec_is_file_path(spec, spec_len)) {
         ok = resolve_font_file(t, wspec, dw_w, &found);
     } else {
-        ok = resolve_family_in_collection(t, t->sys_col, wspec, dw_w, true, &found);
+        ok = resolve_family_in_collection(t, t->sys_col, wspec, dw_w, DWRITE_FONT_STYLE_NORMAL, true, &found);
         if (!ok) {
             ok = resolve_postscript_in_collection(t, t->sys_col, wspec, &found);
         }
@@ -2171,7 +2182,7 @@ float ui_text_measure(
             DWRITE_FONT_WEIGHT fw = (weight == UI_FACE_LIGHT)
                 ? DWRITE_FONT_WEIGHT_LIGHT
                 : map_weight(weight <= 3u ? weight : 0u);
-            if (resolve_family_in_collection(t, t->sys_col, wfam, fw, false, &temp_slot)) {
+            if (resolve_family_in_collection(t, t->sys_col, wfam, fw, DWRITE_FONT_STYLE_NORMAL, false, &temp_slot)) {
                 use_slot = &temp_slot;
                 release_temp = true;
             }

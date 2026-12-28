@@ -626,7 +626,7 @@ pub fn Scene.submit_present<Msg>(mut w: Scene<Msg>, receipt: ui.authority.Submis
 priv fn Scene.release_displayed_occluded<Msg>(mut w: Scene<Msg>) -> bool {
     let id = w.eph.focus
     if id.is_none() || !w.routing.displayed.is_occluded(id) { return false }
-    ui.engine.clear_focus_state(mut w.eph)
+    ui.engine.cover_focus(w.slab.v.decl, mut w.eph)
     true
 }
 

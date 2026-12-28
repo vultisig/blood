@@ -38,6 +38,8 @@ struct FdDecl {
 enum ShellProbe<WinId> {
     None
     Change { id: WinId, info: ui.WindowInfo }
+    /// `Shell.on_system` answers for `Shell.system_ev`.
+    System
 }
 
 /// Reusable per-turn declarative sink passed into `shell(state, mut sh)`.
@@ -53,6 +55,9 @@ pub struct Shell<WinId, Msg> {
     ats: Vec<AtDecl> = []
     fds: Vec<FdDecl> = []
     hint: ui.Wakeup = .Idle
+    frame_msg: Option<u64> = .None
+    system: ui.app.SystemDecls = ui.app.SystemDecls {}
+    priv system_ev: Option<ui.SystemEvent> = .None
     priv last_win: Option<u64> = .None
     priv probe: ShellProbe<WinId> = .None
     priv probe_win: Option<WinId> = .None
@@ -73,10 +78,12 @@ pub fn Shell.clear<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
     sh.ats.clear()
     sh.fds.clear()
     sh.hint = .Idle
+    sh.frame_msg = .None
     sh.last_win = .None
     sh.probe = .None
     sh.probe_win = .None
     sh.probe_reply = .None
+    sh.system.clear()
 }
 
 /// Number of windows declared on the current turn.
@@ -103,6 +110,7 @@ pub fn Shell.begin_change_probe<WinId: std.Copy, Msg>(mut sh: ui.app.Shell<WinId
 pub fn Shell.finish_probe<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) -> Option<Msg> {
     sh.probe = .None
     sh.probe_win = .None
+    sh.system_ev = .None
     let out = move sh.probe_reply
     sh.probe_reply = .None
     out
@@ -141,6 +149,7 @@ priv fn push_msg<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, move msg: Msg) ->
 /// Declares a window keyed by `id` with `title` and `spec`. Declaring the same `id` twice in
 /// one turn overwrites the earlier entry (last write wins).
 pub fn Shell.window_with<WinId: std.Copy + std.Eq, Msg>(mut sh: ui.app.Shell<WinId, Msg>, id: WinId, title: str, spec: ui.app.WindowSpec) {
+    if sh.probe is .System { return }
     if sh.probe is .Change { id: pid, .. } {
         sh.probe_win = .Some(id)
         if id == pid { sh.probe_reply = .None }
@@ -197,12 +206,12 @@ pub fn Shell.on_change<WinId: std.Eq, Msg>(mut sh: ui.app.Shell<WinId, Msg>, sen
 }
 
 /// Declares the message sent when the app quits. Fires when the last window closes under
-/// `QuitPolicy.LastWindowClosed` or `QuitPolicy.Ask` (or when `ClosePolicy.Ask` intercepts
-/// closing the sole window under `QuitPolicy.Ask`); under `QuitPolicy.Explicit` closing
-/// windows does not fire `on_quit`. On macOS, `applicationShouldTerminate:` / `Cmd+Q` set
-/// `ui.QUIT_APP` on `EV_QUIT.mods` (`UI_QUIT_APP` in `ui_host_abi.h`) while window close leaves
-/// `mods == 0`, but `Runner` does not yet branch on `ui.QUIT_APP`, so a window with
-/// `Shell.on_close` still receives `EV_QUIT` first until `Runner` routes it separately.
+/// `QuitPolicy.LastWindowClosed` or `QuitPolicy.Ask`, when `ClosePolicy.Ask` intercepts closing
+/// the sole window under `QuitPolicy.Ask`, and once per batch on app-level `EV_QUIT` with
+/// `ui.QUIT_APP` set on `mods` (`UI_QUIT_APP` in `ui_host_abi.h`, e.g. macOS `Cmd+Q` /
+/// `applicationShouldTerminate:` / `kAEQuitApplication` or Windows `WM_QUIT` / `WM_ENDSESSION`)
+/// under any `QuitPolicy`, bypassing `Shell.on_close` and `ClosePolicy`. Under
+/// `QuitPolicy.Explicit`, closing windows (`mods == 0`) does not fire `on_quit`.
 pub fn Shell.on_quit<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, move msg: Msg) {
     if !(sh.probe is .None) { return }
     let m = push_msg(mut sh, move msg)
@@ -265,7 +274,18 @@ pub fn Shell.fd<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, fd: i32, move msg:
     sh.fds.push(FdDecl { fd, msg_idx: m })
 }
 
-/// Requests an immediate wake on the next turn.
+/// Sends `msg` once for each refresh of the display that shows the front window, for motion that
+/// `update` works out itself: a simulation, a scroll by script. `Cmds.now_ns` gives `update` the
+/// time to step to. Declare it only while something moves, since the display link runs as long as
+/// it is declared. `View.spring` and `Style.transition` need none of this.
+pub fn Shell.each_frame<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, move msg: Msg) {
+    if !(sh.probe is .None) { return }
+    let m = push_msg(mut sh, move msg)
+    sh.frame_msg = .Some(m)
+}
+
+/// Requests an immediate wake on the next turn: the loop then runs as fast as it can, and is not
+/// held to the display. For motion use `Shell.each_frame`.
 pub fn Shell.frame<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>) {
     if !(sh.probe is .None) { return }
     sh.hint = .Now

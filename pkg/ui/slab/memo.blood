@@ -49,6 +49,7 @@ struct MemoStart {
     tracks: u64 = 0
     lists: u64 = 0
     shares: u64 = 0
+    turns: u64 = 0
     marks: u64 = 0
     slides: u64 = 0
     live_boxes: u64 = 0
@@ -143,7 +144,7 @@ fn memo_parent_overlay(d: Decl, parent: u32) -> bool {
 fn memo_start<Msg>(v: ui.View<Msg>, start_ord: u32) -> MemoStart {
     MemoStart {
         nodes: v.decl.len(), bytes: v.decl.bytes.len(), msgs: v.msgs.len()
-        tracks: v.decl.tracks.len(), lists: v.decl.lists.len(), shares: v.decl.shares.len()
+        tracks: v.decl.tracks.len(), lists: v.decl.lists.len(), shares: v.decl.shares.len(), turns: v.decl.turns.len()
         slides: v.decl.slides.len(), live_boxes: v.decl.live_boxes.len()
         paints: v.decl.paints.len()
         paint_texts: v.decl.paint_texts.len()
@@ -169,10 +170,23 @@ fn memo_reindex<Msg>(mut m: MemoBook<Msg>) {
     for i in 0..m.entries.len() { memo_insert(mut m.buckets, m.entries[i].hash, i.to_u32()) }
 }
 
+/// Overwrites the texts of the entries, or only of those that this draw did not use, before they are
+/// dropped.
+@budget(max_heap_allocs: 0)
+priv fn wipe_memos<Msg>(mut m: MemoBook<Msg>, unused: bool) {
+    let draw = m.draw
+    for e in mut m.entries {
+        if unused && e.seen == draw { continue }
+        std.crypto.Wipe.wipe_in_place(mut e.key)
+        std.crypto.Wipe.wipe_in_place(mut e.decl.bytes)
+    }
+}
+
 /// Release the backing blocks too. A receipt issued before the reset
 /// must never close a later recording at the same depth.
 @budget(max_heap_allocs: 0)
 fn release_memos<Msg>(mut m: MemoBook<Msg>) {
+    wipe_memos(mut m, false)
     let serial = m.serial
     m = MemoBook<Msg> { entries: [], serial }
 }
@@ -193,6 +207,7 @@ fn MemoBook.trim<Msg>(mut m: MemoBook<Msg>, keep_runs: bool) {
         m.runs_cap = 0u64
         if m.active < m.entries.len() {
             let draw = m.draw
+            wipe_memos(mut m, true)
             m.entries.retain(|e: MemoEntry<Msg>| -> bool { e.seen == draw })
             if m.entries.len() == 0u64 {
                 release_memos(mut m)
@@ -246,6 +261,7 @@ pub fn MemoBook.advance<Msg>(mut m: MemoBook<Msg>) {
     m.spans.clear()
     if m.active < m.entries.len() {
         let draw = m.draw
+        wipe_memos(mut m, true)
         m.entries.retain(|e: MemoEntry<Msg>| -> bool { e.seen == draw })
         m.buckets.truncate(table_size(m.entries.len()))
         for slot in mut m.buckets { slot = NO_SLOT }
@@ -424,6 +440,7 @@ priv fn append_nodes_with(src: Decl, a: MemoStart, parent: u32, msgs: u64, style
     append_tail(src.max_h, a.nodes, mut dst.max_h)
     append_tail(src.snap, a.nodes, mut dst.snap)
     append_tail(src.pad, a.nodes, mut dst.pad)
+    if src.bytes.len() > a.bytes { std.crypto.reserve_wiping(mut dst.bytes, src.bytes.len() - a.bytes) }
     append_tail(src.bytes, a.bytes, mut dst.bytes)
     let indexed = false
     if bulk_kind && src.tracks.len() == a.tracks && src.lists.len() == a.lists {
@@ -481,6 +498,7 @@ priv fn has_extras(src: Decl, a: MemoStart) -> bool {
         || src.paint_texts.len() > a.paint_texts
         || src.marks.len() > a.marks
         || src.shares.len() > a.shares
+        || src.turns.len() > a.turns
         || src.images.len() > a.images
         || src.icons.len() > a.icons
         || src.surfaces.len() > a.surfaces
@@ -529,6 +547,11 @@ fn append_extras(src: Decl, a: MemoStart, msgs: u64, mut dst: Decl) {
     for i in a.shares..src.shares.len() {
         let s = src.shares[i]
         dst.shares.push(Share { node: shifted_index(s.node, a.nodes, base), ..s })
+    }
+    reserve_tail(src.turns.len(), a.turns, mut dst.turns)
+    for i in a.turns..src.turns.len() {
+        let s = src.turns[i]
+        dst.turns.push(Turn { node: shifted_index(s.node, a.nodes, base), ..s })
     }
     reserve_tail(src.images.len(), a.images, mut dst.images)
     for i in a.images..src.images.len() {
@@ -610,6 +633,7 @@ fn memo_closed<Msg>(v: ui.View<Msg>, a: MemoStart) -> bool {
     if v.decl.paint_texts.len() > a.paint_texts && v.decl.paint_texts[a.paint_texts].node.to_u64() < a.nodes { return false }
     if v.decl.marks.len() > a.marks && v.decl.marks[a.marks].node.to_u64() < a.nodes { return false }
     if v.decl.shares.len() > a.shares && v.decl.shares[a.shares].node.to_u64() < a.nodes { return false }
+    if v.decl.turns.len() > a.turns && v.decl.turns[a.turns].node.to_u64() < a.nodes { return false }
     if v.decl.sprung.len() > a.sprung && v.decl.sprung[a.sprung].to_u64() < a.nodes { return false }
     if v.decl.surfaces.len() > a.surfaces && v.decl.surfaces[a.surfaces].node.to_u64() < a.nodes { return false }
     if v.decl.tris.len() > a.tris && v.decl.tris[a.tris].node.to_u64() < a.nodes { return false }

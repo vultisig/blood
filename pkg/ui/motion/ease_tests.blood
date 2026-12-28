@@ -1,0 +1,70 @@
+/// Fixed curves beside springs, and a sweep of the interruption that both must survive.
+namespace ui.ease_tests
+
+priv fn near(a: f32, b: f32, by: f32) -> bool { (a - b).abs() <= by }
+
+test "ease: the curves pass through points of their Béziers" {
+    // Solved apart from this code: x(u) = t by bisection in double precision, then y(u).
+    let cases: [(motion.FixedEase, f32, f32); 9] = [
+        (.Out, 0.25, 0.37814), (.Out, 0.5, 0.68464), (.Out, 0.75, 0.90654),
+        (.In, 0.25, 0.09346), (.In, 0.5, 0.31536), (.In, 0.75, 0.62186),
+        (.InOut, 0.25, 0.12916), (.InOut, 0.5, 0.5), (.Linear, 0.3, 0.3),
+    ]
+    for (e, p, want) in cases {
+        let (y, _) = motion.fixed_ease_at(e, p)
+        assert near(y, want, 0.0002)
+    }
+    for e in [motion.FixedEase.Linear, motion.FixedEase.In, motion.FixedEase.Out, motion.FixedEase.InOut] {
+        assert motion.fixed_ease_at(e, -1.0).0.abs() < 0.0001 && near(motion.fixed_ease_at(e, 2.0).0, 1.0, 0.0001)
+        let last: f32 = 0.0
+        for i in 1u64..=50u64 {
+            let p = i.to_f32() / 50.0
+            let (y, dy) = motion.fixed_ease_at(e, p)
+            assert y >= last && dy >= 0.0
+            // The slope is the height's own derivative.
+            if i < 49u64 && i > 1u64 {
+                let slope = (motion.fixed_ease_at(e, p + 0.005).0 - motion.fixed_ease_at(e, p - 0.005).0) / 0.01
+                assert near(dy, slope, 0.05)
+            }
+            last = y
+        }
+    }
+}
+
+test "ease: a segment ends exactly when it says, and turns round where it is" {
+    let s = motion.eased(.Out, 0.2)
+    let seg = motion.segment(s, 0.0, 500.0, 100.0)
+    assert motion.settle_after(seg, 0.01) == 0.2f32
+    assert motion.pose(seg, 0.0).x == 0.0f32 && motion.pose(seg, 0.2).x == 100.0f32 && motion.pose(seg, 0.2).v == 0.0f32
+    assert motion.pose(seg, 0.199).x < 100.0
+    let half = motion.pose(seg, 0.1)
+    assert near(half.x, 68.464, 0.02) && half.v > 0.0
+    let back = motion.retarget_at(s, seg, 0.1, 0.0)
+    assert motion.pose(back, 0.0).x == half.x && motion.pose(back, 0.2).x == 0.0f32
+    // Nothing to do, and nonsense, are both at rest.
+    assert motion.segment(s, 5.0, 0.0, 5.0).form is .Rest
+    assert motion.segment(motion.eased(.In, 1.0 / 0.0), 0.0, 0.0, 1.0).form is .Rest
+    assert motion.flat(s) == s
+}
+
+test "spring: turned round at any moment it leaves with the position and speed it had" {
+    // The app's own curves: smooth 0.3, snappy 0.2, and the bouncing tick (response 0.4, damping 0.55).
+    let springs: [motion.Spring; 3] = [
+        motion.Spring { duration: 0.3, bounce: 0.0 },
+        motion.Spring { duration: 0.2, bounce: 0.15 },
+        motion.Spring { duration: 0.4, bounce: 0.45 },
+    ]
+    for s in springs {
+        let seg = motion.segment(s, 0.0, 0.0, 1.0)
+        for i in 1u64..40u64 {
+            let t = i.to_f32() * 0.01
+            let at = motion.pose(seg, t)
+            let back = motion.retarget_at(s, seg, t, 0.0)
+            let start = motion.pose(back, 0.0)
+            assert start.x == at.x && start.v == at.v
+            // One refresh on, it has moved by its speed and not jumped.
+            let next = motion.pose(back, 0.001)
+            assert near(next.x, at.x + at.v * 0.001, 0.002)
+        }
+    }
+}

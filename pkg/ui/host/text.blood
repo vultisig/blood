@@ -1353,6 +1353,10 @@ service HostTextOps {
     fn line(font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> Option<ui.engine.GlyphMetrics>
     fn wrap(font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> Option<ui.engine.GlyphMetrics>
     fn empty(font: ui.Font) -> Option<ui.engine.GlyphMetrics>
+    /// Where the caret goes in `text` at each of `bytes`, shaped as it is drawn. The host keeps nothing
+    /// of `text` where it can. `false`: there is no host that knows.
+    fn stops(size_pt: f32, face: u8, text: Vec<u8>, bytes: Vec<u64>, mut out: Vec<f32>) -> bool
+    fn metrics(size_pt: f32, face: u8) -> Option<ui.FontMetrics>
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
@@ -1366,6 +1370,14 @@ layer LiveHostText(text: ui.engine.HostText): HostTextOps needs { ui.WindowHost 
     fn empty(font: ui.Font) -> Option<ui.engine.GlyphMetrics> {
         Option.Some(text.empty(font))
     }
+    fn stops(size_pt: f32, face: u8, line: Vec<u8>, bytes: Vec<u64>, mut out: Vec<f32>) -> bool {
+        out.clear()
+        if text.handle == 0u64 { return false }
+        for _ in bytes { out.push(0.0) }
+        if ui.WindowHost.field_offsets(text.handle, line.view_of(), size_pt, face.to_u64() | ui.FACE_SECRET, bytes.view_of(), mut out) == bytes.len() { return true }
+        provide { ui.HostSpanWidth(text.handle, size_pt, face.to_u64()) } { ui.bidi_offsets(line, bytes, mut out) == bytes.len() }
+    }
+    fn metrics(size_pt: f32, face: u8) -> Option<ui.FontMetrics> { txa_fetch_metrics(text.handle, size_pt, face) }
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).
@@ -1379,6 +1391,8 @@ layer NoHostText: HostTextOps {
     fn empty(_font: ui.Font) -> Option<ui.engine.GlyphMetrics> {
         Option.None
     }
+    fn stops(_size_pt: f32, _face: u8, _text: Vec<u8>, _bytes: Vec<u64>, mut _out: Vec<f32>) -> bool { false }
+    fn metrics(_size_pt: f32, _face: u8) -> Option<ui.FontMetrics> { .None }
 }
 
 /// Internal to `pkg/ui` (bare `Vis.Public` only because `priv` is file-scoped in Blood; do not call outside `pkg/ui`).

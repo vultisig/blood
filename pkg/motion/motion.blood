@@ -8,7 +8,56 @@ namespace motion
 /// `bounce` is clamped to `[-0.999, 0.999]` (NaN -> `0.0`), `omega = 2π / duration`, and
 /// `zeta = 1 - bounce` for `bounce >= 0` or `1 / (1 + bounce)` for `bounce < 0`.
 @derive(Eq, Show, Hash, Copy)
-pub struct Spring { pub duration: f32, pub bounce: f32 }
+pub struct Spring {
+    pub duration: f32
+    pub bounce: f32
+    /// Not a spring but a fixed curve over `duration`, where `bounce` says nothing.
+    pub ease: FixedEase = FixedEase.None
+}
+
+/// A curve that takes exactly `Spring.duration` seconds, at most `MAX_SETTLE`. A spring is the better
+/// choice for whatever can be interrupted: it keeps its speed when its target changes, and these
+/// start again from a standstill where they are.
+@derive(Eq, Show, Hash, Copy)
+pub enum FixedEase {
+    /// A spring.
+    None
+    Linear
+    /// Slow at the start: cubic Bézier (0.42, 0, 1, 1).
+    In
+    /// Slow at the end: cubic Bézier (0, 0, 0.58, 1).
+    Out
+    /// Slow at both: cubic Bézier (0.42, 0, 0.58, 1).
+    InOut
+}
+
+/// The fixed curve `ease` over `duration` seconds, for every place that takes a `Spring`.
+pub fn eased(ease: FixedEase, duration: f32) -> Spring { Spring { duration, bounce: 0.0, ease } }
+
+/// How far along `ease` is, and how steeply it rises, at `p` of its time (both 0 to 1).
+@budget(max_heap_allocs: 0)
+pub fn fixed_ease_at(ease: FixedEase, p: f32) -> (f32, f32) {
+    let t: f32 = if !(p > 0.0) { 0.0 } else if p < 1.0 { p } else { 1.0 }
+    let (x1, x2) = match ease {
+        .None | .Linear => return (t, 1.0)
+        .In => (0.42f32, 1.0f32)
+        .Out => (0.0f32, 0.58f32)
+        .InOut => (0.42f32, 0.58f32)
+    }
+    // Both control heights are 0 and 1, so height is u²(3 - 2u). Its time is monotonic: bisect it.
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0u64..24u64 {
+        let m: f32 = 0.5 * (lo + hi)
+        let n: f32 = 1.0 - m
+        if 3.0 * n * n * m * x1 + 3.0 * n * m * m * x2 + m * m * m < t { lo = m } else { hi = m }
+    }
+    let u: f32 = 0.5 * (lo + hi)
+    let n: f32 = 1.0 - u
+    let dx: f32 = 3.0 * n * n * x1 + 6.0 * n * u * (x2 - x1) + 3.0 * u * u * (1.0 - x2)
+    let dy: f32 = 6.0 * u * n
+    (u * u * (3.0 - 2.0 * u), if dx > 0.000_1 { dy / dx } else { 0.0 })
+}
 
 /// A named token: the spring in and the shorter one out.
 @derive(Eq, Show, Copy)
@@ -35,7 +84,7 @@ pub fn zeta(s: Spring) -> f32 {
 }
 
 /// `s` with its bounce taken out: utility UI keeps bounce 0 even on a bouncy token.
-pub fn flat(s: Spring) -> Spring { Spring { duration: s.duration, bounce: 0.0 } }
+pub fn flat(s: Spring) -> Spring { Spring { duration: s.duration, bounce: 0.0, ease: s.ease } }
 
 /// A sprung number: where it is drawn (`x`), how fast it moves (`v`) and where it is going.
 @derive(Eq, Show, Copy)

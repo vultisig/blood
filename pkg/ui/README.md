@@ -189,6 +189,49 @@ ui.kit.button(mut v, "save", "Save", ui.kit.ButtonStyle { kind: .Primary }, .Dar
 
 It also has accordions, avatars, badges, cards, checkboxes, dialogs, dividers, drawers, menus, popovers, progress bars and meters, radio groups, segmented controls, selects, skeletons, sliders, spinners, tabs, toasts and tooltips.
 
+## Passwords and other secrets
+
+A `str` leaves copies behind when it is moved, so secrets have a type of their own. Keep a store in the state and take texts from it; a `ui.SecretText` is a handle and may go into messages.
+
+```blood
+struct S { secrets: ui.Secrets, pw: ui.SecretText, shown: bool }
+// draw
+v.secret_field("pw", "Password", s.pw, s.shown, ui.FieldSpec {}, |move c| Msg.Pw { change: move c })
+v.secret_text("show", "Your password", s.pw, ui.SecretTextSpec { per_row: 16u64 })   // to read, not to edit
+// update
+.Pw { change } => { let _ = s.pw.apply_change(change) }
+.Copy => c.copy_secret(s.pw, 60_000u64)   // concealed, gone after a minute
+.Lock => { s.secrets.wipe_all(); c.forget_copied() }
+```
+
+- Read the bytes with `pw.with_bytes(|b| ..)`, load them with `pw.set(bytes)`. **`set` keeps every byte, line breaks too, or refuses and changes nothing**: it fails with `ui.SecretRefused` (`TooLong` over 1 MiB, `NotText`, `Closed`), which the caller has to handle.
+- `v.secret_editor("key", "Private key", s.key, ui.SecretEditorSpec { width: 440.0 }, send)` edits one of several lines, in a monospaced face. It always shows the text. `v.secret_lines("key", "Private key", s.key, spec, spoken)` shows the same to read only; with `spoken` true a screen reader gets the text. Put either in a `v.scroll` of its own: other programs are told the height of the part in view, but what stands below it in the same scroll would tell the rest.
+- In every text field the mouse selects by dragging, with Shift up to the press, a word with the second click and all with the third (in the editor, the line). A secret behind dots has no words: a double click takes all of it.
+- The field shows dots, or the characters when its fourth argument is true, and refuses copy, cut, undo and composition. On macOS it turns on secure keyboard input while it has the focus in the key window.
+- **When the app locks**, `c.forget_drawn()` (or `scene.forget_drawn()`), after the state has lost what is to go: the next frame is drawn, with nothing fading out, and every text of the frames before it is overwritten, plain ones too. It does not touch the app's own strings, nor the last picture, which the window server keeps until the next is shown.
+- A shown secret is read to a screen reader as its label. `spoken: true` hands over the text.
+- `Window.copy_secret` and `Cmds.copy_secret` copy nothing where a copy cannot be concealed (Linux and Windows so far).
+- On macOS a revealed field is shaped as any other text, kerning included, and stays out of the text caches. Elsewhere it is drawn one character at a time, without kerning, because the caches there would keep the line.
+- Memory is wiped, not locked: the system may still write it to its swap file. While a secret is shown, its picture and the positions of its glyphs are in ordinary memory.
+
+## Screen readers
+
+Text, buttons, fields, switches, lists and the `ui.kit` controls tell a screen reader what they are. Say the rest right after the node:
+
+| Call | Effect |
+|---|---|
+| `v.describe_role(.Link)` | the node is a link, tab, tab list, menu, menu item, pop-up button and so on |
+| `v.describe_checkbox(on, mixed)`, `v.describe_radio(on)` | its state |
+| `v.describe_range(now, min, max, true, true)` | a slider; leave out the last two for a progress bar |
+| `v.describe_heading_level(2)` | the preceding text is a heading |
+| `v.describe_name("Reveal")`, `v.describe_help("Shows the password")` | a name for an icon, and what pressing does |
+| `v.describe_combined()` | a container reads as one element, named by its texts |
+| `v.describe_secure_field("Password")` | the field's value is never told; keep the secret out of every other call |
+| `v.on_action(ui.ACT_SHOW_MENU, msg)` | an action besides pressing; also `ACT_INCREMENT` and `ACT_DECREMENT` |
+| `v.no_tab_stop()` | Tab passes over it: for a box that has `on_input` only for the wheel, or for the keys of a field inside it |
+
+A virtual list has to scroll when a reader asks for a row that is not built. Answer `InputKind.RevealRow { row }` in the `v.on_input` at or around the list with a message that calls `list.reveal(row)`.
+
 ## Commands
 
 `on` gets a `ui.Cmds` to ask for things after the update. Some commands take an id, which names a node by its path of keys, such as `ui.key("root").child("buttons")`.

@@ -1,0 +1,260 @@
+/// What a screen reader is told while pages, sheets and rows move, and where the focus goes.
+namespace ui.a11y_motion_tests
+
+const FRAME: u64 = 16_666_667
+
+@derive(Eq, Copy)
+enum Msg { Open(u64), Back, Lock, Sheet, Close, Turn, Del, Edit, Code, None }
+
+struct App {
+    page: u64 = 0
+    locked: bool = false
+    sheet: bool = false
+    turned: bool = false
+    del: bool = false
+    travel: f32 = 0.25
+    focus: str = "user"
+    name: str = "abc"
+    code: str = "123 456"
+}
+
+fn draw(s: App, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box.fill(), |mut v| {
+        v.pages("door", if s.locked { "shut" } else { "open" }, ui.Page { private: !s.locked, travel: 0.0, scale: 0.96 }, |mut v| {
+            if s.locked { v.text("title", "Locked", ui.StyleId.none()); v.button("un", "Unlock", .None) } else {
+                let key = if s.page == 0 { "list" } else { "page${s.page}" }
+                v.pages("main", key, ui.Page { depth: if s.page == 0 { 0 } else { 1 }, travel: s.travel }, |mut v| {
+                    if s.page == 0 {
+                        for i in 1u64..4u64 { row(mut v, if s.turned { 4u64 - i } else { i }, s.del) }
+                    } else {
+                        v.button("back", "Back", .Back)
+                        v.text("name", "page of ${s.page}", ui.StyleId.none())
+                        v.field("user", "User name", s.name, ui.FieldSpec {}, |move t| { let _ = t; Msg.Edit })
+                        v.row("said", ui.Box {}, |mut v| {
+                            v.describe_combined()
+                            v.describe_name(s.code)
+                            v.rolling("code", s.code, ui.StyleId.none())
+                        })
+                        v.row("side", ui.Box {}, |mut v| {
+                            v.spacer("gap", .Fixed(320.0), .Fixed(10.0))
+                            v.field("pin", "PIN", "", ui.FieldSpec {}, |move t| { let _ = t; Msg.Edit })
+                        })
+                        v.surface("date", 5u32, .Fixed(80.0), .Fixed(40.0))
+                    }
+                })
+            }
+        })
+        v.sheet("sheet", if s.sheet { "new" } else { "" }, ui.Sheet { w: .Fixed(200.0), h: .Fixed(100.0) }, .Some(Msg.Close), |mut v| {
+            v.text("title", "New login", ui.StyleId.none())
+            v.field("site", "Site", "", ui.FieldSpec {}, |move t| { let _ = t; Msg.Edit })
+            v.button("save", "Save", .Close)
+        })
+    })
+}
+
+fn row(mut v: ui.View<Msg>, i: u64, del: bool) {
+    if del && i == 2u64 { return }
+    let st = v.style(ui.Style {}.moves())
+    v.row("row${i}", ui.Box { h: .Fixed(40.0), style: st }, |mut v| {
+        v.text("label", "login ${i}", ui.StyleId.none())
+    })
+    v.on_click(.Open(i))
+}
+
+fn page(i: u64) -> ui.Id { ui.key("root").child("door").child("open").child("main").child("page${i}") }
+
+fn sheet() -> ui.Id { ui.key("root").child("sheet").child("mid").child("new") }
+
+fn on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let c = move cmds
+    match move msg {
+        .Open(i) => { s.page = i; match s.focus {
+                "" => ()
+                "pin" => c.focus(page(i).child("side").child("pin"))
+                _ => c.focus(page(i).child("user"))
+            } }
+        .Back => s.page = 0
+        .Lock => { s.locked = true; s.sheet = false }
+        .Sheet => { s.sheet = true; c.focus(sheet().child("site")) }
+        .Close => s.sheet = false
+        .Turn => s.turned = !s.turned
+        .Del => s.del = true
+        .Code => s.code = "123 789"
+        .Edit => ()
+        .None => ()
+    }
+    c
+}
+
+struct Rig { w: ui.Scene<Msg>, app: App, sh: ui.FakeShell, now: u64 }
+
+fn rig(move app: App) -> Rig {
+    let r = Rig { w: ui.Scene.open<Msg>(64, 400.0, 300.0), app: move app, sh: ui.FakeShell {}, now: 0 }
+    r.step()
+    r
+}
+fn Rig.step(mut r: Rig) {
+    r.now += FRAME
+    r.w.input_with(mut r.app, .Tick { now_ns: r.now }, draw, on)
+    let _ = r.w.step_with(r.app, mut r.sh, ui.OutlineText {}, draw)
+}
+fn Rig.tell(mut r: Rig, m: Msg) {
+    ui.dispatch_with(mut r.w, mut r.app, m, draw, on)
+    r.step()
+}
+fn Rig.settle(mut r: Rig) {
+    for _ in 0u64..120u64 { if !r.w.wants_frame() { break }; r.step() }
+}
+fn Rig.has(r: Rig, id: ui.Id) -> bool { r.w.a11y.node(id) is .Some(_) }
+
+/// Controls of the tree that have no name.
+fn Rig.nameless(r: Rig) -> u64 {
+    let n = 0u64
+    for s in r.w.a11y.curr.nodes {
+        if (s.role is .Button | .TextField) && s.label_len == 0u32 { n += 1u64 }
+    }
+    n
+}
+
+/// Where the tree has `id`: the sum of its boxes, each told from its parent's corner.
+fn Rig.told_at(r: Rig, id: ui.Id) -> (f32, f32) {
+    let (x, y) = (0.0f32, 0.0f32)
+    let at = id
+    for _ in 0u64..32u64 {
+        let .Some(n) = r.w.a11y.node(at) else { break }
+        x += n.bounds.x
+        y += n.bounds.y
+        at = n.parent
+    }
+    (x, y)
+}
+
+// ---- the focus ----
+
+test "the focus asked for with a page arrives, however far the page comes from" {
+    for travel in [0.0f32, 0.25, 1.0] {
+        for name in ["user", "pin"] {
+            let r = rig(App { travel, focus: name.clone() })
+            r.tell(.Open(2))
+            r.settle()
+            let want = if name == "pin" { page(2u64).child("side").child("pin") } else { page(2u64).child("user") }
+            assert r.w.eph.focus == want
+            assert r.has(want)
+        }
+    }
+}
+
+test "the focus asked for with a page that is taken back at once goes nowhere" {
+    let r = rig(App { travel: 1.0 })
+    r.tell(.Open(2))
+    r.tell(.Back)
+    r.settle()
+    assert r.w.eph.focus.is_none()
+    // And not into the page when it comes again without asking.
+    r.app.focus = ""
+    r.tell(.Open(2))
+    r.settle()
+    assert r.w.eph.focus.is_none()
+}
+
+test "the focus goes with its page, in the frame that the page goes" {
+    let r = rig(App {})
+    r.tell(.Open(2))
+    r.settle()
+    assert r.w.eph.focus == page(2u64).child("user")
+    r.tell(.Back)
+    assert r.w.eph.focus.is_none() && r.w.a11y.focus.is_none()
+    r.settle()
+    assert r.w.eph.focus.is_none()
+}
+
+// ---- the tree ----
+
+test "what leaves is out of the tree at once: a page, its native view, a sheet, a row" {
+    let r = rig(App {})
+    let row2 = ui.key("root").child("door").child("open").child("main").child("list").child("row2")
+    assert r.has(row2)
+    r.tell(.Del)
+    assert !r.has(row2)
+    r.tell(.Open(2))
+    r.settle()
+    let view = page(2u64).child("date")
+    assert r.has(view)
+    r.tell(.Back)
+    assert !r.has(view) && !r.has(page(2u64).child("user"))
+    // Its box still fades on the screen, marked so that the host keeps a reader out of it.
+    let ghost = false
+    for p in r.w.slab.shown.surfaces { if p.slot_id == 5u32 { ghost = p.leaving } }
+    assert ghost
+    r.settle()
+    r.tell(.Sheet)
+    r.settle()
+    assert r.has(sheet().child("site"))
+    r.tell(.Close)
+    assert !r.has(sheet().child("site"))
+}
+
+test "nothing of an open window is in the tree of the first locked frame, also with less motion" {
+    for pref in [ui.MotionPref.Full, ui.MotionPref.Reduced, ui.MotionPref.Instant] {
+        let r = rig(App {})
+        r.w.motion.pref = pref
+        r.tell(.Open(2))
+        r.step()
+        r.tell(.Lock)
+        let open = ui.key("root").child("door").child("open")
+        assert !r.has(open) && !r.has(page(2u64)) && !r.has(page(2u64).child("user"))
+        for n in r.w.a11y.curr.nodes { assert !r.w.a11y.speak(n.id).contains("page of") }
+        assert r.w.eph.focus.is_none()
+    }
+}
+
+test "a sheet is a dialog, what is behind it is out of reach at once, and its shade is no button" {
+    let r = rig(App {})
+    r.tell(.Sheet)
+    assert !r.has(ui.key("root").child("door").child("open").child("main").child("list").child("row1"))
+    r.settle()
+    assert r.nameless() == 0u64
+    let .Some(card) = r.w.a11y.node(sheet()) else { assert false; return }
+    assert card.role is .Dialog
+    assert r.w.eph.focus == sheet().child("site")
+}
+
+test "a code that rolls is read as one, the whole time" {
+    let r = rig(App {})
+    r.tell(.Open(2))
+    r.settle()
+    let said = page(2u64).child("said")
+    assert r.w.a11y.speak(said) == "123 456, text"
+    let count = r.w.a11y.curr.nodes.len()
+    r.tell(.Code)
+    for _ in 0u64..12u64 {
+        assert r.w.a11y.speak(said) == "123 789, text" && r.w.a11y.curr.nodes.len() == count
+        r.step()
+    }
+}
+
+// ---- the tree tells where things end ----
+
+test "a page that comes is in the tree from its first frame, where it will stand, and each control has its name" {
+    for back in [false, true] {
+        for travel in [0.25f32, 1.0] {
+            let r = rig(App { travel, focus: "" })
+            if back { r.tell(.Open(2)); r.settle() }
+            r.tell(if back { .Back } else { .Open(2) })
+            let id = if back { ui.key("root").child("door").child("open").child("main").child("list").child("row1") } else { page(2u64).child("back") }
+            for i in 0u64..20u64 {
+                assert r.has(id)
+                assert r.nameless() == 0u64
+                assert r.told_at(id) == (0.0, 0.0)
+                r.step()
+            }
+        }
+    }
+}
+
+test "a row that moves is told where it will stand" {
+    let r = rig(App {})
+    let row1 = ui.key("root").child("door").child("open").child("main").child("list").child("row1")
+    r.tell(.Turn)
+    assert r.told_at(row1) == (0.0, 80.0)
+}

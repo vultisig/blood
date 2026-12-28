@@ -390,6 +390,7 @@ priv layer TenPxMeasureHost: ui.engine.MeasureTextHost {
         let _ = face
         text.len().to_f32() * 10.0
     }
+    fn secret_stops(handle: u64, text: [u8], size_pt: f32, face: u32, bytes: [u64], mut out: [f32]) -> bool { false }
 }
 
 priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }

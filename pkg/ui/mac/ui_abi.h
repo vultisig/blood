@@ -31,6 +31,9 @@ uint64_t blood_mac_set_external_texture(uint64_t host, uint64_t slot, uint64_t k
 // C-only native window handle & optional Metal post-pass hook.
 typedef void (*UiMetalPostPassFn)(void *ctx, void *mtl_device, void *mtl_cmd_buf, void *mtl_target_tex, uint32_t w_pt, uint32_t h_pt, float scale);
 void *blood_mac_nswindow(uint64_t host);
+// Native views the host keeps in View.surface slots (system_mac.inc). Main thread only.
+uint64_t blood_mac_surface_attach(uint64_t host, uint32_t slot, void *view);
+uint64_t blood_mac_surface_tab(uint64_t host, uint32_t backwards);
 void  blood_mac_set_post_pass(uint64_t host, UiMetalPostPassFn fn, void *ctx);
 
 // Default NSNotificationCenter names posted by UiWinDelegate when AppKit reports a failed
@@ -53,7 +56,10 @@ uint32_t blood_mac_register_material(uint64_t host, uint32_t slot, const char *m
 // Native macOS accessibility adapter internal C interface (a11y_mac.m -> shell_mac.m).
 typedef struct UiMacA11y UiMacA11y;
 typedef void (*UiA11yActionCb)(void *ctx, uint32_t action, uint64_t node_id);
+// The NSView shown in surface slot `slot`, not retained, or NULL. Asked on the main thread.
+typedef void *(*UiA11yEmbedFn)(void *ctx, uint32_t slot);
 UiMacA11y *ui_mac_a11y_create(void *ns_view_or_null, UiA11yActionCb cb, void *ctx);
+void       ui_mac_a11y_set_embed(UiMacA11y *a, UiA11yEmbedFn fn, void *ctx);
 void       ui_mac_a11y_set_ui_scale(UiMacA11y *a, float ui_scale);
 bool       ui_mac_a11y_update(
     UiMacA11y *a,
@@ -62,11 +68,19 @@ bool       ui_mac_a11y_update(
     const uint8_t *text_bytes, uint64_t text_len,
     uint64_t focus_id, bool focus_changed
 );
+// The caret or the selection of the focused plain field moved: VoiceOver then asks what is there.
+bool       ui_mac_a11y_caret_moved(UiMacA11y *a);
+// A message of UI_SYS_TEXT_AREA (../ui_text_area.h). False: send the whole text.
+bool       ui_mac_a11y_text_area(UiMacA11y *a, const uint8_t *msg, uint64_t len);
+// Overwrites and drops the texts of all editors.
+void       ui_mac_a11y_forget_texts(UiMacA11y *a);
 bool       ui_mac_a11y_announce(UiMacA11y *a, const uint8_t *text, uint64_t text_len, bool polite);
 void       ui_mac_a11y_reset_cursor_rects(UiMacA11y *a);
 void       ui_mac_a11y_set_cursor_override(UiMacA11y *a, bool active);
 void       ui_mac_a11y_sync_cursor_rects(UiMacA11y *a);
+// Every root node, and the same with boxes that only lay things out replaced by what is in them.
 void      *ui_mac_a11y_root_children(UiMacA11y *a);
+void      *ui_mac_a11y_shown_roots(UiMacA11y *a);
 void      *ui_mac_a11y_focused_element(UiMacA11y *a);
 void      *ui_mac_a11y_hit_test(UiMacA11y *a, float screen_x, float screen_y);
 uint64_t   ui_mac_a11y_node_count(UiMacA11y *a);
@@ -75,6 +89,8 @@ void       ui_mac_a11y_destroy(UiMacA11y *a);
 
 // Metal renderer internal C interface (metal_mac.m -> shell_mac.m).
 typedef struct UiMetal UiMetal;
+// Lets another thread make what the first window needs of Metal; does nothing the second time.
+void     ui_metal_begin_early(void);
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless);
 void     ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float scale);
 uint64_t ui_metal_render(
@@ -93,6 +109,8 @@ uint64_t ui_metal_gpu_fence(UiMetal *m, uint64_t token);
 #define UI_METAL_FRAME_SYNC            (1u << 0)
 #define UI_METAL_FRAME_OFFSCREEN       (1u << 1)
 #define UI_METAL_FRAME_NO_GLYPH_BUDGET (1u << 2)
+// The shown secrets are those of the last frame, by what Blood knows of them without their text.
+#define UI_METAL_FRAME_SECRETS_SAME    (1u << 3)
 // The full frame: clip slots 0..clip_count are the frame's clips, the ones StrokeInst.meta[0] and
 // TriInst.meta[0] name; shaped text and icon clips take the slots after them.
 uint64_t ui_metal_render_frame(
@@ -113,6 +131,7 @@ void     ui_metal_release_image(UiMetal *m, uint32_t image);
 bool     ui_metal_set_external(UiMetal *m, uint32_t slot, uint32_t kind, void *object, uint32_t flags);
 bool     ui_metal_upload_external(UiMetal *m, uint32_t slot, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes, uint32_t order);
 bool     ui_metal_clear_external(UiMetal *m, uint32_t slot);
+void     ui_metal_forget_texts(UiMetal *m);
 uint64_t ui_metal_evict_icon(UiMetal *m, const uint8_t *key, uint64_t key_len);
 void     ui_metal_set_icon_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx);
 void     ui_metal_set_shader_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx);
@@ -123,6 +142,15 @@ bool     ui_metal_reload_shaders_from_source(UiMetal *m, const char *msl_src, si
 bool     ui_metal_reload_shaders_async(UiMetal *m, const uint8_t *msl_src, uint64_t len);
 uint64_t ui_metal_shader_reload_status(UiMetal *m, uint8_t *msg_out, uint64_t msg_cap);
 uint64_t ui_metal_dropped_frames(UiMetal *m);
+// Notes when each onscreen frame is shown and how long the GPU took; numbers count from 1 at the start.
+void     ui_metal_frame_times_start(UiMetal *m, bool on);
+// The display link ticked: when the last refresh was, and the time between two, in seconds.
+void     ui_metal_note_tick(UiMetal *m, double at_s, double period_s);
+// Whether this tick should pass without a frame, to empty the display's queue (ui_queue_drain.h).
+bool     ui_metal_should_let_tick_pass(UiMetal *m);
+// How much later than the time a frame is drawn for the display shows it, in seconds.
+double   ui_metal_behind_s(UiMetal *m);
+uint64_t ui_metal_frame_times_take(UiMetal *m, uint8_t *out, uint64_t cap);
 uint64_t ui_metal_dropped_quads(UiMetal *m);
 bool     ui_metal_trace_enabled(const UiMetal *m);
 void     ui_metal_trace_sync_tx(UiMetal *m, uint32_t reason_mask, bool flushed, uint64_t flush_ns);

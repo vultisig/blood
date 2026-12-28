@@ -71,7 +71,7 @@ priv fn active_host_memo_source(m: HostMemo) -> Option<LayoutSource> {
 
 priv fn host_memo_begin_host(mut m: HostMemo, text: ui.engine.HostText) {
     if combine_layout_source(m.source, m.outline) != .Some(.Host(text)) {
-        m.entries.clear()
+        m.wipe()
         m.entries.reserve(m.limit)
         m.source = .Some(text)
         m.outline = .None
@@ -83,7 +83,7 @@ priv fn host_memo_begin_host(mut m: HostMemo, text: ui.engine.HostText) {
 @inline(always)
 priv fn host_memo_begin_outline(mut m: HostMemo, text: ui.OutlineText) {
     if combine_layout_source(m.source, m.outline) != .Some(.Outline(text)) {
-        m.entries.clear()
+        m.wipe()
         m.source = .None
         m.outline = .Some(text)
     }
@@ -122,6 +122,25 @@ pub fn Laid.begin_outline(mut l: Laid, text: ui.OutlineText) {
 pub fn Laid.end_host(mut l: Laid) {
     host_memo_end(mut l.memo)
 }
+
+/// Overwrites the labels it holds and forgets them. They lie in the entries themselves.
+@budget(max_heap_allocs: 0)
+fn HostMemo.wipe(mut m: HostMemo) {
+    for e in mut m.entries { std.mem.volatile_zero(mut e.bytes) }
+    m.entries.clear()
+}
+
+/// Room for `limit` labels. Those that move to a larger block are overwritten in the one they leave.
+fn HostMemo.make_room(mut m: HostMemo, limit: u64) {
+    if limit <= m.entries.len() { return }
+    let next: Vec<HostProbe> = Vec.with_capacity(limit)
+    for e in m.entries { next.push(e) }
+    m.wipe()
+    m.entries = move next
+}
+
+@budget(max_heap_allocs: 0)
+fn Laid.wipe_measured(mut l: Laid) { l.memo.wipe() }
 
 fn HostMemo.find(m: HostMemo, slot: u64, bytes: [u8], font: ui.Font, width: Option<f32>) -> Option<GlyphMetrics> {
     if slot < m.entries.len() && m.entries[slot].len.to_u64() == bytes.len

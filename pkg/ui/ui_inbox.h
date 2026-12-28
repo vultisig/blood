@@ -58,6 +58,8 @@ static inline uint32_t ui_inbox_evict_rank(HostEvent ev) {
         case UI_INBOX_EV_MOVE:
         case UI_INBOX_EV_SCROLL:
             return 1u;
+        case UI_EV_DROP:
+            return (ev.mods & 3u) == 0u ? 1u : 0u;
         case UI_INBOX_EV_KEY:
         case UI_INBOX_EV_TEXT:
         case UI_INBOX_EV_DOWN:

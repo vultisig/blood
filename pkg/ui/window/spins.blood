@@ -1,0 +1,280 @@
+/// Spinners, running rings and pulses along a wire that the host moves by itself. One that Blood draws asks for a whole new
+/// window at every refresh, for as long as it is there. macOS can move a small layer without the app:
+/// then no frame is drawn at all. Where the host cannot, or one is not alone and at rest, it is drawn
+/// as before, at the same angle, so that nobody sees the change.
+///
+/// Who draws it changes in two steps. A frame that goes to the display with the window's transaction
+/// can overtake the frames before it, and the last of those would then stay, with an arc that stands
+/// still under the one that turns. So the host is told first, Blood draws on for `SPINS_BESIDE` frames
+/// at the same angle, and the frame without the arc follows in the same queue as all the others.
+namespace ui.engine
+
+/// How a stroke moves that the host shows: `UI_SYS_TURNS` and what follows it.
+pub const SPIN_TURNS: u32 = 0u32
+pub const SPIN_FILLS: u32 = 1u32
+pub const SPIN_RUNS_ARC: u32 = 2u32
+pub const SPIN_RUNS: u32 = 3u32
+
+/// A stroke that moves by itself, in window points and radians. `at` is centre, radius and the two
+/// angles of an arc, or the three points of a line or curve. An arc turns by `rate` radians a second,
+/// from where it is at time 0 of the host's clock; else the stroke fills up once every `period_ns`, or a
+/// window of it, `part` long, runs along it, `gone` of the way at time 0. `ink` is linear, premultiplied.
+@derive(Eq, Copy)
+pub struct Spin { kind: u32, at: [f32; 6], half_w: f32, ink: [f32; 4], rate: f32 = 0.0, part: f32 = 0.0, gone: f32 = 0.0, period_ns: u64 = 0u64 }
+
+/// `UI_SYS_MAX_SPINS`.
+pub const SYS_MAX_SPINS: u64 = 16u64
+/// Frames that show an arc beside the host's own: a tenth of a second at 120 Hz. It has long been on
+/// the display then, and no frame from before is still on its way.
+pub const SPINS_BESIDE: u32 = 12u32
+/// `UI_SYS_FILL_MIN_NS`, `UI_SYS_FILL_MAX_NS`: an hour at most.
+priv const FILL_MIN_NS: u64 = 50_000_000u64
+priv const FILL_MAX_NS: u64 = 3_600_000_000_000u64
+
+/// Whether `st` could show anything. Asked the safe way round: what is named here is known to show
+/// nothing by itself, and all else counts as seen, a field added to `Style` later too.
+@budget(max_heap_allocs: 0)
+fn style_shows(st: ui.Style) -> bool {
+    let d = ui.Style {}
+    ui.Style {
+        direction: d.direction, pad: d.pad, radius: d.radius, radii: d.radii, squircle: d.squircle, corners: d.corners
+        color: d.color, hover_color: d.hover_color, pressed_color: d.pressed_color, caret_ink: d.caret_ink, selection_ink: d.selection_ink, font: d.font
+        text_align: d.text_align, text_trim: d.text_trim, skip_text_measure: d.skip_text_measure
+        scale: d.scale, anchor_x: d.anchor_x, anchor_y: d.anchor_y
+        opacity: d.opacity, hover_opacity: d.hover_opacity, pressed_opacity: d.pressed_opacity, inherit_hover: d.inherit_hover
+        opacity_window: d.opacity_window, transition: d.transition, animate: d.animate, fade_enter: d.fade_enter, fade_exit: d.fade_exit
+        snap_children: d.snap_children, focus_for: d.focus_for, enter_dy: d.enter_dy, enter_scale: d.enter_scale, press: d.press
+        clip_children: d.clip_children, overlay: d.overlay, blocks_input: d.blocks_input
+        ..st
+    } != d
+}
+
+/// Whether node `i` may show anything itself. Only an empty box does not: a picture, a mark, triangles
+/// or a view of the app's hang on boxes without a style too.
+@budget(max_heap_allocs: 0)
+priv fn paints(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64) -> bool {
+    let box = decl.kind[i] is .Row(_) | .Col(_) | .Stack | .Grid { .. } | .Scroll | .List { .. } | .Spacer
+    // What can be pressed can have the focus ring.
+    if !box || decl.text_len[i] > 0u32 || decl.msg[i] is .Some(_) || style_shows(shown.style[i]) { return true }
+    let n = i.to_u32()
+    for a in decl.canvases { if a.node == n { return true } }
+    for a in decl.images { if a.node == n { return true } }
+    for a in decl.icons { if a.node == n { return true } }
+    for a in decl.surfaces { if a.node == n { return true } }
+    for a in decl.live_boxes { if a.node == n { return true } }
+    for a in decl.paints { if a.node == n { return true } }
+    for a in decl.paint_texts { if a.node == n { return true } }
+    for a in decl.rich_marks { if a.node == n { return true } }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn overlaps(r: ui.Rect, box: ui.Rect) -> bool {
+    r.w > 0.0 && r.h > 0.0 && r.x < box.x + box.w && r.x + r.w > box.x && r.y < box.y + box.h && r.y + r.h > box.y
+}
+
+/// Whether `r` lies in the hole of a ring, as the seconds left do: the arc is nowhere near it.
+@budget(max_heap_allocs: 0)
+priv fn in_hole(r: ui.Rect, x: f32, y: f32, hole: f32) -> bool {
+    let dx = std.f32.max((r.x - x).abs(), (r.x + r.w - x).abs())
+    let dy = std.f32.max((r.y - y).abs(), (r.y + r.h - y).abs())
+    hole > 0.0 && dx * dx + dy * dy <= hole * hole
+}
+
+/// Whether nothing that can be seen lies over `box` of node `node`, but for what is in the hole `hole`
+/// about `x`, `y`: the host's layers lie over all that Blood draws, menus included. Over a node in an
+/// overlay lie only the overlays after it.
+@budget(max_heap_allocs: 0)
+fn stands_free(decl: ui.engine.Decl, shown: ui.engine.Shown, node: u64, box: ui.Rect, x: f32, y: f32, hole: f32) -> bool {
+    // A page on its way out lies over all of the next one, and that one still moves.
+    if shown.leaves.len() > 0u64 { return false }
+    let over = shown.style[node].overlay
+    for j in 0u64..decl.len() {
+        if (if over { j > node && shown.style[j].overlay } else { j > node || shown.style[j].overlay }) && overlaps(shown.presented[j], box) && !in_hole(shown.presented[j], x, y, hole) && paints(decl, shown, j) { return false }
+    }
+    // Triangles may lie outside the box they belong to.
+    for a in decl.tris { if a.node.to_u64() >= node { return false } }
+    true
+}
+
+/// The moving strokes of the frame into `out`; false when one stroke that moves is anything
+/// else, or something is drawn over it or cuts it off.
+@budget(max_heap_allocs: 0)
+priv fn spins_of(decl: ui.engine.Decl, shown: ui.engine.Shown, mut out: Vec<ui.engine.Spin>) -> bool {
+    out.clear()
+    // What fades out lies over the rest, and is no part of the declaration any more.
+    if shown.presented.len() != decl.len() { return false }
+    for ci in 0u64..decl.canvases.len() {
+        let rec: ui.canvas.Rec = decl.canvases[ci]
+        if !rec.drifts { continue }
+        let node = rec.node.to_u64()
+        if node >= shown.presented.len() || shown.scale_at(node) != 1.0 || shown.scale_y_at(node) != 1.0 { return false }
+        let li: Option<u64> = for k in 0u64..shown.lives.len() { if shown.lives[k].node == rec.node { break .Some(k) } } else { .None }
+        let .Some(l) = li else { return false }
+        let live = shown.lives[l]
+        if live.to - live.from != rec.to - rec.from || live.overlay { return false }
+        let at = shown.presented[node]
+        let begun = out.len()
+        for i in 0u64..(rec.to - rec.from).to_u64() {
+            let (moves, rate, period_ns) = match decl.drift[rec.from.to_u64() + i] {
+                .Spin { rad_per_s } => (SPIN_TURNS, rad_per_s, 0u64)
+                .Fill { period_ns } => (SPIN_FILLS, 0.0f32, period_ns)
+                .Slide { period_ns } => (SPIN_RUNS, 0.0f32, period_ns)
+                // A track under the ring stays Blood's; what is drawn after it would lie over it.
+                .Still => { if out.len() > begun { return false }; continue }
+                _ => return false
+            }
+            if out.len() == SYS_MAX_SPINS || out.len() == out.cap() { return false }
+            let was = decl.strokes[rec.from.to_u64() + i]
+            let now = shown.live[live.from.to_u64() + i]
+            let arc = std.simd.f16x4.to_array(now.arc)
+            let set = std.simd.f16x4.to_array(was.arc)
+            let meta = std.simd.u32x4.to_array(now.meta)
+            let is_arc = meta[3u64] & 0xFFu32 == ui.engine.STROKE_ARC
+            if meta[2u64] != ui.CAP_ROUND || arc[2u64].to_f32() != 0.0 { return false }
+            if moves == SPIN_TURNS { if !(rate.abs() >= 0.1 && rate.abs() <= 100.0) { return false } } else if period_ns < FILL_MIN_NS || period_ns > FILL_MAX_NS { return false }
+            let moved = ui.canvas.shifted(now, at.x, at.y)
+            let c = std.simd.f32x4.to_array(moved.ctrl)
+            let e = std.simd.f32x4.to_array(moved.end_w)
+            let half = e[2u64]
+            if !(half > 0.0) { return false }
+            // What stands still under it and looks the same would be taken for it (`hide_spins`).
+            for j in 0u64..i {
+                if decl.drift[rec.from.to_u64() + j] is .Still && same_stroke(shown.live[live.from.to_u64() + j], now) { return false }
+            }
+            let ink = std.simd.f16x4.to_array(now.ink)
+            let spin = Spin { kind: moves, at: [c[0u64], c[1u64], c[2u64], c[3u64], e[0u64], e[1u64]], half_w: half, rate, period_ns, ink: [ink[0u64].to_f32(), ink[1u64].to_f32(), ink[2u64].to_f32(), ink[3u64].to_f32()] }
+            if is_arc {
+                let rest = std.simd.f32x4.to_array(was.ctrl)
+                let level: f32 = if moves == SPIN_FILLS { set[1u64].to_f32() } else { 1.0 }
+                let a1 = rest[2u64] + (rest[3u64] - rest[2u64]) * level
+                if !(e[0u64] > 0.0 && a1 > rest[2u64]) { return false }
+                spin.at = [c[0u64], c[1u64], e[0u64], rest[2u64], a1, 0.0f32]
+                if moves == SPIN_RUNS { spin.kind = SPIN_RUNS_ARC }
+            } else if moves != SPIN_RUNS { return false }
+            if moves == SPIN_RUNS {
+                spin.gone = set[0u64].to_f32()
+                spin.part = set[1u64].to_f32() - spin.gone
+                if !(spin.part > 0.0) { return false }
+            } else if arc[0u64].to_f32() != 0.0 || arc[1u64].to_f32() != 1.0 { return false }
+            let hole: f32 = if is_arc { e[0u64] - half - 1.0 } else { 0.0 }
+            let box = spin.bounds()
+            let k = live.clip
+            if !ui.engine.is_no_clip(k) && !(box.x >= k.x && box.y >= k.y && box.x + box.w <= k.x + k.w && box.y + box.h <= k.y + k.h) { return false }
+            if !stands_free(decl, shown, node, box, c[0u64], c[1u64], hole) { return false }
+            out.push(spin)
+        }
+    }
+    out.len() > 0u64
+}
+
+/// Where it can be seen. A curve stays within its three points.
+@budget(max_heap_allocs: 0)
+priv fn Spin.bounds(s: ui.engine.Spin) -> ui.Rect {
+    if s.kind != SPIN_RUNS {
+        let r = s.at[2u64] + s.half_w
+        return ui.Rect.new(s.at[0u64] - r, s.at[1u64] - r, r * 2.0, r * 2.0)
+    }
+    let x0 = std.f32.min(s.at[0u64], std.f32.min(s.at[2u64], s.at[4u64])) - s.half_w
+    let y0 = std.f32.min(s.at[1u64], std.f32.min(s.at[3u64], s.at[5u64])) - s.half_w
+    let x1 = std.f32.max(s.at[0u64], std.f32.max(s.at[2u64], s.at[4u64])) + s.half_w
+    let y1 = std.f32.max(s.at[1u64], std.f32.max(s.at[3u64], s.at[5u64])) + s.half_w
+    ui.Rect.new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// Whether two strokes have the same place, width and ink; of arcs, whose angles move, the same circle.
+@budget(max_heap_allocs: 0)
+priv fn same_stroke(a: ui.engine.StrokeInst, b: ui.engine.StrokeInst) -> bool {
+    let (p, q) = (std.simd.f32x4.to_array(a.ctrl), std.simd.f32x4.to_array(b.ctrl))
+    let (e, f) = (std.simd.f32x4.to_array(a.end_w), std.simd.f32x4.to_array(b.end_w))
+    let (i, j) = (std.simd.f16x4.to_array(a.ink), std.simd.f16x4.to_array(b.ink))
+    let kind = std.simd.u32x4.to_array(a.meta)[3u64] & 0xFFu32
+    kind == std.simd.u32x4.to_array(b.meta)[3u64] & 0xFFu32
+        && p[0u64] == q[0u64] && p[1u64] == q[1u64] && e[0u64] == f[0u64] && e[2u64] == f[2u64]
+        && (kind == ui.engine.STROKE_ARC || (p[2u64] == q[2u64] && p[3u64] == q[3u64] && e[1u64] == f[1u64]))
+        && i[0u64] == j[0u64] && i[1u64] == j[1u64] && i[2u64] == j[2u64] && i[3u64] == j[3u64]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn same_spins(a: Vec<ui.engine.Spin>, b: Vec<ui.engine.Spin>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Decides for the frame just encoded into `c.fb` who moves its arcs, and takes those that the host
+/// moves out of it. True when Blood takes them back: then both change in one transaction, as no frame
+/// was drawn for the arcs meanwhile.
+fn ShellCore.hand_spins(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown: ui.engine.Shown) -> bool {
+    let had = c.spins_told
+    if !c.takes_spins || !decl.drifting() {
+        c.spins.clear()
+        c.spins_before.clear()
+        c.spins_told = false
+        c.spins_out = false
+        c.spins_unsent = c.spins_unsent || had
+        return had
+    }
+    ui.engine.grow_vec(mut c.spins, SYS_MAX_SPINS)
+    ui.engine.grow_vec(mut c.spins_before, SYS_MAX_SPINS)
+    if had && same_spins_as(mut c, decl, shown) {
+        c.spins_out = c.spins_out || c.spins_beside >= SPINS_BESIDE
+        if c.spins_out { hide_spins(mut c) }
+        return false
+    }
+    // One that slides or fades is elsewhere in each frame: it is handed over once it stood still.
+    let fit = spins_of(decl, shown, mut c.spins)
+    c.spins_told = fit && same_spins(c.spins, c.spins_before)
+    c.spins_out = false
+    c.spins_beside = 0u32
+    c.spins_before.clear()
+    if fit { for s in c.spins { c.spins_before.push(s) } }
+    c.spins_unsent = c.spins_unsent || had || c.spins_told
+    had
+}
+
+/// Whether the host shows the arcs and Blood still draws them too.
+@budget(max_heap_allocs: 0)
+fn ShellCore.spins_beside_still(c: ui.engine.ShellCore) -> bool { c.spins_told && !c.spins_unsent && !c.spins_out }
+
+priv fn same_spins_as(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown: ui.engine.Shown) -> bool {
+    spins_of(decl, shown, mut c.spins) && same_spins(c.spins, c.spins_before)
+}
+
+/// Whether `st`, in window points, is the stroke that the host shows as `s`.
+@budget(max_heap_allocs: 0)
+priv fn Spin.is_stroke(s: ui.engine.Spin, st: ui.engine.StrokeInst) -> bool {
+    let p = std.simd.f32x4.to_array(st.ctrl)
+    let e = std.simd.f32x4.to_array(st.end_w)
+    let ink = std.simd.f16x4.to_array(st.ink)
+    let is_arc = std.simd.u32x4.to_array(st.meta)[3u64] & 0xFFu32 == ui.engine.STROKE_ARC
+    is_arc == (s.kind != SPIN_RUNS) && p[0u64] == s.at[0u64] && p[1u64] == s.at[1u64] && e[2u64] == s.half_w
+        && (if is_arc { e[0u64] == s.at[2u64] } else { p[2u64] == s.at[2u64] && p[3u64] == s.at[3u64] && e[0u64] == s.at[4u64] && e[1u64] == s.at[5u64] })
+        && ink[0u64].to_f32() == s.ink[0u64] && ink[1u64].to_f32() == s.ink[1u64] && ink[2u64].to_f32() == s.ink[2u64] && ink[3u64].to_f32() == s.ink[3u64]
+}
+
+/// Makes the strokes that the host shows invisible: taking them out would move all that follows them.
+@budget(max_heap_allocs: 0)
+priv fn hide_spins(mut c: ui.engine.ShellCore) {
+    let none = (0.0f32).to_f16()
+    for i in 0u64..c.fb.strokes.len() {
+        let st = c.fb.strokes[i]
+        for s in c.spins {
+            if s.is_stroke(st) { c.fb.strokes[i] = ui.engine.StrokeInst { ink: std.simd.f16x4.from_array([none, none, none, none]), ..st } }
+        }
+    }
+}
+
+/// `SYS_SPINS`: 17 words each, the 64 bits of `period_ns` last, the low half first.
+pub fn sys_encode_spins(spins: Vec<ui.engine.Spin>, mut m: Vec<u8>) {
+    m.clear()
+    for s in spins {
+        sys_put_u32(mut m, s.kind)
+        for v in s.at { sys_put_f32(mut m, v) }
+        sys_put_f32(mut m, s.half_w)
+        for v in s.ink { sys_put_f32(mut m, v) }
+        for v in [s.rate, s.part, s.gone] { sys_put_f32(mut m, v) }
+        sys_put_u32(mut m, (s.period_ns & 0xFFFF_FFFFu64).to_u32())
+        sys_put_u32(mut m, (s.period_ns >> 32u64).to_u32())
+    }
+}

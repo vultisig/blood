@@ -184,8 +184,10 @@ test "each drift moves its stroke as a function of the absolute time" {
     assert turned[0u64] == still[0u64] && turned[1u64] == still[1u64]
     let line_spun = ui.canvas.drifted(wire, ui.canvas.Drift.Spin { rad_per_s: 1.0 }, 250000000u64)
     assert std.simd.f32x4.to_array(line_spun.ctrl)[2u64] == std.simd.f32x4.to_array(wire.ctrl)[2u64]
-    let ring = arc_of(ui.canvas.drifted(c.strokes[2u64], ui.canvas.Drift.Fill { period_ns: 2000000000u64 }, 500000000u64))
-    assert ring[0u64].to_f32() == 0.0 && (ring[1u64].to_f32() - 0.25).abs() < 0.002
+    // An arc fills by its angle, which is finer than its window.
+    let filled = ui.canvas.drifted(c.strokes[2u64], ui.canvas.Drift.Fill { period_ns: 2000000000u64 }, 500000000u64)
+    let ring = std.simd.f32x4.to_array(filled.ctrl)
+    assert ring[2u64] == -2.356 && (ring[3u64] + 1.178).abs() < 0.002 && arc_of(filled)[1u64].to_f32() == 1.0
     let ink = std.simd.f16x4.to_array(c.strokes[3u64].ink)
     let dim = std.simd.f16x4.to_array(ui.canvas.drifted(c.strokes[3u64], ui.canvas.Drift.Breathe { period_ns: 1000000000u64, low: 0.2 }, 500000000u64).ink)
     let full = std.simd.f16x4.to_array(ui.canvas.drifted(c.strokes[3u64], ui.canvas.Drift.Breathe { period_ns: 1000000000u64, low: 0.2 }, 0u64).ink)
@@ -599,6 +601,20 @@ test "P0-UI-4: static canvas does not force 120 Hz repaints; clipped/overlay/fad
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, clip_canvas_draw)
     ui.dispatch_with(mut w, mut app, ClipCanvasMsg.ToggleFade, clip_canvas_draw, clip_canvas_on)
     warm_clip_overlay(mut w, mut app, mut sh, mut fb, 16_666_667u64)
+}
+
+test "strokes that slide follow one another from where each begins" {
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 100.0, 100.0), 0u64)
+    for s0 in [0.0f32, 0.25, 0.5] {
+        c.line(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(100.0, 0.0), ui.canvas.StrokeStyle { ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0), s0, s1: s0 + 0.25 })
+    }
+    // Four fifths of a round take the head from one end to the other, and the last the tail.
+    for (t, heads) in [(0u64, [0.0f32, 0.25, 0.5]), (400_000_000u64, [0.5f32, 0.75, 1.0]), (1_000_000_000u64, [0.0f32, 0.25, 0.5])] {
+        for i in 0u64..3u64 {
+            let at = arc_of(ui.canvas.drifted(c.strokes[i], ui.canvas.Drift.Slide { period_ns: 1_000_000_000u64 }, t))
+            assert (at[1u64].to_f32() - heads[i]).abs() < 0.002
+        }
+    }
 }
 
 test "Drift.Slide clamps window to [0, 1] and Drift.Spin handles extreme speeds without freezing" {
@@ -1524,4 +1540,25 @@ test "Ctx.dropped counts strokes and triangles past their caps and resets on beg
 
     context.begin()
     assert context.dropped() == 0u64
+}
+
+test "a slow Drift.Fill shows another ring at every refresh" {
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 40.0, 40.0), 0u64)
+    c.ring(ui.canvas.Pt.new(20.0, 20.0), 16.0, 0.0, 4.7124, 0.5, ui.canvas.StrokeStyle { width: 4.0, ink: ui.Color.srgb(232u8, 184u8, 64u8, 1.0) })
+    for period_ns in [30_000_000_000u64, 1_000_000_000u64] {
+        let was: f32 = -1.0
+        // The last second of a cycle, where a number tells the least.
+        for i in 1u64..120u64 {
+            let t = period_ns - 1_000_000_000u64 + i * 8_333_333u64
+            let now = ui.canvas.drifted(c.strokes[0u64], ui.canvas.Drift.Fill { period_ns }, t)
+            let a = std.simd.f32x4.to_array(now.ctrl)
+            assert a[2u64] == 0.0 && a[3u64] > was
+            was = a[3u64]
+            let want = (t.to_f64() / period_ns.to_f64()).to_f32() * 4.7124 * 0.5
+            assert (a[3u64] - want).abs() * 16.0 < 0.01 && std.simd.f16x4.to_array(now.arc)[1u64].to_f32() == 1.0
+        }
+    }
+    // At its beginning it is a dot, not nothing: an arc without a sweep would cover the whole circle.
+    let begun = std.simd.f32x4.to_array(ui.canvas.drifted(c.strokes[0u64], ui.canvas.Drift.Fill { period_ns: 1_000_000_000u64 }, 0u64).ctrl)
+    assert begun[3u64] > begun[2u64] && begun[3u64] < 0.001
 }

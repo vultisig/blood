@@ -11,8 +11,9 @@ namespace ui.app
 priv enum HostVisibility {
     Hidden
     Visible
-    /// Set after macOS `EV_QUIT` under `ClosePolicy.Ask`, where `windowWillClose:` orders the
-    /// window out while `applicationShouldTerminate:` leaves it visible; next diff reconciles both.
+    /// Set after a macOS single-window `EV_QUIT` (`mods == 0`) under `ClosePolicy.Ask` or
+    /// `Shell.on_close`: `windowShouldClose:` leaves it visible while the `windowWillClose:`
+    /// fallback orders it out; next diff reconciles both.
     Unknown
 }
 
@@ -33,6 +34,9 @@ pub struct WindowSlot<WinId, Msg> {
     priv last_info: Option<ui.WindowInfo> = .None
     priv hidden_by_user: bool = false
     priv applied_origin: Option<ui.app.Point> = .None
+    priv pace: ui.FramePacer = ui.FramePacer.new()
+    /// A frame for the window's transaction that nobody took has had its one more.
+    priv followed: bool = false
 }
 
 priv struct LiveFd {
@@ -110,6 +114,8 @@ pub enum TurnPump<Msg> {
     Draw { pub slot: u64 }
     On { pub slot: Option<u64>, pub msg: Msg }
     ShellChange { pub slot: u64, pub info: ui.WindowInfo }
+    /// `Runner.sh` holds a `SystemEvent`: run `shell`, then `Runner.finish_shell_system`.
+    ShellSystem
 }
 
 priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
@@ -167,26 +173,85 @@ priv fn slot_wants_display_link<Msg>(session: ui.Session<Msg>) -> bool {
     session.scene.wants_frame_now()
 }
 
-@budget(max_heap_allocs: 0)
-priv fn slot_needs_disarm<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>) -> bool {
-    lw.sh.needs_active_disarm(slot_wants_display_link(lw.session))
+/// The parts of the runner's state that decide about display links in this turn.
+@derive(Copy)
+priv struct Pace {
+    /// Frames follow the display link (`Runner.set_paced`).
+    on: bool = false
+    /// `Shell.each_frame` is declared: the front window's link runs whatever moves.
+    each: Option<u64> = .None
+    now_ns: u64 = 0u64
 }
 
-priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, kind: ui.engine.FrameKind) needs { ui.WindowHost } {
-    let active = slot_wants_display_link(lw.session)
-    if !(kind is ui.engine.FrameKind.Idle) || lw.sh.has_pending_submit() || lw.sh.needs_active_disarm(active) {
+@budget(max_heap_allocs: 0)
+priv fn pace_of<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> Pace {
+    Pace { on: r.paced, each: if r.sh.frame_msg is .Some(_) { front_slot(r) } else { .None }, now_ns: r.host_clock_ns }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_moves<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>, ix: u64, pace: Pace) -> bool {
+    slot_wants_display_link(lw.session) || pace.each == .Some(ix)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_link<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>, ix: u64, pace: Pace) -> bool {
+    slot_moves(lw, ix, pace) || (pace.on && lw.pace.lingers(pace.now_ns))
+}
+
+/// Whether the window needs an `.Idle` present: its link should start or stop, or text that motion
+/// left between pixels should settle.
+@budget(max_heap_allocs: 0)
+priv fn slot_needs_idle<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>, ix: u64, pace: Pace) -> bool {
+    lw.sh.needs_active_disarm(slot_link(lw, ix, pace))
+        || (pace.each == .Some(ix) && lw.sh.is_open() && !lw.sh.link_on())
+        || (lw.sh.is_open() && lw.sh.core.text_unsettled() && !slot_moves(lw, ix, pace))
+}
+
+/// Whether the window's work waits for the display's next tick (`ui.FramePacer`).
+@budget(max_heap_allocs: 0)
+priv fn slot_holds<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>, pace: Pace) -> bool {
+    pace.on && !lw.opened_this_turn && !lw.pending_reveal && lw.pace.holds(lw.sh.link_on(), pace.now_ns)
+}
+
+/// Whether the slot has work of a key's, which is done though its frame waits.
+priv fn slot_hurries<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>) -> bool {
+    lw.pace.hurries() && lw.session.has_work()
+}
+
+priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, ix: u64, pace: Pace, kind: ui.engine.FrameKind) needs { ui.WindowHost } {
+    lw.pace.stepped()
+    lw.session.scene.eph.spins_out = lw.sh.core.spins_out
+    lw.session.scene.eph.counts_due = lw.sh.core.counts.due()
+    // Both, as each turn draws into the other one.
+    lw.session.scene.slab.v.host_alerts = lw.sh.core.takes_alerts
+    lw.session.scene.draft.host_alerts = lw.sh.core.takes_alerts
+    // The encoded frame stays pending; the next one joins it. The poll tells the host the focus.
+    if slot_holds(lw, pace) { return }
+    let real = !(kind is ui.engine.FrameKind.Idle) || lw.sh.has_pending_submit()
+    if real || slot_needs_idle(lw, ix, pace) {
+        let moving = slot_moves(lw, ix, pace)
+        if real { lw.pace.presented(lw.sh.link_on(), moving, pace.now_ns) }
+        let active = moving || (pace.on && lw.pace.lingers(pace.now_ns))
         let bytes = lw.session.scene.slab.v.decl.bytes.view_of()
         let sync = (!(kind is ui.engine.FrameKind.Idle) && lw.session.scene.surfaces_changed())
             || (lw.sh.core.pending_onscreen.pending && lw.sh.core.pending_onscreen.sync_surfaces)
         let flags = if sync { ui.PRESENT_SYNC_TX } else { 0u64 }
         // `Cmds.after` timers wake via poll timeout + synthetic `EV_TICK`, not the display link.
-        let _ = lw.sh.flush_with_anim(bytes, kind, active, active, flags)
+        lw.sh.frames.clock(lw.session.scene.now_ns)
+        let _ = lw.sh.flush_with_anim(bytes, kind, active, moving, flags)
+        // A frame that goes with the window's transaction can overtake those before it, and the last of
+        // them would stay on the display. One more, in the queue behind them, puts it right.
+        // Where nobody took this one, as without a display, it waits on and is followed once only.
+        let unsent = sync && lw.sh.core.pending_onscreen.sync_surfaces
+        if sync && !(unsent && lw.followed) { lw.session.scene.pending = lw.session.scene.pending.join(.Paint) }
+        lw.followed = unsent
     }
     if lw.pending_reveal && kind_visible(lw.spec.kind) && !lw.sh.has_pending_submit() {
         lw.sh.set_visible(true)
         lw.pending_reveal = false
         lw.host_vis = .Visible
     }
+    lw.sh.frames.leave()
 }
 
 priv fn apply_panel_origin<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, pt: ui.app.Point) needs { ui.WindowHost } {
@@ -194,8 +259,13 @@ priv fn apply_panel_origin<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, pt
     lw.applied_origin = if lw.sh.set_panel_origin(pt.x, pt.y) { .Some(pt) } else { .None }
 }
 
+/// How much the window moves: what the app wants, and no more than the system does.
+fn move_as_asked<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, want: ui.MotionPref) {
+    lw.session.set_motion(if lw.sh.core.still && want is .Full { ui.MotionPref.Reduced } else { want })
+}
+
 priv fn apply_initial_props<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, fonts: ui.app.FontSet) needs { ui.WindowHost } {
-    lw.session.set_motion(lw.spec.motion)
+    move_as_asked(mut lw, lw.spec.motion)
     lw.sh.core.sidebar_w = kind_sidebar_w(lw.spec.kind)
     if lw.spec.screen_share_private {
         let _ = lw.sh.set_screen_share_private(true)
@@ -250,7 +320,7 @@ priv fn diff_window_props<WinId, Msg>(
         lw.session.invalidate()
     }
     if !(lw.spec.motion == spec.motion) {
-        lw.session.set_motion(spec.motion)
+        move_as_asked(mut lw, spec.motion)
     }
     let old_sb = kind_sidebar_w(lw.spec.kind)
     let new_sb = kind_sidebar_w(spec.kind)
@@ -363,8 +433,10 @@ pub struct Runner<WinId, Msg> {
     priv quit_queued: bool = false
     priv carried_closes: Vec<u64> = []
     priv carried_quit_seq: u64 = 0u64
+    priv app_quit: AppQuit = .Idle
     priv carried_changes: Vec<CarriedChange> = []
     priv shell_probe_change: Option<CarriedChange> = .None
+    system: ui.app.SystemState<Msg>
     priv windowless_later: Vec<WindowlessLater<Msg>> = []
     priv windowless_later_floor: u64 = 0u64
     priv next_later_id: u64 = 1u64
@@ -384,6 +456,12 @@ pub struct Runner<WinId, Msg> {
     priv last_now_ns: u64 = 0u64
     priv host_clock_ns: u64 = 0u64
     priv headless: bool = false
+    priv paced: bool = false
+    priv shared_wake: bool = false
+    /// Host time of the last `Shell.each_frame` message.
+    priv each_ns: u64 = 0u64
+    /// A display link ticked in the last poll.
+    priv link_ticked: bool = false
     priv headless_scale: ui.BackingScale = ui.BackingScale.Retina2x
     priv quit_flag: bool = false
     priv quit_req: bool = false
@@ -417,12 +495,21 @@ priv fn new_runner<WinId, Msg>(headless: bool, scale: ui.BackingScale) -> ui.app
         shell_cmd_buf: ui.Cmds.new<Msg>()
         open_errs: []
         headless
+        paced: !headless && std.os.target_os() == OS_MACOS
+        shared_wake: !headless && std.os.target_os() == OS_MACOS
         headless_scale: scale
         ev_buf: std.buf.filled<ui.engine.HostEvent>(PER_WINDOW_EVENT_CAP, z)
         ev_win: []
         carried_wakes: []
+        system: ui.app.SystemState<Msg> { popup_msgs: [], alert_msgs: [], alert_answer: [] }
     }
 }
+
+/// Whether windows present once for each refresh of the display and at no other time while the
+/// display link runs (see `ui.FramePacer`). On by default on macOS, where every tick names the
+/// refresh it is for; elsewhere off, and a frame is presented as soon as there is work.
+@budget(max_heap_allocs: 0)
+pub fn Runner.set_paced<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, on: bool) { r.paced = on }
 
 /// Creates a desktop `Runner` for native windows.
 pub fn Runner.open<WinId, Msg>() -> ui.app.Runner<WinId, Msg> {
@@ -462,6 +549,8 @@ priv fn finish_closed_live_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix
     if sn > r.last_now_ns { r.last_now_ns = sn }
     let seq = r.live[ix].seq
     detach_fds_for_seq(mut r, seq)
+    // The app may live on without this window.
+    r.live[ix].session.scene.wipe_all_texts()
     let _ = vec_remove_opt(mut r.live, ix)
     if r.live.is_empty() {
         r.live_pool.close()
@@ -481,6 +570,7 @@ priv fn prune_closed_live_slots<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
         if r.live[wi].sh.is_open() {
             wi += 1u64
         } else {
+            r.live[wi].session.scene.wipe_all_texts()
             let _ = vec_remove_opt(mut r.live, wi)
         }
     }
@@ -491,6 +581,7 @@ priv fn clear_carried_on_quit<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
     r.carried_changes.clear()
     r.windowless_later.clear()
     r.carried_quit_seq = 0u64
+    r.app_quit = .Idle
     r.windowless_later_floor = 0u64
     r.shell_probe_change = .None
 }
@@ -515,6 +606,7 @@ pub fn Runner.close<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.Win
     }
     prune_closed_live_slots(mut r)
     r.sh.clear()
+    retire_system(mut r)
     r.carried_wakes.clear()
     r.fired_fds.clear()
     r.everies.clear()
@@ -628,7 +720,8 @@ priv fn sync_session_clocks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, sync_n
         // Skip staged drafts so prepare_build_view can reuse the draft built during routing
         // (it requires w.draft.now_ns == w.now_ns).
         if (include_hostless || r.live[i].sh.is_open()) && !r.live[i].session.scene.staged {
-            r.live[i].session.sync_clock(sync_ns)
+            let on_link = r.paced && r.live[i].sh.link_on()
+            r.live[i].session.sync_clock(if on_link { r.live[i].pace.on_grid(sync_ns) } else { sync_ns })
         }
         i += 1u64
     }
@@ -787,6 +880,7 @@ pub fn Runner.find_slot<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: Wi
 /// pass `mut lw.sh` or `mut lw.session.scene.draft` without indexing; pair with `restore_slot`.
 @budget(max_heap_allocs: 0)
 pub fn Runner.take_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) -> Option<ui.app.WindowSlot<WinId, Msg>> {
+    if ix < r.live.len() { r.live[ix].sh.frames.enter(.Draw) }
     vec_swap_remove_opt(mut r.live, ix)
 }
 
@@ -794,6 +888,7 @@ pub fn Runner.take_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) -
 /// preserving the original slot ordering.
 pub fn Runner.restore_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64, move lw: ui.app.WindowSlot<WinId, Msg>) {
     let tail = r.live.len()
+    lw.sh.frames.leave()
     r.live.push(move lw)
     if ix < tail { r.live.swap(ix, tail) }
 }
@@ -941,6 +1036,8 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
                         has_change: decl_has_change
                         last_info: .None
                     }
+                    lw.session.scene.slab.v.host_alerts = lw.sh.core.takes_alerts
+                    lw.session.scene.draft.host_alerts = lw.sh.core.takes_alerts
                     copy_bytes(shell_title_slice(r.sh, di), mut lw.title_bytes)
                     apply_initial_props(mut lw, r.fonts)
                     if position_first {
@@ -958,18 +1055,25 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
         di += 1u64
     }
     if r.live.len() > 0u64 || (r.sh.quit_msg is .None) { r.quit_fired = false }
+    restore_frames(mut r)
 }
 
 priv fn advance_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    let pace = pace_of(r)
     while r.cur_slot < r.live.len() {
         let ix = r.cur_slot
         if !r.live[ix].session.has_work() && !r.live[ix].opened_this_turn && !r.live[ix].sh.has_pending_submit() {
-            if slot_needs_disarm(r.live[ix]) {
-                present_slot(mut r.live[ix], ui.engine.FrameKind.Idle)
+            if slot_needs_idle(r.live[ix], ix, pace) {
+                present_slot(mut r.live[ix], ix, pace, ui.engine.FrameKind.Idle)
             }
             r.cur_slot += 1u64
             continue
         }
+        if slot_holds(r.live[ix], pace) && !slot_hurries(r.live[ix]) {
+            r.cur_slot += 1u64
+            continue
+        }
+        r.live[ix].sh.frames.enter(.Layout)
         ui.engine.sync_field_clipboard_out(mut r.live[ix].session.scene, r.live[ix].sh.host_handle())
         let ht = r.live[ix].session.scene.slab.laid.begin_host(r.live[ix].sh)
         ui.prepare_host_measure_window(mut r.live[ix].session.scene, ht)
@@ -986,7 +1090,7 @@ priv fn advance_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.Tur
         r.live[ix].session.scene.slab.laid.end_host()
         r.live[ix].session.dirty = false
         r.live[ix].opened_this_turn = false
-        present_slot(mut r.live[ix], kind)
+        present_slot(mut r.live[ix], ix, pace, kind)
         if r.live[ix].session.quit() { r.quit_flag = true }
         r.cur_slot += 1u64
     }
@@ -999,7 +1103,28 @@ pub fn Runner.begin_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app
     r.shell_then_step = false
     r.cur_slot = 0u64
     r.phase = .Stepping
+    if has_open_host(r) { catch_up_clocks(mut r, ui.WindowHost.now_ns(), false) }
     advance_step(mut r)
+}
+
+/// Less than a refresh at 240 Hz: shorter callbacks leave the clock of the frame as it is.
+priv const LATE_UPDATE_NS: u64 = 4_000_000u64
+
+/// Brings the windows' clocks up to `now` when `update` took so long that a refresh or more has
+/// passed since they were set: else motion stands still for one more frame, and then jumps.
+@budget(max_heap_allocs: 0)
+priv fn catch_up_clocks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, now: u64, include_hostless: bool) {
+    if now < r.host_clock_ns + LATE_UPDATE_NS { return }
+    note_host_now(mut r, now)
+    let i: u64 = 0u64
+    while i < r.live.len() {
+        if include_hostless || r.live[i].sh.is_open() {
+            let on_link = r.paced && r.live[i].sh.link_on()
+            // A draft drawn for the old time is drawn again.
+            r.live[i].session.sync_clock(if on_link { r.live[i].pace.on_grid(now) } else { now })
+        }
+        i += 1u64
+    }
 }
 
 /// Internal turn-machine step 3b: finishes the current window's `draw` and advances to the next.
@@ -1014,13 +1139,15 @@ pub fn Runner.after_step_draw<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> u
         return .Draw { slot: ix }
     }
     r.measure_passes = 0u8
+    r.live[ix].sh.frames.enter(.Layout)
     ui.swap_draw_target(mut r.live[ix].session.scene)
     ui.step_end_draw(mut r.live[ix].session.scene, r.step_ctx.kind)
     let kind = ui.engine.step_finish_host(mut r.live[ix].session.scene, mut r.live[ix].sh, r.step_text, r.step_ctx)
     r.live[ix].session.scene.slab.laid.end_host()
     r.live[ix].session.dirty = false
     r.live[ix].opened_this_turn = false
-    present_slot(mut r.live[ix], kind)
+    let pace = pace_of(r)
+    present_slot(mut r.live[ix], ix, pace, kind)
     if r.live[ix].session.quit() { r.quit_flag = true }
     r.cur_slot += 1u64
     r.phase = .Stepping
@@ -1236,18 +1363,22 @@ priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
         r.idle_wait_ms
     }
     // Cap multi-window wait so secondary windows without a shared wake queue do not stall indefinitely.
-    if r.live.len() > 1u64 && cap > ui.app.ACTIVE_WAIT_MS {
+    // On macOS one event queue serves every window, so a second one costs no wakeups at rest.
+    if r.live.len() > 1u64 && !r.shared_wake && cap > ui.app.ACTIVE_WAIT_MS {
         cap = ui.app.ACTIVE_WAIT_MS
     }
     let best = ui.Wakeup.wait_ms(r.sh.wakeup(), r.now_ns(), cap)
+    let pace = pace_of(r)
     let i: u64 = 0u64
     while i < r.live.len() {
         if r.live[i].session.has_work() || r.live[i].sh.has_pending_submit() {
-            return 0u64
+            if !slot_holds(r.live[i], pace) || slot_hurries(r.live[i]) { return 0u64 }
+            let hold = r.live[i].pace.hold_ms(pace.now_ns)
+            if hold < best { best = hold }
         }
         // Active animations/scrolls/drift wait for the next host display-link EV_TICK; do not
         // busy-spin with wait_ms = 0 when the session itself has no pending work.
-        if (r.live[i].session.scene.wants_frame_now() || slot_needs_disarm(r.live[i])) && ui.app.ACTIVE_WAIT_MS < best {
+        if (r.live[i].session.scene.wants_frame_now() || r.live[i].sh.link_on() || slot_needs_idle(r.live[i], i, pace)) && ui.app.ACTIVE_WAIT_MS < best {
             best = ui.app.ACTIVE_WAIT_MS
         }
         if r.live[i].session.scene.next_deadline_ns() is .Some(deadline_ns) {
@@ -1799,6 +1930,7 @@ priv fn commit_inflight_shell<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
         .Close { .. } => ()
         .Quit => {
             r.quit_queued = false
+            r.app_quit = .Idle
             r.quit_fired = true
             r.carried_quit_seq = 0u64
         }
@@ -1833,28 +1965,50 @@ priv fn queue_on_quit_once<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Ms
     false
 }
 
-priv fn handle_quit_request<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, allow_exit: bool) -> bool {
-    match r.quit_policy {
-        .Explicit => false
-        .LastWindowClosed => {
-            if r.sh.quit_msg is .Some(_) {
-                let _ = queue_on_quit_once(mut r)
-                false
-            } else if allow_exit {
-                r.quit_flag = true
-                true
-            } else {
-                false
-            }
+@derive(Copy, Eq)
+priv enum AppQuit {
+    Idle
+    Queued
+    Carried
+}
+
+@derive(Copy, Eq)
+priv enum QuitSource {
+    LastWindow
+    SoleAsk
+    App
+}
+
+priv fn finish_quit_route<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> {
+    commit_all_carried_wakes(mut r)
+    clear_pending_shell(mut r)
+    r.quit_queued = false
+    clear_carried_on_quit(mut r)
+    r.phase = .Idle
+    .Done
+}
+
+priv fn handle_quit_request<WinId, Msg: std.Clone>(
+    mut r: ui.app.Runner<WinId, Msg>,
+    source: QuitSource,
+) -> bool {
+    if (r.quit_policy is .Explicit) && !(source is .App) { return false }
+    if r.sh.quit_msg is .Some(_) {
+        let queued = queue_on_quit_once(mut r)
+        if (queued || r.quit_queued) && (source is .App) {
+            r.app_quit = .Queued
         }
-        .Ask => {
-            if r.sh.quit_msg is .Some(_) {
-                let _ = queue_on_quit_once(mut r)
-                false
-            } else {
-                r.quit_req = true
-                false
-            }
+        return false
+    }
+    match r.quit_policy {
+        .LastWindowClosed => {
+            if source is .SoleAsk { return false }
+            r.quit_flag = true
+            true
+        }
+        .Explicit | .Ask => {
+            r.quit_req = true
+            false
         }
     }
 }
@@ -1867,6 +2021,15 @@ priv fn advance_shell<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>) ->
                 if r.quit_flag {
                     r.phase = .Idle
                     return .Done
+                }
+                if r.system.begin_probe(mut r.sh) {
+                    r.phase = .ShellProbe
+                    return .ShellSystem
+                }
+                let answer = r.system.take_answer()
+                if move answer is .Some(msg) {
+                    r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .None, msg: move msg })
+                    continue
                 }
                 if r.shell_then_step && !r.shell_dirty {
                     r.shell_then_step = false
@@ -1957,17 +2120,32 @@ priv fn finish_routing<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.R
     sync_open_clocks(mut r)
     queue_carried_closes(mut r)
     queue_carried_wakes(mut r)
-    if r.carried_quit_seq != 0u64 {
+    if r.app_quit is .Carried {
+        r.app_quit = .Idle
+        r.carried_quit_seq = 0u64
+        if !r.quit_flag && handle_quit_request(mut r, .App) {
+            return finish_quit_route(mut r)
+        }
+    } else if r.carried_quit_seq != 0u64 {
         r.carried_quit_seq = 0u64
         let _ = queue_on_quit_once(mut r)
     }
     if !r.quit_flag {
+        poll_system(mut r)
+        let ix: u64 = 0u64
+        while ix < r.live.len() {
+            send_drop_verdict(mut r, ix)
+            ix += 1u64
+        }
+        r.system.drag_over.clear()
+        r.system.drag_gone.clear()
         let _ = prune_carried_changes(mut r)
         queue_carried_changes(mut r)
         queue_window_changes(mut r)
         let now = r.now_ns()
         queue_due_windowless_later(mut r, now)
         fire_due_shell_timers(mut r, now)
+        queue_each_frame(mut r, now)
     }
     r.shell_then_step = false
     advance_shell(mut r)
@@ -1982,13 +2160,20 @@ priv fn pump_to_turn<Msg>(slot: u64, move p: ui.engine.Pump<Msg>) -> ui.app.Turn
 }
 
 priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
-    while r.ev_i < r.ev_n {
-        let ev = r.ev_buf.get(r.ev_i)
-        let seq = r.ev_win[r.ev_i]
-        r.ev_i += 1u64
+    loop {
+        let .Some((seq, ev)) = next_routed(mut r) else { break }
         if ev.t_ns > r.last_now_ns { r.last_now_ns = ev.t_ns }
         if ev.kind == ui.app.FD_WAKE_EVENT_KIND {
             carry_fd_wake(mut r, seq, ev.a)
+            continue
+        }
+        if ev.kind == ui.engine.EV_SYSTEM { continue }
+        if ev.kind == ui.engine.EV_QUIT && (ev.mods & ui.QUIT_APP) != 0u32 {
+            // App-level quit fans out to every live window; route once past on_close and
+            // ClosePolicy, even if the carrying window closed earlier in this batch.
+            if handle_quit_request(mut r, .App) {
+                return finish_quit_route(mut r)
+            }
             continue
         }
         // Match polled event by monotonic window sequence id (safe across removals mid-batch).
@@ -2013,12 +2198,8 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
                     if close_live_slot(mut r, ix) {
                         mark_closed_by_user(mut r, wid)
                         if r.live.len() == 0u64 {
-                            if handle_quit_request(mut r, true) {
-                                commit_all_carried_wakes(mut r)
-                                clear_pending_shell(mut r)
-                                clear_carried_on_quit(mut r)
-                                r.phase = .Idle
-                                return .Done
+                            if handle_quit_request(mut r, .LastWindow) {
+                                return finish_quit_route(mut r)
                             }
                         }
                     }
@@ -2031,12 +2212,14 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
                 }
                 .Ask => {
                     if std.os.target_os() == OS_MACOS && !r.headless {
-                        // AppKit posts EV_QUIT from both windowWillClose: (ordered out) and
-                        // applicationShouldTerminate: (still visible); next diff reconciles both.
+                        // Single-window EV_QUIT comes from windowShouldClose: (still visible) or
+                        // the windowWillClose: fallback (ordered out); next diff reconciles both.
                         r.live[ix].host_vis = .Unknown
                         r.live[ix].pending_reveal = false
                     }
-                    if r.live.len() == 1u64 && (r.quit_policy is .Ask) { let _ = handle_quit_request(mut r, false) }
+                    if r.live.len() == 1u64 && (r.quit_policy is .Ask) {
+                        let _ = handle_quit_request(mut r, .SoleAsk)
+                    }
                 }
             }
             continue
@@ -2044,15 +2227,22 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
         if ev.kind != ui.engine.EV_TICK && ev.t_ns == 0u64 && r.live[ix].sh.is_open() && r.host_clock_ns > 0u64 && !has_older_pending_tick(r, seq, r.host_clock_ns) {
             ev = ui.engine.HostEvent { t_ns: r.host_clock_ns, ..ev }
         }
+        if r.paced && ev.kind == ui.engine.EV_TICK {
+            ev = ui.engine.HostEvent { t_ns: r.live[ix].pace.admit(ev.t_ns, r.live[ix].session.now_ns()), ..ev }
+        }
         if !r.live[ix].session.accepts_tick(ev) { continue }
         if ev.kind == ui.engine.EV_FOCUS {
             r.live[ix].focused = true
             queue_window_change_for(mut r, ix)
-        } else if ev.kind == ui.engine.EV_BLUR {
+        } else if ev.kind == ui.engine.EV_BLUR && ev.mods != ui.engine.BLUR_POINTER {
             r.live[ix].focused = false
             queue_window_change_for(mut r, ix)
         }
+        r.live[ix].sh.frames.enter(.Update)
+        note_drag(mut r, seq, ev)
         let (rd, pump) = ui.engine.RouteDriver.begin_step(mut r.live[ix].sh, ev, mut r.live[ix].session.scene)
+        r.live[ix].sh.frames.leave()
+        if ev.kind == ui.engine.EV_MOVE && r.live[ix].session.scene.eph.drag is .Some(_) { r.system.moved = seq }
         if !(pump is .Done) {
             r.route = move rd
             r.cur_slot = ix
@@ -2128,6 +2318,68 @@ priv fn latest_due_at_or_before<Msg>(later: Vec<ui.engine.Later<Msg>>, eff_now: 
     best
 }
 
+/// Whether the work that `ev` causes may wait for the display's next tick: input that comes in
+/// streams, and other threads' wakes. A key, text, a button or a menu choice may move the keyboard
+/// focus, and the host learns from the step after it where the next key goes.
+@budget(max_heap_allocs: 0)
+priv fn waits_for_tick(ev: ui.engine.HostEvent) -> bool {
+    ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_SCROLL || ev.kind == ui.app.FD_WAKE_EVENT_KIND
+        || (ev.kind == ui.engine.EV_DROP && (ev.mods & 3u32) == ui.engine.DROP_OVER)
+}
+
+/// Tells the pacers of the display's ticks among the first `polled_n` events, and of what
+/// must not wait for one, before any is routed. Ticks made up for timers come after these.
+@budget(max_heap_allocs: 0)
+priv fn note_ticks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, polled_n: u64, now: u64) {
+    r.link_ticked = false
+    let hurry = false
+    let k: u64 = 0u64
+    while k < polled_n {
+        let ev = r.ev_buf.get(k)
+        if ev.kind == ui.engine.EV_TICK {
+            if find_live_seq(r, r.ev_win[k]) is .Some(ix) {
+                r.live[ix].pace.tick(ev.t_ns, now)
+                r.link_ticked = true
+            }
+        } else if ev.kind == ui.engine.EV_RESIZE {
+            if find_live_seq(r, r.ev_win[k]) is .Some(ix) { r.live[ix].pace.resized() }
+        } else if !waits_for_tick(ev) { hurry = true }
+        k += 1u64
+    }
+    // Covered, a window gets no refreshes: an arc that the host has been told of would stay in Blood's
+    // last frame under the host's own. One frame without it is drawn all the same.
+    let j: u64 = 0u64
+    while j < r.live.len() {
+        if r.live[j].sh.core.spins_beside_still() && r.live[j].pace.silent(r.live[j].sh.link_on(), now) {
+            r.live[j].sh.core.spins_beside = ui.engine.SPINS_BESIDE
+            r.live[j].session.scene.pending = r.live[j].session.scene.pending.join(.Paint)
+        }
+        if r.live[j].sh.core.counts.beside_still() && r.live[j].pace.silent(r.live[j].sh.link_on(), now) {
+            r.live[j].sh.core.counts.beside = ui.engine.SPINS_BESIDE
+            r.live[j].session.scene.pending = r.live[j].session.scene.pending.join(.Paint)
+        }
+        j += 1u64
+    }
+    // A key in one window may change another, or move the focus there.
+    let i: u64 = 0u64
+    while hurry && i < r.live.len() {
+        r.live[i].pace.hurry()
+        i += 1u64
+    }
+}
+
+/// Sends the message of `Shell.each_frame` once for the display's tick, or where none came for
+/// `ACTIVE_WAIT_MS`, as on a host without a display link, once for that time.
+priv fn queue_each_frame<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, now: u64) {
+    let .Some(m) = r.sh.frame_msg else { r.each_ns = 0u64; return }
+    let ticked = r.link_ticked
+    r.link_ticked = false
+    if !ticked && r.each_ns != 0u64 && now < r.each_ns + ui.app.ACTIVE_WAIT_MS * 1_000_000u64 { return }
+    r.each_ns = now
+    let msg = r.sh.msgs[m].clone()
+    r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .None, msg: move msg })
+}
+
 priv fn queue_due_timer_ticks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, host_now: u64, polled_n: u64, include_hostless: bool) {
     note_host_now(mut r, host_now)
     let wi: u64 = 0u64
@@ -2167,6 +2419,7 @@ priv fn queue_due_timer_ticks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, host
 pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
     r.fired_fds.clear()
     r.quit_req = false
+    reconcile_system(mut r)
     let use_host_clock = has_open_host(r) || r.live.len() == 0u64
     if !(r.carried_quit_seq != 0u64 && r.live.len() == 1u64 && r.live[0u64].seq == r.carried_quit_seq && (r.quit_policy is .Ask) && (kind_close_policy(r.live[0u64].spec.kind) is .Ask) && (live_close_msg_idx(r, 0u64) is .None) && !(r.sh.quit_msg is .None)) {
         r.carried_quit_seq = 0u64
@@ -2174,7 +2427,9 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
     let has_carried_wakes = prune_carried_wakes(mut r)
     let has_carried_closes = prune_carried_closes(mut r)
     let has_carried_changes = prune_carried_changes(mut r)
-    if r.ev_i < r.ev_n || has_carried_wakes || has_carried_closes || r.carried_quit_seq != 0u64 || has_carried_changes {
+    let has_carried_quit = r.carried_quit_seq != 0u64 || (r.app_quit is .Carried)
+    let has_carried = has_carried_wakes || has_carried_closes || has_carried_changes
+    if r.ev_i < r.ev_n || has_carried || has_carried_quit {
         // Drain unread tail from an aborted turn before any new blocking poll. Keep
         // wake_now_flag intact so a saturated prior poll still polls with wait_ms = 0 next.
         if use_host_clock { let _ = sample_host_clock(mut r) }
@@ -2263,6 +2518,7 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
     if use_host_clock {
         let polled_n = r.ev_n
         let post_now = sample_host_clock(mut r)
+        note_ticks(mut r, polled_n, post_now)
         queue_due_timer_ticks(mut r, post_now, polled_n, false)
     }
     r.phase = .Routing
@@ -2278,7 +2534,9 @@ pub fn Runner.after_route_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: 
     let ix = r.cur_slot
     let rd0 = move r.route
     r.route = ui.engine.RouteDriver.idle()
+    r.live[ix].sh.frames.enter(.Update)
     let (rd, pump) = ui.engine.RouteDriver.after_step_draw(move rd0, mut r.live[ix].sh, mut r.live[ix].session.scene)
+    r.live[ix].sh.frames.leave()
     if !(pump is .Done) {
         r.route = move rd
         return pump_to_turn(ix, move pump)
@@ -2310,6 +2568,7 @@ pub fn Runner.after_route_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: 
 /// delivery on `.Done`; stale entries whose `fd` no longer matches a live registration are
 /// pruned at the start of `poll_and_begin_route`.
 pub fn Runner.abort_turn<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    r.system.undo_probe(mut r.sh)
     let _ = r.sh.finish_probe()
     if r.shell_commit is .Close { seq } {
         carry_close_seq(mut r, seq)
@@ -2321,7 +2580,9 @@ pub fn Runner.abort_turn<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
         }
         pi += 1u64
     }
-    if r.live.len() == 1u64 && (r.quit_policy is .Ask) {
+    if r.app_quit is .Queued {
+        r.app_quit = .Carried
+    } else if !(r.app_quit is .Carried) && r.live.len() == 1u64 && (r.quit_policy is .Ask) {
         if r.shell_commit is .Quit { r.carried_quit_seq = r.live[0u64].seq }
         let qi: u64 = 0u64
         while qi < r.pending_shell.len() {
@@ -2458,6 +2719,16 @@ pub fn Runner.finish_shell_change<WinId: std.Copy, Msg>(mut r: ui.app.Runner<Win
     advance_shell(mut r)
 }
 
+/// Takes the message `Shell.on_system` gave for the event of `TurnPump.ShellSystem`, if any.
+pub fn Runner.finish_shell_system<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+    r.phase = .Shell
+    let reply = r.sh.finish_probe()
+    if move reply is .Some(msg) {
+        r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .None, msg: move msg })
+    }
+    advance_shell(mut r)
+}
+
 pub fn Runner.end_on_pump<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64, move sink: ui.Cmds<Msg>) -> ui.app.TurnPump<Msg> {
     r.end_on(slot, move sink)
     r.invalidate_others(slot)
@@ -2534,7 +2805,10 @@ pub fn Runner.end_windowless_on<WinId: std.Copy, Msg>(mut r: ui.app.Runner<WinId
 
 priv fn after_shell_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
     if r.cur_slot >= r.live.len() {
-        if r.shell_commit is .Quit { r.quit_queued = false }
+        if r.shell_commit is .Quit {
+            r.quit_queued = false
+            r.app_quit = .Idle
+        }
         r.shell_commit = .None
         r.shell_on_window = false
         r.shell_input = ui.engine.InputDriver.idle()
@@ -2587,12 +2861,14 @@ pub fn Runner.after_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app
 
 /// Takes the reusable `Cmds<Msg>` sink for `slot` right before invoking `on`.
 pub fn Runner.begin_on<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64) -> ui.Cmds<Msg> {
+    r.live[slot].sh.frames.enter(.Update)
     ui.dispatch_prepare(mut r.live[slot].session.scene)
 }
 
 /// Commits `sink` for `slot` right after invoking `on` (preparing `draft` for the follow-up draw).
 pub fn Runner.end_on<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: u64, move sink: ui.Cmds<Msg>) {
     ui.dispatch_commit(mut r.live[slot].session.scene, move sink)
+    r.live[slot].sh.frames.leave()
 }
 
 /// Internal to `@inline` `Runner.send`: returns `(slot, cmd_floor)` or `None` if closed.
@@ -2697,13 +2973,15 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
         if shell_mode != 0u8 {
             let mode = shell_mode
             shell_mode = 0u8
-            if mode == 3u8 { r.sh.begin_change_probe(r.slot_id(probe_slot), probe_info) } else { r.sh.clear() }
+            if mode == 3u8 { r.sh.begin_change_probe(r.slot_id(probe_slot), probe_info) } else if mode == 1u8 { r.sh.clear() }
             shell(state, mut r.sh)
             if mode == 1u8 {
                 r.reconcile_windows()
                 pump = r.begin_pre_shell()
             } else if mode == 3u8 {
                 pump = r.finish_shell_change(probe_slot, probe_info)
+            } else {
+                pump = r.finish_shell_system()
             }
         }
         match move pump {
@@ -2755,6 +3033,10 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
                 probe_slot = slot
                 probe_info = info
                 shell_mode = 3u8
+                pump = .Done
+            }
+            .ShellSystem => {
+                shell_mode = 4u8
                 pump = .Done
             }
         }
@@ -2819,7 +3101,7 @@ pub fn run<S, Msg: std.Clone + std.Storable>(
                     on(mut s, move msg, mut sink)
                     pump = r.end_on_any(slot, move sink)
                 }
-                .ShellChange { .. } => {
+                .ShellChange { .. } | .ShellSystem => {
                     pump = .Done
                 }
             }

@@ -28,6 +28,8 @@ pub struct View<Msg> {
     priv simple_fields: ui.engine.SimpleFieldBook = ui.engine.SimpleFieldBook {}
     /// The numbers `View.spring` keeps moving. Only one of a scene's two views holds any.
     springs: ui.engine.SpringBook = ui.engine.SpringBook {}
+    /// The pages of `View.pages_back` and what taking each back sends.
+    backs: Vec<ui.engine.Back<Msg>> = []
     msgs: Vec<Msg>
     fields: Vec<ui.engine.FieldBinding>
     field_stops: Vec<ui.authority.GlyphStop>
@@ -67,6 +69,8 @@ pub struct View<Msg> {
     reads_hover: bool = false
     /// Set when `draw` called `View.measure_bytes` or `View.measure_text` on non-empty text.
     reads_measure: bool = false
+    /// How many of `decl.bytes` the declaration made; what rich editors draw comes behind them.
+    rich_from: u64 = std.u64.MAX
     /// Set when a `View.measure_*` call during this draw missed the live host cache and fell back.
     priv measure_miss: bool = false
     /// `measure.font_epoch` recorded when this draw began.
@@ -83,6 +87,8 @@ pub struct View<Msg> {
     priv memo_uncached: bool = false
     /// Process-unique nonzero token stamped on `ui.Group` handles for this view and draw/scope.
     priv group_gen: u64 = 0u64
+    /// The desktop shows `ui.app.Shell.alert` itself, so `View.alert` draws nothing.
+    host_alerts: bool = false
 }
 
 @budget(max_heap_allocs: 0)
@@ -165,11 +171,12 @@ pub fn View.begin<Msg>(mut v: ui.View<Msg>) {
     v.springs.begin()
     v.decl.clear()
     v.msgs.clear()
+    v.backs.clear()
     v.fields.clear()
     v.field_stops.clear()
-    v.request = .None
+    v.drop_request()
     v.drag_request = .None
-    v.input_request = .None
+    v.drop_input_request()
     v.input_reply = 0u8
     v.is_probe = false
     v.probe_prune = .Off
@@ -184,6 +191,7 @@ pub fn View.begin<Msg>(mut v: ui.View<Msg>) {
     v.scopes.clear()
     v.hover_trail.clear()
     v.hovered = ui.Id.none()
+    v.rich_from = std.u64.MAX
     v.reads_viewport = false
     v.reads_hover = false
     v.reads_measure = false
@@ -599,7 +607,7 @@ priv fn put_id_styled<Msg>(mut v: ui.View<Msg>, id: ui.Id, kind: ui.engine.Kind,
     v.decl.text_at.push(v.decl.bytes.len().to_u32())
     v.decl.text_len.push(text.len.to_u32())
     v.decl.font.push(font)
-    std.buf.push_str(mut v.decl.bytes.items, text)
+    ui.engine.put_drawn(mut v.decl.bytes, text)
     v.edit_gen = v.edit_gen.wrapping_add(1u64)
     v.last_closed = ix.to_u32()
     ix.to_u32()
@@ -1042,12 +1050,14 @@ priv fn clear_scope_routes(
     start_keys: u64,
     start_marks: u64,
     start_shares: u64,
+    start_turns: u64,
     start_sprung: u64,
 ) {
     for i in start_nodes..d.msg.len() { d.msg[i] = .None }
     if d.keys.len() > start_keys { d.keys.truncate(start_keys) }
     if d.marks.len() > start_marks { d.marks.truncate(start_marks) }
     if d.shares.len() > start_shares { d.shares.truncate(start_shares) }
+    if d.turns.len() > start_turns { d.turns.truncate(start_turns) }
     if d.sprung.len() > start_sprung { d.sprung.truncate(start_sprung) }
 }
 
@@ -1117,10 +1127,34 @@ priv fn clone_field_request(req: Option<ui.engine.FieldRequest>) -> Option<ui.en
     }
 }
 
+/// Texts on their way are overwritten where they end: what is freed as it is stays in the memory.
+fn View.drop_request<Msg>(mut v: View<Msg>) {
+    wipe_field_request(std.mem.replace(mut v.request, .None))
+}
+priv fn wipe_field_request(move old: Option<ui.engine.FieldRequest>) { if old is .Some(r) { std.text.zeroize(mut r.change.text) } }
+
+fn View.drop_input_request<Msg>(mut v: View<Msg>) {
+    wipe_input_request(std.mem.replace(mut v.input_request, .None))
+}
+priv fn wipe_input_request(move old: Option<ui.engine.InputRequest>) { if old is .Some(r) { wipe_input_kind(mut r.event.kind) } }
+
+priv fn wipe_input_kind(mut k: ui.InputKind) {
+    let old = std.mem.replace(mut k, .Mods)
+    match move old {
+        .Text { text } => { let t = move text; std.text.zeroize(mut t) }
+        .Composing { text, .. } => { let t = move text; std.text.zeroize(mut t) }
+        _ => ()
+    }
+}
+
 priv fn clone_input_kind(k: ui.InputKind) -> ui.InputKind {
     match k {
         .Text { text } => .Text { text: text.clone() }
         .Composing { text, caret } => .Composing { text: text.clone(), caret }
+        .FilesDropped { paths } => .FilesDropped { paths: paths.clone() }
+        .PicturesDropped { pictures } => .PicturesDropped { pictures: pictures.clone() }
+        .ItemOver { item } => .ItemOver { item: item.clone() }
+        .ItemDropped { item } => .ItemDropped { item: item.clone() }
         _ => k
     }
 }
@@ -1195,6 +1229,7 @@ priv fn scope_enter<Msg, Child>(mut v: ui.View<Msg>, key: str, start_open: u64, 
         measure_fill_rev: v.measure_fill_rev
         edit_gen: v.edit_gen
         memo_uncached: true
+        host_alerts: v.host_alerts
         group_gen: next_group_gen()
     }
 }
@@ -1258,6 +1293,7 @@ priv fn scope_rollback<Msg>(
     start_keys: u64,
     start_marks: u64,
     start_shares: u64,
+    start_turns: u64,
     start_sprung: u64,
     start_fields: u64,
     start_stops: u64,
@@ -1273,12 +1309,14 @@ priv fn scope_rollback<Msg>(
     saved_input_reply: u8,
     saved_last_closed: u32,
 ) {
-    clear_scope_routes(mut v.decl, start_nodes, start_keys, start_marks, start_shares, start_sprung)
+    clear_scope_routes(mut v.decl, start_nodes, start_keys, start_marks, start_shares, start_turns, start_sprung)
     if v.msgs.len() > msg_base { v.msgs.truncate(msg_base) }
     if v.fields.len() > start_fields { v.fields.truncate(start_fields) }
     if v.field_stops.len() > start_stops { v.field_stops.truncate(start_stops) }
     if !had_reply {
         v.reply = .None
+        v.drop_request()
+        v.drop_input_request()
         v.request = move saved_request
         v.drag_request = saved_drag_request
         v.input_request = move saved_input_request
@@ -1299,6 +1337,7 @@ priv fn scope_restore_abort<Msg, Child>(
     start_keys: u64,
     start_marks: u64,
     start_shares: u64,
+    start_turns: u64,
     start_sprung: u64,
     start_fields: u64,
     start_stops: u64,
@@ -1321,7 +1360,7 @@ priv fn scope_restore_abort<Msg, Child>(
         || child.drag_request is .Some(_) || v.drag_request is .Some(_)
         || child.input_request is .Some(_) || v.input_request is .Some(_)
     scope_restore_buffers<Msg, Child>(mut v, mut child, start_nodes, start_open, start_scopes, saved_ord, had_reply, true)
-    scope_rollback<Msg>(mut v, start_nodes, start_keys, start_marks, start_shares, start_sprung, start_fields, start_stops, msg_base, sf_snap, sp_snap, had_reply, was_probe, saved_consumed, move saved_request, saved_drag_request, move saved_input_request, saved_input_reply, saved_last_closed)
+    scope_rollback<Msg>(mut v, start_nodes, start_keys, start_marks, start_shares, start_turns, start_sprung, start_fields, start_stops, msg_base, sf_snap, sp_snap, had_reply, was_probe, saved_consumed, move saved_request, saved_drag_request, move saved_input_request, saved_input_reply, saved_last_closed)
 }
 
 /// Runs `body` against a child `View<Child>` backed by `v`'s own declaration and field buffers
@@ -1350,6 +1389,7 @@ pub fn View.scope<Msg, Child>(
     let start_keys = v.decl.keys.len()
     let start_marks = v.decl.marks.len()
     let start_shares = v.decl.shares.len()
+    let start_turns = v.decl.turns.len()
     let start_sprung = v.decl.sprung.len()
     let start_fields = v.fields.len()
     let start_stops = v.field_stops.len()
@@ -1376,9 +1416,9 @@ pub fn View.scope<Msg, Child>(
             let restore_request = std.mem.replace(mut saved_request, .None)
             let restore_input = std.mem.replace(mut saved_input_request, .None)
             if !restored {
-                scope_restore_abort<Msg, Child>(mut v, mut child, start_nodes, start_keys, start_marks, start_shares, start_sprung, start_fields, start_stops, start_open, start_scopes, saved_ord, msg_base, sf_snap, sp_snap, had_reply, entry_probe, saved_consumed, move restore_request, saved_drag_request, move restore_input, saved_input_reply, saved_last_closed)
+                scope_restore_abort<Msg, Child>(mut v, mut child, start_nodes, start_keys, start_marks, start_shares, start_turns, start_sprung, start_fields, start_stops, start_open, start_scopes, saved_ord, msg_base, sf_snap, sp_snap, had_reply, entry_probe, saved_consumed, move restore_request, saved_drag_request, move restore_input, saved_input_reply, saved_last_closed)
             } else {
-                scope_rollback<Msg>(mut v, start_nodes, start_keys, start_marks, start_shares, start_sprung, start_fields, start_stops, msg_base, sf_snap, sp_snap, had_reply, was_probe, saved_consumed, move restore_request, saved_drag_request, move restore_input, saved_input_reply, saved_last_closed)
+                scope_rollback<Msg>(mut v, start_nodes, start_keys, start_marks, start_shares, start_turns, start_sprung, start_fields, start_stops, msg_base, sf_snap, sp_snap, had_reply, was_probe, saved_consumed, move restore_request, saved_drag_request, move restore_input, saved_input_reply, saved_last_closed)
             }
         }
     }
@@ -1434,6 +1474,8 @@ pub fn View.scope<Msg, Child>(
     if child_last_closed != ui.NO_NODE && child_last_closed.to_u64() >= start_nodes {
         v.last_closed = child_last_closed
     }
+    wipe_field_request(std.mem.replace(mut saved_request, .None))
+    wipe_input_request(std.mem.replace(mut saved_input_request, .None))
     committed = true
 }
 
@@ -1620,6 +1662,9 @@ pub struct DragEvent {
     pub dx: f32
     pub dy: f32
     pub rect: ui.Rect
+    /// The pointer was more than 4 pt from its press at some time, or let go when the control was no
+    /// longer under it. An `End` without it is what would have been a click (`View.on_pull`).
+    pub pulled: bool = false
 }
 
 /// Horizontal pointer position normalized to `[0.0, 1.0]` across `ev.rect.w`.
@@ -1650,7 +1695,9 @@ pub fn DragEvent.ratio_y(ev: ui.DragEvent) -> f32 {
 /// While pressed, `send` receives `Start`, `Move` (even outside the control), `End`, and `Cancel`
 /// events carrying logical coordinates and the control's presented rect at press time. Returning
 /// `.Some(msg)` dispatches `msg`; returning `.None` leaves app state untouched. Releasing a
-/// dragged control suppresses its pointer click message (keyboard `Activate` still fires it).
+/// dragged control suppresses its pointer click message, even if the pointer never moved (keyboard
+/// `Activate` still fires it): a slider's press has already set its value. For a control that is
+/// clicked and can also be dragged away, use `View.on_pull`.
 /// If called more than once on the same node, the first handler wins (unlike `View.on_click`).
 /// Pair drag-only nodes with `on_click` or `key` bindings for keyboard accessibility.
 /// During scratch drag probes, container `body` closures outside this target's ancestor path
@@ -1661,6 +1708,24 @@ pub fn View.on_drag<Msg>(mut v: ui.View<Msg>, send: |ui.DragEvent| -> Option<Msg
     if ui.engine.mark_draggable_last(mut v) {
         if ui.engine.take_drag_event(mut v) is .Some(ev) {
             if send(ev) is .Some(msg) { v.reply = .Some(move msg) }
+        }
+    }
+}
+
+/// As `View.on_drag`, for a control that is clicked and can also be pulled away, such as a file's row.
+/// Until the pointer is more than 4 pt from where it was pressed, `send` hears nothing; released
+/// there, on the control, the control's own message is sent, as by a click without a drag handler.
+/// After that `send` hears `Move`, `End` and `Cancel`, never `Start`, and no click follows. Call it
+/// after the button or `View.on_click` whose message it keeps. A control without a message sends none.
+@inline
+pub fn View.on_pull<Msg: std.Clone>(mut v: ui.View<Msg>, send: |ui.DragEvent| -> Option<Msg>) {
+    if ui.engine.mark_draggable_last(mut v) {
+        if ui.engine.take_drag_event(mut v) is .Some(ev) {
+            if ev.pulled {
+                if send(ev) is .Some(msg) { v.reply = .Some(move msg) }
+            } else if ev.kind is .End {
+                v.reply = ui.engine.last_scoped_msg(v)
+            }
         }
     }
 }
@@ -1713,10 +1778,32 @@ pub enum InputKind {
     Text { text: str }
     /// Active IME composition text while this node holds keyboard focus; empty `text` clears composition, and `caret` is the byte offset.
     Composing { text: str, caret: u64 }
+    /// Files from another program are held over the node; answer `.Take` or `.Send` to accept them
+    /// here, which the desktop shows at the pointer. `.Pass` offers them to the handler below.
+    FilesOver
+    /// The files this node accepted moved elsewhere or the drag was given up. Comes after the
+    /// `FilesOver` of the next node.
+    FilesLeave
+    /// Files dropped on the node, as absolute paths.
+    FilesDropped { paths: Vec<str> }
+    /// Like `FilesOver`, for pictures that are no files, such as one from a web page. Moving away
+    /// is `FilesLeave` for these too.
+    PicturesOver
+    /// Pictures dropped on the node. Read them with `Picture.with_bytes`, or `forget` them.
+    PicturesDropped { pictures: Vec<ui.Picture> }
+    /// The item the app carries (`ui.app.Shell.carry`) is held over the node; answered like `FilesOver`.
+    ItemOver { item: str }
+    /// The item this node accepted moved elsewhere, or the drag was given up.
+    ItemLeave
+    /// The item was let go over the node.
+    ItemDropped { item: str }
     /// This node gained keyboard focus.
     Focus
     /// This node lost keyboard focus.
     Blur
+    /// A screen reader wants row `row` (from 0) of the list this node is or holds in view:
+    /// scroll there (`VList.reveal`) and reply `.Send`.
+    RevealRow { row: u64 }
 }
 
 /// Snapshot of one input event delivered to `View.on_input`.
@@ -1826,6 +1913,23 @@ pub struct FieldBinding {
     pub follow_caret: bool = false
     /// Smooth unanimated docked IME height steps (0.5 < |step| <= 80 dp) while focused.
     pub smooth_ime_step: bool = false
+    /// Set by `View.secret_field`: the field shows dots and its characters go to this text.
+    secret: Option<ui.SecretText> = .None
+    /// The text is shown, so that the caret may go by its words.
+    by_word: bool = false
+    /// To select from and copy, not to edit (`View.secret_lines`): the app is told nothing of it.
+    held: bool = false
+    /// Of several lines (`View.secret_editor`), each this high; 0 for one line. `secret` knows its rows.
+    row_h: f32 = 0.0
+    /// The width of a character.
+    cell: f32 = 0.0
+    /// Where `Decl.bytes` has as many plain bytes as the text, for its runs to stand in.
+    secret_at: u32 = 0u32
+    /// The host keeps [[ui.engine.RUN_SECRET]] out of its caches, so that a run may be longer than one
+    /// character.
+    whole: bool = false
+    /// Set by `View.rich_editor`: the text, which the declaration does not hold.
+    rich: Option<ui.RichText> = .None
 }
 
 /// Whether a declared field is edited by `Scene` (`View.field` / `View.text_field`) or by a
@@ -1904,6 +2008,18 @@ fn is_input_handler_node(d: ui.engine.Decl, node: u64) -> bool {
     has_node_mark(d, node, .InputHandler)
 }
 
+/// Whether `View.no_tab_stop` was said of `id`.
+@budget(max_heap_allocs: 0)
+fn is_no_tab_stop(d: ui.engine.Decl, id: ui.Id) -> bool {
+    let .Some(node) = d.find(id) else { return false }
+    let at = mark_lower_bound(d, node)
+    while at < d.marks.len() && d.marks[at].node == node {
+        if d.marks[at].extra == MARK_NO_TAB { return true }
+        at += 1u64
+    }
+    false
+}
+
 /// Inserts `m` into `d.marks` preserving non-decreasing `node` preorder (O(1) fast path when
 /// appending at the back, keeping declaration order among marks on the same `node`).
 pub fn insert_mark_sorted(mut d: ui.engine.Decl, m: ui.engine.Mark) {
@@ -1945,6 +2061,13 @@ pub fn mark_draggable_last<Msg>(mut v: ui.View<Msg>) -> bool {
     v.decl.has_routes = true
     v.memo_edit(ix)
     true
+}
+
+/// The click message of the target scoped node in `v`.
+pub fn last_scoped_msg<Msg: std.Clone>(v: ui.View<Msg>) -> Option<Msg> {
+    let .Some(node) = ui.last_scoped_node(v) else { return .None }
+    let .Some(at) = v.decl.msg[node.to_u64()] else { return .None }
+    .Some(v.msgs[at.to_u64()].clone())
 }
 
 /// Consumes `v.drag_request` if it targets the current scoped node in `v`.
@@ -2410,7 +2533,7 @@ priv fn declare_field_with_hint<Msg>(mut v: View<Msg>, key: str, label: str, hin
         put_id_styled(mut v, id, .Button, w, h, 0.0, .None, text, font, style_slot)
     }
     let at = v.decl.bytes.len().to_u32()
-    std.buf.push_str(mut v.decl.bytes.items, label)
+    ui.engine.put_drawn(mut v.decl.bytes, label)
     let value_len = text.len.to_u32()
     v.decl.marks.push(ui.engine.Mark {
         node, multiline_field: kind is .MultiLine, field_label: .Some((at, label.len().to_u32()))
@@ -2510,6 +2633,372 @@ priv fn text_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.Te
 pub fn View.text_field<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.TextField, spec: ui.FieldSpec, send: |move ui.FieldChange| -> Msg) {
     let emitted = text_field_declare(mut v, key, label, f, spec)
     if emitted is .Some(change) { v.reply = .Some(send(move change)) }
+}
+
+priv fn secret_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, reveal: bool, spec: ui.FieldSpec) -> Option<ui.FieldChange> {
+    let f = t.dots()
+    f.read_only = !t.is_live()
+    let emitted = text_field_declare(mut v, key, label, f, spec)
+    let last = v.fields.len() - 1
+    v.fields[last].secret = .Some(t)
+    v.describe_secure_field(label)
+    v.fields[last].by_word = reveal
+    if reveal && !t.is_empty() { reveal_field(mut v, last, t, resolve_field_slot_font(v.decl, spec).1) }
+    emitted
+}
+
+/// Lays `t` out along the line of field `ix`. A host with a caret map shapes the whole line, kerning
+/// and all, keeps nothing of it, and gets it as one run. Elsewhere the text caches of the host would
+/// keep such a run, so each character is one of its own, at its own width.
+priv fn reveal_field<Msg>(mut v: View<Msg>, ix: u64, t: ui.SecretText, font: ui.Font) {
+    let node = v.fields[ix].node
+    let first = v.field_stops.len()
+    v.reads_measure = true
+    let line = v.measure.secret_line(t, font.effective_pt(), font.measure_key())
+    match move line {
+        .At { x } => {
+            let widest: f32 = 0.0
+            for k in 0u64..x.len() {
+                v.field_stops.push(ui.authority.GlyphStop { byte: k * ui.SECRET_DOT_LEN, x: x[k] })
+                widest = std.f32.max(widest, x[k])
+            }
+            reveal_run(mut v, t, node, 0u32, t.len().to_u32(), 0.0, widest)
+        }
+        // Drawn once more before it is shown, with the host's answer.
+        .Pending => {
+            v.measure_miss = true
+            let w = font.effective_pt() * 0.6
+            let n = t.count()
+            for k in 0u64..n + 1u64 { v.field_stops.push(ui.authority.GlyphStop { byte: k * ui.SECRET_DOT_LEN, x: k.to_f32() * w }) }
+            reveal_run(mut v, t, node, 0u32, t.len().to_u32(), 0.0, n.to_f32() * w)
+        }
+        .Refused => {
+            let x: f32 = 0.0
+            let from = 0u32
+            v.field_stops.push(ui.authority.GlyphStop { byte: 0u64, x: 0.0 })
+            for (len, w) in measure_secret(mut v, t, font) {
+                reveal_run(mut v, t, node, from, len, x, w)
+                from += len
+                x += w
+                let k = v.field_stops.len() - first
+                v.field_stops.push(ui.authority.GlyphStop { byte: k * ui.SECRET_DOT_LEN, x })
+            }
+        }
+    }
+    v.fields[ix].first_stop = first.to_u32()
+    v.fields[ix].stop_count = (v.field_stops.len() - first).to_u32()
+}
+
+/// `len` bytes of `t` from `from`, `x` points along the line of the field `node`.
+priv fn reveal_run<Msg>(mut v: View<Msg>, t: ui.SecretText, node: u32, from: u32, len: u32, x: f32, w: f32) {
+    let at = v.decl.bytes.len().to_u32()
+    ui.engine.put_drawn(mut v.decl.bytes, secret_filler(len))
+    v.decl.secrets.push(ui.engine.SecretRun { at, len, from, text: t, field: node, x, w })
+}
+
+/// Length and width of each character of `t`. The measuring cache keeps what it is asked for, one
+/// after the other, so it is asked for every printable ASCII character in order first, and for
+/// the others sorted: what it holds then says nothing about the order they stand in.
+fn measure_secret<Msg>(mut v: View<Msg>, t: ui.SecretText, font: ui.Font) -> Vec<(u32, f32)> {
+    let one: [u8; 1] = [32u8]
+    for c in 32u8..127u8 { one[0] = c; let _ = v.measure_bytes(one, font) }
+    // Where each character is, and the longer ones once more, sorted.
+    let spans: Vec<(u64, u64)> = []
+    let others: Vec<(u64, u64)> = []
+    let _ = t.with_bytes(|b: [u8]| {
+        let at = 0u64
+        while at < b.len {
+            let next = ui.next_utf8_cluster(b, at, b.len)
+            spans.push((at, next))
+            if next - at > 1u64 {
+                let k = others.len()
+                others.push((at, next))
+                while k > 0u64 && secret_before(b, (at, next), others[k - 1u64]) {
+                    others[k] = others[k - 1u64]
+                    k -= 1u64
+                }
+                others[k] = (at, next)
+            }
+            at = next
+        }
+    })
+    for o in others { let _ = measure_secret_span(mut v, t, o, font) }
+    let out: Vec<(u32, f32)> = []
+    for p in spans { out.push(((p.1 - p.0).to_u32(), measure_secret_span(mut v, t, p, font))) }
+    out
+}
+
+/// The width of one character of `t`, by way of an array that is wiped.
+priv fn measure_secret_span<Msg>(mut v: View<Msg>, t: ui.SecretText, p: (u64, u64), font: ui.Font) -> f32 {
+    let n = p.1 - p.0
+    // Longer than any emoji: whatever it is, give it an emoji's place.
+    if n > 64u64 { return font.effective_pt() * 1.3 }
+    let buf: [u8; 64] = [0u8; 64]
+    let _ = t.with_bytes(|b: [u8]| { if p.1 <= b.len { for k in 0u64..n { buf[k] = b[p.0 + k] } } })
+    let all: [u8] = buf
+    let w = v.measure_bytes(all[0u64..n], font)
+    std.mem.volatile_zero(mut buf)
+    w
+}
+
+/// Whether the bytes of span `x` sort before those of `y`.
+priv fn secret_before(b: [u8], x: (u64, u64), y: (u64, u64)) -> bool {
+    let i = 0u64
+    while x.0 + i < x.1 && y.0 + i < y.1 {
+        if b[x.0 + i] != b[y.0 + i] { return b[x.0 + i] < b[y.0 + i] }
+        i += 1u64
+    }
+    x.1 - x.0 < y.1 - y.0
+}
+
+/// A single-line field for a password or another secret, bound to `t`. It shows a dot for each
+/// character, or with `reveal` the characters; `send`'s change carries dots in either case, so a
+/// message never holds the text. Pass it to [[SecretText.apply_change]].
+///
+/// While it has the focus and the window is key, the Mac host turns on secure keyboard input and
+/// keeps the input method, autocorrection and composition out. Paste works, undo does not, and
+/// copy and cut only while it is revealed and [[Secrets.let_copy]] allows it. A screen reader is told that it is a secure field, and gets no value and no length. All
+/// of this holds while it is revealed too.
+@inline
+pub fn View.secret_field<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, reveal: bool, spec: ui.FieldSpec, send: |move ui.FieldChange| -> Msg) {
+    let emitted = secret_field_declare(mut v, key, label, t, reveal, spec)
+    if emitted is .Some(change) { v.reply = .Some(send(move change)) }
+}
+
+/// How [[View.secret_editor]] is set.
+@derive(Copy)
+pub struct SecretEditorSpec {
+    /// The whole field's width in points: where the lines wrap depends on it.
+    width: f32
+    /// Colors and padding. The font is `font`, not the style's.
+    style: ui.StyleId = ui.StyleId.none()
+    /// Must be a monospaced face.
+    font: ui.Font = ui.Font { scale: 1.0, face: ui.FACE_MONO }
+    /// It is at least this many lines high, and as high as its text.
+    min_rows: u64 = 3u64
+    /// A text of one row makes the field no wider than itself. `width` is then the most it takes.
+    hug: bool = false
+}
+
+/// A field of several lines for a private key or another secret, bound to `t`. It always shows the
+/// text: keep it off the screen until the person asks to see it. Everything else is as in
+/// [[View.secret_field]], but Enter and paste put in line breaks. Lines wrap at a space where there
+/// is one. It grows with its text; put it in a `v.scroll` for a limit, and the caret stays in view.
+/// Without a scroll of a fixed height its own height tells how many lines there are, also to
+/// programs that read the window as a screen reader does.
+@inline
+pub fn View.secret_editor<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.SecretEditorSpec, send: |move ui.FieldChange| -> Msg) {
+    let emitted = secret_editor_declare(mut v, key, label, t, spec, std.os.macos())
+    if emitted is .Some(change) { v.reply = .Some(send(move change)) }
+}
+
+/// Shows a secret of several lines as [[View.secret_editor]] sets it, to read and not to edit: it takes
+/// no keys that change it. Where [[Secrets.let_copy]] allows copies a person can select in it with the
+/// mouse and copy; elsewhere it takes no focus. Tab passes it by. A screen reader is told `label`, and with `spoken` the text itself. Only the
+/// rows in view are drawn, from the store. Not recorded in an enclosing memo.
+pub fn View.secret_lines<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.SecretEditorSpec, spoken: bool = false) {
+    secret_lines_declare(mut v, key, label, t, spec, spoken, std.os.macos())
+}
+
+fn secret_lines_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.SecretEditorSpec, spoken: bool, whole: bool) {
+    v.memo.recording = .None
+    v.memo_poisoned = true
+    let _ = secret_rows_declare(mut v, key, label, t, spec, whole, true)
+    let f = v.fields[v.fields.len() - 1u64]
+    // Not a field to a screen reader: a text with a name.
+    let last = v.decl.marks.len() - 1u64
+    while last > 0u64 && v.decl.marks[last].field_label is .None { last -= 1u64 }
+    let name = v.decl.marks[last].field_label
+    v.decl.marks[last] = ui.engine.Mark {
+        node: f.node, secret_label: name, secret: .Some(t), secret_rev: t.rev()
+        flags: ui.SECURE, value_at: f.secret_at, value_len: if spoken { t.len().to_u32() } else { 0u32 }
+    }
+    v.no_tab_stop()
+}
+
+fn secret_editor_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.SecretEditorSpec, whole: bool) -> Option<ui.FieldChange> {
+    let emitted = secret_rows_declare(mut v, key, label, t, spec, whole, false)
+    v.describe_secure_field(label)
+    emitted
+}
+
+priv fn secret_rows_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.SecretEditorSpec, whole: bool, read_only: bool) -> Option<ui.FieldChange> {
+    let slot = resolve_style_slot(v.decl, spec.style)
+    // What the layout takes off for the padding, which is not none where the style has none.
+    let inside = ui.engine.button_text_rect(ui.Rect.new(0.0, 0.0, 1000.0, 1000.0), v.decl.styles[slot.to_u64()].pad)
+    let one = v.measure_text("0", spec.font)
+    let cell = if one > 0.0 { one } else { spec.font.effective_pt() * 0.62 }
+    let row_h = std.f32.ceil(spec.font.effective_pt() * 1.35)
+    // The caret takes 1.5 points at the end of a full row.
+    let room = ui.nonneg_f32(spec.width - (1000.0 - inside.w) - 1.5)
+    let set = t.set_rows(std.num.max<f32>(room / cell, 1.0).to_u32())
+    let rows = std.num.max<u64>(set, spec.min_rows)
+    let width = if spec.hug && set == 1u64 { std.num.min<f32>(t.place(t.count()).1.to_f32() * cell + (1000.0 - inside.w) + 1.5, spec.width) } else { spec.width }
+    let held = read_only && t.copy_ms() > 0u64
+    let f = t.dots()
+    f.read_only = (read_only && !held) || !t.is_live()
+    let field = ui.FieldSpec { w: .Fixed { pt: width }, h: .Fixed { pt: rows.to_f32() * row_h + (1000.0 - inside.h) }, font: .Some(spec.font), style: spec.style }
+    let emitted = text_field_declare(mut v, key, label, f, field)
+    let last = v.fields.len() - 1u64
+    let node = v.fields[last].node
+    if !f.value.is_empty() {
+        // The dots are for the caret alone. As the node's text they would be measured, all of them:
+        // it keeps one, which the rows take the place of (`place_secret_rows`).
+        v.decl.text_len[node.to_u64()] = ui.SECRET_DOT_LEN.to_u32()
+        v.fields[last].secret_at = v.decl.bytes.len().to_u32()
+        ui.engine.put_drawn(mut v.decl.bytes, secret_filler(t.len().to_u32()))
+    }
+    v.fields[last].secret = .Some(t)
+    v.fields[last].by_word = true
+    v.fields[last].held = held
+    v.fields[last].row_h = row_h
+    v.fields[last].cell = cell
+    v.fields[last].whole = whole
+    // The whole height would tell other programs how many rows there are.
+    push_extra_mark(mut v, ui.engine.MARK_IN_VIEW, 0u8, std.f32.to_bits(row_h), std.f32.to_bits(v.vh), 0u32)
+    emitted
+}
+
+/// How [[View.rich_editor]] is set.
+@derive(Copy)
+pub struct RichSpec {
+    /// The whole editor's width in points: where the lines wrap depends on it.
+    width: f32
+    /// Letters that no look speaks of.
+    base: ui.RichBase
+    /// Background, and the padding around the text: a click in it goes to the text beside it.
+    style: ui.StyleId = ui.StyleId.none()
+    caret: Option<ui.Color> = .None
+    selection: Option<ui.Color> = .None
+    /// At least this high: the page's height, for an editor that fills it.
+    min_h: f32 = 0.0
+    read_only: bool = false
+}
+
+/// An editor of many lines whose letters look different, bound to `t`. Put it in a `v.scroll`: it is as
+/// high as its text, only the rows in view are drawn, and the caret stays in view. In `update` hand the
+/// change to [[RichText.apply_change]]. Not recorded in an enclosing memo.
+@inline
+pub fn View.rich_editor<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.RichText, spec: ui.RichSpec, send: |move ui.FieldChange| -> Msg) {
+    let emitted = rich_editor_declare(mut v, key, label, t, spec)
+    if emitted is .Some(change) { v.reply = .Some(send(move change)) }
+}
+
+fn rich_editor_declare<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.RichText, spec: ui.RichSpec) -> Option<ui.FieldChange> {
+    v.memo.recording = .None
+    v.memo_poisoned = true
+    let slot = resolve_style_slot(v.decl, spec.style)
+    let inside = ui.engine.button_text_rect(ui.Rect.new(0.0, 0.0, 1000.0, 1000.0), v.decl.styles[slot.to_u64()].pad)
+    // All of it, as a text view has it: the caret behind a full row stands in the padding.
+    let room = ui.nonneg_f32(spec.width - (1000.0 - inside.w))
+    v.reads_measure = true
+    let fonts = v.measure.handle ^ v.measure.font_epoch.wrapping_mul(std.hash.FNV_PRIME)
+    let (rev, sel, len, h) = (0u64, ui.FieldSelection {}, 0u64, 0.0f32)
+    t.tell(|mut s: RichBook| {
+        s.fit(room, spec.base, fonts)
+        s.caret_ink = spec.caret
+        s.selection_ink = spec.selection
+        rev = s.rev
+        sel = s.sel
+        len = s.text.len()
+        h = s.height()
+    })
+    let f = ui.TextField { read_only: spec.read_only || !t.is_live(), rev, selection: sel }
+    let high = std.f32.max(h + (1000.0 - inside.h), spec.min_h)
+    declare_field_with_hint(mut v, key, label, "", .Fixed { pt: spec.width }, .Fixed { pt: high }, ui.Font.sized(spec.base.size, ui.FACE_REGULAR), slot,
+        "", sel, rev, .SingleLine, f.read_only, .Scene)
+    let last = v.fields.len() - 1u64
+    v.fields[last].rich = .Some(t)
+    v.decl.areas.push(ui.engine.RichArea { id: v.fields[last].id, text: t })
+    v.fields[last].value_len = len.to_u32()
+    v.fields[last].row_h = std.f32.ceil(spec.base.size * 1.2)
+    v.fields[last].cell = spec.min_h
+    if v.request is .Some(_) { return take_field_change(mut v, f) }
+    .None
+}
+
+/// How [[View.secret_text]] sets a secret.
+@derive(Copy)
+pub struct SecretTextSpec {
+    /// Colors and padding of each character. The font is `font`, not the style's.
+    style: ui.StyleId = ui.StyleId.none()
+    /// Must be a monospaced face: every character gets the same width.
+    font: ui.Font = ui.Font { scale: 1.0, face: ui.FACE_MONO }
+    /// Characters in one line; `0` keeps them all in one.
+    per_row: u64 = 0u64
+    /// Hands the text itself to the screen reader. Without it only `label` is read.
+    spoken: bool = false
+}
+
+/// Shows the secret `t`, for as long as `draw` declares it.
+///
+/// Each character is a run of its own, so the system's text caches never see two of them
+/// together. The declaration holds dots; the host gets the characters in a buffer that is wiped
+/// when its call returns. Not recorded in an enclosing memo.
+pub fn View.secret_text<Msg>(mut v: View<Msg>, key: str, label: str, t: ui.SecretText, spec: ui.SecretTextSpec) {
+    v.memo.recording = .None
+    v.memo_poisoned = true
+    let lens: Vec<u32> = []
+    let wides: Vec<bool> = []
+    let _ = t.with_bytes(|bytes: [u8]| {
+        let at = 0u64
+        while at < bytes.len {
+            let next = ui.next_utf8_cluster(bytes, at, bytes.len)
+            lens.push((next - at).to_u32())
+            wides.push(ui.utf8_scalar(bytes, at, next).0 >= 0x1100u32)
+            at = next
+        }
+    })
+    let one = v.measure_text("0", spec.font)
+    let cell = if one > 0.0 { one } else { spec.font.effective_pt() * 0.62 }
+    let slot = resolve_style_slot(v.decl, spec.style)
+    let count = lens.len()
+    let per_row = if spec.per_row == 0u64 { std.num.max<u64>(count, 1u64) } else { spec.per_row }
+    let box = v.open_col(key, ui.Box { w: .Hug, h: .Hug, gap: 0.0 })
+    let node = (v.decl.len() - 1u64).to_u32()
+    let label_at = v.decl.bytes.len().to_u32()
+    ui.engine.put_drawn(mut v.decl.bytes, label)
+    let value_at = v.decl.bytes.len().to_u32()
+    if spec.spoken { for n in lens { ui.engine.put_drawn(mut v.decl.bytes, secret_filler(n)) } }
+    let value_len = v.decl.bytes.len().to_u32() - value_at
+    v.decl.marks.push(ui.engine.Mark {
+        node, secret_label: .Some((label_at, label.len().to_u32())), secret: .Some(t), secret_rev: t.rev()
+        flags: ui.SECURE, value_at, value_len
+    })
+    let from = 0u32
+    let i = 0u64
+    let row = 0u64
+    while i < count {
+        let line = v.open_row_ix(row, ui.Box { w: .Hug, h: .Hug, gap: 0.0 })
+        let stop = std.num.min<u64>(i + per_row, count)
+        while i < stop {
+            let len = lens[i]
+            let dots = secret_filler(len)
+            let id = scope_id(v).index(i)
+            let w = if wides[i] { cell * 2.0 } else { cell }
+            let glyph = put_id_styled(mut v, id, .Text, .Fixed { pt: w }, .Hug, 0.0, .None, dots, spec.font, slot)
+            v.decl.marks.push(ui.engine.Mark { node: glyph, decorative: true, flags: 0u8, value_at: 0u32, value_len: 0u32 })
+            v.decl.secrets.push(ui.engine.SecretRun { at: v.decl.text_at[glyph.to_u64()], len, from, text: t })
+            from += len
+            i += 1u64
+        }
+        v.end(move line)
+        row += 1u64
+    }
+    v.end(move box)
+}
+
+/// `len` bytes of dots or, where three do not go into it, of something as plain.
+priv fn secret_filler(len: u32) -> str {
+    let out = ""
+    let left = len
+    std.text.reserve(mut out, len.to_u64())
+    let block = "••••••••••••••••••••••••••••••••"
+    while left >= 96u32 { out.push(block); left -= 96u32 }
+    while left >= 3u32 { out.push("•"); left -= 3u32 }
+    if left == 2u32 { out.push("·") }
+    if left == 1u32 { out.push("*") }
+    out
 }
 
 priv fn take_field_change<Msg>(mut v: View<Msg>, f: ui.TextField) -> Option<ui.FieldChange> {
@@ -2945,6 +3434,11 @@ pub fn View.image_styled<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, imag
 /// A native subview placeholder slot (`WKWebView`, `NSView`, etc.) sized like a leaf. Phase 3
 /// resolves its rect, corner radii, clip, visibility, and overlay layer into `Shown.surfaces`
 /// and emits accessibility role `Role.Embed`.
+///
+/// Inside a `Style.overlay` box (a sheet) the native view lies above everything Blood draws,
+/// other overlays too: leave the slot out while a menu or an alert is to cover it.
+/// It moves, fades and grows with the boxes round it. In a box that fades out (`fade_exit`) it does so
+/// until the end, seen only, if the app leaves its view in the slot; take a view with a secret out at once.
 pub fn View.surface<Msg>(mut v: ui.View<Msg>, key: str, slot_id: u32, w: ui.Sizing, h: ui.Sizing) {
     v.surface_styled(key, slot_id, w, h, ui.StyleId.none())
 }
@@ -3043,6 +3537,26 @@ pub const MARK_TRAVERSAL: u8 = 8u8
 pub const MARK_FOCUS_REQ: u8 = 9u8
 pub const MARK_PANE_TITLE: u8 = 10u8
 pub const MARK_LOCALE: u8 = 11u8
+/// Ours start at 64: `aux0` is a `Role.raw()` that replaces the node's own role.
+pub const MARK_ROLE: u8 = 64u8
+/// A secure field: its label is `field_label`, and no value of any kind leaves the tree.
+pub const MARK_SECURE: u8 = 65u8
+/// The node's spoken name, in place of its text or the name derived from its children.
+pub const MARK_NAME: u8 = 66u8
+/// What activating the node does, said after a pause.
+pub const MARK_HELP: u8 = 67u8
+/// A heading's level, 1 to 6, in `aux0`.
+pub const MARK_LEVEL: u8 = 68u8
+/// One element in place of the container's plain texts, named by them.
+pub const MARK_COMBINE: u8 = 69u8
+/// `ui.ACT_*` bits in `aux0`, from `View.on_action`.
+pub const MARK_ACTIONS: u8 = 70u8
+/// A name for test programs, never spoken.
+pub const MARK_TAG: u8 = 71u8
+/// Only the part of the node in view is told of: a row's height in `aux0`, the window's in `aux1`.
+pub const MARK_IN_VIEW: u8 = 72u8
+/// Tab passes over the node (`View.no_tab_stop`).
+pub const MARK_NO_TAB: u8 = 73u8
 
 /// What `View.describe` said about node `node`: its flags, and a value of `value_len` bytes
 /// of `Decl.bytes` from `value_at`.
@@ -3057,6 +3571,11 @@ pub struct Mark {
     decorative: bool = false
     draggable: bool = false
     input_handler: bool = false
+    /// Set by `View.secret_text`: what a screen reader calls the box, and the text it stands for
+    /// with its revision, since the dots of two secrets may be the same.
+    secret_label: Option<(u32, u32)> = Option.None
+    secret: Option<ui.SecretText> = .None
+    secret_rev: u64 = 0u64
     pub extra: u8 = 0u8
     flags: u8
     value_at: u32
@@ -3102,26 +3621,110 @@ pub fn View.describe_switch<Msg>(mut v: ui.View<Msg>, checked: bool) {
 
 /// Mark the target control as a radio button with its checked state.
 pub fn View.describe_radio<Msg>(mut v: ui.View<Msg>, checked: bool) {
-    let .Some(node) = last_scoped_node(v) else { return }
-    ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
-        node, extra: ui.engine.MARK_RADIO, flags: if checked { ui.CHECKED } else { 0u8 },
-        value_at: 0u32, value_len: 0u32
-    })
-    v.memo_edit(node.to_u64())
+    push_extra_mark(mut v, ui.engine.MARK_RADIO, if checked { ui.CHECKED } else { 0u8 }, 0u32, 0u32, 0u32)
 }
 
 /// Mark the target node as an image with an accessible label (empty keeps its existing label).
 pub fn View.describe_image<Msg>(mut v: ui.View<Msg>, label: str) {
+    push_extra_text(mut v, ui.engine.MARK_IMAGE, label)
+}
+
+/// Attach a floating-point range (`current` in `min..=max`) to the target node.
+/// Set `adjustable` to expose step/set-progress actions, and `slider` for a seek-bar role.
+pub fn View.describe_range<Msg>(mut v: ui.View<Msg>, current: f32, min: f32, max: f32, adjustable: bool = false, slider: bool = false) {
+    let extra = if slider { ui.engine.MARK_SLIDER } else if adjustable { ui.engine.MARK_RANGE_ADJ } else { ui.engine.MARK_RANGE }
+    push_extra_mark(mut v, extra, 0u8, std.f32.to_bits(current), std.f32.to_bits(min), std.f32.to_bits(max))
+}
+
+/// Say what the target node is, where its shape alone does not: a button that is a `Link`, `Tab`,
+/// `CheckBox` or `MenuItem`, a row of tabs that is a `TabList`. State still comes from `describe`
+/// (`CHECKED`, `SELECTED`, `EXPANDED`); a `Tab`, a `RadioButton` and a `MenuItem` are read by it.
+/// A `TextField` that the app draws itself: `describe_name` with its label, `describe(0, text)` with
+/// what is in it, and its own pieces `decorative`.
+/// `Role.SecureField` and `Role.Embed` are ignored here: only `describe_secure_field` can promise the
+/// one, and only a `surface` has the other.
+pub fn View.describe_role<Msg>(mut v: ui.View<Msg>, role: ui.engine.Role) {
+    if role is .SecureField | .Embed { return }
+    push_extra_mark(mut v, ui.engine.MARK_ROLE, 0u8, role.raw().to_u32(), 0u32, 0u32)
+}
+
+/// Declare the target node a checkbox that is off, on or in between.
+pub fn View.describe_checkbox<Msg>(mut v: ui.View<Msg>, checked: bool, mixed: bool = false) {
+    v.describe_role(.CheckBox)
+    v.describe(if checked && !mixed { ui.CHECKED } else { 0u8 }, if mixed { "mixed" } else { "" })
+}
+
+/// Declare the target node a field for a secret. The tree sends its label and never a value, a
+/// length or a selection, whatever else is said about the node. Keep the secret itself out of
+/// every other call too: `Decl.bytes` and the tree's own bytes are not wiped.
+pub fn View.describe_secure_field<Msg>(mut v: ui.View<Msg>, label: str) {
+    push_extra_text(mut v, ui.engine.MARK_SECURE, label)
+}
+
+/// Name the target node for a screen reader, in place of what it shows: an icon's button, or a
+/// row whose parts read badly one by one.
+pub fn View.describe_name<Msg>(mut v: ui.View<Msg>, name: str) {
+    if name.len() == 0u64 { return }
+    push_extra_text(mut v, ui.engine.MARK_NAME, name)
+}
+
+/// Say what activating the target node does, for a listener who waits after its name.
+pub fn View.describe_help<Msg>(mut v: ui.View<Msg>, help: str) {
+    if help.len() == 0u64 { return }
+    push_extra_text(mut v, ui.engine.MARK_HELP, help)
+}
+
+/// Give the target node a fixed identifier for programs that work the window from outside, such as
+/// tests. It is not spoken and not translated, and anyone who may read the window can read it.
+pub fn View.describe_identifier<Msg>(mut v: ui.View<Msg>, tag: str) {
+    if tag.len() == 0u64 { return }
+    push_extra_text(mut v, ui.engine.MARK_TAG, tag)
+}
+
+/// Keep Tab from stopping at the target node. For a box whose `on_input` only passes the wheel on or
+/// watches the keys of a field inside it: the control in it is the stop. The box can still take the
+/// focus by a click or a command, so never say it of the only way to something.
+pub fn View.no_tab_stop<Msg>(mut v: ui.View<Msg>) { push_extra_mark(mut v, ui.engine.MARK_NO_TAB, 0u8, 0u32, 0u32, 0u32) }
+
+/// Make the preceding text a heading of `level` (1 to 6; anything else is clamped).
+pub fn View.describe_heading_level<Msg>(mut v: ui.View<Msg>, level: u32) {
     let .Some(node) = last_scoped_node(v) else { return }
-    let at = v.decl.bytes.len().to_u32()
-    if label.len() > 0u64 { std.buf.push_str(mut v.decl.bytes.items, label) }
+    if !(v.decl.kind[node.to_u64()] is ui.engine.Kind.Text) { return }
+    v.describe_heading()
+    let kept = if level < 1u32 { 1u32 } else if level > 6u32 { 6u32 } else { level }
+    push_extra_mark(mut v, ui.engine.MARK_LEVEL, 0u8, kept, 0u32, 0u32)
+}
+
+/// Read the target container as one element named by the plain texts in it. Its controls stay
+/// elements of their own.
+pub fn View.describe_combined<Msg>(mut v: ui.View<Msg>) {
+    push_extra_mark(mut v, ui.engine.MARK_COMBINE, 0u8, 0u32, 0u32, 0u32)
+}
+
+/// Give the target node an action for a screen reader besides pressing it: one `ACT_*` bit and
+/// what it sends. The first message for the same bit on one node wins. An adjustable node with no
+/// `ACT_INCREMENT` or `ACT_DECREMENT` of its own answers with its Up and Down `View.on_key`.
+pub fn View.on_action<Msg>(mut v: ui.View<Msg>, act: u16, move msg: Msg) {
+    if act != ACT_INCREMENT && act != ACT_DECREMENT && act != ACT_SHOW_MENU { return }
+    let .Some(node) = last_scoped_node(v) else { return }
+    let owner = v.decl.id[node.to_u64()]
+    if owner.is_none() { return }
+    let at = v.msgs.len().to_u32()
+    v.msgs.push(move msg)
+    v.decl.has_routes = true
+    let id = owner.child("on_action").index(act.to_u64())
+    v.decl.keys.push(ui.engine.KeyBind { key: .F { n: 0u8 }, mods: ui.Mods {}, msg: at, id, scope: owner, owner, act })
+    push_extra_mark(mut v, ui.engine.MARK_ACTIONS, 0u8, act.to_u32(), 0u32, 0u32)
+}
+
+priv fn push_extra_mark<Msg>(mut v: ui.View<Msg>, extra: u8, flags: u8, aux0: u32, aux1: u32, aux2: u32) {
+    let .Some(node) = last_scoped_node(v) else { return }
     ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
-        node, extra: ui.engine.MARK_IMAGE, flags: 0u8, value_at: at, value_len: label.len().to_u32()
+        node, extra, flags, value_at: 0u32, value_len: 0u32, aux0, aux1, aux2
     })
     v.memo_edit(node.to_u64())
 }
 
-/// Mark the target node as a polite accessibility live region.
 pub fn View.describe_live_polite<Msg>(mut v: ui.View<Msg>) {
     let .Some(node) = last_scoped_node(v) else { return }
     ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
@@ -3130,7 +3733,6 @@ pub fn View.describe_live_polite<Msg>(mut v: ui.View<Msg>) {
     v.memo_edit(node.to_u64())
 }
 
-/// Set a custom screen-reader label for the target node's click action.
 pub fn View.describe_click_label<Msg>(mut v: ui.View<Msg>, label: str) {
     if label.len() == 0u64 { return }
     let .Some(node) = last_scoped_node(v) else { return }
@@ -3142,19 +3744,6 @@ pub fn View.describe_click_label<Msg>(mut v: ui.View<Msg>, label: str) {
     v.memo_edit(node.to_u64())
 }
 
-/// Attach a floating-point range (`current` in `min..=max`) to the target node.
-/// Set `adjustable` to expose step/set-progress actions, and `slider` for a seek-bar role.
-pub fn View.describe_range<Msg>(mut v: ui.View<Msg>, current: f32, min: f32, max: f32, adjustable: bool = false, slider: bool = false) {
-    let .Some(node) = last_scoped_node(v) else { return }
-    let extra = if slider { ui.engine.MARK_SLIDER } else if adjustable { ui.engine.MARK_RANGE_ADJ } else { ui.engine.MARK_RANGE }
-    ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
-        node, extra, flags: 0u8, value_at: 0u32, value_len: 0u32,
-        aux0: std.f32.to_bits(current), aux1: std.f32.to_bits(min), aux2: std.f32.to_bits(max),
-    })
-    v.memo_edit(node.to_u64())
-}
-
-/// Set the target node's (and, for a container, its subtree's) screen-reader traversal index.
 pub fn View.describe_traversal<Msg>(mut v: ui.View<Msg>, index: i32) {
     let .Some(node) = last_scoped_node(v) else { return }
     let biased: u32 = if index >= 0 { 0x80000000u32 + index.to_u32() } else { 0x7fffffffu32 - (-(index + 1)).to_u32() }
@@ -3165,8 +3754,6 @@ pub fn View.describe_traversal<Msg>(mut v: ui.View<Msg>, index: i32) {
     v.memo_edit(node.to_u64())
 }
 
-/// Request screen-reader focus on the target node (or its first emitted descendant) once per
-/// non-zero `seq` token, without moving keyboard focus or drawing a focus ring.
 pub fn View.request_a11y_focus<Msg>(mut v: ui.View<Msg>, seq: u64) {
     if seq == 0u64 { return }
     let .Some(node) = last_scoped_node(v) else { return }
@@ -3177,7 +3764,6 @@ pub fn View.request_a11y_focus<Msg>(mut v: ui.View<Msg>, seq: u64) {
     v.memo_edit(node.to_u64())
 }
 
-/// Set an accessibility pane title on the target container (announced when the pane appears or disappears).
 pub fn View.describe_pane_title<Msg>(mut v: ui.View<Msg>, title: str) {
     if title.len() == 0u64 { return }
     let .Some(node) = last_scoped_node(v) else { return }
@@ -3189,7 +3775,6 @@ pub fn View.describe_pane_title<Msg>(mut v: ui.View<Msg>, title: str) {
     v.memo_edit(node.to_u64())
 }
 
-/// Tag the target node's spoken label with a BCP-47 language tag so screen readers pick that locale's voice.
 pub fn View.describe_locale<Msg>(mut v: ui.View<Msg>, bcp47: str) {
     if bcp47.len() == 0u64 { return }
     let .Some(node) = last_scoped_node(v) else { return }
@@ -3197,6 +3782,16 @@ pub fn View.describe_locale<Msg>(mut v: ui.View<Msg>, bcp47: str) {
     std.buf.push_str(mut v.decl.bytes.items, bcp47)
     ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
         node, extra: ui.engine.MARK_LOCALE, flags: 0u8, value_at: at, value_len: bcp47.len().to_u32()
+    })
+    v.memo_edit(node.to_u64())
+}
+
+priv fn push_extra_text<Msg>(mut v: ui.View<Msg>, extra: u8, text: str) {
+    let .Some(node) = last_scoped_node(v) else { return }
+    let at = v.decl.bytes.len().to_u32()
+    if text.len() > 0u64 { ui.engine.put_drawn(mut v.decl.bytes, text) }
+    ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
+        node, extra, flags: 0u8, value_at: at, value_len: text.len().to_u32()
     })
     v.memo_edit(node.to_u64())
 }
@@ -3212,7 +3807,7 @@ priv fn push_describe_mark<Msg>(mut v: ui.View<Msg>, node: u32, flags: u8, value
 pub fn View.describe<Msg>(mut v: ui.View<Msg>, flags: u8, value: str) {
     let .Some(node) = last_scoped_node(v) else { return }
     let at = v.decl.bytes.len().to_u32()
-    std.buf.push_str(mut v.decl.bytes.items, value)
+    ui.engine.put_drawn(mut v.decl.bytes, value)
     push_describe_mark(mut v, node, flags, at, value.len().to_u32())
 }
 
@@ -3220,7 +3815,7 @@ pub fn View.describe<Msg>(mut v: ui.View<Msg>, flags: u8, value: str) {
 pub fn View.describe_bytes<Msg>(mut v: ui.View<Msg>, flags: u8, value: [u8]) {
     let .Some(node) = last_scoped_node(v) else { return }
     let at = v.decl.bytes.len().to_u32()
-    v.decl.bytes.push_bytes(value)
+    ui.engine.put_drawn_bytes(mut v.decl.bytes, value)
     push_describe_mark(mut v, node, flags, at, value.len().to_u32())
 }
 
@@ -3231,7 +3826,7 @@ pub fn View.describe_u64<Msg>(mut v: ui.View<Msg>, flags: u8, value: u64) {
     let digits: [u8; 24] = [0u8; 24]
     let len = std.text.write_decimal(mut digits, 0u64, value)
     let at = v.decl.bytes.len().to_u32()
-    v.decl.bytes.push_bytes(digits[0u64..len])
+    ui.engine.put_drawn_bytes(mut v.decl.bytes, digits[0u64..len])
     push_describe_mark(mut v, node, flags, at, len.to_u32())
 }
 

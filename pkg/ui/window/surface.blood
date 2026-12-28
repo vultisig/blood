@@ -19,6 +19,12 @@ pub struct SurfacePlacement {
     clip: ui.Rect
     visible: bool
     overlay: bool
+    /// How opaque the slot is, that of the boxes round it counted in.
+    alpha: f32 = 1.0
+    /// How large it is shown: `rect` is the slot's own size times this.
+    scale: f32 = 1.0
+    /// No longer declared, it fades with the box it was in (`Style.fade_exit`). To be seen only.
+    leaving: bool = false
 }
 
 /// One local-space `TriInst` attached to `node` in `Decl.tris`, with an optional local `clip`
@@ -48,6 +54,9 @@ priv fn same_placement(a: ui.engine.SurfacePlacement, b: ui.engine.SurfacePlacem
     a.slot_id == b.slot_id
         && a.visible == b.visible
         && a.overlay == b.overlay
+        && a.leaving == b.leaving
+        && f32_close(a.alpha, b.alpha)
+        && f32_close(a.scale, b.scale)
         && rect_close(a.rect, b.rect)
         && radii_close(a.radii, b.radii)
         && rect_close(a.clip, b.clip)
@@ -81,31 +90,43 @@ pub fn surfaces_differ(prev: [ui.engine.SurfacePlacement], curr: [ui.engine.Surf
     false
 }
 
-/// Phase 3 helper: populates `shown.surfaces` from `decl.surfaces` in declaration order.
+/// Phase 3 helper: populates `shown.surfaces` from `decl.surfaces` in declaration order, then with
+/// the slots that fade out and are not declared anew.
 pub fn collect_surfaces(decl: ui.engine.Decl, mut shown: ui.engine.Shown) {
-    if decl.surfaces.len() == 0u64 { return }
     let n = shown.presented.len()
     for sa in decl.surfaces {
         let i = sa.node.to_u64()
-        if i >= n { continue }
-        let rect = if finite_rect(shown.presented[i]) { shown.presented[i] } else { ui.Rect.zero() }
-        let st = shown.style[i]
-        let clip = safe_clip(shown.clip[i])
-        let alpha = shown.alpha[i]
-        let radii = ui.CornerRadii.from_array(ui.engine.resolve_corner_radii(st, rect))
-        let clipped = ui.engine.clip_to(clip, rect)
-        let visible = std.f32.is_finite(alpha) && alpha > 0.0
-            && rect.w > 0.0 && rect.h > 0.0
-            && (ui.engine.is_no_clip(clip) || (clipped.w > 0.0 && clipped.h > 0.0))
-        shown.surfaces.push(ui.engine.SurfacePlacement {
-            slot_id: sa.slot_id
-            rect
-            radii
-            clip
-            visible
-            overlay: st.overlay
-        })
+        if i < n { place_surface(sa.slot_id, i, false, mut shown) }
     }
+    let live = shown.surfaces.len()
+    for i in shown.exiting_from.to_u64()..shown.id.len() {
+        let ui.engine.Kind.Surface { slot } = shown.kind[i] else { continue }
+        let again = for j in 0u64..live { if shown.surfaces[j].slot_id == slot { break true } } else { false }
+        if !again { place_surface(slot, i, true, mut shown) }
+    }
+}
+
+priv fn place_surface(slot_id: u32, i: u64, leaving: bool, mut shown: ui.engine.Shown) {
+    let rect = if finite_rect(shown.presented[i]) { shown.presented[i] } else { ui.Rect.zero() }
+    let st = shown.style[i]
+    let clip = safe_clip(shown.clip[i])
+    let alpha = shown.alpha[i]
+    let radii = ui.CornerRadii.from_array(ui.engine.resolve_corner_radii(st, rect))
+    let clipped = ui.engine.clip_to(clip, rect)
+    let visible = std.f32.is_finite(alpha) && alpha > 0.0
+        && rect.w > 0.0 && rect.h > 0.0
+        && (ui.engine.is_no_clip(clip) || (clipped.w > 0.0 && clipped.h > 0.0))
+    shown.surfaces.push(ui.engine.SurfacePlacement {
+        slot_id
+        rect
+        radii
+        clip
+        visible
+        overlay: st.overlay
+        alpha: if std.f32.is_finite(alpha) { ui.clamp01(alpha) } else { 0.0 }
+        scale: { let k = shown.scale_at(i); if std.f32.is_finite(k) && k > 0.0 { k } else { 1.0 } }
+        leaving
+    })
 }
 
 namespace ui

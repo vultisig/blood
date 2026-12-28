@@ -1,0 +1,181 @@
+/// The caret that the host shows once it stands still (`window/caret.blood`): when Blood leaves its own
+/// out, and that there is always one.
+namespace ui.caret_tests
+
+enum Msg { Plain { change: ui.FieldChange }, Secret { change: ui.FieldChange } }
+struct App { store: ui.Secrets, name: ui.TextField = ui.TextField {}, pw: ui.SecretText, secret: bool = false, sheet: bool = false, menu: bool = false, over: bool = false, fade: f32 = 1.0, clip: f32 = 200.0, ink: Option<ui.Color> = .None, rows: bool = false, page: u64 = 0u64, card: bool = false }
+
+priv fn draw(s: App, mut v: ui.View<Msg>) {
+    let cut = v.style(ui.Style { clip_children: true, opacity: s.fade, overlay: s.sheet, bg: .Some(ui.Color.srgb(250u8, 250u8, 250u8, 1.0)) })
+    let solid = v.style(ui.Style { bg: .Some(ui.Color.srgb(20u8, 20u8, 20u8, 1.0)) })
+    let above = v.style(ui.Style { bg: .Some(ui.Color.srgb(20u8, 20u8, 20u8, 1.0)), overlay: true })
+    let own = v.style(ui.Style { caret_ink: s.ink })
+    v.stack("page", ui.Box.fill()) { mut v =>
+        v.col("cut", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: s.clip }, style: cut }) { mut v =>
+            let spec = ui.FieldSpec { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 30.0 }, style: own }
+            if s.rows { v.secret_editor("pw", "Key", s.pw, ui.SecretEditorSpec { width: 180.0, font: ui.Font.sized(10.0, ui.FACE_MONO) }) { move c => .Secret { change: move c } } }
+            else if s.secret { v.secret_field("pw", "Password", s.pw, false, spec) { move c => .Secret { change: move c } } }
+            else { v.text_field("name", "Name", s.name, spec) { move c => .Plain { change: move c } } }
+        }
+        if s.over { v.rect("over", ui.Box { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 30.0 }, style: solid }) }
+        if s.page > 0u64 { v.pages("pages", "${s.page}", ui.Page {}) { mut _v => } }
+        if s.card { v.rect("card", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 4.0 }, style: v.style(ui.Style { fade_exit: true, fade_enter: true }) }) }
+        // Over the caret alone: a field that is covered whole has no focus and so no caret.
+        if s.menu { v.rect("menu", ui.Box { w: .Fixed { pt: 60.0 }, h: .Fixed { pt: 14.0 }, style: above }) }
+    }
+}
+
+priv fn on(mut s: App, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move m {
+        .Plain { change } => { let _ = s.name.apply_change(change) }
+        .Secret { change } => { let _ = s.pw.apply_change(change) }
+    }
+    c
+}
+
+priv struct Rig { w: ui.Scene<Msg>, sh: ui.Window, s: App, t: u64 = 1_000_000_000u64 }
+
+/// With "ab" typed and the caret behind it.
+priv fn rig(secret: bool, sheet: bool, takes: bool = true) -> Rig {
+    let store = ui.Secrets.new()
+    let pw = store.text()
+    let r = Rig { w: ui.Scene.new<Msg>(300.0, 200.0), sh: ui.Window.headless(.Light), s: App { store, pw, secret, sheet } }
+    r.sh.core.caret.takes = takes
+    let _ = r.frame()
+    r.w.input_with(mut r.s, .Down { x: 20.0, y: 15.0 }, draw, on)
+    r.w.input_with(mut r.s, .Up { x: 20.0, y: 15.0 }, draw, on)
+    r.type_in("ab")
+    r
+}
+
+priv fn Rig.type_in(mut r: Rig, text: str) { r.w.input_with(mut r.s, .Commit { text: text.clone() }, draw, on) }
+
+/// Draws the next refresh; how many carets Blood shows.
+priv fn Rig.frame(mut r: Rig) -> u64 {
+    r.t += 8_333_333u64
+    r.w.now_ns = r.t
+    r.w.pending = .Rebuild(.Msg)
+    let _ = r.w.step_outline_with(r.s, mut r.sh, ui.OutlineText {}, draw)
+    let n = 0u64
+    for q in r.sh.core.fb.quads {
+        if q.flags & ui.engine.QUAD_FIELD_MARK != 0u32 && std.simd.f32x4.to_array(q.rect)[2u64] == 1.5 && std.simd.f16x4.to_array(q.fill)[3u64].to_f32() > 0.0 { n += 1u64 }
+    }
+    n
+}
+
+/// As the window does when it hands a frame over; whether it told the host something new.
+priv fn Rig.told(mut r: Rig) -> bool {
+    let was = r.sh.core.caret.unsent
+    r.sh.core.caret.unsent = false
+    was
+}
+
+test "the caret is told once where it stands, goes when the host shows it, and is back with the next letter" {
+    for secret in [false, true] {
+        for sheet in [false, true] {
+            let r = rig(secret, sheet)
+            defer { r.s.store.close() }
+            assert r.frame() == 1u64 && r.told()
+            assert r.frame() == 1u64 && !r.told()
+            let rev = r.sh.core.caret.rev
+            assert r.sh.core.caret.at is .Some(c) && c.w == 1.5 && c.h > 5.0 && c.x > 1.0 && c.ink[3u64] > 0.5 && c.overlay == sheet
+            // The host's word for an older place, or before it heard of this one, counts for nothing.
+            assert !r.sh.core.caret_taken(rev - 1u32) && !r.sh.core.caret_taken(rev + 1u32)
+            assert r.sh.core.caret_taken(rev) && !r.sh.core.caret_taken(rev)
+            assert r.frame() == 0u64 && r.frame() == 0u64 && !r.told()
+            r.type_in("c")
+            assert r.frame() == 1u64 && r.told() && r.sh.core.caret.rev != rev && !r.sh.core.caret.out
+            assert !r.sh.core.caret_taken(rev)
+            r.sh.core.caret.unsent = true
+            assert !r.sh.core.caret_taken(r.sh.core.caret.rev)
+        }
+    }
+}
+
+test "no caret is told, and the host's is taken back, when something lies over it, cuts it off or there is none" {
+    for k in 0u64..5u64 {
+        let r = rig(false, false)
+        defer { r.s.store.close() }
+        assert r.frame() == 1u64 && r.told() && r.sh.core.caret_taken(r.sh.core.caret.rev) && r.frame() == 0u64
+        match k { 0u64 => r.s.menu = true, 1u64 => r.s.over = true, 2u64 => r.s.fade = 0.5, 3u64 => r.s.clip = 12.0, _ => { r.w.eph.caret = .None; let _ = r.w.eph.focus_to(ui.Id.none()) } }
+        let seen = r.frame()
+        assert seen == (if k == 4u64 { 0u64 } else { 1u64 })
+        assert r.told() && r.sh.core.caret.at is .None && !r.sh.core.caret.out && !r.sh.core.caret_taken(r.sh.core.caret.rev)
+    }
+    // Over a field in a sheet lies a menu, but not what the sheet covers.
+    let r = rig(false, true)
+    defer { r.s.store.close() }
+    r.s.over = true
+    assert r.frame() == 1u64 && r.sh.core.caret.at is .Some(_)
+    r.s.menu = true
+    assert r.frame() == 1u64 && r.sh.core.caret.at is .None
+}
+
+test "a selection has no caret, neither Blood's nor the host's, and one letter brings it back" {
+    for secret in [false, true] {
+        for rows in [false, true] {
+            if rows && !secret { continue }
+            let r = rig(secret, false)
+            defer { r.s.store.close() }
+            if rows {
+                r.s.rows = true
+                let _ = r.frame()
+                r.w.input_with(mut r.s, .Down { x: 20.0, y: 8.0 }, draw, on)
+                r.w.input_with(mut r.s, .Up { x: 20.0, y: 8.0 }, draw, on)
+            }
+            assert r.frame() == 1u64 && r.told() && r.sh.core.caret_taken(r.sh.core.caret.rev) && r.frame() == 0u64
+            r.w.input_with(mut r.s, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, draw, on)
+            assert r.frame() == 0u64 && r.told() && r.sh.core.caret.at is .None && !r.sh.core.caret.out
+            let marked = false
+            for q in r.sh.core.fb.quads { if q.flags & ui.engine.QUAD_FIELD_MARK != 0u32 { marked = true } }
+            assert marked
+            r.type_in("x")
+            assert r.frame() == 1u64 && r.told() && r.sh.core.caret.at is .Some(_)
+        }
+    }
+}
+
+test "a caret of another colour is another one, and a host that shows none hears of none" {
+    let r = rig(false, false)
+    defer { r.s.store.close() }
+    assert r.frame() == 1u64 && r.told()
+    r.s.ink = .Some(ui.Color.srgb(200u8, 30u8, 30u8, 1.0))
+    assert r.frame() == 1u64 && r.told()
+    let none = rig(false, false, false)
+    defer { none.s.store.close() }
+    assert none.frame() == 1u64 && !none.told() && none.sh.core.caret.at is .None && !none.sh.core.caret_taken(0u32)
+}
+
+/// Refreshes as the display gives them, until the window wants none; how many there were.
+priv fn Rig.settle(mut r: Rig) -> u64 {
+    let n = 0u64
+    while r.w.wants_frame_now() && n < 400u64 {
+        r.t += 8_333_333u64
+        r.w.input_with(mut r.s, .Tick { now_ns: r.t }, draw, on)
+        let _ = r.w.step_outline_with(r.s, mut r.sh, ui.OutlineText {}, draw)
+        // Never both of them, never none: the host has no caret of a page that is on its way out.
+        assert !r.sh.core.caret.out
+        n += 1u64
+    }
+    n
+}
+
+test "a page or a card that leaves takes the caret back to Blood, and the last frame tells the host again" {
+    for card in [false, true] {
+        for secret in [false, true] {
+            let r = rig(secret, false)
+            defer { r.s.store.close() }
+            if card { r.s.card = true } else { r.s.page = 1u64 }
+            let _ = r.frame()
+            let _ = r.settle()
+            assert r.told() && r.sh.core.caret_taken(r.sh.core.caret.rev) && r.frame() == 0u64
+            if card { r.s.card = false } else { r.s.page = 2u64 }
+            assert r.frame() == 1u64 && r.told() && r.sh.core.caret.at is .None
+            let n = r.settle()
+            assert n > 10u64 && n < 400u64
+            // Nothing draws again by itself, so this has to stand in the last one.
+            assert r.sh.core.caret.at is .Some(_) && r.told() && r.sh.core.caret_taken(r.sh.core.caret.rev)
+            assert r.frame() == 0u64
+        }
+    }
+}

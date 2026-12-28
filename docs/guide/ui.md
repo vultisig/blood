@@ -48,6 +48,20 @@ Tests: `ui.FakeShell {}`, `ui.Window.headless(.Dark)`, `ui.OutlineText {}`; warm
 
 Never write `Window.core.fb`/`sh.a11y_*`; measure via `v.measure_text`/`measure_bytes`; `Style.overlay: true` defaults `blocks_input: true`.
 
+## Menus, files and the desktop
+
+Declared on `ui.app.Shell` each turn; carried out on macOS only for now (elsewhere calls answer `false` or `.None`, and a pop-up menu says at once that it closed).
+
+- Menus: `sh.menu_bar()`, `sh.status_item(symbol, title)` or `sh.popup_menu(x, y, closed)`, then `submenu(title)`/`end_menu()`, `item(title, msg)`, `item_with(title, ui.MenuItem { key: "l" }, msg)`, `separator()`, `role(.Copy, title)`, `help_menu(title)`. The app gives every title; its menu bar replaces the standard one. Cmd chords that must work while a native view has the keyboard belong in a menu or in that view.
+- Look: `ui.system_appearance()` before the first window, then `SystemEvent.Appearance` through `sh.on_system { ev => .. }`; pass `look.theme()` and `look.motion()` to `WindowSpec`.
+- Files in: `sh.accept_files()` after `sh.window`, then `.FilesOver` (answer `.Take` or `.Send` to accept), `.FilesLeave` and `.FilesDropped { paths }` in `v.on_input`. Files out: `sh.drag_file(id, name, type_id)`; write the file on `SystemEvent.FileWanted`, then `ui.finish_file(token, ok)`.
+- Pictures from memory: `sh.accept_pictures()` takes picture data that is no file, such as one from a web page (`.PicturesOver`, `.FilesLeave`, `.PicturesDropped { pictures }`). A `ui.Picture` is a handle: `p.with_bytes(|b| ..)` lends the bytes once, `p.forget()` drops them, `ui.forget_pictures()` drops all. To drag one out, make it with `ui.Picture.from_bytes(bytes)` in the message that starts the drag and declare `sh.drag_picture(id, name, picture)` until `DragEnded`. The toolkit writes no temporary file and overwrites its copy; programs at the other end of a drag have their own. `role(.ImportFromDevice, title)` is the system's menu item for a nearby phone's camera; the photo goes to a responder of the app's own.
+- Inside the app: declare `sh.carry(item)` from a `v.on_drag` until its `End` or `Cancel`; views get `.ItemOver { item }`, `.ItemLeave` and `.ItemDropped { item }`, answered like files. The app draws what is carried.
+- Links and files opened with the app: `SystemEvent.OpenLink` (untrusted) and `OpenFile`.
+- Windows: `sh.remember_frame(name)` keeps size and place between runs. To stay open without a window, use `QuitPolicy.Explicit`: `sh.on_close` hears a window close, `sh.on_quit` only a real quit (with no window too), and `SystemEvent.Reopen` a click on the Dock icon. `ui.idle_ms()` is the time since the last input.
+- Dates: `ui.date_field_size()` gives the size of the system's own date field, or `.None` where the app draws its own. Leave room with `v.surface(key, slot, .Fixed(w), .Fixed(h))`, declare `sh.date_field(slot, label, day)`, and take `SystemEvent.DatePicked { slot, day }`.
+- Native views: `v.surface(key, slot, w, h)` leaves room; from Objective-C, `blood_mac_surface_attach(host, slot, view)` fills it (`r.window_handle(id)` is the host). The host keeps the view placed, clipped and hidden with the frame. `sh.focus_surface(slot)` gives it the keyboard, `blood_mac_surface_tab` returns it, and `SystemEvent.NativeFocus` says when a click or Tab moved it.
+
 ## Terminal UIs
 
 `pkg/tui` gives retained-frame terminal UIs (whole-cell integer layout, focus, widgets, `View<Msg>`, `TestApp`), zero C, no `pkg/ui` desktop/GPU dependency.

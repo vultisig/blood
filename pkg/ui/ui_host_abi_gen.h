@@ -58,10 +58,18 @@ typedef struct A11yNode {
     uint32_t set_size;
     uint8_t role;
     uint8_t flags;
-    uint16_t reserved;
+    uint16_t actions;
+    uint32_t level;
+    uint32_t help_at;
+    uint32_t help_len;
+    float range_now;
+    float range_min;
+    float range_max;
+    uint32_t tag_at;
+    uint32_t tag_len;
     uint32_t pad;
 } A11yNode;
-_Static_assert(sizeof(A11yNode) == 64, "A11yNode: size");
+_Static_assert(sizeof(A11yNode) == 96, "A11yNode: size");
 _Static_assert(_Alignof(A11yNode) == 8, "A11yNode: align");
 _Static_assert(offsetof(A11yNode, id) == 0, "A11yNode.id: offset");
 _Static_assert(offsetof(A11yNode, parent) == 8, "A11yNode.parent: offset");
@@ -77,8 +85,16 @@ _Static_assert(offsetof(A11yNode, pos_in_set) == 48, "A11yNode.pos_in_set: offse
 _Static_assert(offsetof(A11yNode, set_size) == 52, "A11yNode.set_size: offset");
 _Static_assert(offsetof(A11yNode, role) == 56, "A11yNode.role: offset");
 _Static_assert(offsetof(A11yNode, flags) == 57, "A11yNode.flags: offset");
-_Static_assert(offsetof(A11yNode, reserved) == 58, "A11yNode.reserved: offset");
-_Static_assert(offsetof(A11yNode, pad) == 60, "A11yNode.pad: offset");
+_Static_assert(offsetof(A11yNode, actions) == 58, "A11yNode.actions: offset");
+_Static_assert(offsetof(A11yNode, level) == 60, "A11yNode.level: offset");
+_Static_assert(offsetof(A11yNode, help_at) == 64, "A11yNode.help_at: offset");
+_Static_assert(offsetof(A11yNode, help_len) == 68, "A11yNode.help_len: offset");
+_Static_assert(offsetof(A11yNode, range_now) == 72, "A11yNode.range_now: offset");
+_Static_assert(offsetof(A11yNode, range_min) == 76, "A11yNode.range_min: offset");
+_Static_assert(offsetof(A11yNode, range_max) == 80, "A11yNode.range_max: offset");
+_Static_assert(offsetof(A11yNode, tag_at) == 84, "A11yNode.tag_at: offset");
+_Static_assert(offsetof(A11yNode, tag_len) == 88, "A11yNode.tag_len: offset");
+_Static_assert(offsetof(A11yNode, pad) == 92, "A11yNode.pad: offset");
 
 typedef struct ImeCursor {
     float x;
@@ -136,6 +152,8 @@ extern uint64_t blood_ui_font(uint64_t host, uint64_t face, const uint8_t *spec_
 extern uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text_ptr, uint64_t text_len, float size_pt, uint64_t face, const uint64_t *bytes_ptr, uint64_t bytes_len, float *out_ptr, uint64_t out_len);
 extern uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out_ptr, uint64_t out_len);
 extern uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text_ptr, uint64_t text_len);
+extern uint64_t blood_ui_clipboard_write_secret(uint64_t host, const uint8_t *text_ptr, uint64_t text_len, uint64_t ms);
+extern uint64_t blood_ui_clipboard_forget(uint64_t host);
 extern float blood_ui_measure_text(uint64_t host, const uint8_t *text_ptr, uint64_t text_len, float size_pt, uint64_t weight, const uint8_t *family_ptr, uint64_t family_len);
 extern uint64_t blood_ui_font_metrics(uint64_t host, float size_pt, uint64_t face, float *out_ptr, uint64_t out_len);
 extern uint64_t blood_ui_image(uint64_t host, uint64_t id, const uint8_t *rgba_ptr, uint64_t rgba_len, uint64_t w, uint64_t h);
@@ -171,6 +189,8 @@ extern uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind
 extern uint64_t blood_ui_rearm_fd(uint64_t watch);
 extern uint64_t blood_ui_unwatch_fd(uint64_t watch);
 extern uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features_ptr, uint64_t features_len);
+extern uint64_t blood_ui_system_set(uint64_t host, uint64_t key, const uint8_t *data_ptr, uint64_t data_len);
+extern uint64_t blood_ui_system_get(uint64_t host, uint64_t key, uint8_t *out_ptr, uint64_t out_len);
 
 #ifdef __cplusplus
 }

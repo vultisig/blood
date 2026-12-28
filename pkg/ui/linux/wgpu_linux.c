@@ -2264,6 +2264,7 @@ typedef struct {
     bool              failed;
     FT_Library        ft;
     hb_buffer_t      *buf;
+    unsigned int      buf_room; // the longest text or run of glyphs that was in `buf`
     MeasureFaceFile   sys_faces[UI_FACE_USER];
     MeasureFaceFile   fallback;
     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
@@ -2289,11 +2290,12 @@ static bool ui_measure_name_matches(FcPattern *m, const char *object, const char
     return false;
 }
 
-static bool ui_measure_fc_find(const char *object, const char *name, int weight, bool exact, MeasureFaceFile *out) {
+static bool ui_measure_fc_find_slant(const char *object, const char *name, int weight, int slant, bool exact, MeasureFaceFile *out) {
     FcPattern *pat = FcPatternCreate();
     if (!pat) return false;
     FcPatternAddString(pat, object, (const FcChar8 *)name);
     FcPatternAddInteger(pat, FC_WEIGHT, weight);
+    if (slant != FC_SLANT_ROMAN) FcPatternAddInteger(pat, FC_SLANT, slant);
     FcConfigSubstitute(NULL, pat, FcMatchPattern);
     FcDefaultSubstitute(pat);
     FcResult res = FcResultNoMatch;
@@ -2317,6 +2319,10 @@ static bool ui_measure_fc_find(const char *object, const char *name, int weight,
     }
     FcPatternDestroy(pat);
     return ok;
+}
+
+static bool ui_measure_fc_find(const char *object, const char *name, int weight, bool exact, MeasureFaceFile *out) {
+    return ui_measure_fc_find_slant(object, name, weight, FC_SLANT_ROMAN, exact, out);
 }
 
 static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len, uint32_t weight, bool allow_alias, MeasureFaceFile *out) {
@@ -2359,6 +2365,12 @@ static bool ui_measure_ensure_init_locked(void) {
     ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_MONO]);
     ui_measure_fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, &g_measure.sys_faces[UI_FACE_LIGHT]);
     ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_TABULAR_MONO]);
+    ui_measure_fc_find_slant(FC_FAMILY, "sans-serif", FC_WEIGHT_REGULAR, FC_SLANT_ITALIC, false, &g_measure.sys_faces[UI_FACE_ITALIC]);
+    ui_measure_fc_find_slant(FC_FAMILY, "sans-serif", ui_measure_fc_weight(2u), FC_SLANT_ITALIC, false, &g_measure.sys_faces[UI_FACE_SEMIBOLD_ITALIC]);
+    ui_measure_fc_find_slant(FC_FAMILY, "sans-serif", ui_measure_fc_weight(3u), FC_SLANT_ITALIC, false, &g_measure.sys_faces[UI_FACE_BOLD_ITALIC]);
+    ui_measure_fc_find(FC_FAMILY, "monospace", ui_measure_fc_weight(3u), false, &g_measure.sys_faces[UI_FACE_MONO_BOLD]);
+    ui_measure_fc_find_slant(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, FC_SLANT_ITALIC, false, &g_measure.sys_faces[UI_FACE_MONO_ITALIC]);
+    ui_measure_fc_find_slant(FC_FAMILY, "monospace", ui_measure_fc_weight(3u), FC_SLANT_ITALIC, false, &g_measure.sys_faces[UI_FACE_MONO_BOLD_ITALIC]);
     if (!ui_measure_fc_find(FC_FAMILY, "DejaVu Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback) &&
         !ui_measure_fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback)) {
         g_measure.fallback = g_measure.sys_faces[0];
@@ -2437,6 +2449,21 @@ static const MeasureRegFace *ui_measure_find_reg_locked(const UiText *t, uint8_t
         }
     }
     return NULL;
+}
+
+// HarfBuzz keeps the characters of the last text in its block. Lengthening the emptied buffer zeroes them.
+static void ui_measure_wipe_shaping_locked(void) {
+    unsigned int n = 0;
+    hb_buffer_clear_contents(g_measure.buf);
+    if (hb_buffer_set_length(g_measure.buf, g_measure.buf_room)) (void)hb_buffer_get_glyph_positions(g_measure.buf, &n);
+    hb_buffer_clear_contents(g_measure.buf);
+}
+
+void ui_text_forget_measured(void) {
+    pthread_mutex_lock(&g_measure_mu);
+    ui_linux_wipe(g_measure.widths, sizeof(g_measure.widths));
+    if (g_measure.buf) ui_measure_wipe_shaping_locked();
+    pthread_mutex_unlock(&g_measure_mu);
 }
 
 #if UI_LINUX_HAS_WGPU
@@ -2584,12 +2611,18 @@ float ui_text_measure(
     }
     if (fb == f) fb = NULL;
 
+    if (text_len > g_measure.buf_room) {
+        // All at once and while it is empty: it would grow step by step and leave a piece of the text each time.
+        ui_measure_wipe_shaping_locked();
+        if (hb_buffer_pre_allocate(g_measure.buf, (unsigned int)text_len)) g_measure.buf_room = (unsigned int)text_len;
+    }
     hb_buffer_clear_contents(g_measure.buf);
     hb_buffer_add_utf8(g_measure.buf, (const char *)text, (int)text_len, 0, (int)text_len);
     hb_buffer_guess_segment_properties(g_measure.buf);
     hb_shape(f->hb, g_measure.buf, NULL, 0);
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
+    if (count > g_measure.buf_room) g_measure.buf_room = count;
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
     double w_px = 0.0;
     for (unsigned int i = 0; i < count; i++) {
@@ -2632,6 +2665,8 @@ typedef struct {
 
 static MeasureWidthEntry g_mock_widths[MEASURE_WIDTH_CAP] = { 0 };
 static MeasureMockOwners g_mock_owners = { 0 };
+
+void ui_text_forget_measured(void) { ui_linux_wipe(g_mock_widths, sizeof(g_mock_widths)); }
 
 static uint64_t ui_measure_mock_owner_id(MeasureMockOwners *tab, const UiText *t) {
     for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
@@ -2768,6 +2803,8 @@ float ui_text_measure(
 #endif
 #else
 #include <errno.h>
+
+void ui_text_forget_measured(void) {}
 
 float ui_text_measure(
     UiText *t, float scale, const uint8_t *text, uint64_t text_len,

@@ -50,6 +50,8 @@ pub struct DragGrip {
     rect: ui.Rect
     start_x: f32
     start_y: f32
+    /// The pointer was once farther than `PULL_FROM_PT` from where it was pressed.
+    pulled: bool = false
 }
 
 /// Whether something sliding under the pointer's last place would be under a pointer at all.
@@ -164,6 +166,10 @@ pub struct StretchOutset {
 }
 
 pub struct Ephemera {
+    /// The host turns every stroke that moves with time (`ShellCore.spins_out`): no frame is due for them.
+    spins_out: bool = false
+    /// A countdown changes hands (`Countdowns.due`): frames are due until it has.
+    counts_due: bool = false
     hover: ui.Id
     /// The button a press landed on, until it is released.
     press: ui.Id
@@ -175,13 +181,32 @@ pub struct Ephemera {
     input_grip: Option<ui.engine.InputGrip> = .None
     input_hover: Option<ui.engine.InputTarget> = .None
     input_ancestors: Vec<ui.engine.InputTarget> = []
+    /// The handler that takes the files now dragged over it.
+    files_over: Option<ui.engine.InputTarget> = .None
+    /// A handler the files left, not yet told.
+    files_left: Option<ui.engine.InputTarget> = .None
+    /// Whether those are an item of the app's own rather than files.
+    files_item: bool = false
+    /// Pictures of a drop no view took, for the host to overwrite.
+    pictures_lost: Vec<ui.Picture> = []
+    files_left_item: bool = false
     input_focused: Option<ui.engine.InputTarget> = .None
     input_focused_rect: ui.Rect = ui.Rect.zero()
     input_clicks: ui.engine.InputClickTracker = ui.engine.InputClickTracker {}
+    /// The presses on fields, and how the last one was made.
+    field_clicks: ui.engine.InputClickTracker = ui.engine.InputClickTracker {}
+    field_press: ui.engine.FieldPress = ui.engine.FieldPress {}
+    row_goal: ui.engine.RowGoal = ui.engine.RowGoal {}
     focus: ui.Id
     /// The live incarnation `focus` was last confirmed against, so a retired
     /// and reattached key cannot inherit focus while it is offscreen.
     focus_owner: Option<ui.authority.Owner> = .None
+    /// What had the focus when a sheet's shade came over it, the innermost sheet last. It gets the focus back
+    /// when the shade is gone, if nothing else has taken it (`uncover_focus`).
+    covered: [Option<ui.authority.Owner>; 4] = [Option<ui.authority.Owner>.None; 4]
+    /// The secret field that has the focus, or that lost it by going away or being covered, until something else
+    /// has it. The rest of a password may still be typed: no plain field is given the focus meanwhile.
+    secret_focus: ui.Id = ui.Id.none()
     pointer_focus: bool = false
     /// The node the VoiceOver cursor is on: the a11y tree keeps it after it scrolls away.
     voice: ui.Id
@@ -317,6 +342,8 @@ pub fn Ephemera.clear_input_state(mut e: ui.engine.Ephemera) {
     e.input_grip = .None
     e.input_hover = .None
     e.input_ancestors.clear()
+    e.files_over = .None
+    e.files_left = .None
     e.input_focused = .None
     e.input_focused_rect = ui.Rect.zero()
     e.input_clicks.reset()
@@ -329,6 +356,7 @@ pub fn Ephemera.clear_input_state(mut e: ui.engine.Ephemera) {
 @budget(max_heap_allocs: 0)
 pub fn Ephemera.focus_to(mut e: ui.engine.Ephemera, id: ui.Id) -> bool {
     let moved = e.focus != id || e.pointer_focus
+    if e.focus != id || id.is_none() { e.secret_focus = ui.Id.none() }
     if e.focus != id {
         e.focus_owner = .None
         e.declared_selection = .None
@@ -408,6 +436,9 @@ fn set_marked(mut e: Ephemera, field: ui.Id, utf8: [u8], cursor_start: u32, curs
     if e.preedit is .Some(value) && value == next && std.bytes.eq(e.preedit_bytes.view_of(), utf8) {
         return false
     }
+    // The block that a longer composition leaves is overwritten.
+    let had = e.preedit_bytes.len()
+    if utf8.len > had { std.crypto.reserve_wiping(mut e.preedit_bytes, utf8.len - had) }
     e.preedit_bytes.clear()
     if len.to_u64() == utf8.len {
         e.preedit_bytes.push_bytes(utf8)

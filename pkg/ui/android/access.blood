@@ -186,14 +186,14 @@ pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> 
             && !(eff_live && sem.value_len > 0u32)
             && !(sem.role is .ScrollView)
             && !(sem.role is .List)
-            && !(sem.role is .TextField)
+            && !(sem.role.basic() is .TextField)
         {
             continue
         }
         live_until = prev_live_until
         resolved[sem_index] = id.bits
         append_id(mut bytes, id.bits)
-        append_u32(mut bytes, sem.role.raw().to_u32())
+        append_u32(mut bytes, sem.role.basic().raw().to_u32())
         let wire_flags = sem.flags.to_u32() | (if eff_live { FLAG_LIVE_POLITE } else { 0u32 })
         append_u32(mut bytes, wire_flags)
         append_id(mut bytes, parent_bits)

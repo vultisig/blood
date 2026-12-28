@@ -16,6 +16,8 @@ fn segment_item<Msg>(mut v: ui.View<Msg>, lbl: str, width: f32, selected: bool, 
     })
     v.button_box(lbl, lbl, ui.Sizing.Fixed { pt: width }, .Fill, item_st, move msg)
     v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    // As AppKit's segmented control reads: one of several.
+    v.describe_role(.RadioButton)
 }
 
 @inline

@@ -116,6 +116,7 @@ struct UiText {
     // Set when a glyph did not fit: ui_text_begin_frame starts the atlas over.
     bool         atlas_full;
     hb_buffer_t *buf;
+    uint32_t     buf_room; // the longest text or run of glyphs that was in `buf`
     Shaped      *shaped;
     uint32_t     shaped_cap;
     ShapeEntry   shapes[SHAPE_CACHE_CAP];
@@ -142,11 +143,12 @@ static bool name_matches(FcPattern *m, const char *object, const char *want) {
 // The file Fontconfig answers for 'name' (a family, or a PostScript name when 'object' is
 // FC_POSTSCRIPT_NAME) at 'weight'. With 'exact', only a face whose own name is 'name' counts:
 // Fontconfig always answers something, so a substitute would otherwise pass for the family asked.
-static bool fc_find(const char *object, const char *name, int weight, bool exact, FaceFile *out) {
+static bool fc_find_slant(const char *object, const char *name, int weight, int slant, bool exact, FaceFile *out) {
     FcPattern *pat = FcPatternCreate();
     if (!pat) return false;
     FcPatternAddString(pat, object, (const FcChar8 *)name);
     FcPatternAddInteger(pat, FC_WEIGHT, weight);
+    if (slant != FC_SLANT_ROMAN) FcPatternAddInteger(pat, FC_SLANT, slant);
     FcConfigSubstitute(NULL, pat, FcMatchPattern);
     FcDefaultSubstitute(pat);
     FcResult res = FcResultNoMatch;
@@ -169,6 +171,10 @@ static bool fc_find(const char *object, const char *name, int weight, bool exact
     return ok;
 }
 
+static bool fc_find(const char *object, const char *name, int weight, bool exact, FaceFile *out) {
+    return fc_find_slant(object, name, weight, FC_SLANT_ROMAN, exact, out);
+}
+
 static void forget_glyphs(UiText *t) {
     memset(t->glyphs, 0, sizeof(t->glyphs));
     memset(t->atlas, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM);
@@ -177,9 +183,24 @@ static void forget_glyphs(UiText *t) {
     t->atlas_full = false;
 }
 
+// HarfBuzz keeps the characters of the last text in its block. Lengthening the emptied buffer zeroes them.
+static void wipe_shaping(hb_buffer_t *b, unsigned int room) {
+    unsigned int n = 0;
+    hb_buffer_clear_contents(b);
+    if (hb_buffer_set_length(b, room)) (void)hb_buffer_get_glyph_positions(b, &n);
+    hb_buffer_clear_contents(b);
+}
+
+static void drop_shape(ShapeEntry *e) {
+    if (!e->buf) return;
+    ui_linux_wipe(e->buf, (size_t)e->glyph_count * sizeof(Shaped) + (size_t)e->byte_len);
+    free(e->buf);
+    e->buf = NULL;
+}
+
 static void forget_shapes(UiText *t) {
     for (uint32_t i = 0; i < SHAPE_CACHE_CAP; i++) {
-        free(t->shapes[i].buf);
+        drop_shape(&t->shapes[i]);
     }
     memset(t->shapes, 0, sizeof(t->shapes));
 }
@@ -204,6 +225,12 @@ UiText *ui_text_create(float scale) {
     fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &t->faces[UI_FACE_MONO]);
     fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, &t->faces[UI_FACE_LIGHT]);
     fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &t->faces[UI_FACE_TABULAR_MONO]);
+    fc_find_slant(FC_FAMILY, "sans-serif", FC_WEIGHT_REGULAR, FC_SLANT_ITALIC, false, &t->faces[UI_FACE_ITALIC]);
+    fc_find_slant(FC_FAMILY, "sans-serif", fc_weight(2u), FC_SLANT_ITALIC, false, &t->faces[UI_FACE_SEMIBOLD_ITALIC]);
+    fc_find_slant(FC_FAMILY, "sans-serif", fc_weight(3u), FC_SLANT_ITALIC, false, &t->faces[UI_FACE_BOLD_ITALIC]);
+    fc_find(FC_FAMILY, "monospace", fc_weight(3u), false, &t->faces[UI_FACE_MONO_BOLD]);
+    fc_find_slant(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, FC_SLANT_ITALIC, false, &t->faces[UI_FACE_MONO_ITALIC]);
+    fc_find_slant(FC_FAMILY, "monospace", fc_weight(3u), FC_SLANT_ITALIC, false, &t->faces[UI_FACE_MONO_BOLD_ITALIC]);
     if (!fc_find(FC_FAMILY, "DejaVu Sans", FC_WEIGHT_REGULAR, true, &t->fallback) &&
         !fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &t->fallback)) {
         t->fallback = t->faces[0];
@@ -217,8 +244,16 @@ UiText *ui_text_create(float scale) {
     return t;
 }
 
+void ui_text_forget_words(UiText *t) {
+    if (!t) return;
+    forget_shapes(t);
+    ui_linux_wipe(t->shaped, (size_t)t->shaped_cap * sizeof(Shaped));
+    if (t->buf) wipe_shaping(t->buf, t->buf_room);
+}
+
 void ui_text_destroy(UiText *t) {
     if (!t) return;
+    ui_text_forget_words(t);
     for (uint32_t i = 0; i < FONT_CACHE; i++) {
         if (t->fonts[i].used) drop_font(&t->fonts[i]);
     }
@@ -226,7 +261,6 @@ void ui_text_destroy(UiText *t) {
     if (t->ft) FT_Done_FreeType(t->ft);
     free(t->shaped);
     free(t->atlas);
-    forget_shapes(t);
     free(t);
 }
 
@@ -439,8 +473,10 @@ static uint32_t ensure_shaped(UiText *t, uint32_t need) {
         next *= 2u;
     }
     if ((size_t)next > SIZE_MAX / sizeof(Shaped)) next = need;
-    Shaped *grown = realloc(t->shaped, (size_t)next * sizeof(Shaped));
+    Shaped *grown = malloc((size_t)next * sizeof(Shaped));
     if (!grown) return t->shaped_cap;
+    ui_linux_wipe(t->shaped, (size_t)t->shaped_cap * sizeof(Shaped)); // Nothing in it is needed.
+    free(t->shaped);
     t->shaped = grown;
     t->shaped_cap = next;
     return need;
@@ -477,6 +513,11 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
             }
         }
     }
+    if (len > t->buf_room) {
+        // All at once and while it is empty: it would grow step by step and leave a piece of the text each time.
+        wipe_shaping(t->buf, t->buf_room);
+        if (hb_buffer_pre_allocate(t->buf, len)) t->buf_room = len;
+    }
     hb_buffer_clear_contents(t->buf);
     // HarfBuzz's UTF-8 entry points take int lengths; a run longer than int can hold is cut there.
     int hb_len = len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)len;
@@ -486,6 +527,7 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buf, &count);
+    if (count > t->buf_room) t->buf_room = count;
     uint32_t n = ensure_shaped(t, (uint32_t)count);
     float w = 0.0f;
     for (uint32_t i = 0; i < n; i++) {
@@ -512,7 +554,7 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
         if (raw) {
             if (n > 0u) memcpy(raw, t->shaped, glyph_bytes);
             memcpy((uint8_t *)raw + glyph_bytes, s, (size_t)len);
-            free(victim->buf);
+            drop_shape(victim);
             *victim = (ShapeEntry){
                 .hash = key_hash, .last_use = ++t->clock,
                 .font_key = f->key, .fb_key = fb_key,
@@ -832,6 +874,10 @@ UiText *ui_text_create(float scale) {
 }
 
 void ui_text_destroy(UiText *t) {
+    (void)t;
+}
+
+void ui_text_forget_words(UiText *t) {
     (void)t;
 }
 

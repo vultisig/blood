@@ -2,7 +2,7 @@
 /// C ABI layout, multi-window isolation, HUD panel flags & stacking levels, display queries,
 /// capability-gated short-circuiting, live cross-platform FFI dispatch, synchronous live-resize
 /// callbacks + re-entrancy guard, SurfaceMode min_w_pt/min_h_pt/scale_1x, zero-PNG BGRA8
-/// read_pixels + HostText, and 59-symbol parity
+/// read_pixels + HostText, and 63-symbol parity
 /// across `ui.WindowHost`, derived `pkg/ui/ui_host_abi_gen.h`, `pkg/ui/ui_host_abi.h`, and the native OS hosts.
 namespace ui.window_host_tests
 
@@ -167,7 +167,7 @@ priv fn host_bin_name(stem: str) -> str {
 
 priv fn all_blood_ui_syms() -> Vec<str> {
     [
-        // Core (32)
+        // Core (36)
         "blood_ui_capabilities",
         "blood_ui_now_ns",
         "blood_ui_open",
@@ -192,6 +192,8 @@ priv fn all_blood_ui_syms() -> Vec<str> {
         "blood_ui_field_offsets",
         "blood_ui_clipboard_read",
         "blood_ui_clipboard_write",
+        "blood_ui_clipboard_write_secret",
+        "blood_ui_clipboard_forget",
         "blood_ui_measure_text",
         "blood_ui_font_metrics",
         "blood_ui_image",
@@ -230,6 +232,8 @@ priv fn all_blood_ui_syms() -> Vec<str> {
         "blood_ui_unwatch_fd",
         // OpenType font features (1; returns 0 when unsupported)
         "blood_ui_font_features",
+        "blood_ui_system_set",
+        "blood_ui_system_get",
     ]
 }
 
@@ -263,7 +267,7 @@ priv fn host_abi_probe_c() -> str {
     s.push("_Static_assert(offsetof(UiDisplayMetrics, safe_insets) == 32 && offsetof(UiDisplayMetrics, aux_top_left_w) == 48, \"UiDisplayMetrics.safe/left\");\n")
     s.push("_Static_assert(offsetof(UiDisplayMetrics, aux_top_right_w) == 52 && offsetof(UiDisplayMetrics, scale) == 56 && offsetof(UiDisplayMetrics, flags) == 60, \"UiDisplayMetrics.tail\");\n")
     s.push("_Static_assert(_Generic((UiDisplayMetrics *)0, DisplayMetrics *: 1, default: 0), \"UiDisplayMetrics alias\");\n")
-    s.push("_Static_assert(sizeof(UiA11yNode) == 64 && _Alignof(UiA11yNode) == 8 && offsetof(UiA11yNode, pad) == 60, \"UiA11yNode\");\n")
+    s.push("_Static_assert(sizeof(UiA11yNode) == 96 && _Alignof(UiA11yNode) == 8 && offsetof(UiA11yNode, pad) == 92, \"UiA11yNode\");\n")
     s.push("_Static_assert(_Generic((UiA11yNode *)0, A11yNode *: 1, default: 0), \"UiA11yNode alias\");\n")
     s.push("_Static_assert(sizeof(UiImeCursor) == 32 && _Alignof(UiImeCursor) == 4 && offsetof(UiImeCursor, pad) == 28, \"UiImeCursor\");\n")
     s.push("_Static_assert(_Generic((UiImeCursor *)0, ImeCursor *: 1, default: 0), \"UiImeCursor alias\");\n")
@@ -288,9 +292,11 @@ priv fn host_abi_probe_c() -> str {
     s.push("_Static_assert(UI_WINDOW_LEVEL_SCREEN_SAVER == ${ui.WindowLevel.ScreenSaver.bits()}u, \"UI_WINDOW_LEVEL_SCREEN_SAVER\");\n")
     s.push("_Static_assert(UI_CURSOR_DEFAULT == ${ui.PointerCursor.Default.raw()}u && UI_CURSOR_POINTER == ${ui.PointerCursor.Pointer.raw()}u && UI_CURSOR_TEXT == ${ui.PointerCursor.Text.raw()}u && UI_CURSOR_RESIZE_EW == ${ui.PointerCursor.ResizeEW.raw()}u && UI_CURSOR_RESIZE_NS == ${ui.PointerCursor.ResizeNS.raw()}u, \"UI_CURSOR\");\n")
     s.push("_Static_assert(UI_PRESENT_OFFSCREEN == ${ui.PRESENT_OFFSCREEN}u, \"UI_PRESENT_OFFSCREEN\");\n")
+    s.push("_Static_assert(UI_PRESENT_SECRETS_SAME == ${ui.PRESENT_SECRETS_SAME}u, \"UI_PRESENT_SECRETS_SAME\");\n")
+    s.push("_Static_assert(UI_PRESENT_LINK_ONLY == ${ui.PRESENT_LINK_ONLY}u, \"UI_PRESENT_LINK_ONLY\");\n")
     s.push("_Static_assert(UI_PRESENT_SYNC_TX == ${ui.PRESENT_SYNC_TX}u, \"UI_PRESENT_SYNC_TX\");\n")
     s.push("_Static_assert(UI_OVERLAY_HIT_CAP == ${ui.OVERLAY_HIT_CAP}u, \"UI_OVERLAY_HIT_CAP\");\n")
-    s.push("_Static_assert(UI_EV_HOTKEY == ${ui.engine.EV_HOTKEY}u && UI_EV_BLUR == ${ui.engine.EV_BLUR}u && UI_EV_FOCUS == ${ui.engine.EV_FOCUS}u, \"UI_EV_11_13\");\n")
+    s.push("_Static_assert(UI_EV_HOTKEY == ${ui.engine.EV_HOTKEY}u && UI_EV_BLUR == ${ui.engine.EV_BLUR}u && UI_EV_FOCUS == ${ui.engine.EV_FOCUS}u && UI_BLUR_HELD == ${ui.engine.BLUR_HELD}u && UI_BLUR_POINTER == ${ui.engine.BLUR_POINTER}u, \"UI_EV_11_13\");\n")
     s.push("_Static_assert(UI_EV_MODS == ${ui.engine.EV_MODS}u && UI_EV_PREEDIT == ${ui.engine.EV_PREEDIT}u && UI_EV_COMMIT == ${ui.engine.EV_COMMIT}u && UI_EV_A11Y_ACTION == ${ui.engine.EV_A11Y_ACTION}u && UI_EV_KEY_UP == ${ui.engine.EV_KEY_UP}u, \"UI_EV_14_18\");\n")
     s.push("_Static_assert(UI_EV_REOPEN == ${ui.EV_REOPEN}u && UI_EV_REOPEN == 19u, \"UI_EV_REOPEN\");\n")
     s.push("_Static_assert(UI_COMMIT_COMPOSED == ${ui.engine.COMMIT_COMPOSED}u, \"UI_COMMIT_COMPOSED\");\n")
@@ -375,6 +381,8 @@ priv fn host_abi_probe_c() -> str {
     uint64_t (*f56)(uint64_t, uint64_t) = blood_ui_set_theme;
     uint64_t (*f58)(uint64_t, uint64_t, const uint8_t *, uint64_t) = blood_ui_font_features;
     void (*f59)(uint64_t) = blood_ui_wait;
+    uint64_t (*f60)(uint64_t, uint64_t, const uint8_t *, uint64_t) = blood_ui_system_set;
+    uint64_t (*f61)(uint64_t, uint64_t, uint8_t *, uint64_t) = blood_ui_system_get;
     (void)f01; (void)f02; (void)f03; (void)f04; (void)f05; (void)f06; (void)f07; (void)f08;
     (void)f09; (void)f10; (void)f11; (void)f12; (void)f13; (void)f14; (void)f15; (void)f16;
     (void)f17; (void)f18; (void)f19; (void)f20; (void)f21; (void)f22; (void)f23; (void)f24;
@@ -382,7 +390,7 @@ priv fn host_abi_probe_c() -> str {
     (void)f33; (void)f34; (void)f35; (void)f36; (void)f37; (void)f38; (void)f39; (void)f40;
     (void)f41; (void)f42; (void)f43; (void)f44; (void)f45; (void)f46; (void)f47; (void)f48;
     (void)f49; (void)f50; (void)f51; (void)f52; (void)f53; (void)f54; (void)f55; (void)f56;
-    (void)f57; (void)f58; (void)f59;
+    (void)f57; (void)f58; (void)f59; (void)f60; (void)f61;
 }
 "#)
     s
@@ -604,6 +612,130 @@ priv fn pool_resize_ev(w: i32, h: i32, t_ns: u64) -> ui.engine.HostEvent {
     ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: w * 16, b: h * 16, t_ns }
 }
 
+test "A link left running is switched off without a frame, unless text has to settle" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        // The host does not know this handle and refuses every call.
+        sh.core.handle = 9_000_001u64
+        let w = ui.Scene.open<u64>(32u64, 300.0, 200.0)
+        let kind = w.step_with(0u64, mut sh, ui.OutlineText {}, |_s: u64, mut v: ui.View<u64>| {
+            v.text("t", "a line of text", ui.StyleId.none())
+        })
+        let _ = sh.flush([], kind, true)
+        assert sh.link_on() && (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) == 0u64
+        let _ = sh.flush([], .Idle, false)
+        assert !sh.link_on() && (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) != 0u64
+        // While the link stays on, or the frame changed, the host draws.
+        let _ = sh.flush([], .Idle, true)
+        assert (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) == 0u64
+        let _ = sh.flush([], .Paint, false)
+        assert (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) == 0u64
+
+        // Text that moved in the last frame stands between pixels: the same frame is drawn again.
+        assert sh.core.fb.runs.len() > 0u64
+        let run = sh.core.fb.runs[0u64]
+        let rc = std.simd.f32x4.to_array(run.rect)
+        sh.core.sync_moving_run_loose(true)
+        sh.core.fb.runs[0u64] = ui.engine.TextRun { rect: std.simd.f32x4.from_array([rc[0u64], rc[1u64] + 0.3, rc[2u64], rc[3u64]]), ..run }
+        sh.core.runs_fresh = true
+        sh.core.sync_moving_run_loose(true)
+        assert sh.core.text_unsettled()
+        let _ = sh.flush([], .Idle, false)
+        assert (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) == 0u64 && !sh.core.text_unsettled()
+        let _ = sh.flush([], .Idle, false)
+        assert (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) != 0u64
+        sh.core.handle = 0u64
+    }
+}
+
+priv struct ShownSecret { store: ui.Secrets, pw: ui.SecretText, pad: f32 = 0.0, shows: bool = true }
+
+priv fn shown_secret_draw(s: ShownSecret, mut v: ui.View<u64>) {
+    v.row("row", ui.Box { pad: ui.Insets.xy(s.pad, 0.0) }) { mut v =>
+        if s.shows { v.secret_text("pw", "Password", s.pw, ui.SecretTextSpec {}) }
+        v.text("t", "a line of text", ui.StyleId.none())
+    }
+}
+
+test "The host is told whether the shown secrets are those of the last frame" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        // The host does not know this handle and refuses every call.
+        sh.core.handle = 9_000_002u64
+        let w = ui.Scene.open<u64>(32u64, 300.0, 200.0)
+        let store = ui.Secrets.new()
+        let s = ShownSecret { store, pw: store.text() }
+        s.pw.set("one two")?
+        // First shown; again; moved elsewhere, which the host sees itself; another text of the same length; the same text set
+        // again; not shown; shown again.
+        for (step, same) in [(0u64, false), (1u64, true), (2u64, true), (1u64, true), (3u64, false), (1u64, true), (4u64, false), (5u64, false), (6u64, false), (1u64, true)] {
+            match step {
+                2u64 => { s.pad = 5.0 }
+                3u64 => { s.pw.set("two one")? }
+                4u64 => { s.pw.set("two one")? }
+                5u64 => { s.shows = false }
+                6u64 => { s.shows = true }
+                _ => ()
+            }
+            w.pending = .Rebuild(.Msg)
+            let kind = w.step_with(s, mut sh, ui.OutlineText {}, shown_secret_draw)
+            // A picture for the app itself in between is not what the display shows.
+            let _ = sh.flush_with_anim(w.slab.v.decl.bytes.view_of(), kind, true, false, ui.PRESENT_OFFSCREEN)
+            let _ = sh.flush(w.slab.v.decl.bytes.view_of(), kind, true)
+            assert ((sh.core.last_present_flags & ui.PRESENT_SECRETS_SAME) != 0u64) == same
+            // Told or not, the host gets the frame: whether it is one to show is its decision (`mac/ui_frame_sig.h`).
+            assert !(kind is ui.engine.FrameKind.Idle) && (sh.core.last_present_flags & ui.PRESENT_LINK_ONLY) == 0u64
+        }
+        // The app locks and opens again within one message: a new store, with another text that has changed as
+        // often as the old one.
+        s.store.close()
+        s.store = ui.Secrets.new()
+        s.pw = s.store.text()
+        for text in ["one two", "two one", "two one"] { s.pw.set(text)? }
+        for same in [false, true] {
+            w.pending = .Rebuild(.Msg)
+            let kind = w.step_with(s, mut sh, ui.OutlineText {}, shown_secret_draw)
+            let _ = sh.flush(w.slab.v.decl.bytes.view_of(), kind, true)
+            assert ((sh.core.last_present_flags & ui.PRESENT_SECRETS_SAME) != 0u64) == same
+        }
+        sh.core.handle = 0u64
+        s.store.close()
+    }
+}
+
+test "A window that read the viewport is placed at each size of a live resize and drawn anew after it" {
+    provide { ui.WindowHost } {
+        let app = PoolTestApp {}
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        sh.core.handle = 401u64
+        let w = ui.Scene.open<u64>(32u64, 300.0, 200.0)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, pool_test_app_draw)
+        let pool = ui.LiveRelayoutPool.empty()
+        // A tick alone changes no size and asks for no draw.
+        w.slab.v.reads_viewport = true
+        assert pool.park(mut sh, mut w, false, 2u64)
+        let tick = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0, b: 0, t_ns: 900u64 }
+        let _ = ui.live_relayout_dispatch(401u64, tick, pool.box_id())
+        pool.unpark_last(mut sh, mut w)
+        assert w.pending is ui.engine.FrameKind.Idle
+        assert pool.park(mut sh, mut w, false, 2u64)
+        assert ui.live_relayout_dispatch(401u64, pool_resize_ev(360, 240, 1000u64), pool.box_id()) == 1u64
+        assert ui.live_relayout_dispatch(401u64, pool_resize_ev(420, 260, 2000u64), pool.box_id()) == 1u64
+        pool.unpark_last(mut sh, mut w)
+        assert w.slab.v.vw == 420.0 && w.slab.v.vh == 260.0 && w.slab.laid.target[0u64].w == 420.0
+        assert w.pending is .Rebuild { cause: ui.engine.Cause.Viewport }
+        // A declaration that did not read the size needs no draw.
+        w.pending = ui.engine.FrameKind.Idle
+        w.slab.v.reads_viewport = false
+        assert pool.park(mut sh, mut w, false, 2u64)
+        assert ui.live_relayout_dispatch(401u64, pool_resize_ev(300, 200, 3000u64), pool.box_id()) == 1u64
+        pool.unpark_last(mut sh, mut w)
+        assert w.pending is ui.engine.FrameKind.Idle
+        pool.close()
+        sh.core.handle = 0u64
+    }
+}
+
 test "Window.set_theme and multi-window LiveRelayoutPool dispatch to any parked target host" {
     provide { ui.WindowHost } {
         let app = PoolTestApp {}
@@ -657,18 +789,15 @@ test "Window.set_theme and multi-window LiveRelayoutPool dispatch to any parked 
         assert sh_dup.host_handle() == 101u64
         assert w_dup.slab.v.decl.len() > 0u64
 
-        // 3. Ineligible viewport-reading window is rejected while both parked windows stay parked.
+        // 3. A window with a `View.spring` moving is rejected while both parked windows stay parked:
+        // only `draw` can move it on.
         let sh_vp = ui.Window.headless(ui.tokens.Theme.Dark)
         sh_vp.core.handle = 303u64
         let w_vp = ui.Scene.open<u64>(32u64, 260.0, 160.0)
         let _ = w_vp.step_with(app, mut sh_vp, ui.OutlineText {}, pool_test_app_draw)
-        w_vp.slab.v.reads_viewport = true
-        assert !pool.park(mut sh_vp, mut w_vp, false, 4u64)
-        assert sh_vp.host_handle() == 303u64
-        // So is one with a `View.spring` moving: only `draw` can move it on.
-        w_vp.slab.v.reads_viewport = false
         w_vp.slab.v.springs.moving = true
         assert !pool.park(mut sh_vp, mut w_vp, false, 4u64)
+        assert sh_vp.host_handle() == 303u64
         assert pool.box_id() == pool_id
 
         // 4. Dispatch routes to the matching parked host (window 1, not window 0), and
@@ -1056,20 +1185,20 @@ test "SurfaceMode unified_toolbar and min_w_pt/min_h_pt defaults, headless live-
     }
 }
 
-test "ui_host_abi_gen.h matches @derive(abi.C) byte-for-byte and all 59 WindowHost symbols pass C23 ABI and export checks" {
+test "ui_host_abi_gen.h matches @derive(abi.C) byte-for-byte and all 63 WindowHost symbols pass C23 ABI and export checks" {
     assert ui.OVERLAY_HIT_CAP == ui.engine.MAX_CLIPS
     let syms = all_blood_ui_syms()
-    assert syms.len() == 59u64
+    assert syms.len() == 63u64
 
     let raw_svc: str = ui.C_for_WindowHost()
     assert raw_svc.contains("blood_ui_live_relayout_cb")
     assert !raw_svc.contains("set_external_texture") && !raw_svc.contains("blood_mac_")
     assert !raw_svc.contains("nswindow") && !raw_svc.contains("post_pass")
     let raw_syms = extract_extern_blood_ui_syms(raw_svc)
-    assert raw_syms.len() == 60u64
+    assert raw_syms.len() == 64u64
     let derived_header: str = ui.host_abi_c_header()
     let gen_syms = extract_extern_blood_ui_syms(derived_header)
-    assert gen_syms.len() == 59u64
+    assert gen_syms.len() == 63u64
     for i in 0u64..syms.len() {
         assert gen_syms[i] == syms[i]
     }
@@ -1123,7 +1252,7 @@ void ui_win_hdr_probe(void) {
 
             let chk = run(["pkg-config", "--cflags", "wayland-client", "xkbcommon", "xcb"])?
             if chk.status is std.sys.Exit.Code { code: 0 } { return }
-            let src: str = "#include <errno.h>\n#include <stdint.h>\n#include \"pkg/ui/linux/shell_linux.c\"\nint main(void) {\n    if (blood_ui_capabilities() != 0uLL) return 1;\n    if (blood_ui_now_ns() != 0uLL) return 47;\n    UiDisplayMetrics dm = { 0 };\n    HostEvent ev = { 0 };\n    GlassKnobs gk = { 0 };\n    float xy[2] = { 0 };\n    uint8_t buf[8] = { 0 };\n    if (blood_ui_open(64, 64, buf, 1, 0) != 0) return 2;\n    if (blood_ui_close(0) != 0) return 3;\n    errno = 0; if (blood_ui_adopt(1) != 0 || errno != ENOSYS) return 102;\n    if (blood_ui_set_visible(1, 1) != 0 || errno != ENOSYS) return 4;\n    errno = 0; if (blood_ui_set_title(1, buf, 1) != 0 || errno != ENOSYS) return 43;\n    errno = 0; if (blood_ui_set_theme(1, 1) != 0 || errno != ENOSYS) return 48;\n    errno = 0; if (blood_ui_set_window_level(1, 2) != 0 || errno != ENOSYS) return 5;\n    errno = 0; blood_ui_set_logical_size(1, 320, 200); if (errno != ENOSYS) return 6;\n    errno = 0; if (blood_ui_set_min_size(1, 240.0f, 160.0f) != 0 || errno != ENOSYS) return 61;\n    errno = 0; if (blood_ui_set_cursor(1, UI_CURSOR_POINTER) != 0 || errno != ENOSYS) return 62;\n    errno = 0; if (blood_ui_set_overlay_hits(1, NULL, 0, 0) != 0 || errno != ENOSYS) return 63;\n    if (blood_ui_toggle_fullscreen(1) != 0) return 7;\n    if (blood_ui_post_event(1uLL, 1uLL, 0uLL, -16LL, -16LL) != 0) return 8;\n    if (blood_ui_poll(1, 0, &ev, 1) != 0) return 9;\n    if (blood_ui_poll_live(1, 0, &ev, 1, NULL, 0) != 0) return 91;\n    blood_ui_wait(0uLL); blood_ui_wait(5uLL);\n    if (blood_ui_present_frame(1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0, 0) != 0) return 10;\n    if (blood_ui_gpu_fence(1, 0) != 0) return 101;\n    if (blood_ui_font(1, 16, buf, 1, 0) != 0) return 11;\n    { uint64_t bo = 0; if (blood_ui_field_offsets(1, buf, 1, 13.0f, 0, &bo, 1, xy, 1) != 0) return 111; }\n    errno = 0; if (blood_ui_clipboard_read(1, buf, 8) != 0 || errno != ENOSYS) return 112;\n    errno = 0; if (blood_ui_clipboard_write(1, buf, 1) != 0 || errno != ENOSYS) return 113;\n    if (blood_ui_measure_text(1, buf, 1, 14.0f, 0, NULL, 0) != 0.0f) return 12;\n    { float fm[4] = { 0 }; errno = 0; if (blood_ui_font_metrics(1, 13.0f, 0, fm, 4) != 0 || errno != ENOSYS) return 121; }\n    if (blood_ui_image(1, 0, buf, 4, 1, 1) != 0) return 13;\n    if (blood_ui_image_release(1, 1) != 0) return 14;\n    if (blood_ui_screenshot(1, buf, 1) != 0) return 15;\n    errno = 0; if (blood_ui_read_pixels(1, NULL, 0) != 0 || errno != ENOSYS) return 151;\n    errno = 0; if (blood_ui_read_pixels(1, buf, 8) != 0 || errno != ENOSYS) return 152;\n    if (blood_ui_display_at_pointer(1, &dm, 1) != 0) return 16;\n    if (blood_ui_window_display(1, &dm, 1) != 0) return 17;\n    if (blood_ui_set_ui_scale(1, 1250) != 0) return 18;\n    if (blood_ui_ui_scale(0) != 1.0f) return 19;\n    if (blood_ui_register_hotkey(1, 1, 49, 1) != 0) return 20;\n    if (blood_ui_unregister_hotkey(1, 1) != 0) return 21;\n    if (blood_ui_set_glass(1, &gk, 1) != 0) return 22;\n    if (blood_ui_upload_external_pixels(1, 1, buf, 4, 1, 1, 4, 0) != 0) return 23;\n    if (blood_ui_clear_external_texture(1, 1) != 0) return 24;\n    if (blood_ui_evict_icon(1, buf, 1) != 0) return 25;\n    if (blood_ui_haptic(1, 0) != 0) return 26;\n    if (blood_ui_set_screen_share_private(1, 1) != 0) return 27;\n    if (blood_ui_set_dock_icon_visible(1, 0) != 0) return 28;\n    if (blood_ui_panel_has_key_focus(1) != 0) return 29;\n    if (blood_ui_panel_origin(1, xy, 2) != 0) return 30;\n    if (blood_ui_set_panel_origin(1, 10.0f, 20.0f) != 0) return 31;\n    if (blood_ui_hide_to_app(1, 1) != 0) return 32;\n    if (blood_ui_launch_prev_pid(1) != 0) return 33;\n    if (blood_ui_reload_shaders(1, buf, 1) != 0) return 34;\n    if (blood_ui_shader_reload_status(1, buf, 8) != 0) return 35;\n    UiA11yNode an = { 0 }; UiImeCursor ic = { 0 }; uint64_t rem = 1;\n    if (sizeof(an) != 64 || _Alignof(UiA11yNode) != 8) return 36;\n    if (sizeof(ic) != 32 || _Alignof(UiImeCursor) != 4) return 37;\n    errno = 0; if (blood_ui_a11y_update(1, &an, 1, &rem, 1, buf, 1, 0, 0) != 0 || errno != ENOSYS) return 38;\n    errno = 0; if (blood_ui_a11y_announce(1, buf, 1, 1) != 0 || errno != ENOSYS) return 39;\n    errno = 0; if (blood_ui_set_ime_cursor(1, &ic, 1) != 0 || errno != ENOSYS) return 40;\n    errno = 0; if (blood_ui_ime_preedit(1, buf, 8) != 0 || errno != ENOSYS) return 41;\n    errno = 0; if (blood_ui_ime_commit(1, buf, 8) != 0 || errno != ENOSYS) return 42;\n    if (blood_ui_watch_fd(1, 0, 0u) != 0) return 44;\n    if (blood_ui_rearm_fd(1) != 0) return 45;\n    if (blood_ui_unwatch_fd(1) != 0) return 46;\n    if (blood_ui_font_features(1, 16, buf, 1) != 0) return 49;\n    return 0;\n}\n"
+            let src: str = "#include <errno.h>\n#include <stdint.h>\n#include \"pkg/ui/linux/shell_linux.c\"\nint main(void) {\n    if (blood_ui_capabilities() != 0uLL) return 1;\n    if (blood_ui_now_ns() != 0uLL) return 47;\n    UiDisplayMetrics dm = { 0 };\n    HostEvent ev = { 0 };\n    GlassKnobs gk = { 0 };\n    float xy[2] = { 0 };\n    uint8_t buf[8] = { 0 };\n    if (blood_ui_open(64, 64, buf, 1, 0) != 0) return 2;\n    if (blood_ui_close(0) != 0) return 3;\n    errno = 0; if (blood_ui_adopt(1) != 0 || errno != ENOSYS) return 102;\n    if (blood_ui_set_visible(1, 1) != 0 || errno != ENOSYS) return 4;\n    errno = 0; if (blood_ui_set_title(1, buf, 1) != 0 || errno != ENOSYS) return 43;\n    errno = 0; if (blood_ui_set_theme(1, 1) != 0 || errno != ENOSYS) return 48;\n    errno = 0; if (blood_ui_set_window_level(1, 2) != 0 || errno != ENOSYS) return 5;\n    errno = 0; blood_ui_set_logical_size(1, 320, 200); if (errno != ENOSYS) return 6;\n    errno = 0; if (blood_ui_set_min_size(1, 240.0f, 160.0f) != 0 || errno != ENOSYS) return 61;\n    errno = 0; if (blood_ui_set_cursor(1, UI_CURSOR_POINTER) != 0 || errno != ENOSYS) return 62;\n    errno = 0; if (blood_ui_set_overlay_hits(1, NULL, 0, 0) != 0 || errno != ENOSYS) return 63;\n    if (blood_ui_toggle_fullscreen(1) != 0) return 7;\n    if (blood_ui_post_event(1uLL, 1uLL, 0uLL, -16LL, -16LL) != 0) return 8;\n    if (blood_ui_poll(1, 0, &ev, 1) != 0) return 9;\n    if (blood_ui_poll_live(1, 0, &ev, 1, NULL, 0) != 0) return 91;\n    blood_ui_wait(0uLL); blood_ui_wait(5uLL);\n    if (blood_ui_present_frame(1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0, 0) != 0) return 10;\n    if (blood_ui_gpu_fence(1, 0) != 0) return 101;\n    if (blood_ui_font(1, 16, buf, 1, 0) != 0) return 11;\n    { uint64_t bo = 0; if (blood_ui_field_offsets(1, buf, 1, 13.0f, 0, &bo, 1, xy, 1) != 0) return 111; }\n    errno = 0; if (blood_ui_clipboard_read(1, buf, 8) != 0 || errno != ENOSYS) return 112;\n    errno = 0; if (blood_ui_clipboard_write(1, buf, 1) != 0 || errno != ENOSYS) return 113;\n    if (blood_ui_measure_text(1, buf, 1, 14.0f, 0, NULL, 0) != 0.0f) return 12;\n    { float fm[4] = { 0 }; errno = 0; if (blood_ui_font_metrics(1, 13.0f, 0, fm, 4) != 0 || errno != ENOSYS) return 121; }\n    if (blood_ui_image(1, 0, buf, 4, 1, 1) != 0) return 13;\n    if (blood_ui_image_release(1, 1) != 0) return 14;\n    if (blood_ui_screenshot(1, buf, 1) != 0) return 15;\n    errno = 0; if (blood_ui_read_pixels(1, NULL, 0) != 0 || errno != ENOSYS) return 151;\n    errno = 0; if (blood_ui_read_pixels(1, buf, 8) != 0 || errno != ENOSYS) return 152;\n    if (blood_ui_display_at_pointer(1, &dm, 1) != 0) return 16;\n    if (blood_ui_window_display(1, &dm, 1) != 0) return 17;\n    if (blood_ui_set_ui_scale(1, 1250) != 0) return 18;\n    if (blood_ui_ui_scale(0) != 1.0f) return 19;\n    if (blood_ui_register_hotkey(1, 1, 49, 1) != 0) return 20;\n    if (blood_ui_unregister_hotkey(1, 1) != 0) return 21;\n    if (blood_ui_set_glass(1, &gk, 1) != 0) return 22;\n    if (blood_ui_upload_external_pixels(1, 1, buf, 4, 1, 1, 4, 0) != 0) return 23;\n    if (blood_ui_clear_external_texture(1, 1) != 0) return 24;\n    if (blood_ui_evict_icon(1, buf, 1) != 0) return 25;\n    if (blood_ui_haptic(1, 0) != 0) return 26;\n    if (blood_ui_set_screen_share_private(1, 1) != 0) return 27;\n    if (blood_ui_set_dock_icon_visible(1, 0) != 0) return 28;\n    if (blood_ui_panel_has_key_focus(1) != 0) return 29;\n    if (blood_ui_panel_origin(1, xy, 2) != 0) return 30;\n    if (blood_ui_set_panel_origin(1, 10.0f, 20.0f) != 0) return 31;\n    if (blood_ui_hide_to_app(1, 1) != 0) return 32;\n    if (blood_ui_launch_prev_pid(1) != 0) return 33;\n    if (blood_ui_reload_shaders(1, buf, 1) != 0) return 34;\n    if (blood_ui_shader_reload_status(1, buf, 8) != 0) return 35;\n    UiA11yNode an = { 0 }; UiImeCursor ic = { 0 }; uint64_t rem = 1;\n    if (sizeof(an) != 96 || _Alignof(UiA11yNode) != 8) return 36;\n    if (sizeof(ic) != 32 || _Alignof(UiImeCursor) != 4) return 37;\n    errno = 0; if (blood_ui_a11y_update(1, &an, 1, &rem, 1, buf, 1, 0, 0) != 0 || errno != ENOSYS) return 38;\n    errno = 0; if (blood_ui_a11y_announce(1, buf, 1, 1) != 0 || errno != ENOSYS) return 39;\n    errno = 0; if (blood_ui_set_ime_cursor(1, &ic, 1) != 0 || errno != ENOSYS) return 40;\n    errno = 0; if (blood_ui_ime_preedit(1, buf, 8) != 0 || errno != ENOSYS) return 41;\n    errno = 0; if (blood_ui_ime_commit(1, buf, 8) != 0 || errno != ENOSYS) return 42;\n    if (blood_ui_watch_fd(1, 0, 0u) != 0) return 44;\n    if (blood_ui_rearm_fd(1) != 0) return 45;\n    if (blood_ui_unwatch_fd(1) != 0) return 46;\n    if (blood_ui_font_features(1, 16, buf, 1) != 0) return 49;\n    if (blood_ui_system_set(1, 4, buf, 1) != 0) return 50;\n    if (blood_ui_system_get(1, 17, buf, 8) != 0) return 51;\n    return 0;\n}\n"
             let cpath: str = td.join("abi.c")?
             let bpath: str = td.join("abi.bin")?
             std.sys.write_text(cpath, src)?

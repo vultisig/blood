@@ -323,15 +323,15 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
     }
     if decl.bytes.len() > 0 || shown.field_text.len() > 0 || ghost_runs > 0 || decl.paint_texts.len() > 0 {
         let base_runs = ui.sat_add_u64(ui.sat_add_u64(decl.len(), decl.paint_texts.len()), ghost_runs)
-        ui.engine.grow_vec(mut fb.runs, ui.sat_add_u64(base_runs, locale_marks))
+        ui.engine.grow_vec(mut fb.runs, ui.sat_add_u64(base_runs, ui.sat_add_u64(locale_marks, decl.secrets.len())))
     }
     if shown.field_text.len() > 0 || ghost_bytes > 0 {
-        ui.engine.grow_vec(mut fb.text, ui.sat_add_u64(ui.sat_add_u64(decl.bytes.len(), shown.field_text.len()), ghost_bytes))
+        ui.engine.grow_bytes(mut fb.text, ui.sat_add_u64(ui.sat_add_u64(decl.bytes.len(), shown.field_text.len()), ghost_bytes))
     }
     ui.engine.grow_vec(mut fb.icons, decl.icons.len() + ghost_icons)
     ui.engine.grow_vec(mut fb.tris, std.num.max<u64>(decl.tris.len(), shown.tris.len()))
-    ui.engine.grow_vec(mut fb.images, decl.images.len())
-    ui.engine.grow_vec(mut fb.strokes, std.num.max<u64>(decl.strokes.len(), shown.live.len()))
+    ui.engine.grow_vec(mut fb.images, decl.images.len() + decl.rich_marks.len() + shown.fade_images.len() - shown.ghost_images_from.to_u64())
+    ui.engine.grow_vec(mut fb.strokes, std.num.max<u64>(decl.strokes.len(), shown.live.len()) + 2u64 * decl.rich_marks.len())
     let ghost_field_clips: u64 = 0
     if ghost_runs > 0 {
         for gi in gt_from..shown.fade_texts.len() {
@@ -341,7 +341,7 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
     }
     let pt_clip_bound = std.num.min<u64>(decl.paint_texts.len(), shown.id.len())
     let stretch_clip_n: u64 = if shown.stretch_x != 0.0 || shown.stretch_y != 0.0 || shown.stretch_fade_top > 0.0 { 1u64 } else { 0u64 }
-    ui.engine.grow_vec(mut fb.clips, std.num.min<u64>(shown.clips.len() + rounded_clips + ax_run_clips + shown.field_slides.len() + ml_fields + ghost_field_clips + decl.paints.len() + shown.field_paints.len() + pt_clip_bound + stretch_clip_n, ui.engine.MAX_CLIPS))
+    ui.engine.grow_vec(mut fb.clips, std.num.min<u64>(shown.clips.len() + rounded_clips + ax_run_clips + shown.field_slides.len() + ml_fields + ghost_field_clips + decl.paints.len() + shown.field_paints.len() + pt_clip_bound + stretch_clip_n + decl.rich_marks.len(), ui.engine.MAX_CLIPS))
     fb.clip_index.ensure()
 }
 
@@ -380,7 +380,7 @@ fn resolve_band_clip(raw_ix: u32, cull_clip: ui.Rect) -> ui.Rect {
 /// Interns a rounded `ClipRect` into `fb.clips` through the frame's `ClipIndex` (O(1) per clip),
 /// returning `ui.MAX_CLIPS` on overflow (fail closed).
 @budget(max_heap_allocs: 0)
-priv fn intern_fb_clip(mut fb: FrameBuffers, clip: ui.Rect, radii: [f32; 4]) -> u32 {
+fn intern_fb_clip(mut fb: FrameBuffers, clip: ui.Rect, radii: [f32; 4]) -> u32 {
     let cr = ui.engine.clip_rect_rounded(safe_clip(clip), radii[0u64], radii[1u64], radii[2u64], radii[3u64])
     fb.clip_index.intern(mut fb.clips, cr)
 }
@@ -404,7 +404,7 @@ fn apply_quad_clip(q: ui.engine.QuadInst, clip: ui.Rect, radii: [f32; 4], mut fb
 }
 
 @budget(max_heap_allocs: 0)
-priv fn apply_image_clip(im: ui.engine.ImageInst, clip: ui.Rect, radii: [f32; 4], mut fb: FrameBuffers) -> ui.engine.ImageInst {
+fn apply_image_clip(im: ui.engine.ImageInst, clip: ui.Rect, radii: [f32; 4], mut fb: FrameBuffers) -> ui.engine.ImageInst {
     if !ui.has_clip_radii(radii) || !(clip.w > 0.0 && clip.h > 0.0) { return im }
     im.with_clip_ix(intern_fb_clip(mut fb, clip, radii))
 }
@@ -541,6 +541,7 @@ pub struct DrawBands {
     base: LayerBand = LayerBand {}
     ov: LayerBand = LayerBand {}
     img_cur: u64 = 0u64
+    ghost_img_cur: u64 = 0u64
     icon_cur: u64 = 0u64
     ghost_icon_cur: u64 = 0u64
     tri_cur: u64 = 0u64
@@ -836,12 +837,14 @@ priv fn emit_tris_before(shown: ui.engine.Shown, limit_node: u64, mut bands: Dra
 priv fn emit_images_before(decl: ui.engine.Decl, shown: ui.engine.Shown, limit_node: u64,
     mut bands: DrawBands, mut fb: FrameBuffers, mut trace: ui.BandTrace) {
     let n = shown.presented.len()
-    while bands.img_cur < decl.images.len() {
-        let idx = bands.img_cur
-        let im = decl.images[idx]
+    let live = decl.images.len()
+    let gone = shown.ghost_images_from.to_u64()
+    while bands.img_cur < live || gone + bands.ghost_img_cur < shown.fade_images.len() {
+        let is_live = bands.img_cur < live
+        let im = if is_live { decl.images[bands.img_cur] } else { shown.fade_images[gone + bands.ghost_img_cur] }
         let node = im.node.to_u64()
-        if node >= limit_node { break }
-        bands.img_cur += 1u64
+        if node >= limit_node && im.node != ui.NO_NODE { break }
+        if is_live { bands.img_cur += 1u64 } else { bands.ghost_img_cur += 1u64 }
         if node < n && !im.image.is_none() {
             let clip = safe_clip(shown.clip[node])
             if touches_clip(shown.presented[node], clip, 0.0) {
@@ -1192,6 +1195,13 @@ priv fn emit_sidecars_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme
         if bands.img_cur < decl.images.len() {
             let nd = decl.images[bands.img_cur].node.to_u64()
             if nd < next { next = nd }
+        } else {
+            let from = shown.ghost_images_from.to_u64()
+            while from + bands.ghost_img_cur < shown.fade_images.len() && shown.fade_images[from + bands.ghost_img_cur].node == ui.NO_NODE { bands.ghost_img_cur += 1u64 }
+            if from + bands.ghost_img_cur < shown.fade_images.len() {
+                let nd = shown.fade_images[from + bands.ghost_img_cur].node.to_u64()
+                if nd < next { next = nd }
+            }
         }
         if bands.icon_cur < decl.icons.len() {
             let nd = decl.icons[bands.icon_cur].node.to_u64()
@@ -1499,7 +1509,7 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
             let (run_clip, run_r) = if has_field || is_ml_field || was_field {
                 field_run_clip(clip, clip_r, at, shown.style[i], tr, ml_top)
             } else { (clip, clip_r) }
-            let base_align: u8 = if wide_field { 0u8 } else { align_code(al_enum) }
+            let base_align: u8 = if live && shows_secret(decl, i) { RUN_SECRET } else if wide_field { 0u8 } else { align_code(al_enum) }
             let bg_lin = if live {
                 resolve_backdrop_lin_y(decl, shown, theme, i, is_btn)
             } else if (ghost_ft.flags & FADE_TEXT_BACKDROP) != 0u8 {
@@ -1628,9 +1638,54 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
                     fb.runs.push(locale_marker_run(run_at, run_len, loc_at, loc_len))
                 }
             }
-            fb.runs.push(apply_run_clip_and_band(run, run_clip, run_r, run_band, mut fb, zoom, f.run_style(), zoom_y))
+            let shown_run = apply_run_clip_and_band(run, run_clip, run_r, run_band, mut fb, zoom, f.run_style(), zoom_y)
+            if has_field && decl.secrets.len() > 0u64
+                && push_revealed(decl, i.to_u32(), al_enum, tr.w / zoom, wide_field, zoom, (tr.y - run_tr.y) / zoom, shown_run, mut fb) { continue }
+            fb.runs.push(shown_run)
         }
     }
+}
+
+/// Whether text node `i` is a character of a [[View.secret_text]], for which the host puts in the real one:
+/// it must keep it in no cache and count it into no number that tells frames apart.
+@budget(max_heap_allocs: 0)
+priv fn shows_secret(decl: ui.engine.Decl, i: u64) -> bool {
+    if decl.secrets.len() == 0u64 || !(decl.kind[i] is .Text) { return false }
+    let (from, end) = (decl.text_at[i], decl.text_at[i] + decl.text_len[i])
+    for s in decl.secrets { if s.at >= from && s.at < end { return true } }
+    false
+}
+
+/// Puts the runs of a revealed secret field, one or one for each character, in the place of `run`,
+/// its dots.
+/// `false` when node `i` is no such field.
+@budget(max_heap_allocs: 0)
+priv fn push_revealed(decl: ui.engine.Decl, i: u32, align: ui.TextAlign, box_w: f32, wide: bool, zoom: f32, top: f32, run: TextRun, mut fb: FrameBuffers) -> bool {
+    let line_w: f32 = 0.0
+    let any = false
+    let rows = false
+    for s in decl.secrets { if s.field == i { any = true; rows = s.h > 0.0; line_w = std.f32.max(line_w, s.x + s.w) } }
+    if !any { return false }
+    let from = if rows { 0.0f32 } else { field_align_offset(align, box_w, line_w, wide) }
+    let r = std.simd.f32x4.to_array(run.rect)
+    let by = std.simd.f32x2.to_array(run.shift)
+    for s in decl.secrets {
+        if s.field != i || s.len == 0u32 { continue }
+        let one = run
+        one.byte_off = s.at
+        one.byte_len = s.len
+        one.align = (run.align & 0xFCu8) | RUN_SECRET
+        let x = from + s.x
+        let (y, h) = if rows { (top + s.y, s.h) } else { (0.0f32, 0.0f32) }
+        // Wider than the glyph, so that the host never cuts it.
+        if zoom == 1.0 { one.rect = std.simd.f32x4.from_array([r[0] + x, r[1] + y, s.w + 4.0, if rows { h } else { r[3] }]) }
+        else {
+            one.rect = std.simd.f32x4.from_array([r[0], r[1], (s.w + 4.0) * zoom, if rows { h * zoom } else { r[3] }])
+            one.shift = std.simd.f32x2.from_array([by[0] + x * zoom, by[1] + y * zoom])
+        }
+        fb.runs.push(one)
+    }
+    true
 }
 
 // Recover the unscaled resting origin of a uniformly scaled live node by inverting
@@ -1797,16 +1852,19 @@ priv fn encode_gpu_traced(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: u
     let pi: u64 = 0
     let fi: u64 = 0
     let ti: u64 = 0
-    while pi < decl.paints.len() || fi < shown.field_paints.len() || ti < decl.paint_texts.len() {
+    let mi: u64 = 0
+    while pi < decl.paints.len() || fi < shown.field_paints.len() || ti < decl.paint_texts.len() || mi < decl.rich_marks.len() {
         let pn = if pi < decl.paints.len() { decl.paints[pi].node.to_u64() } else { std.u64.MAX }
         let fn_ = if fi < shown.field_paints.len() { shown.field_paints[fi].node.to_u64() } else { std.u64.MAX }
         let tn = if ti < decl.paint_texts.len() { decl.paint_texts[ti].node.to_u64() } else { std.u64.MAX }
-        let target = std.num.min<u64>(pn, std.num.min<u64>(fn_, tn))
+        let mn = if mi < decl.rich_marks.len() { decl.rich_marks[mi].node.to_u64() } else { std.u64.MAX }
+        let target = std.num.min<u64>(std.num.min<u64>(pn, mn), std.num.min<u64>(fn_, tn))
         if target >= n || target >= shown.id.len() || target >= shown.exiting_from.to_u64()
             || target + 1 < cur.row || decl.id[target] != shown.id[target] {
             while pi < decl.paints.len() && decl.paints[pi].node.to_u64() == target { pi += 1 }
             while fi < shown.field_paints.len() && shown.field_paints[fi].node.to_u64() == target { fi += 1 }
             while ti < decl.paint_texts.len() && decl.paint_texts[ti].node.to_u64() == target { ti += 1 }
+            while mi < decl.rich_marks.len() && decl.rich_marks[mi].node.to_u64() == target { mi += 1 }
             continue
         }
         if cur.row <= target {
@@ -1841,6 +1899,7 @@ priv fn encode_gpu_traced(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: u
         if ti < decl.paint_texts.len() && decl.paint_texts[ti].node.to_u64() == target {
             ti = emit_paint_texts_at(decl, shown, theme, target, ti, mut bands, mut fb)
         }
+        if mi < decl.rich_marks.len() && decl.rich_marks[mi].node.to_u64() == target { mi = emit_rich_marks_at(decl, shown, target, mi, mut bands, mut fb) }
     }
     encode_through(decl, shown, theme, gctx, shown.id.len(), mut cur, mut bands, mut fb, mut trace)
     emit_sidecars_before(decl, shown, theme, gctx, std.u64.MAX, mut bands, mut fb, mut trace)

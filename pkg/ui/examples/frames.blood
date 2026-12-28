@@ -1,0 +1,550 @@
+/// How smooth `ui` runs: fixed scenes under the frame recorder (`ui.FrameLog`).
+///
+/// `blood build ui.frames.main --release -o ui-frames`, then
+/// - `ui-frames all` opens a window and plays every scene in it, some seconds each, and prints a
+///   summary for each; `ui-frames list1000 push` plays only those named. Leave the machine alone.
+/// - `ui-frames --at-once ...` turns off `Runner.set_paced`, to see what pacing changes.
+/// - `ui-frames --windowless ...` steps the same scenes at 120 Hz without a window: the work of the
+///   app and the toolkit for a frame, on any machine, and nothing of the display or the GPU.
+/// - `ui-frames --read FILE` sums up what any program wrote with `BLOOD_UI_FRAMES=FILE`, by window.
+/// - `ui-frames --seconds 10 ...` plays each scene for that long instead of six seconds.
+/// - `ui-frames pause` (not in `all`, half a minute) tells whether the first letter after a rest comes
+///   later than the next ones.
+/// The first half second of a scene, in which glyphs are drawn for the first time, is left out.
+namespace ui.frames
+
+pub const W: f32 = 720.0
+pub const H: f32 = 640.0
+const ROW_H: f32 = 52.0
+const LIST_H: f32 = 560.0
+const WORD: str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_"
+/// Points a second: a brisk flick, some fourteen rows.
+const SPEED: f32 = 720.0
+
+@derive(Copy, Eq, Show)
+pub enum Play {
+    /// A virtual list of so many rows scrolled at `SPEED`, back and forth.
+    List { rows: u64 }
+    /// The same list, scrolled by wheel events that come unevenly between refreshes, while a ring turns.
+    Wheel { rows: u64 }
+    /// A detail page slides over the list and back, turned round half way every third time.
+    Push
+    /// A one-time code's ring runs, and its digits change each second; macOS moves the ring without a frame.
+    Ring
+    /// A character typed every 60 ms into a field above the list.
+    Type
+    /// The window grows and shrinks each refresh.
+    Resize
+    /// A spinner, as while the app waits for something; macOS turns it without a frame.
+    Spin
+    /// The ring turns while `update` is busy for 50 ms once a second.
+    Busy
+    /// Three letters every three seconds, 0.3 s and 60 ms apart, and nothing else at all: the display
+    /// link stands and the graphics driver has let go of its memory when the first one comes.
+    Pause
+    /// The list and a row's page take each other's place with `View.pages`, the row's badge growing into the
+    /// page's; every third time turned round after a tenth of a second.
+    Pages
+    /// A sheet rises over the dimmed list and goes, turned round as in `Pages`.
+    Sheet
+    /// Twelve rows change places, one comes and goes, six figures roll and a tick springs up, all at once.
+    Rows
+    /// An open store locks and opens again: its whole column shrinks away as one empty box.
+    Lock
+    /// The list scrolled under 64 characters, those of a shown secret, which the host may keep nowhere and
+    /// sets anew each time, or plain ones: what that costs.
+    Letters { secret: bool }
+    /// The list scrolled under a bar and a capsule, solid or of glass: what the material costs.
+    Bars { glass: bool }
+}
+
+pub fn Play.name(p: ui.frames.Play) -> str {
+    match p {
+        .List { rows } => "list${rows}"
+        .Wheel { rows } => "wheel${rows}"
+        .Push => "push"
+        .Pages => "pages"
+        .Sheet => "sheet"
+        .Rows => "rows"
+        .Lock => "lock"
+        .Ring => "ring"
+        .Type => "type"
+        .Pause => "pause"
+        .Resize => "resize"
+        .Busy => "busy"
+        .Spin => "spin"
+        .Letters { secret } => if secret { "secret" } else { "letters" }
+        .Bars { glass } => if glass { "glass" } else { "solid" }
+    }
+}
+
+pub fn plays() -> Vec<ui.frames.Play> {
+    [.List { rows: 1_000u64 }, .List { rows: 10_000u64 }, .Wheel { rows: 1_000u64 }, .Push, .Pages, .Sheet, .Rows, .Lock, .Ring, .Type, .Resize, .Busy, .Spin, .Letters { secret: false }, .Letters { secret: true }, .Bars { glass: false }, .Bars { glass: true }]
+}
+
+/// Whether the scene is one of moves that follow from what is shown: it is told to turn, and draws once.
+pub fn Play.turns(p: ui.frames.Play) -> bool { p is .Pages | .Sheet | .Rows | .Lock }
+
+/// Until such a scene turns after its turn number `n`: two whole moves, then one that is interrupted.
+pub fn turn_ns(n: u64) -> u64 { if n % 3u64 == 2u64 { 100_000_000u64 } else { 700_000_000u64 } }
+
+/// Until the letter after number `n` (from 0) of `Play.Pause`.
+pub fn pause_ns(n: u64) -> u64 {
+    match n % 3u64 { 0u64 => 300_000_000u64, 1u64 => 60_000_000u64, _ => 2_640_000_000u64 }
+}
+
+@derive(Eq, Show, Copy)
+pub enum Msg {
+    Frame
+    Letter
+    Turn
+    Wheel { dy: f32 }
+    Pick { row: u64 }
+    Second
+}
+
+struct Row { title: str, detail: str, code: str }
+
+pub struct Bench {
+    pub play: ui.frames.Play
+    rows: Vec<Row> = []
+    list: ui.VList
+    word: ui.SecretText
+    down: bool = true
+    open: bool = false
+    typed: str = ""
+    pub frame: u64 = 0u64
+    began_ns: u64 = 0u64
+    last_ns: u64 = 0u64
+    flip_ns: u64 = 0u64
+    second: u64 = 0u64
+    pub w: f32 = W
+    pub h: f32 = H
+}
+
+pub fn Bench.new(play: ui.frames.Play) -> ui.frames.Bench {
+    let n = match play {
+        .List { rows } => rows
+        .Wheel { rows } => rows
+        .Ring | .Busy | .Spin => 0u64
+        _ => 1_000u64
+    }
+    let rows = Vec.with_capacity<Row>(n)
+    let heights = Vec.with_capacity<i64>(n)
+    let heads = Vec.with_capacity<bool>(n)
+    for i in 0u64..n {
+        rows.push(Row { title: "Account number ${i}", detail: "person${i % 97u64}@example.com", code: "${i % 12u64 + 1u64} d" })
+        heights.push(ui.engine.units(ROW_H))
+        heads.push(false)
+    }
+    let word = ui.Secrets.new().text()
+    let _ = try { word.set(WORD)? } catch { _ => () }
+    ui.frames.Bench { play, word, rows: move rows, list: ui.VList.from(std.num.max(n, 1u64), 0u64, heights, heads, LIST_H, ROW_H * 2.0) }
+}
+
+priv fn Bench.has_list(s: ui.frames.Bench) -> bool { s.rows.len() > 0u64 }
+
+/// One refresh at `now_ns`: what the scene does by itself.
+priv fn Bench.step(mut s: ui.frames.Bench, now_ns: u64) {
+    s.frame += 1u64
+    if s.began_ns == 0u64 { s.began_ns = now_ns; s.last_ns = now_ns; s.flip_ns = now_ns }
+    let dt = (now_ns - s.last_ns).to_f32() / 1_000_000_000.0
+    s.last_ns = now_ns
+    match s.play {
+        .List { .. } | .Bars { .. } | .Letters { .. } => {
+            let dy = SPEED * dt
+            if dt > 0.0 && !s.list.scroll_by(if s.down { dy } else { 0.0 - dy }) { s.down = !s.down }
+            // Turn round every two seconds as well, so that both directions are seen.
+            if now_ns - s.flip_ns > 2_000_000_000u64 { s.flip_ns = now_ns; s.down = !s.down }
+        }
+        .Push => {
+            // Two full slides, then one interrupted after a tenth of a second.
+            if now_ns - s.flip_ns >= turn_ns(s.second) { s.flip_ns = now_ns; s.open = !s.open; s.second += 1u64 }
+        }
+        .Pages | .Sheet | .Rows | .Lock => {
+            if now_ns - s.flip_ns >= turn_ns(s.second) { s.flip_ns = now_ns; s.open = !s.open; s.second += 1u64 }
+        }
+        .Type => {
+            if now_ns - s.flip_ns >= 60_000_000u64 {
+                s.flip_ns = now_ns
+                s.letter()
+            }
+        }
+        .Resize => {
+            let t = (now_ns - s.began_ns).to_f32() / 1_000_000_000.0
+            s.w = W + 160.0 * std.f32.abs(1.0 - (t - (t / 2.0).to_u64().to_f32() * 2.0))
+        }
+        _ => ()
+    }
+}
+
+priv fn Bench.letter(mut s: ui.frames.Bench) {
+    if s.typed.len() >= 40u64 { s.typed = "" }
+    s.typed.push("abcdefghijklmnopqrstuvwxyz"[(s.second % 26u64)..(s.second % 26u64 + 1u64)])
+    s.second += 1u64
+}
+
+priv fn spin(ns: u64) {
+    let until = std.perf.now_ns() + ns
+    while std.perf.now_ns() < until {}
+}
+
+pub fn bench_on(mut s: ui.frames.Bench, move msg: ui.frames.Msg, mut cmds: ui.Cmds<ui.frames.Msg>) {
+    match msg {
+        .Frame => s.step(cmds.now_ns())
+        .Wheel { dy } => { let _ = s.list.scroll_by(dy) }
+        .Pick { row } => { s.second = row }
+        .Letter => {
+            cmds.after(std.time.Duration { ns: pause_ns(s.second).to_i64() }, .Letter)
+            s.letter()
+        }
+        .Turn => {
+            s.open = !s.open
+            s.second += 1u64
+            cmds.after(std.time.Duration { ns: turn_ns(s.second).to_i64() }, .Turn)
+        }
+        .Second => {
+            s.second += 1u64
+            if s.play is .Busy { spin(50_000_000u64) }
+        }
+    }
+}
+
+priv fn ink(a: f32) -> ui.Color { ui.Color.from_rgb(0xf2f2f7u32, a) }
+priv fn accent() -> ui.Color { ui.Color.from_rgb(0xe8a23au32, 1.0) }
+
+priv fn draw_row(s: ui.frames.Bench, mut v: ui.View<ui.frames.Msg>, i: u64) {
+    let row_st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(ink(0.06)), pad: ui.Insets.xy(12.0, 6.0) })
+    v.row_ix(i, ui.Box { style: row_st, h: .Fixed { pt: ROW_H }, gap: 12.0, align: .Center }) { mut v =>
+        let badge = v.style(ui.Style { radius: 8.0, bg: .Some(accent()) })
+        v.rect("badge", ui.Box { style: badge, w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 } })
+        if s.play is .Pages && !s.open && i == 2u64 { v.shared("badge") }
+        v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+            let title = v.style(ui.Style { color: .Some(ink(1.0)), font: ui.Font.sized(14.0, ui.FACE_MEDIUM) })
+            v.text_box("title", s.rows[i].title, .Fill, .Fixed { pt: 18.0 }, title)
+            let detail = v.style(ui.Style { color: .Some(ink(0.6)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+            v.text_box("detail", s.rows[i].detail, .Fill, .Fixed { pt: 16.0 }, detail)
+        }
+        let code = v.style(ui.Style { color: .Some(ink(0.5)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+        v.text_box("code", s.rows[i].code, .Fixed { pt: 44.0 }, .Fixed { pt: 16.0 }, code)
+    }
+    v.on_click(.Pick { row: i })
+}
+
+priv fn draw_list(s: ui.frames.Bench, mut v: ui.View<ui.frames.Msg>) {
+    let at = s.list.shown()
+    v.list("rows", ui.Box { h: .Fixed { pt: LIST_H } }, at) { mut v =>
+        for i in at.first..at.end { draw_row(s, mut v, i) }
+    }
+    v.on_input() { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => .Send(.Wheel { dy })
+            _ => .Pass
+        }
+    }
+}
+
+priv fn draw_ring(s: ui.frames.Bench, mut v: ui.View<ui.frames.Msg>) {
+    v.row("code", ui.Box { h: .Fixed { pt: 64.0 }, gap: 16.0, align: .Center }) { mut v =>
+        let digits = v.style(ui.Style { color: .Some(ink(1.0)), font: ui.Font.sized(28.0, ui.FACE_MEDIUM) })
+        let n = 104_729u64 + s.second * 7_919u64 % 800_000u64
+        v.text_box("digits", "${n}", .Fixed { pt: 160.0 }, .Fixed { pt: 34.0 }, digits)
+        v.canvas("ring", ui.Size { w: 40.0, h: 40.0 }) { mut c, _ =>
+            let st = ui.canvas.StrokeStyle { width: 4.0, ink: accent(), caps: ui.CAP_ROUND, drift: ui.canvas.Drift.Fill { period_ns: 30_000_000_000u64 } }
+            c.ring(ui.canvas.Pt.new(20.0, 20.0), 16.0, 0.0 - 1.5708, 4.7124, 1.0, st)
+        }
+    }
+}
+
+priv fn draw_page(s: ui.frames.Bench, mut v: ui.View<ui.frames.Msg>) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2c2c2eu32, 1.0)), radius: 12.0, pad: ui.Insets.all(24.0) })
+    v.col("detail", ui.Box { style: st, w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        let badge = v.style(ui.Style { radius: 14.0, bg: .Some(accent()) })
+        v.rect("badge", ui.Box { style: badge, w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 64.0 } })
+        v.shared("badge")
+        for i in 0u64..9u64 { draw_row(s, mut v, i) }
+    }
+}
+
+priv fn draw_moves(s: ui.frames.Bench, mut v: ui.View<ui.frames.Msg>) {
+    let big = v.style(ui.Style { color: .Some(ink(1.0)), font: ui.Font.sized(28.0, ui.FACE_MEDIUM) })
+    v.row("code", ui.Box { h: .Fixed { pt: 40.0 }, gap: 16.0 }) { mut v =>
+        v.rolling("digits", "${104_729u64 + s.second * 7_919u64 % 800_000u64}", big)
+        v.swap("mark", if s.open { "tick" } else { "copy" }, ui.Swap.pop()) { mut v => v.text("m", if s.open { "+" } else { "=" }, big) }
+    }
+    let card = v.style(ui.Style { bg: .Some(ink(0.06)), radius: 8.0 }.moves())
+    for k in 0u64..12u64 {
+        // Every row has a new place; row 5 is there only every other time.
+        let i = if s.open { 11u64 - k } else { k }
+        if i == 5u64 && s.open { continue }
+        v.col_ix(i, ui.Box { style: card }) { mut v => draw_row(s, mut v, i) }
+    }
+}
+
+pub fn bench_draw(s: ui.frames.Bench, mut v: ui.View<ui.frames.Msg>) {
+    let back = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1c1c1eu32, 1.0)), pad: ui.Insets.all(20.0) })
+    let door = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2c2c2eu32, 1.0)), radius: 12.0 })
+    v.stack("root", ui.Box { style: back, w: .Fill, h: .Fill }) { mut v =>
+        v.col("page", ui.Box { gap: 12.0 }) { mut v =>
+            if (s.play is .Type) || (s.play is .Pause) {
+                let f = v.style(ui.Style { radius: 8.0, bg: .Some(ink(0.08)), color: .Some(ink(1.0)), pad: ui.Insets.xy(10.0, 0.0) })
+                v.row("field", ui.Box { style: f, h: .Fixed { pt: 34.0 }, align: .Center }) { mut v =>
+                    let st = v.style(ui.Style { color: .Some(ink(1.0)), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+                    v.text_box("typed", s.typed, .Fill, .Fixed { pt: 18.0 }, st)
+                }
+            }
+            if (s.play is .Ring) || (s.play is .Busy) || (s.play is .Wheel { .. }) { draw_ring(s, mut v) }
+            if s.play is .Letters { secret } {
+                let st = v.style(ui.Style { color: .Some(ink(1.0)) })
+                let font = ui.Font.sized(14.0, ui.FACE_MONO)
+                if secret { v.secret_text("word", "Word", s.word, ui.SecretTextSpec { font, style: st }) } else {
+                    let one = v.style(ui.Style { color: .Some(ink(1.0)), font })
+                    v.row("word", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                        for i in 0u64..WORD.len() { v.text_box("${i}", WORD[i..i + 1u64], .Fixed { pt: 9.0 }, .Hug, one) }
+                    }
+                }
+            }
+            if s.play is .Spin { ui.kit.spinner(mut v, "busy", 32.0, accent()) }
+            match s.play {
+                .Pages => v.pages("main", if s.open { "row" } else { "list" }, ui.Page { depth: if s.open { 1 } else { 0 } }) { mut v =>
+                    if s.open { draw_page(s, mut v) } else { draw_list(s, mut v) }
+                }
+                .Lock => v.pages("door", if s.open { "locked" } else { "store" }, ui.Page { private: !s.open, travel: 0.0, scale: 0.96, style: door }) { mut v =>
+                    if s.open { v.label("Locked") } else { draw_list(s, mut v) }
+                }
+                .Rows => draw_moves(s, mut v)
+                _ => if s.has_list() { draw_list(s, mut v) }
+            }
+        }
+        if s.play is .Sheet {
+            let card = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2c2c2eu32, 1.0)), radius: 16.0, pad: ui.Insets.all(20.0) })
+            v.sheet("sheet", if s.open { "new" } else { "" }, ui.Sheet { style: card, w: .Fixed { pt: 460.0 }, h: .Fixed { pt: 420.0 } }, .None) { mut v =>
+                for i in 0u64..7u64 { draw_row(s, mut v, i) }
+            }
+        }
+        if s.play is .Bars { glass } {
+            let b = ui.Backdrops.new(glass, ui.Appearance { dark: true })
+            let tint = ui.Color.from_rgb(0x2c2c2eu32, 1.0)
+            let bar = v.style(b.style(.Solid, tint, ink(1.0), ui.Style { radius: 16.0, pad: ui.Insets.xy(16.0, 0.0) }))
+            let pill = v.style(b.style(.Thin, tint, ink(1.0), ui.Style { radius: 18.0, pad: ui.Insets.xy(16.0, 0.0) }))
+            let label = v.style(ui.Style { color: .Some(ink(1.0)), font: ui.Font.sized(14.0, ui.FACE_MEDIUM) })
+            v.col("bars", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.row("bar", ui.Box { style: bar, w: .Fill, h: .Fixed { pt: 52.0 }, align: .Center }) { mut v =>
+                    v.text_box("all", "All logins", .Fill, .Fixed { pt: 18.0 }, label)
+                }
+                v.spacer("between", .Fill, .Fill)
+                v.row("pill", ui.Box { style: pill, w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 36.0 }, align: .Center }) { mut v =>
+                    v.text_box("copied", "Password copied", .Fill, .Fixed { pt: 18.0 }, label)
+                }
+            }
+        }
+        if s.play is .Push {
+            // The app's own curve for this: half a second, no bounce.
+            let open = v.spring("push", if s.open { 1.0 } else { 0.0 }, motion.REFLOW)
+            if open > 0.0 {
+                let slide = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2c2c2eu32, 1.0)), radius: 12.0, pad: ui.Insets { left: 24.0, top: 24.0, right: 24.0, bottom: 24.0 } })
+                v.row("over", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.spacer("in", .Fixed { pt: (1.0 - open) * (s.w - 40.0) }, .Fill)
+                    v.col("detail", ui.Box { style: slide, w: .Fixed { pt: s.w - 40.0 }, h: .Fill, gap: 10.0 }) { mut v =>
+                        for i in 0u64..12u64 { draw_row(s, mut v, i) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Plays `play` for `frames` refreshes of `hz` a second without a window.
+pub fn windowless(play: ui.frames.Play, frames: u64, hz: u64) -> ui.FrameLog needs { ui.WindowHost } {
+    let s = ui.frames.Bench.new(play)
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<ui.frames.Msg>(1_024u64, W, H)
+    let step = 1_000_000_000u64 / hz
+    sh.frames.start(frames)
+    let now: u64 = 1_000_000_000u64
+    let wheel = now
+    let second = now + 1_000_000_000u64
+    let cmds = ui.Cmds.new<ui.frames.Msg>()
+    for i in 0u64..frames {
+        now += step
+        sh.frames.clock(now)
+        sh.frames.enter(.Update)
+        w.input_with(mut s, .Tick { now_ns: now }, bench_draw, windowless_on)
+        // The scene moves on by itself; `invalidate` stands for the message that says so.
+        if !(play is .Ring) && !(play is .Busy) && !(play is .Spin) && !(play is .Wheel { .. }) {
+            let was_w = s.w
+            s.step(now)
+            if !(play is .Push) && !(play is .Type) && !play.turns() || s.last_ns == s.flip_ns { w.invalidate() }
+            if s.w != was_w { w.input_with(mut s, .Resize { width: s.w, height: s.h }, bench_draw, windowless_on) }
+        }
+        if play is .Wheel { .. } {
+            while wheel + 7_000_000u64 <= now {
+                wheel += 7_000_000u64
+                w.input_with(mut s, .Wheel { x: 200.0, y: 300.0, dy: if (i / 240u64) % 2u64 == 0u64 { 5.0 } else { -5.0 }, precise: true }, bench_draw, windowless_on)
+            }
+        }
+        if ((play is .Ring) || (play is .Busy)) && now >= second { second += 1_000_000_000u64; s.second += 1u64; w.invalidate() }
+        sh.frames.enter(.Layout)
+        let kind = w.step_outline_with(s, mut sh, ui.OutlineText {}, bench_draw)
+        let k: u8 = match kind { .Idle => 0u8, .Paint => 1u8, .Relayout => 2u8, .Rebuild { .. } => 3u8 }
+        if k != 0u8 { sh.frames.finish(i + 1u64, k, .Motion) } else { sh.frames.leave() }
+        let _ = sh.core.fb.quads.len()
+    }
+    let _ = cmds
+    sh.frames
+}
+
+priv fn windowless_on(mut s: ui.frames.Bench, move msg: ui.frames.Msg, move cmds: ui.Cmds<ui.frames.Msg>) -> ui.Cmds<ui.frames.Msg> {
+    bench_on(mut s, move msg, mut cmds)
+    cmds
+}
+
+priv fn shell_of(s: ui.frames.Bench, mut sh: ui.app.Shell<ui.app.Main, ui.frames.Msg>) {
+    sh.window(ui.app.MAIN, "ui frames", W, H)
+    match s.play {
+        .Ring | .Busy | .Spin => sh.every("second", std.time.seconds(1i64), .Second)
+        .Pause => if s.second == 0u64 { sh.every("first", std.time.seconds(1i64), .Letter) }
+        .Wheel { .. } => ()
+        .Pages | .Sheet | .Rows | .Lock => if s.second == 0u64 { sh.every("first", std.time.seconds(1i64), .Turn) }
+        _ => sh.each_frame(.Frame)
+    }
+}
+
+/// How long a letter's frame took to the display, by the time since the one before: `Play.Pause`.
+pub fn pauses(l: ui.FrameLog) -> str {
+    let out = ""
+    for (name, least, most) in [("after-rest", 2_000_000_000u64, 4_000_000_000u64), ("after-0.3s", 200_000_000u64, 400_000_000u64), ("after-60ms", 1u64, 100_000_000u64)] {
+        let (late, work, gpu): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+        let was: u64 = 0u64
+        let untold: u64 = 0u64
+        for i in 0u64..l.len() {
+            let s = l.at(i)
+            // A frame without anything new is no letter.
+            if s.shown_ns == ui.FRAME_UNCHANGED { continue }
+            let gap = if was == 0u64 { 0u64 } else { s.submit_ns - was }
+            was = s.submit_ns
+            if gap < least || gap > most { continue }
+            // The first after a long rest has no time from Metal, though it is seen: only Instruments tells.
+            if s.shown_ns == ui.FRAME_NEVER_SHOWN || s.shown_ns < s.submit_ns { untold += 1u64; continue }
+            late.push(s.shown_ns - s.submit_ns)
+            work.push(s.work_ns())
+            gpu.push(s.gpu_ns.to_u64())
+        }
+        let n = late.len()
+        let (a, b, c) = (ui.Spread.of(mut late), ui.Spread.of(mut work), ui.Spread.of(mut gpu))
+        out.push("${name} letters ${n + untold}, of which ${untold} without a time of display; latency ${ui.frame_ms(a.median)} ${ui.frame_ms(a.p99)} ${ui.frame_ms(a.most)} work ${ui.frame_ms(b.median)} gpu ${ui.frame_ms(c.median)}\n")
+    }
+    out
+}
+
+/// Plays `play` in a window for `seconds`; `false` when it cannot open one.
+priv fn live(play: ui.frames.Play, seconds: u64, paced: bool) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    let s = ui.frames.Bench.new(play)
+    let r = ui.app.Runner.open<ui.app.Main, ui.frames.Msg>()
+    defer r.close()
+    if !paced { r.set_paced(false) }
+    let begun: u64 = 0u64
+    let wheel: u64 = 0u64
+    let shown_w = W
+    let text: str = ""
+    while r.next(mut s, shell_of, |_, s, mut v| { bench_draw(s, mut v) }, bench_on) {
+        if !r.is_open(ui.app.MAIN) { return false }
+        let now = std.perf.now_ns()
+        let host = r.window_handle(ui.app.MAIN)
+        if begun == 0u64 {
+            begun = now
+            wheel = now
+            let _ = r.with_window(ui.app.MAIN) { mut sh => sh.record_frames() }
+        }
+        if play is .Wheel { .. } && now >= wheel {
+            // A trackpad sends 5 points every 7 ms or so, in the system's own sign.
+            wheel = now + 7_000_000u64
+            let up = ((now - begun) / 2_000_000_000u64) % 2u64 == 1u64
+            let _ = ui.WindowHost.post_event(host, ui.engine.EV_MOVE.to_u64(), 0u64, 3_200i64, 4_800i64)
+            let _ = ui.WindowHost.post_event(host, ui.engine.EV_SCROLL.to_u64(), 0u64, 0i64, if up { 80i64 } else { -80i64 })
+        }
+        if s.w != shown_w {
+            shown_w = s.w
+            ui.WindowHost.set_logical_size(host, s.w.to_u32(), H.to_u32())
+        }
+        if now - begun >= seconds * 1_000_000_000u64 {
+            let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                sh.read_frame_times()
+                text = if play is .Pause { pauses(sh.frames) } else { sh.frames.summary(sh.frames.len() / (seconds * 2u64)).text() }
+            }
+            r.request_quit()
+        }
+    }
+    std.sys.Stdio.write_out("== ${play.name()}\n${text}") ?? ()
+    text.len() > 0u64
+}
+
+/// The frames of each window in a report, oldest first. A line that is no frame begins a window.
+pub fn read_report(text: str) -> Vec<ui.FrameLog> {
+    let out: Vec<ui.FrameLog> = []
+    let lines = std.text.lines(text)
+    let cur = ui.FrameLog.new()
+    cur.start(lines.len() + 1u64)
+    for line in lines {
+        let n: Vec<u64> = []
+        for part in std.text.split(line, ",") {
+            let v: Option<u64> = try { .Some(std.num.parse_u64(part)?) } catch { std.Malformed {} => .None, std.Overflow {} => .None }
+            if v is .Some(x) { n.push(x) }
+        }
+        if n.len() != ui.FRAME_PACKED {
+            if cur.len() > 0u64 { out.push(move cur); cur = ui.FrameLog.new(); cur.start(lines.len() + 1u64) }
+            continue
+        }
+        let s = ui.FrameSample {
+            seq: n[0u64], kind: (n[1u64] & 3u64).to_u8()
+            after: if n[2u64] == 2u64 { ui.FrameNext.Motion } else if n[2u64] == 1u64 { ui.FrameNext.Input } else { ui.FrameNext.Rest }
+            clock_ns: n[3u64], submit_ns: n[4u64], shown_ns: n[5u64], gpu_ns: (n[6u64] & 0xFFFF_FFFFu64).to_u32()
+            allocs: (n[12u64] & 0xFFFF_FFFFu64).to_u32()
+        }
+        for p in 0u64..ui.FRAME_PHASES { s.spent[p] = (n[7u64 + p] & 0xFFFF_FFFFu64).to_u32() }
+        cur.put(s)
+    }
+    if cur.len() > 0u64 { out.push(move cur) }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let paced = true
+        let window = true
+        let seconds: u64 = 6u64
+        let names: Vec<str> = []
+        let args = std.os.args()
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--read" && i + 1u64 < args.len() {
+                let text = std.sys.Fs.read_text(args[i + 1u64]) ?? ""
+                let logs = ui.frames.read_report(text)
+                for k in 0u64..logs.len() { std.sys.Stdio.write_out("== window ${k + 1u64}\n${logs[k].summary().text()}") ?? () }
+                return if logs.len() > 0u64 { 0u8 } else { 2u8 }
+            }
+            if a == "--at-once" { paced = false }
+            else if a == "--windowless" { window = false }
+            else if a == "--seconds" && i + 1u64 < args.len() { i += 1u64; seconds = std.num.max(std.num.parse_u64(args[i]) ?? 6u64, 1u64) }
+            else { names.push(a.clone()) }
+            i += 1u64
+        }
+        let failed = false
+        let all = ui.frames.plays()
+        // Half a minute of almost nothing: only when asked for.
+        if window && names.contains("pause") { all.push(.Pause) }
+        for p in all {
+            let name = p.name()
+            if names.len() > 0u64 && !names.contains(name) && !names.contains("all") { continue }
+            if window {
+                if !live(p, if p is .Pause { std.num.max(seconds, 32u64) } else { seconds }, paced) { failed = true }
+            } else {
+                let log = ui.frames.windowless(p, seconds * 120u64, 120u64)
+                std.sys.Stdio.write_out("== ${name} (windowless)\n${log.summary(60u64).text()}") ?? ()
+            }
+        }
+        if failed { std.sys.Stdio.eprintln("ui-frames: no window could be opened") }
+        if failed { 2u8 } else { 0u8 }
+    }
+}

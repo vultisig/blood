@@ -1,5 +1,5 @@
 // Native Windows desktop shell for Blood UI (pkg/ui/win/shell_win.c):
-// Implements all 59 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
+// Implements all 63 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
 // - pkg/ui/ui_host_table.h (Win32 SRWLOCK + CONDITION_VARIABLE 16-slot ABA-safe handle table)
 // - pkg/ui/ui_ime.h (RFC-3629 UTF-8 clamping + UiImeCommitQueue FIFO)
 // - pkg/ui/win/d3d12_win.c (owned D3D12 renderer + offline signed DXIL)
@@ -39,6 +39,7 @@
 #include "../ui_shell_core.h"
 #include "../ui_ime.h"
 #include "../ui_inbox.h"
+#include "../ui_system.h"
 #include "../ui_clips.h"
 #include "ui_win.h"
 
@@ -626,6 +627,7 @@ typedef struct WinShell {
     size_t            icon_runs_cap;
     uint8_t          *icon_text;
     size_t            icon_text_cap;
+    size_t            icon_text_len; // how much of it holds words
     ClipRect         *icon_clips;
     size_t            icon_clips_cap;
 
@@ -4571,6 +4573,26 @@ static const WinIconMap k_win_icon_map[] = {
     { "timer",                                    "\xEE\xA4\x96", "o",            true }, // E916 Stopwatch / o
 };
 
+// Room for `need` bytes of the frame's text behind the `used` that are there.
+static bool win_ensure_text(WinShell *s, size_t used, size_t need) {
+    if (need <= s->icon_text_cap) return true;
+    size_t next = s->icon_text_cap ? s->icon_text_cap : 256u;
+    while (next < need) {
+        if (next > SIZE_MAX / 2u) { next = need; break; }
+        next *= 2u;
+    }
+    uint8_t *grown = malloc(next);
+    if (!grown) return false;
+    if (used > 0u) {
+        memcpy(grown, s->icon_text, used);
+        SecureZeroMemory(s->icon_text, used);
+    }
+    free(s->icon_text);
+    s->icon_text = grown;
+    s->icon_text_cap = next;
+    return true;
+}
+
 static void *win_ensure_buf(void *ptr, size_t *cap, size_t need, size_t elem_size) {
     if (need <= *cap) return ptr;
     if (need > SIZE_MAX / elem_size) return NULL;
@@ -4907,9 +4929,7 @@ static void win_lower_icons(
         s->icon_runs = nr;
 
         if (gl > 0u) {
-            uint8_t *nt = (uint8_t *)win_ensure_buf(s->icon_text, &s->icon_text_cap, out_tlen + gl, 1u);
-            if (!nt) break;
-            s->icon_text = nt;
+            if (!win_ensure_text(s, copied_text ? out_tlen : 0u, out_tlen + gl)) break;
         }
 
         if (need_synth_clip) {
@@ -4936,6 +4956,7 @@ static void win_lower_icons(
             tr.byte_off = (uint32_t)out_tlen;
             tr.byte_len = (uint32_t)gl;
             out_tlen += gl;
+            s->icon_text_len = out_tlen;
         }
         s->icon_runs[ic_out++] = tr;
     }
@@ -5298,7 +5319,7 @@ uint64_t blood_ui_present_frame(
     if (eff_runs == runs && runs && eff_rn > 0u) {
         bool dirty_face = false;
         for (uint32_t i = 0u; i < eff_rn; i++) {
-            if (runs[i].face > UI_FACE_TABULAR_MONO && runs[i].face < UI_FACE_USER) { dirty_face = true; break; }
+            if (ui_win_sanitize_caller_face(runs[i].face) != runs[i].face) { dirty_face = true; break; }
         }
         if (dirty_face) {
             TextRun *nr = (TextRun *)win_ensure_buf(s->icon_runs, &s->icon_runs_cap, (size_t)eff_rn, sizeof(TextRun));
@@ -5365,6 +5386,9 @@ uint64_t blood_ui_present_frame(
         }
     }
     win_oob_filter_free(&oob_owned);
+    // The frame's text went in there with the characters of the secrets it shows.
+    if (s->icon_text_len > 0u) SecureZeroMemory(s->icon_text, s->icon_text_len);
+    s->icon_text_len = 0u;
     if (!offscreen_only && win_shell_alive(s) && s->uses_dcomp) {
         (void)sync_dcomp_swapchain(s);
     }
@@ -5862,6 +5886,7 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     BORROW_SHELL(s, host);
     if (!s || !cursor || count == 0uLL) return 0uLL;
     UiImeCursor next = cursor[0];
+    if (next.active == UI_IME_SECURE) next = (UiImeCursor){ 0 };
     bool windowed = (!s->headless && s->hwnd != NULL);
     bool on_owner = !windowed || (s->owner_tid == GetCurrentThreadId());
     // Skip off-thread deactivation so x/y/w/h are not zeroed while active stays 1 on the owner thread.
@@ -5988,3 +6013,10 @@ uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
 uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t len) {
     return ui_win_clipboard_set_utf8(host, text, len) ? 1 : 0;
 }
+
+// Not yet written for Windows: refuse, so that the app does not take a plain copy for a secret one.
+uint64_t blood_ui_clipboard_write_secret(uint64_t host, const uint8_t *text, uint64_t len, uint64_t ms) {
+    (void)host; (void)text; (void)len; (void)ms;
+    return 0uLL;
+}
+uint64_t blood_ui_clipboard_forget(uint64_t host) { (void)host; return 0uLL; }

@@ -1,0 +1,77 @@
+/// Surfaces that let through what lies under them, chosen in one place for a whole app.
+///
+/// A screen names what a surface is without glass (`ui.Backdrop`), and the app's one `ui.Backdrops`
+/// decides what is drawn: that, or glass where the app turned it on, or a solid colour where the
+/// system asks for less transparency. The blur is the renderer's own (`Style.frost`), a live one of
+/// the page under an overlay on macOS; Linux and Windows draw the tint alone, so it is dense enough
+/// there to read text on.
+namespace ui
+
+@derive(Copy, Eq, Show)
+pub enum Backdrop {
+    /// Never see-through, unless glass is on.
+    Solid
+    /// Much of the backdrop shows: a short notice or a caption over a picture.
+    Thin
+    /// Less of it shows: a surface with several lines of text.
+    Regular
+}
+
+/// The app's one switch. Build it when the look changes and pass it down with the theme.
+@derive(Copy, Eq)
+pub struct Backdrops {
+    /// Glass in place of every surface: light bent at the rim, a sheen and highlights along it.
+    pub glass: bool = false
+    pub look: ui.Appearance = ui.Appearance {}
+    /// Whether the host blurs the page under an overlay (macOS); elsewhere the tint is denser.
+    pub blurs: bool = true
+}
+
+/// What the running system allows, with `glass` as the app wants it.
+pub fn Backdrops.new(glass: bool, look: ui.Appearance) -> ui.Backdrops {
+    ui.Backdrops { glass, look, blurs: std.os.target_os() == 1u8 }
+}
+
+/// How much of the tint covers the backdrop, 0 to 1.
+@budget(max_heap_allocs: 0)
+priv fn cover(b: ui.Backdrops, kind: ui.Backdrop) -> f32 {
+    if b.look.reduce_transparency { return 1.0 }
+    let clear: f32 = if b.glass { 0.42 } else {
+        match kind { .Solid => return 1.0, .Thin => 0.55, .Regular => 0.72 }
+    }
+    // More contrast needs more tint, and text on an unblurred page needs much more.
+    let least: f32 = if !b.blurs { 0.92 } else if b.look.increase_contrast { 0.85 } else { 0.0 }
+    if clear > least { clear } else { least }
+}
+
+/// `base` as a surface of kind `kind` tinted with `tint`, for text of colour `ink`. Set the radius,
+/// padding and motion in `base`. A see-through surface is an overlay that lets clicks beside its
+/// controls through; at most eight of them blur in one frame, and the ninth shows its tint alone.
+@budget(max_heap_allocs: 0)
+pub fn Backdrops.style(b: ui.Backdrops, kind: ui.Backdrop, tint: ui.Color, ink: ui.Color, base: ui.Style) -> ui.Style {
+    let part = cover(b, kind)
+    // The edge that a blur would draw by itself has to be drawn where contrast is asked for.
+    let edge = b.look.increase_contrast
+    let line: Option<ui.Color> = if edge { .Some(ink.with_alpha(0.6)) } else { base.border }
+    let line_w: f32 = if edge && base.border_w < 1.0 { 1.0 } else { base.border_w }
+    if part >= 1.0 {
+        return ui.Style { bg: .Some(tint.with_alpha(1.0)), border: line, border_w: line_w, frost: 0.0, glass: .Flat, glass_rim: .None, ..base }
+    }
+    let seen = ui.Style {
+        bg: .Some(tint.with_alpha(part)), border: line, border_w: line_w
+        overlay: true, blocks_input: if base.overlay { base.blocks_input } else { false }
+        frost: if b.blurs { 1.0 } else { 0.0 }
+        ..base
+    }
+    if !b.glass || !b.blurs || edge { return seen }
+    // Light from above: brighter on a dark tint, where a rim is seen as light and not as a line.
+    let dark = b.look.dark
+    ui.Style {
+        glass: .Surface
+        glass_rim: .Some(ui.GlassRim {
+            width: 1.0, glow_spread: 16.0, glow: if dark { 0.10 } else { 0.16 }
+            sheen: if dark { 0.7 } else { 0.9 }, corner: 0.5, wash: if dark { 0.03 } else { 0.06 }
+        })
+        ..seen
+    }
+}

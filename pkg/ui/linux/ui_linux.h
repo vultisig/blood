@@ -23,6 +23,14 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #endif
 #endif
 #include "../ui_host_abi.h"
+#include <string.h>
+
+// Overwrites words of the screen before their memory is given back or used again.
+static inline void ui_linux_wipe(void *p, size_t n) {
+    if (!p || n == 0u) return;
+    memset(p, 0, n);
+    __asm__ __volatile__("" : : "r"(p) : "memory"); // Keeps the store.
+}
 
 // Optional desktop headers: headless Linux hosts without -dev packages compile fail-closed stubs
 // (NULL / 0 / false with errno = ENOSYS) instead of failing the whole batch at C compile time.
@@ -113,10 +121,17 @@ uint64_t blood_linux_display_at_pointer(uint64_t host, UiDisplayMetrics *out, ui
 uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t out_cap);
 
 // TextRun.face slots 0..3 are the system sans at regular, medium, semibold and bold, 4 the system
-// monospace, 5 light sans, 6 tabular-digits mono; from UI_FACE_USER on an app registers its own.
+// monospace, 5 light sans, 6 tabular-digits mono, 8..10 the sans slanted at regular, semibold and
+// bold, 11..13 the monospace in bold, slanted, and both; from UI_FACE_USER on an app registers its own.
 #define UI_FACE_MONO         4u
 #define UI_FACE_LIGHT        5u
 #define UI_FACE_TABULAR_MONO 6u
+#define UI_FACE_ITALIC           8u
+#define UI_FACE_SEMIBOLD_ITALIC  9u
+#define UI_FACE_BOLD_ITALIC      10u
+#define UI_FACE_MONO_BOLD        11u
+#define UI_FACE_MONO_ITALIC      12u
+#define UI_FACE_MONO_BOLD_ITALIC 13u
 #define UI_FACE_USER         16u
 #define UI_FACE_SLOTS   256u
 // TextRun.align: bits 0..1 horizontal align (0..2), bit 2 trim cap, bit 3 banded (clip lane 1
@@ -182,6 +197,9 @@ uint32_t       ui_text_shape_band(
 // The atlas rows written since the last call, [*y0, *y1); false when there are none.
 bool           ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1);
 const uint8_t *ui_text_atlas(const UiText *t);
+// Overwrite the texts that the shaped runs and the measured widths are kept by. Both come back as needed.
+void           ui_text_forget_words(UiText *t);
+void           ui_text_forget_measured(void);
 float          ui_text_measure(UiText *t, float scale, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t weight, const uint8_t *family, uint64_t family_len);
 // out[0..4] = ascent, descent (positive), leading, cap height in points.
 bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]);

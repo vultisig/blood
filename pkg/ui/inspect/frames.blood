@@ -1,0 +1,423 @@
+/// A frame-time recorder: when each frame reached the display, and where the time before it went.
+///
+/// Off by default, and then one branch for each hook. Switched on it writes into storage reserved
+/// beforehand, so recording allocates nothing while frames run. `Window.record_frames` turns it
+/// on from the program; `BLOOD_UI_FRAMES=<file>` in the environment turns it on for any program,
+/// which writes its report there when the window closes.
+///
+/// An interval is counted only when the earlier frame was handed over with motion still running,
+/// or in the middle of a scroll or drag, so the pause before a click is not a slow frame. A frame the display never showed is counted as
+/// lost, and the interval then runs to the next frame that was shown.
+namespace ui
+
+/// What the UI thread does for a frame, in this order.
+@derive(Copy, Eq, Show)
+pub enum FramePhase {
+    /// Input routed to its target and the app's `update` (or `on`), since the frame before.
+    Update
+    /// The app's `draw`, probes of input handlers included.
+    Draw
+    /// The toolkit from the declared tree to the placed one: layout, motion, routing, accessibility.
+    Layout
+    /// The placed tree to GPU instances.
+    Encode
+    /// The host's share: glyphs, waiting for a drawable, encoding, commit.
+    Submit
+}
+
+pub const FRAME_PHASES: u64 = 5u64
+
+@budget(max_heap_allocs: 0)
+pub fn FramePhase.index(p: ui.FramePhase) -> u64 {
+    match p {
+        .Update => 0u64
+        .Draw => 1u64
+        .Layout => 2u64
+        .Encode => 3u64
+        .Submit => 4u64
+    }
+}
+
+/// Intervals above these are counted. A display at 120 Hz shows frames 8.333 ms apart and at 60 Hz
+/// 16.667 ms, and time stamps vary by some microseconds, so half a millisecond is allowed for.
+pub const FRAME_OVER_120: u64 = 8_833_333u64
+pub const FRAME_OVER_60: u64 = 17_166_667u64
+/// Samples kept when `BLOOD_UI_FRAMES` starts the recorder: five minutes at 120 Hz.
+pub const FRAME_LOG_DEFAULT: u64 = 36_000u64
+/// `FrameSample.shown_ns` of a frame that the host reports as never shown.
+pub const FRAME_NEVER_SHOWN: u64 = 18446744073709551615u64
+
+/// `FrameSample.shown_ns` of a frame that the host did not hand over, as it would have shown just what
+/// the display showed. `UI_FRAME_UNCHANGED` in `ui_frame_same.h`.
+pub const FRAME_UNCHANGED: u64 = 18446744073709551614u64
+
+/// What follows a frame.
+@derive(Copy, Eq, Show)
+pub enum FrameNext {
+    /// Nothing by itself: the time to the next frame is a pause.
+    Rest
+    /// Perhaps more of the input that this frame was for, a scroll or a drag. A gap up to
+    /// `FRAME_INPUT_PAUSE` is judged, a longer one is the hand at rest.
+    Input
+    /// Motion goes on, so every refresh should show a frame.
+    Motion
+}
+
+pub const FRAME_INPUT_PAUSE: u64 = 50_000_000u64
+
+/// One presented frame. Durations are nanoseconds, at most four seconds.
+@derive(Copy)
+pub struct FrameSample {
+    pub seq: u64 = 0u64
+    /// 1 paint, 2 relayout, 3 rebuild, 0 only to switch the display link off.
+    pub kind: u8 = 0u8
+    /// What the frame before this one said would follow.
+    pub after: ui.FrameNext = ui.FrameNext.Rest
+    /// The time that the frame's motion was sampled at.
+    pub clock_ns: u64 = 0u64
+    /// When the UI thread handed the frame to the host.
+    pub submit_ns: u64 = 0u64
+    /// When the display showed it; `0` where the host does not say.
+    pub shown_ns: u64 = 0u64
+    pub gpu_ns: u32 = 0u32
+    pub spent: [u32; 5] = [0u32; 5]
+    pub allocs: u32 = 0u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn FrameSample.work_ns(s: ui.FrameSample) -> u64 {
+    let sum: u64 = 0u64
+    for i in 0u64..ui.FRAME_PHASES { sum += s.spent[i].to_u64() }
+    sum
+}
+
+pub struct FrameLog {
+    priv on: bool = false
+    priv kept: Vec<ui.FrameSample> = []
+    priv cap: u64 = 0u64
+    /// Frames recorded in all; `kept` is a ring over the last `cap` of them.
+    priv total: u64 = 0u64
+    priv cur: ui.FrameSample = ui.FrameSample {}
+    priv open: Option<ui.FramePhase> = .None
+    priv open_ns: u64 = 0u64
+    priv allocs_at: u64 = 0u64
+    priv next: ui.FrameNext = ui.FrameNext.Rest
+}
+
+/// A recorder that is off and holds nothing.
+@budget(max_heap_allocs: 0)
+pub fn FrameLog.new() -> ui.FrameLog { ui.FrameLog {} }
+
+/// Starts recording into room for `cap` frames, dropping what was recorded before.
+/// The oldest frames make way when more come.
+pub fn FrameLog.start(mut l: ui.FrameLog, cap: u64) {
+    l.kept = Vec.with_capacity<ui.FrameSample>(cap)
+    l.cap = cap
+    l.total = 0u64
+    l.cur = ui.FrameSample {}
+    l.open = .None
+    l.next = .Rest
+    l.on = cap > 0u64
+    l.allocs_at = std.perf.heap_allocs()
+}
+
+/// Stops recording and keeps what was recorded.
+@budget(max_heap_allocs: 0)
+pub fn FrameLog.stop(mut l: ui.FrameLog) {
+    l.on = false
+    l.open = .None
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn FrameLog.is_on(l: ui.FrameLog) -> bool { l.on }
+
+/// Frames recorded since `start`, those that made way included.
+@budget(max_heap_allocs: 0)
+pub fn FrameLog.total(l: ui.FrameLog) -> u64 { l.total }
+
+/// Frames still held.
+@budget(max_heap_allocs: 0)
+pub fn FrameLog.len(l: ui.FrameLog) -> u64 { l.kept.len() }
+
+/// Held frame `i`, oldest first.
+@budget(max_heap_allocs: 0)
+pub fn FrameLog.at(l: ui.FrameLog, i: u64) -> ui.FrameSample {
+    let n = l.kept.len()
+    if l.total <= n { l.kept[i] } else { l.kept[(l.total + i) % n] }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn charge(mut l: ui.FrameLog, now: u64) {
+    if l.open is .Some(p) {
+        let i = p.index()
+        let sum = l.cur.spent[i].to_u64() + (if now > l.open_ns { now - l.open_ns } else { 0u64 })
+        l.cur.spent[i] = if sum > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { sum.to_u32() }
+    }
+}
+
+/// The thread now works on `p`; what ran until now is charged to the phase before.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn FrameLog.enter(mut l: ui.FrameLog, p: ui.FramePhase) {
+    if l.on { switch_phase(mut l, .Some(p)) }
+}
+
+/// The thread leaves the frame's work, to wait or to route input.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn FrameLog.leave(mut l: ui.FrameLog) {
+    if l.on { switch_phase(mut l, .None) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn switch_phase(mut l: ui.FrameLog, to: Option<ui.FramePhase>) {
+    let now = std.perf.now_ns()
+    charge(mut l, now)
+    l.open = to
+    l.open_ns = now
+}
+
+/// The frame in hand has its motion sampled at `clock_ns`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn FrameLog.clock(mut l: ui.FrameLog, clock_ns: u64) {
+    if l.on { l.cur.clock_ns = clock_ns }
+}
+
+/// The frame was handed to the host as number `seq`: `kind` as in `FrameSample`, `next` what follows.
+@budget(max_heap_allocs: 0)
+pub fn FrameLog.finish(mut l: ui.FrameLog, seq: u64, kind: u8, next: ui.FrameNext) {
+    if !l.on { return }
+    let now = std.perf.now_ns()
+    charge(mut l, now)
+    l.open = .None
+    let allocs = std.perf.heap_allocs()
+    let new_allocs = allocs.wrapping_sub(l.allocs_at)
+    let done = ui.FrameSample {
+        seq
+        kind
+        after: l.next
+        submit_ns: now
+        allocs: if new_allocs > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { new_allocs.to_u32() }
+        ..l.cur
+    }
+    if l.kept.len() < l.cap { l.kept.push(done) } else { l.kept[l.total % l.cap] = done }
+    l.total += 1u64
+    l.cur = ui.FrameSample {}
+    l.next = next
+    l.allocs_at = allocs
+}
+
+/// Notes when the display showed frame `seq` (`FRAME_NEVER_SHOWN` when it did not) and how long
+/// the GPU took. False when the frame is no longer held.
+@budget(max_heap_allocs: 0)
+pub fn FrameLog.shown(mut l: ui.FrameLog, seq: u64, shown_ns: u64, gpu_ns: u64) -> bool {
+    // Reports come late by a few frames, so the search starts at the newest.
+    let n = l.kept.len()
+    let back: u64 = 0u64
+    while back < n {
+        let slot = (l.total - 1u64 - back) % l.cap
+        let s = l.kept[slot]
+        if s.seq == seq {
+            l.kept[slot] = ui.FrameSample { shown_ns, gpu_ns: if gpu_ns > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { gpu_ns.to_u32() }, ..s }
+            return true
+        }
+        if s.seq < seq { return false }
+        back += 1u64
+    }
+    false
+}
+
+/// The middle, the 99th of a hundred and the largest of some durations, in nanoseconds.
+@derive(Copy, Eq, Show)
+pub struct Spread {
+    pub median: u64 = 0u64
+    pub p99: u64 = 0u64
+    pub most: u64 = 0u64
+}
+
+/// Sorts `ns` and reads its spread, by nearest rank; all zero when it is empty.
+pub fn Spread.of(mut ns: Vec<u64>) -> ui.Spread {
+    let n = ns.len()
+    if n == 0u64 { return ui.Spread {} }
+    ns.sort()
+    ui.Spread { median: ns[(n + 1u64) / 2u64 - 1u64], p99: ns[(n * 99u64 + 99u64) / 100u64 - 1u64], most: ns[n - 1u64] }
+}
+
+pub struct FrameSummary {
+    /// Frames held, and how many of them the display never showed.
+    pub frames: u64 = 0u64
+    pub lost: u64 = 0u64
+    /// Frames not handed over because the display showed the same already.
+    pub unchanged: u64 = 0u64
+    /// True when the intervals are between times on the display, false when only between the
+    /// moments the UI thread handed frames over.
+    pub on_display: bool = false
+    /// Judged intervals and their spread.
+    pub intervals: u64 = 0u64
+    pub interval: ui.Spread = ui.Spread {}
+    pub over_120: u64 = 0u64
+    pub over_60: u64 = 0u64
+    /// How far the motion's own step was from the step on the display: what the eye sees as judder
+    /// though no frame is late. Known only on the display.
+    pub judder: ui.Spread = ui.Spread {}
+    /// From the hand-over to the display. Known only on the display.
+    pub latency: ui.Spread = ui.Spread {}
+    /// The UI thread's work for a frame, whole and by `FramePhase`.
+    pub work: ui.Spread = ui.Spread {}
+    pub phases: [ui.Spread; 5] = [ui.Spread {}; 5]
+    pub gpu: ui.Spread = ui.Spread {}
+    /// Heap allocations: in the frame with the most, and frames that made any.
+    pub allocs_most: u64 = 0u64
+    pub allocs_frames: u64 = 0u64
+}
+
+/// What joins two shown frames over the lost ones between them: a pause anywhere is a pause.
+@budget(max_heap_allocs: 0)
+priv fn follow(before: Option<ui.FrameNext>, after: ui.FrameNext) -> ui.FrameNext {
+    let .Some(b) = before else { return after }
+    if b == .Rest || after == .Rest { .Rest } else if b == .Motion || after == .Motion { .Motion } else { .Input }
+}
+
+priv fn is_time(shown_ns: u64) -> bool { shown_ns != 0u64 && shown_ns < ui.FRAME_UNCHANGED }
+
+/// Summarizes the held frames from number `skip` on (the first frames of a scene build caches).
+pub fn FrameLog.summary(l: ui.FrameLog, skip: u64 = 0u64) -> ui.FrameSummary {
+    let n = l.len()
+    let out = ui.FrameSummary {}
+    if skip >= n { return out }
+    out.frames = n - skip
+    let any_shown = false
+    for i in skip..n { if is_time(l.at(i).shown_ns) { any_shown = true } }
+    out.on_display = any_shown
+    let gaps = Vec.with_capacity<u64>(out.frames)
+    let judder = Vec.with_capacity<u64>(out.frames)
+    let one = Vec.with_capacity<u64>(out.frames)
+    let last: Option<ui.FrameSample> = .None
+    // A frame never shown hands on what it followed: motion ran through it.
+    let through: Option<ui.FrameNext> = .None
+    for i in skip..n {
+        let s = l.at(i)
+        // Nothing moved, so the time to the next frame says nothing.
+        if s.shown_ns == ui.FRAME_UNCHANGED {
+            out.unchanged += 1u64
+            through = .Some(.Rest)
+            continue
+        }
+        if s.shown_ns == ui.FRAME_NEVER_SHOWN {
+            out.lost += 1u64
+            through = .Some(follow(through, s.after))
+            continue
+        }
+        // Not yet reported when the log was read, or the host knows no time for it, as for a frame that
+        // resizes the window: neither side of it can be measured.
+        if any_shown && s.shown_ns == 0u64 { through = .Some(.Rest); continue }
+        let t = if any_shown { s.shown_ns } else { s.submit_ns }
+        if last is .Some(p) {
+            let was = if any_shown { p.shown_ns } else { p.submit_ns }
+            let gap = if t > was { t - was } else { 0u64 }
+            let judged = match follow(through, s.after) {
+                .Rest => false
+                .Input => gap <= ui.FRAME_INPUT_PAUSE
+                .Motion => true
+            }
+            if judged {
+                gaps.push(gap)
+                if gap > ui.FRAME_OVER_120 { out.over_120 += 1u64 }
+                if gap > ui.FRAME_OVER_60 { out.over_60 += 1u64 }
+                if any_shown && s.clock_ns >= p.clock_ns {
+                    let step = s.clock_ns - p.clock_ns
+                    judder.push(if step > gap { step - gap } else { gap - step })
+                }
+            }
+        }
+        last = .Some(s)
+        through = .None
+    }
+    if any_shown {
+        for i in skip..n {
+            let s = l.at(i)
+            if is_time(s.shown_ns) && s.shown_ns > s.submit_ns { one.push(s.shown_ns - s.submit_ns) }
+        }
+        out.latency = ui.Spread.of(mut one)
+        one.clear()
+    }
+    out.intervals = gaps.len()
+    out.interval = ui.Spread.of(mut gaps)
+    out.judder = ui.Spread.of(mut judder)
+    for i in skip..n { one.push(l.at(i).work_ns()) }
+    out.work = ui.Spread.of(mut one)
+    for p in 0u64..ui.FRAME_PHASES {
+        one.clear()
+        for i in skip..n { one.push(l.at(i).spent[p].to_u64()) }
+        out.phases[p] = ui.Spread.of(mut one)
+    }
+    one.clear()
+    for i in skip..n { one.push(l.at(i).gpu_ns.to_u64()) }
+    out.gpu = ui.Spread.of(mut one)
+    for i in skip..n {
+        let a = l.at(i).allocs.to_u64()
+        if a > 0u64 { out.allocs_frames += 1u64 }
+        if a > out.allocs_most { out.allocs_most = a }
+    }
+    out
+}
+
+/// `ns` as milliseconds with three decimals.
+pub fn frame_ms(ns: u64) -> str {
+    let us = (ns + 500u64) / 1000u64
+    let part = us % 1000u64
+    let pad = if part < 10u64 { "00" } else if part < 100u64 { "0" } else { "" }
+    "${us / 1000u64}.${pad}${part}"
+}
+
+priv fn spread_text(name: str, s: ui.Spread) -> str {
+    "${name} ${frame_ms(s.median)} ${frame_ms(s.p99)} ${frame_ms(s.most)}\n"
+}
+
+/// The summary as lines of `name median p99 longest`, in milliseconds.
+pub fn FrameSummary.text(s: ui.FrameSummary) -> str {
+    let clock = if s.on_display { "display" } else { "handed over" }
+    let out: str = "frames ${s.frames} lost ${s.lost} unchanged ${s.unchanged} intervals ${s.intervals} (${clock})\n"
+    out.push("over-8.3ms ${s.over_120} over-16.7ms ${s.over_60}\n")
+    out.push(spread_text("interval", s.interval))
+    if s.on_display {
+        out.push(spread_text("judder", s.judder))
+        out.push(spread_text("latency", s.latency))
+    }
+    out.push(spread_text("work", s.work))
+    let names: [str; 5] = ["update", "draw", "layout", "encode", "submit"]
+    for p in 0u64..ui.FRAME_PHASES { out.push(spread_text(names[p], s.phases[p])) }
+    if s.gpu.most > 0u64 { out.push(spread_text("gpu", s.gpu)) }
+    out.push("allocations: most in a frame ${s.allocs_most}, frames with any ${s.allocs_frames}\n")
+    out
+}
+
+/// Numbers in one packed frame: `seq`, `kind`, `after` (0 rest, 1 input, 2 motion), `clock_ns`,
+/// `submit_ns`, `shown_ns`, `gpu_ns`, the five of `spent`, `allocs`.
+pub const FRAME_PACKED: u64 = 13u64
+
+/// Appends held frames `from..to` to `out`, each as `FRAME_PACKED` little-endian `u64`.
+pub fn FrameLog.pack(l: ui.FrameLog, from: u64, to: u64, mut out: Vec<u8>) {
+    let end = if to < l.len() { to } else { l.len() }
+    for i in from..end {
+        let s = l.at(i)
+        let after: u64 = match s.after { .Rest => 0u64, .Input => 1u64, .Motion => 2u64 }
+        let n: [u64; 13] = [
+            s.seq, s.kind.to_u64(), after, s.clock_ns, s.submit_ns, s.shown_ns, s.gpu_ns.to_u64(),
+            s.spent[0u64].to_u64(), s.spent[1u64].to_u64(), s.spent[2u64].to_u64(), s.spent[3u64].to_u64(), s.spent[4u64].to_u64(),
+            s.allocs.to_u64(),
+        ]
+        for k in 0u64..ui.FRAME_PACKED {
+            for b in 0u64..8u64 { out.push(((n[k] >> (b * 8u64)) & 255u64).to_u8()) }
+        }
+    }
+}
+
+/// Puts back a frame read from a report, after those already held.
+pub fn FrameLog.put(mut l: ui.FrameLog, s: ui.FrameSample) {
+    if l.cap == 0u64 { return }
+    if l.kept.len() < l.cap { l.kept.push(s) } else { l.kept[l.total % l.cap] = s }
+    l.total += 1u64
+}

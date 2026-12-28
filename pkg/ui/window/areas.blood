@@ -1,0 +1,107 @@
+/// The host's copies of the rich editors' texts, for a screen reader.
+///
+/// The host has a text only for a node that it has too: the tree goes before the texts, and a text goes
+/// away with its node. A sheet's backdrop takes an editor out of the tree while the app goes on declaring
+/// it, so what is declared does not tell. `Window.sync_areas` compares both with what the host was told.
+namespace ui
+
+/// Internal to `pkg/ui`: how a message of `SYS_TEXT_AREA` reaches the host; tests have a host of their own.
+service TextAreaHost {
+    /// `false`: not taken. The host then has no text for the node, or the one before.
+    fn tell(handle: u64, msg: [u8]) -> bool
+}
+
+layer LiveTextAreaHost: TextAreaHost needs { ui.WindowHost } {
+    fn tell(handle: u64, msg: [u8]) -> bool { ui.WindowHost.system_set(handle, ui.engine.SYS_TEXT_AREA, msg) != 0u64 }
+}
+
+/// A text that the host has, and the last message about it. `lost`: its node went, and the text with it.
+struct AreaTold { id: u64, text: ui.RichText, msg: Vec<u8>, lost: bool = false }
+
+fn AreaTold.wipe(mut t: AreaTold) {
+    std.crypto.Wipe.wipe_in_place(mut t.msg)
+    t.msg.clear()
+    std.crypto.wipe_spare(mut t.msg)
+    t.text.tell(|mut s: RichBook| { s.told = false })
+}
+
+/// The nodes of the committed tree that can have a text.
+fn note_area_nodes(mut sh: ui.Window, a: ui.engine.Access) {
+    sh.area_nodes.clear()
+    for n in a.curr.nodes { if n.role is .TextField { sh.area_nodes.push(n.id.bits) } }
+}
+
+/// The host has taken the staged tree: what it removed has no text any more, even if it is there again
+/// by the next `sync_areas`.
+fn note_area_tree(mut sh: ui.Window) {
+    for i in 0u64..sh.area_told.len() {
+        let id = sh.area_told[i].id
+        for gone in sh.a11y_removed { if gone == id { sh.area_told[i].lost = true } }
+    }
+}
+
+/// Takes the text of record `i` from the host, and forgets it here.
+priv fn drop_area(mut sh: ui.Window, i: u64) needs { TextAreaHost } {
+    let old = sh.area_told.swap_remove(i) catch { std.NotFound { .. } => return }
+    old.wipe()
+    let msg: [u8; 8] = [0u8; 8]
+    for k in 0u64..8u64 { msg[k] = ((old.id >> (k.to_u32() * 8u32)) & 255u64).to_u8() }
+    let _ = TextAreaHost.tell(sh.core.host_handle(), msg)
+}
+
+/// Takes every text from the host. The next `sync_areas` tells it those that are still shown.
+fn drop_areas(mut sh: ui.Window) needs { TextAreaHost } {
+    while !sh.area_told.is_empty() { drop_area(mut sh, sh.area_told.len() - 1u64) }
+}
+
+/// For a window that has closed, and its host with it.
+fn wipe_areas(mut sh: ui.Window) {
+    for i in 0u64..sh.area_told.len() { sh.area_told[i].wipe() }
+    sh.area_told.clear()
+    sh.areas.clear()
+    sh.area_nodes.clear()
+    sh.area_refused = 0u32
+}
+
+/// Brings the host's copy of each rich editor's text up to date; to be called when the host has the tree.
+fn Window.sync_areas(mut sh: ui.Window) needs { TextAreaHost } {
+    let i = 0u64
+    while i < sh.area_told.len() {
+        let (id, text, lost) = (sh.area_told[i].id, sh.area_told[i].text, sh.area_told[i].lost)
+        let stays = false
+        for a in sh.areas { if a.id.bits == id && a.text == text { stays = true } }
+        if stays && !lost && text.is_live() && sh.has_area_node(id) { i += 1u64 } else { drop_area(mut sh, i) }
+    }
+    // A tree that the host did not take goes again with the next frame, and the texts with it.
+    if sh.area_refused >= 3u32 || sh.a11y_dirty { return }
+    for k in 0u64..sh.areas.len() { let a = sh.areas[k]; if a.text.is_live() && sh.has_area_node(a.id.bits) { sh.tell_area(a) } }
+}
+
+priv fn Window.has_area_node(sh: ui.Window, id: u64) -> bool {
+    for n in sh.area_nodes { if n == id { return true } }
+    false
+}
+
+priv fn Window.tell_area(mut sh: ui.Window, a: ui.engine.RichArea) needs { TextAreaHost } {
+    let at = 0u64
+    while at < sh.area_told.len() && sh.area_told[at].id != a.id.bits { at += 1u64 }
+    let fresh = at == sh.area_told.len()
+    if fresh { sh.area_told.push(AreaTold { id: a.id.bits, text: a.text, msg: [] }) }
+    // A text knows what one copy of it lacks. Shown twice, each copy gets all of it.
+    let to = a.id.bits ^ sh.core.host_handle().wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+    a.text.tell(|mut s: RichBook| { if fresh || s.told_to != to { s.told = false; s.told_to = to } })
+    let msg = std.mem.replace(mut sh.area_told[at].msg, [])
+    let next: Vec<u8> = []
+    let (more, taken) = (true, true)
+    while more && taken {
+        let (changed, whole) = (false, false)
+        a.text.tell(|mut s: RichBook| { whole = !s.told; let (m, c) = s.tell_host(a.id.bits, mut next); more = m; changed = c })
+        // Nothing new, and it stands where it stood.
+        if (whole || !changed) && std.bytes.eq(next, msg) { break }
+        taken = TextAreaHost.tell(sh.core.host_handle(), next.view_of())
+        std.mem.swap(mut msg, mut next)
+    }
+    std.crypto.Wipe.wipe_in_place(mut next)
+    sh.area_told[at].msg = move msg
+    if taken { sh.area_refused = 0u32 } else { sh.area_refused += 1u32; drop_area(mut sh, at) }
+}

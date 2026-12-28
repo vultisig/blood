@@ -220,7 +220,7 @@ pub fn View.paint_text<Msg>(mut v: ui.View<Msg>, text: str, mark: ui.PaintText) 
             ui.linear_to_srgb_u8(mark.color.g),
             ui.linear_to_srgb_u8(mark.color.b),
         ]
-        std.buf.push_str(mut v.decl.bytes.items, text)
+        ui.engine.put_drawn(mut v.decl.bytes, text)
         v.decl.paint_texts.push(ui.engine.PaintTextAt {
             run_style: mark.font.run_style()
             node

@@ -26,6 +26,8 @@ pub enum Form {
     /// Overdamped: offset `x_slow e^(slow t) + x_fast e^(fast t)`; `slow` and `fast` are the two
     /// negative roots, `slow` the nearer zero.
     Over { slow: f32, fast: f32, x_slow: f32, x_fast: f32 },
+    /// No spring: offset `x (1 - ease(t / span))`, at the target from `span` on.
+    Eased { ease: FixedEase, span: f32, x: f32 },
 }
 
 /// One spring segment: it left `(x0, v0)` toward `target`, and `form` is the offset's closed form.
@@ -88,6 +90,11 @@ pub fn segment(s: Spring, x0: f32, v0: f32, target: f32) -> Segment {
         return rest_segment(safe_target)
     }
     let a: f32 = x0 - target
+    if s.ease != FixedEase.None {
+        if !std.f32.is_finite(a) || a == 0.0 { return rest_segment(safe_target) }
+        let span: f32 = if !(s.duration > 0.001) { 0.001 } else if s.duration > MAX_SETTLE { MAX_SETTLE } else { s.duration }
+        return Segment { target, x0, v0: 0.0, form: Form.Eased { ease: s.ease, span, x: a } }
+    }
     let w: f32 = omega(s)
     let z: f32 = zeta(s)
     if !std.f32.is_finite(a) || !(w > 0.0) || !std.f32.is_finite(w) || !(z > 0.0) || !std.f32.is_finite(z) {
@@ -151,6 +158,11 @@ pub fn pose(seg: Segment, t: f32) -> Pose {
     } else {
         match seg.form {
             Form.Rest => Pose { x: safe_target, v: 0.0 },
+            Form.Eased { ease, span, x } => {
+                if t >= span { return Pose { x: safe_target, v: 0.0 } }
+                let (y, dy) = fixed_ease_at(ease, t / span)
+                finite_pose(safe_target + x * (1.0 - y), -(x * dy) / span, safe_target)
+            },
             Form.Under { decay, omega, x_cos, x_sin, v_cos, v_sin } => {
                 let e: f32 = (-(decay * t)).exp()
                 if !(e > 0.0) || !std.f32.is_finite(e) {
@@ -270,6 +282,8 @@ priv fn critical_tail(a: f32, b: f32, w: f32, t: f32) -> f32 {
 priv fn raw_envelopes(seg: Segment, t: f32) -> (f32, f32) {
     match seg.form {
         Form.Rest => (0.0, 0.0),
+        // The steepest of the curves rises 1.8 times as fast as a line.
+        Form.Eased { ease: _, span, x } => if t >= span { (0.0, 0.0) } else { (x.abs(), 2.0 * x.abs() / span) },
         Form.Under { decay, omega: _, x_cos, x_sin, v_cos, v_sin } => {
             if !(decay >= 0.0) {
                 (1.0 / 0.0, 1.0 / 0.0)
@@ -337,6 +351,7 @@ priv fn settled_from_cached(seg: Segment, t: f32, ep: f32, ev: f32, mut taper_st
 priv fn time_scale(form: Form) -> f32 {
     match form {
         Form.Rest => 0.0,
+        Form.Eased { ease: _, span, x: _ } => span,
         Form.Under { decay, omega: _, x_cos: _, x_sin: _, v_cos: _, v_sin: _ } => 1.0 / decay,
         Form.Critical { decay, x_const: _, x_lin: _, v_const: _, v_lin: _ } => 1.0 / decay,
         Form.Over { slow, fast: _, x_slow: _, x_fast: _ } => -1.0 / slow,
@@ -358,6 +373,8 @@ pub const MAX_SETTLE: f32 = 4.0;
 pub fn settle_within(seg: Segment, ep: f32, ev: f32) -> f32 {
     if seg.form is Form.Rest {
         0.0
+    } else if seg.form is Form.Eased { span, .. } {
+        span
     } else if !(ep > 0.0) || !(ev > 0.0) {
         MAX_SETTLE
     } else {

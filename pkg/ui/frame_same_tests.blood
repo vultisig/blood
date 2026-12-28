@@ -1,0 +1,31 @@
+/// `ui_frame_same.h` and `ui_queue_drain.h`: which frames the Mac host does not hand over, and how it
+/// keeps the display's queue short.
+namespace ui.frame_same_tests
+
+priv fn run(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0u64])
+    for i in 1u64..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    std.sys.Process.run_status(cmd)?
+}
+
+test "a frame is known by all its bytes, a changed secret always goes out, and one refresh missed is not paid for by every frame after it" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_frame_same")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bin: str = td.join("frame_same")?
+        let cc = run(["clang", "-std=c23", "-O1", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-Ipkg/ui", "pkg/ui/frame_same_test.c", "-o", bin.clone()])?
+        assert cc.status is std.sys.Exit.Code { code: 0 }
+        let ran = run([bin])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "the host and the recorder mean the same by a frame that is not handed over" {
+    // UINT64_MAX - 1u
+    assert ui.FRAME_UNCHANGED == ui.FRAME_NEVER_SHOWN - 1u64
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let h = std.sys.Fs.read_text("pkg/ui/ui_frame_same.h")?
+        assert h.contains("#define UI_FRAME_UNCHANGED (UINT64_MAX - 1u)")
+    }
+}

@@ -1,7 +1,7 @@
-// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 59
+// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 63
 // host functions), shared by macOS (pkg/ui/mac/), Linux (pkg/ui/linux/), and Windows (pkg/ui/win/).
 // GPU instance and event structs come from mac/ui_types.h (derived from pkg/ui/gpu_abi.blood).
-// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiLiveEventFn, and all 59 blood_ui_* prototypes
+// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiLiveEventFn, and all 63 blood_ui_* prototypes
 // come from ui_host_abi_gen.h (derived from pkg/ui/{display,a11y,host_abi}.blood via @derive(abi.C)).
 #pragma once
 #include "mac/ui_types.h"
@@ -48,6 +48,13 @@
 #ifndef UI_PRESENT_SYNC_TX
 #define UI_PRESENT_SYNC_TX        0x10u
 #endif
+// Nothing in the frame changed: a host that can stops the display link and draws nothing.
+#ifndef UI_PRESENT_LINK_ONLY
+#define UI_PRESENT_LINK_ONLY      0x20u
+#endif
+#ifndef UI_PRESENT_SECRETS_SAME
+#define UI_PRESENT_SECRETS_SAME   0x40u
+#endif
 #ifndef UI_PRESENT_OFFSCREEN
 #define UI_PRESENT_OFFSCREEN      0x8u
 #endif
@@ -57,7 +64,9 @@
 
 // HostEvent.kind values matching pkg/ui/shell_core.blood.
 #define UI_EV_HOTKEY      11u
-#define UI_EV_BLUR        12u
+#define UI_EV_BLUR        12u // mods: UI_BLUR_*
+#define UI_BLUR_HELD       1u // the keys go elsewhere, but a button pressed here is still down and its release will come
+#define UI_BLUR_POINTER    2u // only the press is given up: its release went elsewhere
 #define UI_EV_FOCUS       13u
 #define UI_EV_MODS        14u
 #define UI_EV_PREEDIT     15u
@@ -67,10 +76,18 @@
 // macOS applicationShouldHandleReopen:hasVisibleWindows:; mods bit 0 and a are 1 when visible
 // windows exist, 0 otherwise. Matches ui.EV_REOPEN in pkg/ui/host/abi.blood.
 #define UI_EV_REOPEN      19u
+// Only wakes the event wait: something is ready at blood_ui_system_get(UI_SYS_NEXT_EVENT).
+#define UI_EV_SYSTEM      20u
+// Files dragged over the window: mods = UI_DROP_* | payload token << 8 (ui_system.h), a and b as
+// EV_MOVE. Matches ui.engine.EV_DROP in pkg/ui/window/core.blood.
+#define UI_EV_DROP        21u
 // UI_EV_COMMIT mods bit: set when active marked/preedit text preceded the commit.
 // UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
 // commit came from OS key auto-repeat; the two flags are never combined.
 #define UI_COMMIT_COMPOSED 1u
+// Select UTF-16 units a..b of the focused single-line field (pkg/ui/ios has always sent it): what
+// the UI_EV_COMMIT or UI_EV_PREEDIT after it replaces. Queues never drop it.
+#define UI_EV_SELECT      256u
 // EV_QUIT (kind == 10) mods bit set for app-level termination (Cmd+Q, Quit menu item, Dock Quit,
 // AppleEvent, or OS logout/shutdown); 0u means single-window close; a == 0. Matches ui.QUIT_APP
 // in pkg/ui/host/abi.blood.
@@ -112,6 +129,26 @@
 #define UI_A11Y_ACT_PRESS 1u
 #define UI_A11Y_ACT_FOCUS 2u
 #define UI_A11Y_ACT_VOICE 3u
+#define UI_A11Y_ACT_INCREMENT  4u
+#define UI_A11Y_ACT_DECREMENT  5u
+#define UI_A11Y_ACT_SHOW_MENU  6u
+// Scroll the node into view, and put the screen reader's cursor on it.
+#define UI_A11Y_ACT_REVEAL     7u
+// Bring a row of a list into being: the id is the list's, and the row, from 0, is in the bits above.
+#define UI_A11Y_ACT_REVEAL_ROW 8u
+#define UI_A11Y_ACT_ROW_SHIFT  8u
+// Put the caret of the focused field at a place, or move the end of its selection there. The place, in
+// UTF-16 units from the start of the whole text, is in the bits above. A secret field takes neither.
+#define UI_A11Y_ACT_CARET      9u
+#define UI_A11Y_ACT_SELECT_TO  10u
+#define UI_A11Y_ACT_ROW_MAX    0xFFFFFFu
+// UiImeCursor.active while a secret field has the focus (ui.IME_SECURE in pkg/ui/host/abi.blood):
+// no input method, and secure keyboard input where the system has it and the window is key.
+#define UI_IME_SECURE 2u
+// Bits 0..1 of TextRun.align for a run of a secret (ui.engine.RUN_SECRET): left, and nothing of its
+// text goes into a cache. UI_FACE_SECRET says the same in the `face` of blood_ui_field_offsets.
+#define UI_RUN_SECRET 3u
+#define UI_FACE_SECRET 0x80000000u
 // UiA11yNode.role discriminants matching pkg/ui/a11y.blood's Role.raw().
 #define UI_A11Y_ROLE_GROUP       0u
 #define UI_A11Y_ROLE_GRID        1u
@@ -124,9 +161,44 @@
 #define UI_A11Y_ROLE_TEXT_FIELD  8u
 #define UI_A11Y_ROLE_SWITCH      9u
 #define UI_A11Y_ROLE_DIALOG      10u
-#define UI_A11Y_ROLE_EMBED        11u
+#define UI_A11Y_ROLE_EMBED       11u
 #define UI_A11Y_ROLE_RADIO_BUTTON 12u
 #define UI_A11Y_ROLE_IMAGE        13u
+#define UI_A11Y_ROLE_LINK         64u
+#define UI_A11Y_ROLE_CHECK_BOX    65u
+#define UI_A11Y_ROLE_TAB          66u
+#define UI_A11Y_ROLE_TAB_LIST     67u
+#define UI_A11Y_ROLE_MENU         68u
+#define UI_A11Y_ROLE_MENU_ITEM    69u
+#define UI_A11Y_ROLE_SLIDER       70u
+#define UI_A11Y_ROLE_PROGRESS     71u
+#define UI_A11Y_ROLE_SECURE_FIELD 72u
+#define UI_A11Y_ROLE_POP_UP_BUTTON 73u
+
+// The nearest of the first twelve roles, for a host that has no word for the later ones yet.
+// Role.basic in pkg/ui/a11y.blood is the same table.
+static inline uint8_t ui_a11y_basic_role(uint8_t role) {
+    switch (role) {
+        case UI_A11Y_ROLE_RADIO_BUTTON:
+        case UI_A11Y_ROLE_LINK:
+        case UI_A11Y_ROLE_TAB:
+        case UI_A11Y_ROLE_MENU_ITEM:
+        case UI_A11Y_ROLE_SLIDER:
+        case UI_A11Y_ROLE_POP_UP_BUTTON: return UI_A11Y_ROLE_BUTTON;
+        case UI_A11Y_ROLE_CHECK_BOX:     return UI_A11Y_ROLE_SWITCH;
+        case UI_A11Y_ROLE_SECURE_FIELD:  return UI_A11Y_ROLE_TEXT_FIELD;
+        case UI_A11Y_ROLE_IMAGE:
+        case UI_A11Y_ROLE_PROGRESS:      return UI_A11Y_ROLE_LABEL;
+        case UI_A11Y_ROLE_TAB_LIST:
+        case UI_A11Y_ROLE_MENU:          return UI_A11Y_ROLE_GROUP;
+        default:                         return role <= UI_A11Y_ROLE_EMBED ? role : UI_A11Y_ROLE_GROUP;
+    }
+}
+
+// UiA11yNode.actions bits matching pkg/ui/a11y.blood's ACT_*.
+#define UI_A11Y_CAN_INCREMENT 1u
+#define UI_A11Y_CAN_DECREMENT 2u
+#define UI_A11Y_CAN_SHOW_MENU 4u
 // UiA11yNode.flags bits matching pkg/ui/a11y.blood's CHECKED/EXPANDED/SELECTED/DISABLED/SELECTABLE/READ_ONLY.
 #define UI_A11Y_FLAG_CHECKED  1u
 #define UI_A11Y_FLAG_EXPANDED 2u
@@ -134,6 +206,8 @@
 #define UI_A11Y_FLAG_DISABLED 8u
 #define UI_A11Y_FLAG_SELECTABLE 16u
 #define UI_A11Y_FLAG_READ_ONLY 32u
+// A box that shows a secret; its value, if any, is the secret.
+#define UI_A11Y_FLAG_SECURE 64u
 
 // Per-window UTF-8 IME preedit/commit staging buffer capacity in bytes (matches pkg/ui/ui_ime.h).
 #ifndef UI_IME_BUF_CAP
@@ -231,7 +305,7 @@
 #define UI_CAP_IME               (1uLL << 14)
 #endif
 
-// Prototype contracts for ui_host_abi_gen.h (59 WindowHost functions + Blood-side callback
+// Prototype contracts for ui_host_abi_gen.h (63 WindowHost functions + Blood-side callback
 // blood_ui_live_relayout_cb of type UiLiveEventFn; capability-gated fns return 0 cleanly when
 // their UI_CAP_* bit is unset):
 // - blood_ui_now_ns: returns monotonic host nanoseconds on the same clock domain as HostEvent.t_ns
@@ -246,6 +320,11 @@
 //   or invalid host with 0; returns 1 when applied or headless, 0 when unsupported, e.g. Linux X11/Wayland).
 // - blood_ui_present_frame: clips is FrameBuffers.clips (StrokeInst.meta[0] / TriInst.meta[0]
 //   index it; the host appends its own text and icon clips after it).
+// - blood_ui_clipboard_write_secret: a copy marked for clipboard managers to leave alone, kept on this
+//   computer, and cleared after `ms` (1..3600000) unless something else was copied. Returns 0 when
+//   nothing was copied or unsupported (Linux, Windows), 1 when it is cleared even if the program
+//   dies, 2 when only the running program will clear it.
+// - blood_ui_clipboard_forget: clears that copy now; 0 when it is not there any more.
 // - blood_ui_font_metrics: out[0..4] = ascent, descent (positive), leading, cap height in points;
 //   returns slots written, 0 if none.
 // - blood_ui_gpu_fence: pending token or zero if complete; zero selects the most recent submission.

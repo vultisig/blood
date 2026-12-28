@@ -7,6 +7,11 @@ pub fn grow_vec<T>(mut v: Vec<T>, cap: u64) {
     if cap > used { v.reserve(cap - used) }
 }
 
+/// `grow_vec` for texts: the block left behind is overwritten.
+fn grow_bytes(mut v: Vec<u8>, cap: u64) {
+    if cap > v.len() { std.crypto.reserve_wiping(mut v, cap - v.len()) }
+}
+
 pub fn reserve_floor(cap: u64, floor: u64, scaled: u64) -> u64 {
     if cap == 0u64 { 0u64 } else { std.num.max<u64>(floor, scaled) }
 }
@@ -92,7 +97,7 @@ pub fn reserve_decl(mut d: ui.engine.Decl, cap: u64) {
     grow_vec(mut d.text_at, cap)
     grow_vec(mut d.text_len, cap)
     grow_vec(mut d.font, cap)
-    grow_vec(mut d.bytes, reserve_floor(cap, 256u64, cap * 32u64))
+    grow_bytes(mut d.bytes, reserve_floor(cap, 256u64, cap * 32u64))
     grow_vec(mut d.tracks, reserve_floor(cap, 16u64, cap))
     grow_vec(mut d.lists, quarter)
     grow_vec(mut d.shares, reserve_floor(cap, 16u64, cap))
@@ -143,7 +148,7 @@ fn reserve_laid(mut l: ui.engine.Laid, cap: u64) {
     if limit > old_limit {
         if l.memo.next == old_limit { l.memo.next = limit }
         l.memo.limit = limit
-        grow_vec(mut l.memo.entries, limit)
+        l.memo.make_room(limit)
     }
 }
 
@@ -159,6 +164,11 @@ pub fn reserve_shown(mut s: ui.engine.Shown, cap: u64) {
     grow_vec(mut s.kind, rows)
     grow_vec(mut s.laid, rows)
     grow_vec(mut s.presented, rows)
+    // Swapped with the three beside them, so as large.
+    grow_vec(mut s.rest_at, rows)
+    grow_vec(mut s.rest_clip, rows)
+    grow_vec(mut s.rest_alpha, rows)
+    grow_vec(mut s.rest_scale, rows)
     grow_vec(mut s.scales, rows)
     grow_vec(mut s.scales_y, rows)
     grow_vec(mut s.clip, rows)
@@ -222,15 +232,18 @@ priv fn decl_fade_need(d: ui.engine.Decl) -> (u64, u64, u64) {
             break
         }
     }
-    if !any_fade { return (0u64, 0u64, 0u64) }
+    if !any_fade && d.turns.len() == 0u64 { return (0u64, 0u64, 0u64) }
+    let turn_ix: u64 = 0u64
+    let kept_to: u64 = 0u64
     let texts: u64 = 0u64
     let icons: u64 = 0u64
     let bytes: u64 = 0u64
     let fade_end: u64 = 0u64
     for i in 0u64..d.len() {
         let own = d.styles[d.style[i].to_u64()].fade_exit
-        if own || i < fade_end {
-            if !d.snaps_children(i) {
+        if turn_ix < d.turns.len() { kept_to = turn_end(d.turns, mut turn_ix, i, kept_to, d) }
+        if own || i < fade_end || i < kept_to {
+            if (own || i < fade_end) && !d.snaps_children(i) {
                 let e = d.end[i].to_u64()
                 if e > fade_end { fade_end = e }
             }
@@ -361,8 +374,20 @@ pub fn ensure_sidecars(
     }
     if need_fb > shown.fade_bytes_cap || need_fb > prev.fade_bytes_cap {
         let next = next_pow2_from(FADE_BYTE_FLOOR, need_fb)
-        if next > shown.fade_bytes_cap { grow_vec(mut shown.fade_bytes, next); shown.fade_bytes_cap = next }
-        if next > prev.fade_bytes_cap { grow_vec(mut prev.fade_bytes, next); prev.fade_bytes_cap = next }
+        if next > shown.fade_bytes_cap { grow_bytes(mut shown.fade_bytes, next); shown.fade_bytes_cap = next }
+        if next > prev.fade_bytes_cap { grow_bytes(mut prev.fade_bytes, next); prev.fade_bytes_cap = next }
+    }
+    let turns = std.num.max<u64>(primary.turns.len(), std.num.max<u64>(shown.turns.len(), prev.turns.len()))
+    if turns > 0u64 || shown.leaves.len() > 0u64 {
+        // Every frame's pages may leave while those before them still do.
+        let ghosts = std.num.max<u64>(std.num.max<u64>(shown.ghost_cap, prev.ghost_cap), primary.len())
+        let leaves = next_pow2_from(8u64, 2u64 * (shown.leaves.len() + turns))
+        let most_turns = next_pow2_from(8u64, turns)
+        let images = next_pow2_from(8u64, 2u64 * (primary.images.len() + shown.fade_images.len()))
+        grow_vec(mut shown.turns, most_turns); grow_vec(mut prev.turns, most_turns)
+        grow_vec(mut shown.leaves, leaves); grow_vec(mut prev.leaves, leaves)
+        grow_vec(mut shown.leaf, ghosts); grow_vec(mut prev.leaf, ghosts)
+        grow_vec(mut shown.fade_images, images); grow_vec(mut prev.fade_images, images)
     }
     if need_ft > 0u64 || need_fi > 0u64 {
         let need_gp = std.num.max<u64>(std.num.max<u64>(shown.ghost_cap, prev.ghost_cap), primary.len())
@@ -376,7 +401,7 @@ pub fn ensure_sidecars(
 
 pub fn reserve_ephemera(mut e: ui.engine.Ephemera, cap: u64) {
     let sc = if cap == 0u64 { 0u64 } else { std.num.max<u64>(SCROLL_RESERVE, cap) }
-    grow_vec(mut e.preedit_bytes, if cap == 0u64 { 0u64 } else { std.num.max<u64>(PREEDIT_RESERVE, cap * 16u64) })
+    grow_bytes(mut e.preedit_bytes, if cap == 0u64 { 0u64 } else { std.num.max<u64>(PREEDIT_RESERVE, cap * 16u64) })
     grow_vec(mut e.scroll, sc)
     if sc > e.scroll_cap { e.scroll_cap = sc }
 }
@@ -459,7 +484,7 @@ pub fn ensure_track_capacity(
             let any_style_motion = false
             for si in 0u64..d.styles.len() {
                 let st = d.styles[si]
-                if !(st.transition is .Snap) && (st.animate || st.transition is .Curve(_) || st.fade_enter || st.enter_dy != 0.0) {
+                if !(st.transition is .Snap) && (st.animate || st.transition is .Curve(_) || st.fade_enter || st.enter_dy != 0.0 || st.enter_scale != 1.0) {
                     any_style_motion = true
                     break
                 }
@@ -473,6 +498,7 @@ pub fn ensure_track_capacity(
                         } else {
                             if st.fade_enter { add = ui.sat_add_u64(add, 1u64) }
                             if st.enter_dy != 0.0 { add = ui.sat_add_u64(add, 1u64) }
+                            if st.enter_scale != 1.0 { add = ui.sat_add_u64(add, 1u64) }
                         }
                     }
                 }
@@ -494,6 +520,7 @@ pub fn ensure_track_capacity(
         if !(t.pref is ui.MotionPref.Instant) {
             add = ui.sat_add_u64(add, prev.fade_exit_count)
         }
+        add = ui.sat_add_u64(add, (d.turns.len() + prev.turns.len()) * 4u64 + 2u64)
     }
     let need = ui.sat_add_u64(cur, add)
     if need <= t.items_cap && need <= t.keyed.slots.len() / 2u64 { return }
@@ -681,8 +708,11 @@ fn trim_sidecars(
     } else { 0u64 }
     let target_fb = if need_fb == 0u64 { 0u64 } else { next_pow2_from(FADE_BYTE_FLOOR, need_fb) }
     if shown.fade_bytes_cap > target_fb || prev.fade_bytes_cap > target_fb {
-        shrink_copy_vec(mut shown.fade_bytes, target_fb)
+        let old = std.mem.replace(mut shown.fade_bytes, Vec.with_capacity_u8(std.num.max<u64>(target_fb, shown.fade_bytes.len())))
+        shown.fade_bytes.push_bytes(old.view_of())
+        std.crypto.Wipe.wipe_in_place(mut old)
         shown.fade_bytes_cap = target_fb
+        std.crypto.Wipe.wipe_in_place(mut prev.fade_bytes)
         reset_vec(mut prev.fade_bytes, target_fb)
         prev.fade_bytes_cap = target_fb
     }
@@ -710,7 +740,7 @@ fn trim_sidecars(
 priv fn reserve_sem_tree(mut t: ui.engine.SemTree, cap: u64) {
     grow_vec(mut t.nodes, cap)
     grow_vec(mut t.ids, cap)
-    grow_vec(mut t.bytes, cap * 16u64 + 256u64)
+    grow_bytes(mut t.bytes, cap * 16u64 + 256u64)
     reserve_id_index(mut t.index, t.ids, cap)
 }
 

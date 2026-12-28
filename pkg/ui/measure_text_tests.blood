@@ -92,6 +92,7 @@ priv layer MockMeasureHost(cfg_box: u64): ui.engine.MeasureTextHost {
         std.hot.box_put<MockHostCfg>(cfg_box, cfg)
         w
     }
+    fn secret_stops(handle: u64, text: [u8], size_pt: f32, face: u32, bytes: [u64], mut out: [f32]) -> bool { false }
 }
 
 priv fn near(a: f32, b: f32, eps: f32) -> bool {

@@ -182,6 +182,37 @@ test "opt-in animate, transition, fade_enter, enter_dy, fade_exit, snap_children
     assert w.slab.shown.alpha[w.slab.shown.find(item) ?? 0] == 1.0
 }
 
+priv fn grow_draw(on: u64, mut v: ui.View<OptMsg>) {
+    v.col("root", ui.Box {}, |mut v| {
+        v.spacer("s", .Fill, .Fixed(10.0))
+        if on != 0 {
+            let st = v.style(ui.Style { fade_enter: true, enter_scale: 0.5, transition: .Curve(motion.Spring { duration: 0.3, bounce: 0.0 }), bg: .Some(ui.Theme.dark().surface) })
+            v.col("item", ui.Box { style: st, w: .Fixed(100.0), h: .Fixed(40.0) }, |mut _v| {})
+        }
+    })
+}
+
+priv fn grow_on(mut _s: u64, move _m: OptMsg, move c: ui.Cmds<OptMsg>) -> ui.Cmds<OptMsg> { c }
+
+test "enter_scale grows a node about its middle from the first frame and leaves no track" {
+    let w = ui.Scene.open<OptMsg>(32, 300.0, 200.0)
+    let sh = ui.FakeShell {}
+    let item = ui.key("root").child("item")
+    let _ = w.step_with(0u64, mut sh, ui.OutlineText {}, grow_draw)
+    let app: u64 = 1
+    let last: f32 = 0.0
+    for i in 1u64..=90u64 {
+        w.input_with(mut app, .Tick { now_ns: FRAME_NS * i }, grow_draw, grow_on)
+        if i == 1u64 { w.invalidate() }
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, grow_draw)
+        let r = w.slab.shown.presented[w.slab.shown.find(item) ?? 0u64]
+        if i == 1u64 { assert (r.w - 50.0).abs() < 0.01 && (r.h - 20.0).abs() < 0.01 }
+        assert (r.x + r.w / 2.0 - 50.0).abs() < 0.01 && r.w >= last
+        last = r.w
+    }
+    assert last == 100.0f32 && !w.motion.has_track(item, .Scale) && !w.wants_frame()
+}
+
 @derive(Eq, Show, Copy)
 enum OvMsg { Bg, Tip, SetMode { mode: u64 } }
 
