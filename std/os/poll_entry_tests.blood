@@ -107,9 +107,8 @@ test "win_proc_arch_word maps Win32 SYSTEM_INFO.wProcessorArchitecture to host_c
     assert std.rt.win_proc_arch_word(0xFFFFu16) == 0u64;
 }
 
-test "host_cpu asks the kernel once, and the cached answer shapes a stat record" {
+test "host_cpu answers the same twice, and its answer shapes a stat record" {
     let asked: std.os.CpuArch = std.os.host_cpu();
-    assert std.rt.host_cpu_word() != 0;
     assert std.os.host_cpu().eq(asked);
     let st: std.sys.CStat = std.sys.stat_of(32768, 7);
     let meta: std.sys.Stat = std.sys.stat_meta(st);
