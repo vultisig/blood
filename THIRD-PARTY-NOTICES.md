@@ -193,7 +193,9 @@ tests in `sourcegraph/zoekt/index/*_test.go` using fresh synthetic data.
 The generated Wayland protocol client stubs in `pkg/ui/linux/third_party/`
 (`xdg-shell-client-protocol.h`, `xdg-shell-protocol.c`,
 `xdg-decoration-unstable-v1-client-protocol.h`, `xdg-decoration-unstable-v1-protocol.c`,
-`cursor-shape-v1-client-protocol.h`, and `cursor-shape-v1-protocol.c`) are produced from
+`cursor-shape-v1-client-protocol.h`, `cursor-shape-v1-protocol.c`, `xdg-activation-v1-client-protocol.h`,
+`xdg-activation-v1-protocol.c`, `text-input-unstable-v3-client-protocol.h`, and
+`text-input-unstable-v3-protocol.c`) are produced from
 upstream `wayland-protocols` XML definitions and retain their upstream MIT headers.
 
 - `xdg-shell`: Copyright © 2008-2013 Kristian Høgsberg; Copyright © 2013 Rafael Antognolli;
@@ -201,6 +203,8 @@ upstream `wayland-protocols` XML definitions and retain their upstream MIT heade
   Copyright © 2015-2017 Samsung Electronics Co., Ltd; Copyright © 2015-2017 Red Hat Inc.
 - `xdg-decoration-unstable-v1`: Copyright © 2018 Simon Ser
 - `cursor-shape-v1`: Copyright 2018 The Chromium Authors; Copyright 2023 Simon Ser
+- `xdg-activation-v1`: Copyright © 2020 Aleix Pol Gonzalez; Copyright © 2020 Carlos Garnacho
+- `text-input-unstable-v3`: Copyright © 2012, 2013 Intel Corporation; Copyright © 2015, 2016 Jan Arne Petersen; Copyright © 2017, 2018 Red Hat, Inc.; Copyright © 2018 Purism SPC
 - Licensed under the MIT License (text below)
 - Source: <https://gitlab.freedesktop.org/wayland/wayland-protocols>
 

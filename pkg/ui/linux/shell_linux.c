@@ -3,11 +3,11 @@
 // coalescing event inbox, wake pipe, shared XKB key decoding, scale snapping, headless runner,
 // and public blood_linux_* / blood_ui_* entry points; delegates protocol specifics to
 // wayland_linux.c (Wayland xdg-shell + text-input-v3) and x11_linux.c (XCB + RandR).
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE 1 // posix_spawn_file_actions_addclosefrom_np, POSIX_SPAWN_SETSID, strncasecmp, gethostname, CLOCK_BOOTTIME
 #include "ui_linux.h"
 #if UI_LINUX_HAS_SHELL
 static uint64_t linux_forget_texts(uint64_t host);
-#define UI_SYSTEM_FORGET_TEXTS linux_forget_texts
+#define UI_SYSTEM_HAS_PLATFORM 1
 #endif
 #include "../ui_ime.h"
 #include "../ui_inbox.h"
@@ -28,7 +28,7 @@ UI_LINUX_DEP_LIB("xcb-randr");
 #  define UI_LINUX_HAS_XRANDR 0
 #endif
 #ifndef UI_LINUX_A11Y_ENABLED
-#define UI_LINUX_A11Y_ENABLED 0
+#define UI_LINUX_A11Y_ENABLED 1
 #endif
 #include "../ui_clips.h"
 #include "../ui_host_table.h"
@@ -173,6 +173,8 @@ static bool linux_live_is_active(uint64_t host, const LinuxShell *s) {
     return active;
 }
 
+static void linux_note_input(uint32_t kind);
+static uint64_t linux_clip_forget(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t mono_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -226,6 +228,7 @@ static bool push_core_locked(LinuxShell *s, HostEvent ev) {
 }
 
 static bool push_locked(LinuxShell *s, HostEvent ev) {
+    linux_note_input(ev.kind);
     if (ev.kind == EV_QUIT) {
         if (!s->quit_pending && push_core_locked(s, ev)) return true;
         ui_inbox_latch_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, ev.mods, ev.t_ns);
@@ -379,6 +382,11 @@ UI_LINUX_INTERNAL void set_focus(LinuxShell *s, bool on) {
     compose_reset(s);
     if (s->focused == on) return;
     s->focused = on;
+#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
+    pthread_mutex_lock(&g_linux_a11y_mu);
+    ui_linux_a11y_active(s->a11y, on);
+    pthread_mutex_unlock(&g_linux_a11y_mu);
+#endif
     push(s, (HostEvent){ .kind = on ? EV_FOCUS : EV_BLUR, .t_ns = mono_ns() });
 }
 
@@ -699,6 +707,7 @@ UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {
 }
 
 #ifdef UI_LINUX_SHELL_UNITY
+#include "system_linux.inc"
 #include "wayland_linux.c"
 #include "x11_linux.c"
 #endif
@@ -1222,6 +1231,11 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
             int t = ms_until(s->rep_next_ns, now);
             if (t < timeout) timeout = t;
         }
+        if (s->clip_secret_until_ns != 0uLL) {
+            int t = ms_until(s->clip_secret_until_ns, linux_boot_ns());
+            if (t < timeout) timeout = t;
+        }
+        if (ui_system_pending()) timeout = 0;
         if (s->dead) {
             // Its fd would report hangup at once on every read: sleep out the wait, never spin.
             (void)ui_linux_poll_fds(s, host, NULL, timeout);
@@ -1241,6 +1255,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
             if (xcb_connection_has_error(s->xcb)) shell_die(s);
         }
     }
+    if (s->clip_secret_until_ns != 0uLL && linux_boot_ns() >= s->clip_secret_until_ns) (void)linux_clip_forget(s);
     now = mono_ns();
     // A repeat queued behind waiting input could keep the inbox from emptying, hiding the key's release.
     if (s->rep_active && inbox_empty && now >= s->rep_next_ns) {
@@ -1430,6 +1445,10 @@ static void linux_lower_icons(
     uint32_t in_n = (uint32_t)(icon_count < (uint64_t)UINT32_MAX ? icon_count : (uint64_t)UINT32_MAX);
     float scale = effective_scale(s);
     UiText *txt = ui_gpu_text(s->gpu);
+    if (txt && !s->symbols_asked) {
+        s->symbols_asked = true;
+        if (g_linux_symbols[0]) (void)ui_text_set_symbols(txt, g_linux_symbols);
+    }
     bool copied_text = false;
     bool copied_clips = false;
     uint32_t ic_out = 0u;
@@ -1525,6 +1544,8 @@ static void linux_lower_icons(
 
         const uint8_t *name = text_bytes + ic->byte_off;
         const char *glyph = NULL;
+        char symbol_utf8[5];
+        bool symbol = false;
         bool passthrough = (base_kind == UI_ICON_EMOJI)
                         || (base_kind == UI_ICON_SYMBOL && ((name[0] & 0x80u) != 0u || ui_is_ascii_keycap(name, ic->byte_len)));
         if (passthrough) {
@@ -1534,9 +1555,10 @@ static void linux_lower_icons(
         } else if (base_kind == UI_ICON_FILE) {
             glyph = ui_icon_is_folder(name, ic->byte_len) ? "\xE2\x96\xA0" : "\xE2\x96\xA1";
         } else {
-            glyph = ui_lookup_symbol(name, ic->byte_len);
+            symbol = ui_text_symbol(txt, name, ic->byte_len, symbol_utf8) > 0u;
+            glyph = symbol ? symbol_utf8 : ui_lookup_symbol(name, ic->byte_len);
         }
-        tr.face = 0u;
+        tr.face = symbol ? UI_FACE_SYMBOLS : 0u;
 
         // File and emoji icons ignore size_milli (matching macOS). Symbol icons clamp explicit
         // size_milli to 0.95*side, and glyphs are fitted against actual shaped advance so wide
@@ -1550,7 +1572,9 @@ static void linux_lower_icons(
         } else {
             pt = side * ((base_kind == UI_ICON_EMOJI) ? 0.65f : 0.8f);
         }
-        if (txt && side > 1.0f) {
+        // Its own shapes are as wide as they are high, and need no fitting.
+        if (symbol) pt = fminf(pt, side);
+        if (txt && side > 1.0f && !symbol) {
             const uint8_t *gb = glyph ? (const uint8_t *)glyph : name;
             uint64_t gl_m = glyph ? (uint64_t)strlen(glyph) : (uint64_t)ic->byte_len;
             float fit_pt = pt < 1.0f ? 1.0f : (pt > 4095.9375f ? 4095.9375f : pt);
@@ -1898,6 +1922,7 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
     pthread_mutex_lock(&g_linux_slot_mu);
     for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
         if (g_linux_shell_at[i] == s) {
+            ui_system_forget_host(g_linux_slot_handle[i]);
             g_linux_shell_at[i] = NULL;
             g_linux_slot_handle[i] = 0uLL;
             g_linux_resize_synthetic[i] = false;
@@ -1934,8 +1959,6 @@ uint64_t blood_ui_capabilities(void) {
     const char *wl = getenv("WAYLAND_DISPLAY");
     const char *x = getenv("DISPLAY");
     if (x && *x && !(wl && *wl)) caps |= UI_CAP_PANEL_ORIGIN;
-    // UI_CAP_A11Y stays gated off until a real org.a11y.Bus AT-SPI2 adapter with object
-    // registration and siiva{sv} signals is wired (UI_LINUX_A11Y_ENABLED == 0).
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     caps |= UI_CAP_A11Y;
 #endif
@@ -2349,6 +2372,31 @@ uint64_t blood_ui_reload_shaders(uint64_t host, const uint8_t *msl_src, uint64_t
 uint64_t blood_ui_shader_reload_status(uint64_t host, uint8_t *msg_out, uint64_t msg_cap) {
     (void)host; (void)msg_out; (void)msg_cap; return 0u;
 }
+#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
+// Both on the adapter's thread, which is gone before the shell's connection and inbox are.
+static void a11y_act(void *ctx, uint32_t action, uint64_t node) {
+    LinuxShell *s = ctx;
+    push(s, (HostEvent){
+        .kind = UI_EV_A11Y_ACTION, .mods = action,
+        .a = (int32_t)(uint32_t)(node & 0xFFFFFFFFuLL), .b = (int32_t)(uint32_t)(node >> 32), .t_ns = mono_ns(),
+    });
+    signal_wake(s);
+}
+static void a11y_place(void *ctx, UiLinuxA11yPlace *out) {
+    LinuxShell *s = ctx;
+    float at[2] = { 0.0f, 0.0f };
+    pthread_mutex_lock(&s->mu);
+    *out = (UiLinuxA11yPlace){ .w = (float)s->w_pt, .h = (float)s->h_pt, .scale = effective_scale(s) };
+    pthread_mutex_unlock(&s->mu);
+    // A Wayland window is not told where it stands.
+    if (s->kind == UI_SURFACE_XCB && !s->dead && x11_panel_origin(s, at)) { out->x = at[0] * s->scale; out->y = at[1] * s->scale; }
+}
+static void a11y_open(LinuxShell *s) {
+    if (s->a11y || s->kind == UI_SURFACE_HEADLESS) return;
+    s->a11y = ui_linux_a11y_create(s->title, (UiLinuxA11yHost){ .ctx = s, .act = a11y_act, .place = a11y_place });
+    ui_linux_a11y_active(s->a11y, s->focused);
+}
+#endif
 uint64_t blood_ui_a11y_update(
     uint64_t host,
     const UiA11yNode *nodes, uint64_t node_count,
@@ -2360,7 +2408,7 @@ uint64_t blood_ui_a11y_update(
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0u;
     pthread_mutex_lock(&g_linux_a11y_mu);
-    if (!s->a11y) s->a11y = ui_linux_a11y_create(s->title);
+    a11y_open(s);
     uint64_t ok = 0u;
     if (s->a11y) {
         ok = ui_linux_a11y_update(
@@ -2383,7 +2431,7 @@ uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t tex
     BORROW_SHELL(s, host);
     if (!s || s->dead || !text || text_len == 0u) return 0u;
     pthread_mutex_lock(&g_linux_a11y_mu);
-    if (!s->a11y) s->a11y = ui_linux_a11y_create(s->title);
+    a11y_open(s);
     uint64_t ok = 0u;
     if (s->a11y) ok = ui_linux_a11y_announce(s->a11y, text, text_len, polite != 0uLL) ? 1u : 0u;
     pthread_mutex_unlock(&g_linux_a11y_mu);
@@ -2462,9 +2510,11 @@ void blood_ui_wait(uint64_t wait_ms) {
 
 #ifndef UI_LINUX_SHELL_UNITY
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
-UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len);
+UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len, bool secret);
+UI_LINUX_INTERNAL bool wayland_clip_has_secret(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
-UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len);
+UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len, bool secret);
+UI_LINUX_INTERNAL bool x11_clip_has_secret(LinuxShell *s);
 #endif
 
 // Windowed hosts delegate to Wayland wl_data_device or X11 CLIPBOARD (with a per-window local
@@ -2478,13 +2528,40 @@ uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
     return 0uLL;
 }
 
+static uint64_t linux_clip_write(LinuxShell *s, const uint8_t *text, uint64_t len, bool secret) {
+    if (len > 0uLL && ui_utf8_clamp(text, (size_t)len, (size_t)len) != (size_t)len) return 0uLL;
+    if (s->kind == UI_SURFACE_WAYLAND) return wayland_clipboard_write(s, text, (size_t)len, secret);
+    if (s->kind == UI_SURFACE_XCB) return x11_clipboard_write(s, text, (size_t)len, secret);
+    return 0uLL;
+}
+
+// Takes the copied secret back, unless something else was copied since.
+static uint64_t linux_clip_forget(LinuxShell *s) {
+    s->clip_secret_until_ns = 0uLL;
+    bool ours = (s->kind == UI_SURFACE_WAYLAND && wayland_clip_has_secret(s)) || (s->kind == UI_SURFACE_XCB && x11_clip_has_secret(s));
+    return ours ? linux_clip_write(s, NULL, 0uLL, false) : 0uLL;
+}
+
 uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t len) {
     BORROW_SHELL(s, host);
     if (!s || s->dead || (len > 0uLL && !text) || len > (4uLL * 1024uLL * 1024uLL)) return 0uLL;
-    if (len > 0uLL && ui_utf8_clamp(text, (size_t)len, (size_t)len) != (size_t)len) return 0uLL;
-    if (s->kind == UI_SURFACE_WAYLAND) return wayland_clipboard_write(s, text, (size_t)len);
-    if (s->kind == UI_SURFACE_XCB) return x11_clipboard_write(s, text, (size_t)len);
-    return 0uLL;
+    return linux_clip_write(s, text, len, false);
+}
+
+// The copy lives in this program alone: a selection is asked for from its owner, so it goes when the
+// program ends, in whatever way. What asked for it and kept it (a clipboard manager that does not
+// know the mark) has it for good.
+uint64_t blood_ui_clipboard_write_secret(uint64_t host, const uint8_t *text, uint64_t len, uint64_t ms) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || !text || len == 0uLL || len > (4uLL * 1024uLL * 1024uLL) || ms == 0uLL || ms > 3600000uLL) return 0uLL;
+    if (linux_clip_write(s, text, len, true) == 0uLL) return 0uLL;
+    s->clip_secret_until_ns = linux_boot_ns() + ms * 1000000uLL;
+    return 1uLL;
+}
+
+uint64_t blood_ui_clipboard_forget(uint64_t host) {
+    BORROW_SHELL(s, host);
+    return s && !s->dead ? linux_clip_forget(s) : 0uLL;
 }
 
 
@@ -2779,14 +2856,21 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
     errno = ENOSYS;
     return 0uLL;
 }
-#endif
 
-// Not yet written for Linux: refuse, so that the app does not take a plain copy for a secret one.
+// Without a window: refuse, so that the app does not take a plain copy for a secret one.
 uint64_t blood_ui_clipboard_write_secret(uint64_t host, const uint8_t *text, uint64_t len, uint64_t ms) {
     (void)host; (void)text; (void)len; (void)ms;
     return 0uLL;
 }
 uint64_t blood_ui_clipboard_forget(uint64_t host) { (void)host; return 0uLL; }
+uint64_t blood_linux_set_look(uint64_t bits) { (void)bits; return 0uLL; }
+uint64_t blood_linux_started_again(const uint8_t *link, uint64_t len, const uint8_t *token, uint64_t token_len) {
+    (void)link; (void)len; (void)token; (void)token_len;
+    return 0uLL;
+}
+uint64_t blood_linux_open_with_desktop(const uint8_t *what, uint64_t len) { (void)what; (void)len; return 0uLL; }
+uint64_t blood_linux_set_symbols(const uint8_t *path, uint64_t len) { (void)path; (void)len; return 0uLL; }
+#endif
 
 // Linux has no native caret map: pkg/ui/field_offsets.blood lays the line out in Blood
 // over blood_ui_measure_text when this returns 0.
