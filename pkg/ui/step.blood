@@ -2114,9 +2114,6 @@ fn InputDriver.abort<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>) {
     d.input_meta = InputMeta {}
     d.input_flags = 0u8
     d.focus_sync_steps = 0u8
-    d.caret_unit = ui.CaretUnit.Grapheme
-    d.caret_right = false
-    d.caret_shift = false
     drop_stashed(mut w)
     w.input_pending_msg.clear()
     w.input_pending_grip = .None
