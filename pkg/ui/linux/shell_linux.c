@@ -2862,6 +2862,10 @@ uint64_t blood_ui_clipboard_write_secret(uint64_t host, const uint8_t *text, uin
 }
 uint64_t blood_ui_clipboard_forget(uint64_t host) { (void)host; return 0uLL; }
 uint64_t blood_linux_set_look(uint64_t bits) { (void)bits; return 0uLL; }
+uint64_t blood_linux_started_again(const uint8_t *link, uint64_t len, const uint8_t *token, uint64_t token_len) {
+    (void)link; (void)len; (void)token; (void)token_len;
+    return 0uLL;
+}
 uint64_t blood_linux_open_with_desktop(const uint8_t *what, uint64_t len) { (void)what; (void)len; return 0uLL; }
 uint64_t blood_linux_set_symbols(const uint8_t *path, uint64_t len) { (void)path; (void)len; return 0uLL; }
 #endif
