@@ -485,7 +485,7 @@ priv fn read_dir_bulk_raw(raw: i32, _path: str, unknown: UnknownEntry, mut out: 
                             value: if std.os.linux() {
                                 provide { std.os.FdAtSys } { std.os.getdents64(raw, mut buf)? }
                             } else if std.os.target() is .MacOs {
-                                std.sys.FsSys.getdirentries(raw, mut buf, mut base)?
+                                provide { std.os.FdAtSys } { darwin_dents(raw, mut buf, mut base)? }
                             } else {
                                 fail std.os.Errno { code: std.os.ENOSYS }
                             },

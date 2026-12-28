@@ -48,6 +48,15 @@ priv fn os_from_tag(tag: u8) -> std.os.Os {
 @inline
 pub fn std.os.macos() -> bool { std.os.target() is .MacOs }
 
+priv fn std.os.target_has(mask: u16) -> bool = @intrinsic("cpu_has")
+
+/// Whether this is a build for an Apple system other than macOS (iOS, watchOS, tvOS, visionOS,
+/// Mac Catalyst or a simulator), where a program may name only the functions of the public SDK.
+/// [[std.os.target]] answers `.MacOs` there too. `TARGET_FACT_APPLE_APP` of
+/// `compiler/codegen/simd_target.blood`: a constant of the target.
+@inline
+pub fn std.os.apple_app() -> bool { std.os.target_has(0x1000u16) }
+
 /// Whether this build targets Windows (`std.os.target() is .Windows`). Callers guarding
 /// `@target(os: "windows")` foreign ops should branch directly on `std.os.target() is .Windows`
 /// (or `== .Windows`, `!= .Windows`, or `match std.os.target()`) so `prune_target_blocks` cuts

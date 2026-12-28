@@ -1,0 +1,125 @@
+/// Darwin's directory read in `struct dirent` records: `__getdirentries64` on macOS, and on the
+/// Apple app targets, where that function is not public, `getattrlistbulk(2)` with its records
+/// rewritten to the same shape.
+namespace std;
+
+/// `struct attrlist` (`<sys/attr.h>`): which attributes `getattrlistbulk` returns.
+@derive(Copy)
+@repr(C)
+priv struct DirAttrList {
+    count: u16,
+    reserved: u16,
+    common: u32,
+    volume: u32,
+    dir: u32,
+    file: u32,
+    fork: u32,
+}
+
+/// Public in Apple's SDKs since iOS 8 and macOS 10.10. It keeps its place in the descriptor, as
+/// `getdirentries` does.
+priv shareable extern service DirBulkSys {
+    @target(os: "macos") fn getattrlistbulk(fd: i32, mut attrs: DirAttrList, mut buf: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk";
+}
+
+priv const DIR_ATTR_NAME: u32 = 0x0000_0001u32
+priv const DIR_ATTR_OBJTYPE: u32 = 0x0000_0008u32
+priv const DIR_ATTR_FILEID: u32 = 0x0200_0000u32
+/// The entry's own `errno`, in front of its other attributes, where one could not be read.
+priv const DIR_ATTR_ERROR: u32 = 0x2000_0000u32
+/// The set of attributes the record really holds, in front of everything.
+priv const DIR_ATTR_RETURNED: u32 = 0x8000_0000u32
+/// A record's length word and its set of returned attributes.
+priv const DIR_BULK_HEAD: u64 = 24u64
+
+priv fn dents_target_has(mask: u16) -> bool = @intrinsic("cpu_has")
+
+/// One read of the directory open as `fd` into `buf`: how many bytes of records, `0` at its end.
+priv fn darwin_dents(fd: i32, mut buf: [u8], mut base: std.sys.DirSeek) -> i64 needs { std.os.FdAtSys } fails { std.os.Errno } {
+    // [[std.os.apple_app]], asked here itself so that the call left out is cut before the target's
+    // code is made: not even an unoptimised iOS build then names the function Apple does not publish.
+    if !dents_target_has(0x1000u16) { return std.os.FdAtSys.getdirentries(fd, mut buf, mut base)? }
+    let want: DirAttrList = DirAttrList {
+        count: 5u16,
+        reserved: 0u16,
+        common: DIR_ATTR_RETURNED | DIR_ATTR_ERROR | DIR_ATTR_NAME | DIR_ATTR_OBJTYPE | DIR_ATTR_FILEID,
+        volume: 0u32,
+        dir: 0u32,
+        file: 0u32,
+        fork: 0u32,
+    }
+    loop {
+        let count: i32 = provide { DirBulkSys } { DirBulkSys.getattrlistbulk(fd, mut want, mut buf, 0u64)? }
+        if count <= 0 { break 0i64 }
+        let bytes: u64 = dents_from_bulk(mut buf, count.to_u64()) ?? fail std.os.Errno { code: std.os.EINVAL }
+        // A read whose every record had no name is not the end of the directory.
+        if bytes != 0u64 { break bytes.to_i64() }
+    }
+}
+
+/// `d_type` of a Darwin `enum vtype`; `DT_UNKNOWN` for one it does not name.
+priv fn dent_type_of_vnode(objtype: u32) -> u8 {
+    match objtype {
+        1 => 8,
+        2 => 4,
+        3 => 6,
+        4 => 2,
+        5 => 10,
+        6 => 12,
+        7 => 1,
+        _ => 0,
+    }
+}
+
+/// Rewrites the `count` records of `getattrlistbulk` at the front of `buf` to Darwin's
+/// `struct dirent`, in place, and answers their bytes; `None` for a record that does not fit. A
+/// `dirent` is always shorter than the record it comes from, so no write reaches one not yet read.
+priv fn dents_from_bulk(mut buf: [u8], count: u64) -> Option<u64> {
+    let read: u64 = 0u64
+    let wrote: u64 = 0u64
+    for _ in 0..count {
+        if read > buf.len || buf.len - read < DIR_BULK_HEAD { return .None }
+        let len: u64 = std.bytes.load_u32_le(buf, read).to_u64()
+        if len < DIR_BULK_HEAD || len > buf.len - read { return .None }
+        let end: u64 = read + len
+        let has: u32 = std.bytes.load_u32_le(buf, read + 4u64)
+        let at: u64 = read + DIR_BULK_HEAD
+        if (has & DIR_ATTR_ERROR) != 0u32 { at += 4u64 }
+        let (name_at, name_len): (u64, u64) = if (has & DIR_ATTR_NAME) != 0u32 {
+            if end < at + 8u64 { return .None }
+            let off: u64 = std.bytes.load_u32_le(buf, at).to_u64()
+            let with_nul: u64 = std.bytes.load_u32_le(buf, at + 4u64).to_u64()
+            let start: u64 = at + off
+            // Behind the reference itself, inside the record, and ended by a NUL.
+            if off < 8u64 || start > end || with_nul == 0u64 || with_nul > end - start { return .None }
+            if buf[start + with_nul - 1u64] != 0u8 { return .None }
+            at += 8u64
+            (start, with_nul - 1u64)
+        } else { (0u64, 0u64) }
+        let kind: u8 = if (has & DIR_ATTR_OBJTYPE) != 0u32 {
+            if end < at + 4u64 { return .None }
+            let objtype: u32 = std.bytes.load_u32_le(buf, at)
+            at += 4u64
+            dent_type_of_vnode(objtype)
+        } else { 0u8 }
+        let ino: u64 = if (has & DIR_ATTR_FILEID) != 0u32 {
+            if end < at + 8u64 { return .None }
+            std.bytes.load_u32_le(buf, at).to_u64() | (std.bytes.load_u32_le(buf, at + 4u64).to_u64() << 32)
+        } else { 0u64 }
+        read = end
+        if name_len == 0u64 || name_len > 1023u64 { continue }
+        let rec: u64 = (21u64 + name_len + 1u64 + 3u64) & ~3u64
+        if name_at < wrote + 21u64 || wrote + rec > end { return .None }
+        for i in 0..8u64 { buf[wrote + i] = ((ino >> (8u64 * i)) & 255u64).to_u8() }
+        for i in 8..16u64 { buf[wrote + i] = 0u8 }
+        buf[wrote + 16u64] = (rec & 255u64).to_u8()
+        buf[wrote + 17u64] = (rec >> 8u64).to_u8()
+        buf[wrote + 18u64] = (name_len & 255u64).to_u8()
+        buf[wrote + 19u64] = (name_len >> 8u64).to_u8()
+        buf[wrote + 20u64] = kind
+        for i in 0..name_len { buf[wrote + 21u64 + i] = buf[name_at + i] }
+        for i in (21u64 + name_len)..rec { buf[wrote + i] = 0u8 }
+        wrote += rec
+    }
+    .Some(wrote)
+}

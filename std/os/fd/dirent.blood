@@ -60,7 +60,7 @@ priv fn read_dents_raw_fd(raw_fd: i32, mut buf: [u8], mut seek: std.sys.DirSeek)
                 let n: i64 = if std.os.linux() {
                     std.os.getdents64(raw_fd, mut buf)?
                 } else if std.os.target() is .MacOs {
-                    std.os.FdAtSys.getdirentries(raw_fd, mut buf, mut seek)?
+                    darwin_dents(raw_fd, mut buf, mut seek)?
                 } else {
                     fail std.os.Errno { code: std.os.ENOSYS }
                 }
@@ -715,7 +715,7 @@ priv fn list_dir_fd_raw(raw: i32, mut out: std.Vec<std.sys.DirEntry>) -> i32 {
                             value: if std.os.linux() {
                                 std.os.getdents64(raw, mut buf)?
                             } else if std.os.target() is .MacOs {
-                                std.os.FdAtSys.getdirentries(raw, mut buf, mut base)?
+                                darwin_dents(raw, mut buf, mut base)?
                             } else {
                                 fail std.os.Errno { code: std.os.ENOSYS }
                             },

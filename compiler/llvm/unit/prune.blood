@@ -12,6 +12,7 @@ pub fn needs_target_prune(f: BirFunction) -> bool {
     for b in f.blocks { for inst in b.insts {
         match inst.op {
             BirOp.TargetOs { .. } | BirOp.TargetLinux { .. } => return true
+            BirOp.CpuHas { mask, .. } if target_fact_mask(b, mask) is .Some => return true
             BirOp.CCall { sig, .. } if sig.target_mask != 255u8 => return true
             _ => ()
         }
@@ -19,10 +20,23 @@ pub fn needs_target_prune(f: BirFunction) -> bool {
     false
 }
 
-/// Whether `f` contains any `TargetOs` or `TargetLinux` op.
+/// The `TARGET_FACT_*` bits register `mask` holds in `b`, when that is a constant set in `b` that
+/// names facts and nothing else: such a `CpuHas` asks about the target, not the running CPU.
+priv fn target_fact_mask(b: BirBlock, mask: u32) -> Option<u16> {
+    for inst in b.insts {
+        if inst.op is BirOp.Const { dst, value: BirLiteral.Scalar { scalar: BirScalar.U16, bits } } && dst == mask {
+            if bits == 0u64 || (bits & ~TARGET_FACT_ALL_MASK.to_u64()) != 0u64 { return .None }
+            return .Some(bits.to_u16())
+        }
+    }
+    .None
+}
+
+/// Whether `f` contains any `TargetOs` or `TargetLinux` op, or asks for a target fact.
 priv fn has_target_os_op(f: BirFunction) -> bool {
     for b in f.blocks { for inst in b.insts {
         if inst.op is BirOp.TargetOs { .. } | BirOp.TargetLinux { .. } { return true }
+        if inst.op is BirOp.CpuHas { mask, .. } && target_fact_mask(b, mask) is .Some { return true }
     } }
     false
 }
@@ -65,6 +79,10 @@ priv fn prune_fold_core(mut f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTar
                 }
             }
             BirOp.TargetLinux { dst } => { any = true; f.blocks[bi].insts[ii].op = BirOp.Const { dst, value: BirLiteral.Bool { value: linux } } }
+            BirOp.CpuHas { dst, mask } => if target_fact_mask(f.blocks[bi], mask) is .Some(facts) {
+                any = true
+                f.blocks[bi].insts[ii].op = BirOp.Const { dst, value: BirLiteral.Bool { value: (target_facts(on) & facts) == facts } }
+            }
             BirOp.CCall { sig, .. } if include_ccall && sig.target_mask != 255u8 => any = true
             _ => ()
         }
