@@ -8,8 +8,11 @@ typedef float float4 __attribute__((ext_vector_type(4)));
 static inline float3 make3(float x, float y, float z) { float3 v = { x, y, z }; return v; }
 #define float3(...) make3(__VA_ARGS__)
 static inline float max(float a, float b) { return a > b ? a : b; }
-static inline float pow(float a, float b) { return powf(a, b); }
-static inline float abs(float a) { return fabsf(a); }
+// Of other names: Apple's <cmath> has float ones of these in scope already.
+static inline float sign_pow(float a, float b) { return powf(a, b); }
+static inline float sign_abs(float a) { return fabsf(a); }
+#define pow sign_pow
+#define abs sign_abs
 static inline float saturate(float a) { return a < 0.0f ? 0.0f : a > 1.0f ? 1.0f : a; }
 static inline float mix(float a, float b, float t) { return a + (b - a) * t; }
 static inline float smoothstep(float a, float b, float x) { float t = saturate((x - a) / (b - a)); return t * t * (3.0f - 2.0f * t); }

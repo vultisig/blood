@@ -306,6 +306,9 @@ extern uint32_t ui_metal_test_last_clip_count(UiMetal *);
 extern void ui_metal_test_set_cp_fast_path(UiMetal *, bool);
 extern uint64_t ui_metal_test_raster_grows(UiMetal *);
 extern void ui_metal_test_set_font_smoothing(UiMetal *, bool);
+extern void ui_metal_test_set_ahead(UiMetal *, bool);
+extern bool ui_metal_test_ahead_done(UiMetal *);
+extern uint64_t ui_metal_test_glyph_rasters(UiMetal *);
 extern uint64_t ui_metal_test_cp_ctline_builds(UiMetal *);
 extern uint32_t ui_metal_test_last_emitted_glyphs(UiMetal *);
 extern void ui_metal_test_set_glyph_budget(UiMetal *, uint32_t min_per_frame, uint64_t budget_ns, bool force);
@@ -1293,6 +1296,39 @@ static bool verify_text_weight(void) {
     return ok;
 }
 
+// What is rastered ahead is what the frame would have rastered: after a few letters in two colours, a page
+// of others in the same face needs CoreGraphics for none of them, and has the pixels it has without.
+static bool verify_glyph_ahead(void) {
+    enum { W = 400, H = 60 };
+    static uint8_t with[W * H * 16], without[W * H * 16];
+    static const char first[] = "ab", then[] = "Login password 0123, user.site.example Weak 5";
+    UiMetal *m = ui_metal_create(NULL, W, H, 2.0f, true), *plain = ui_metal_create(NULL, W, H, 2.0f, true);
+    bool ok = m && plain;
+    uint64_t rasters = 0;
+    if (ok) {
+        ui_metal_test_set_ahead(m, true);
+        TextRun a[2] = { run(8, 4, 380, 20, 0, 1, 13, 0), run(8, 30, 380, 20, 1, 1, 13, 0) };
+        TextRun b[2] = { run(8, 4, 380, 20, 0, sizeof(then) - 1, 13, 0), run(8.3f, 30, 380, 20, 0, sizeof(then) - 1, 13, 0) };
+        a[1].rgba[1] = a[1].rgba[2] = b[1].rgba[1] = b[1].rgba[2] = 80u;
+        ok = ui_metal_render(m, NULL, 0, a, 2, (const uint8_t *)first, 2, NULL, 0, NULL, 0, false, 0) > 0;
+        for (int i = 0; ok && i < 500 && !ui_metal_test_ahead_done(m); i++) usleep(10000);
+        ok = ok && ui_metal_test_ahead_done(m);
+        rasters = ui_metal_test_glyph_rasters(m);
+        ok = ok && ui_metal_render(m, NULL, 0, b, 2, (const uint8_t *)then, sizeof(then) - 1, NULL, 0, NULL, 0, false, 0) > 0 &&
+             ui_metal_read_pixels(m, with, sizeof(with)) == sizeof(with) &&
+             ui_metal_render(plain, NULL, 0, b, 2, (const uint8_t *)then, sizeof(then) - 1, NULL, 0, NULL, 0, false, 0) > 0 &&
+             ui_metal_read_pixels(plain, without, sizeof(without)) == sizeof(without);
+        rasters = ui_metal_test_glyph_rasters(m) - rasters;
+        printf("glyph_ahead: rasters in the frame=%llu, without it=%llu, same pixels=%s\n", (unsigned long long)rasters,
+               (unsigned long long)ui_metal_test_glyph_rasters(plain), memcmp(with, without, sizeof(with)) == 0 ? "yes" : "NO");
+        ok = ok && rasters == 0u && ui_metal_test_glyph_rasters(plain) > 40u && memcmp(with, without, sizeof(with)) == 0;
+    }
+    if (m) ui_metal_destroy(m);
+    if (plain) ui_metal_destroy(plain);
+    printf("glyph_ahead: %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
+
 // Every line of a wrapped run stands a pitch under the one before, the first where it stood without
 // one; a second pitch asks CoreText for nothing, unless its lines are closer than the face's own.
 static bool verify_line_pitch(void) {
@@ -1442,18 +1478,22 @@ static bool verify_color_emoji(void) {
          ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
          ui_metal_test_glyph_uploads(m) == up1;
 
-    // 3. Recolor the run to orange (#ff8800) and green (#00dc40): 0 new uploads, ASCII changes hue, emoji stay intact.
+    // 3. Recolor the run to orange (#ff8800) and green (#00dc40): ASCII changes hue, emoji stay intact. The ten
+    // letters may be uploaded once more for each, as an ink's lightness decides how thick AppKit draws
+    // it (glyph_weight.h); the emoji never are, and a color shown before needs nothing.
+    const uint64_t letters = 10u;
     tr.rgba[0] = 255u; tr.rgba[1] = 136u; tr.rgba[2] = 0u; tr.rgba[3] = 255u;
     ok = ok &&
          ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
          ui_metal_read_pixels(m, px_orange, N) == N &&
-         ui_metal_test_glyph_uploads(m) == up1;
+         ui_metal_test_glyph_uploads(m) <= up1 + letters;
 
     tr.rgba[0] = 0u; tr.rgba[1] = 220u; tr.rgba[2] = 64u; tr.rgba[3] = 255u;
     ok = ok &&
          ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
          ui_metal_read_pixels(m, px_green, N) == N &&
-         ui_metal_test_glyph_uploads(m) == up1;
+         ui_metal_test_glyph_uploads(m) <= up1 + 2u * letters;
+    up1 = ui_metal_test_glyph_uploads(m);
 
     // 4. Half-opacity run (rgba[3] = 128): 0 new uploads, scales emoji alpha linearly.
     tr.rgba[0] = 255u; tr.rgba[1] = 136u; tr.rgba[2] = 0u; tr.rgba[3] = 128u;
@@ -5031,7 +5071,7 @@ int main(int argc, char **argv) {
     bool exact_size_ok = verify_exact_size();
     bool colon_ok = verify_tabular_colon();
     bool text_cache_ok = verify_text_caches();
-    bool label_cache_ok = verify_label_cache() && verify_text_weight() && verify_line_pitch() && verify_long_paragraph() && verify_fast_text_and_clip_dedup();
+    bool label_cache_ok = verify_label_cache() && verify_text_weight() && verify_glyph_ahead() && verify_line_pitch() && verify_long_paragraph() && verify_fast_text_and_clip_dedup();
 #else
     bool exact_size_ok = true, colon_ok = true, text_cache_ok = true, label_cache_ok = true;
 #endif

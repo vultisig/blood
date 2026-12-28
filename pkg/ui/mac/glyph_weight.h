@@ -1,4 +1,4 @@
-// Which of four stroke weights a run's glyphs are rastered with, as AppKit weighs them.
+// Which of eight stroke weights a run's glyphs are rastered with, as AppKit weighs them.
 //
 // AppKit draws text with font smoothing on: CoreGraphics then thickens every stroke, and the more so
 // the lighter the ink. It is not a matter of blending: a glyph so drawn covers pixels that the plain
@@ -10,7 +10,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define UI_GLYPH_WEIGHTS 4u
+#define UI_GLYPH_WEIGHTS 8u
 // The most a channel of an ink may differ from another for it to count as a gray.
 #define UI_GLYPH_GRAY_SPREAD 40u
 

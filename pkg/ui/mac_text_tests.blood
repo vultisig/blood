@@ -1,5 +1,5 @@
 /// How the Mac host draws text and signs as AppKit does, as far as that can be judged without a Mac:
-/// `mac/glyph_weight.h`, the pitch in `ui_clips.h`, and the coverage functions of
+/// `mac/glyph_weight.h`, `mac/glyph_ahead.h`, the pitch in `ui_clips.h`, and the coverage functions of
 /// `mac/shaders.metal.inc`. What CoreText makes of them is judged by `mac_smoke_tests.blood`.
 namespace ui.mac_text_tests
 
