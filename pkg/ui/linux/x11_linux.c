@@ -189,6 +189,7 @@ static pthread_mutex_t g_x11_clip_mu = PTHREAD_MUTEX_INITIALIZER;
 static X11ClipState    g_x11_clip[UI_MAX_WINDOWS];
 
 UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
+UI_LINUX_INTERNAL uint64_t x11_clipboard_read_kind(LinuxShell *s, uint8_t *out, uint64_t cap, bool png);
 UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len, bool secret);
 
 static X11ClipState *x11_clip_find(const LinuxShell *s) {
@@ -301,6 +302,7 @@ static void x11_clip_read_prop(LinuxShell *s, X11ClipState *cs, xcb_atom_t prop)
         return;
     }
     bool ok = (r->bytes_after == 0u) && x11_clip_append(cs, (const uint8_t *)xcb_get_property_value(r), (size_t)vlen);
+    if (vlen > 0) ui_linux_wipe(xcb_get_property_value(r), (size_t)vlen);
     free(r);
     if (!ok) {
         cs->read_done = true;
@@ -1641,14 +1643,19 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *tex
 }
 
 UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap) {
+    return x11_clipboard_read_kind(s, out, cap, false);
+}
+
+UI_LINUX_INTERNAL uint64_t x11_clipboard_read_kind(LinuxShell *s, uint8_t *out, uint64_t cap, bool png) {
+    if (png && (!out || cap == 0uLL)) return 0uLL;
     if (!s || !s->xcb || !s->xwin) return 0uLL;
     if (xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
     X11ClipState *cs = x11_clip_find(s);
     if (!cs || cs->reading) return 0uLL;
     pump_x11(s);
     if (s->dead || xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
-    if (cs->owns_sel) return x11_clip_copy_out(cs->buf, cs->len, out, cap);
-    if (out && cap > 0uLL && cs->pend && cs->pend_len > 0u) {
+    if (cs->owns_sel) return png ? 0uLL : x11_clip_copy_out(cs->buf, cs->len, out, cap);
+    if (!png && out && cap > 0uLL && cs->pend && cs->pend_len > 0u) {
         bool fresh = (mono_ns() - cs->pend_ns) <= X11_CLIP_PEND_TTL_NS;
         uint64_t ret = fresh ? x11_clip_copy_out(cs->pend, cs->pend_len, out, cap) : 0uLL;
         x11_clip_clear_pend(cs);
@@ -1657,16 +1664,16 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
         x11_clip_clear_pend(cs);
     }
     if (cs->atom_clipboard == XCB_ATOM_NONE || cs->atom_prop == XCB_ATOM_NONE) {
-        return cs->has_local ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
+        return !png && cs->has_local ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
     }
     xcb_get_selection_owner_reply_t *own = xcb_get_selection_owner_reply(
         s->xcb, xcb_get_selection_owner(s->xcb, cs->atom_clipboard), NULL
     );
     xcb_window_t owner_win = own ? own->owner : XCB_WINDOW_NONE;
     free(own);
-    if (owner_win == s->xwin) return x11_clip_copy_out(cs->buf, cs->len, out, cap);
+    if (owner_win == s->xwin) return png ? 0uLL : x11_clip_copy_out(cs->buf, cs->len, out, cap);
     if (owner_win == XCB_WINDOW_NONE) {
-        return cs->has_local ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
+        return !png && cs->has_local ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
     }
     // Another client owns CLIPBOARD; discard any local fallback so stale text is never pasted.
     if (cs->has_local) {
@@ -1675,8 +1682,12 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
         cs->secret = false;
     }
     xcb_atom_t targets[3] = { cs->atom_utf8, cs->atom_text_plain_utf8, XCB_ATOM_STRING };
+    if (png) {
+        targets[0] = intern(s->xcb, "image/png");
+        if (targets[0] == XCB_ATOM_NONE) return 0uLL;
+    }
     int xfd = xcb_get_file_descriptor(s->xcb);
-    for (uint32_t ti = 0u; ti < 3u; ti++) {
+    for (uint32_t ti = 0u; ti < (png ? 1u : 3u); ti++) {
         xcb_atom_t tgt = targets[ti];
         if (tgt == XCB_ATOM_NONE) continue;
         xcb_delete_property(s->xcb, s->xwin, cs->atom_prop);
@@ -1721,12 +1732,12 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
         if (!cs->read_done) break; // Timed out; avoid compounding waits across targets.
     }
     uint8_t *got = cs->read_buf;
-    size_t got_len = cs->read_ok ? cs->read_len : 0u;
+    size_t got_len = cs->read_len;
     cs->read_buf = NULL;
     cs->read_len = 0u;
     cs->read_cap = 0u;
-    if (!got || got_len == 0u) {
-        free(got);
+    if (!cs->read_ok || !got || got_len == 0u) {
+        ui_linux_wipe_free(&got, &got_len);
         return 0uLL;
     }
     if (!out || cap == 0uLL) {
@@ -1736,7 +1747,7 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
         return (uint64_t)got_len;
     }
     uint64_t ret = x11_clip_copy_out(got, got_len, out, cap);
-    free(got);
+    ui_linux_wipe_free(&got, &got_len);
     return ret;
 }
 

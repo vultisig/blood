@@ -2510,9 +2510,11 @@ void blood_ui_wait(uint64_t wait_ms) {
 
 #ifndef UI_LINUX_SHELL_UNITY
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
+UI_LINUX_INTERNAL uint64_t wayland_clipboard_read_kind(LinuxShell *s, uint8_t *out, uint64_t cap, bool png);
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len, bool secret);
 UI_LINUX_INTERNAL bool wayland_clip_has_secret(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
+UI_LINUX_INTERNAL uint64_t x11_clipboard_read_kind(LinuxShell *s, uint8_t *out, uint64_t cap, bool png);
 UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len, bool secret);
 UI_LINUX_INTERNAL bool x11_clip_has_secret(LinuxShell *s);
 #endif
@@ -2525,6 +2527,20 @@ uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
     if (!s || s->dead) return 0uLL;
     if (s->kind == UI_SURFACE_WAYLAND) return wayland_clipboard_read(s, out, cap);
     if (s->kind == UI_SURFACE_XCB) return x11_clipboard_read(s, out, cap);
+    return 0uLL;
+}
+
+// Scan asks for an image only after text was unavailable. A single bounded copy keeps
+// binary data out of the pending text buffer used by ordinary clipboard reads.
+uint64_t blood_linux_clipboard_png(uint64_t host, uint8_t *out, uint64_t cap) {
+    BORROW_SHELL(s, host);
+    if (!s || s->dead || !out || cap < 8uLL) return 0uLL;
+    uint64_t n = 0uLL;
+    if (s->kind == UI_SURFACE_WAYLAND) n = wayland_clipboard_read_kind(s, out, cap, true);
+    if (s->kind == UI_SURFACE_XCB) n = x11_clipboard_read_kind(s, out, cap, true);
+    static const uint8_t signature[] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+    if (n >= sizeof(signature) && memcmp(out, signature, sizeof(signature)) == 0) return n;
+    if (n > 0uLL) ui_linux_wipe(out, (size_t)n);
     return 0uLL;
 }
 
@@ -2867,6 +2883,9 @@ uint64_t blood_linux_set_look(uint64_t bits) { (void)bits; return 0uLL; }
 uint64_t blood_linux_started_again(const uint8_t *link, uint64_t len, const uint8_t *token, uint64_t token_len) {
     (void)link; (void)len; (void)token; (void)token_len;
     return 0uLL;
+}
+uint64_t blood_linux_clipboard_png(uint64_t host, uint8_t *out, uint64_t cap) {
+    (void)host; (void)out; (void)cap; return 0uLL;
 }
 uint64_t blood_linux_open_with_desktop(const uint8_t *what, uint64_t len) { (void)what; (void)len; return 0uLL; }
 uint64_t blood_linux_set_symbols(const uint8_t *path, uint64_t len) { (void)path; (void)len; return 0uLL; }

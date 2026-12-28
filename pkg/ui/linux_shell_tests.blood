@@ -1564,6 +1564,33 @@ int main(void) {
     }
 }
 
+test "Linux clipboard PNG offers coexist with text and expire on a new selection" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+int main(void) {
+    WlClipState cs = {0};
+    // The synthetic offer is only an identity. Never call Wayland with it.
+    struct wl_data_offer *id = (struct wl_data_offer *)&cs;
+    cs.pending_offers[0].offer = id;
+    wl_clip_offer_ev(&cs, id, "image/png");
+    wl_clip_offer_ev(&cs, id, "text/plain");
+    wl_clip_dd_selection(&cs, NULL, id);
+    assert(cs.sel_png && strcmp(cs.sel_mime, "text/plain") == 0);
+    cs.sel_offer = NULL;
+    wl_clip_dd_selection(&cs, NULL, NULL);
+    assert(!cs.sel_png && !cs.sel_mime[0]);
+    wl_clip_dd_selection(&cs, NULL, id);
+    wl_clip_offer_ev(&cs, id, "image/png");
+    assert(cs.sel_png && !cs.sel_mime[0]);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
 test "Linux font metrics and clipboard ABI: FreeType metrics + Wayland/X11 selection wiring, headless guard, and live C23 check" {
     provide { std.sys.FsSys, std.sys.SystemFs } {
         let t: str = std.sys.Fs.read_text("pkg/ui/linux/text_linux.c")?
