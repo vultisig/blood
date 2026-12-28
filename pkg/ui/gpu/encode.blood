@@ -840,8 +840,9 @@ priv fn emit_images_before(decl: ui.engine.Decl, shown: ui.engine.Shown, limit_n
     let live = decl.images.len()
     let gone = shown.ghost_images_from.to_u64()
     while bands.img_cur < live || gone + bands.ghost_img_cur < shown.fade_images.len() {
-        let is_live = bands.img_cur < live
-        let im = if is_live { decl.images[bands.img_cur] } else { shown.fade_images[gone + bands.ghost_img_cur] }
+        let idx = bands.img_cur
+        let is_live = idx < live
+        let im = if is_live { decl.images[idx] } else { shown.fade_images[gone + bands.ghost_img_cur] }
         let node = im.node.to_u64()
         if node >= limit_node && im.node != ui.NO_NODE { break }
         if is_live { bands.img_cur += 1u64 } else { bands.ghost_img_cur += 1u64 }
@@ -856,7 +857,7 @@ priv fn emit_images_before(decl: ui.engine.Decl, shown: ui.engine.Shown, limit_n
                 } else {
                     band_current(bands, overlay)
                 }
-                if ui.trace_active(trace) { ui.trace_img(mut trace, idx, band) }
+                if is_live && ui.trace_active(trace) { ui.trace_img(mut trace, idx, band) }
                 let flags: u32 = (if overlay { ui.engine.QUAD_OVERLAY } else { 0u32 })
                     | (band << ui.engine.IMAGE_DRAW_BAND_SHIFT)
                 let inst = ui.engine.image_inst(at, clip, im.image, flags, alpha)
