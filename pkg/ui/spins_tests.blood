@@ -269,3 +269,41 @@ test "while a page leaves, Blood draws the spinner under it" {
     while !r.sh.core.spins_out && later < 40u64 { let _ = r.told(); let _ = r.frame(); later += 1u64 }
     assert later > 0u64 && later < 40u64
 }
+
+namespace ui.engine
+
+test "WebAssembly stroke ink comparison preserves binary16 equality" {
+    // Every sign and exponent, including subnormals, infinities and all NaN payloads.
+    for raw in 0u64..65536u64 {
+        let x = raw.to_u16()
+        let a = std.f16.from_bits(x).to_f32()
+        for y in [x, x ^ 0x8000u16, x ^ 1u16, 0u16, 0x8000u16] {
+            let b = std.f16.from_bits(y).to_f32()
+            assert same_ink_bits(x, y) == (a == b)
+        }
+    }
+}
+
+test "stroke identity checks each ink lane and ignores arc angles" {
+    let zero = std.f16.from_bits(0u16)
+    let a = ui.engine.StrokeInst {
+        ctrl: std.simd.f32x4.splat(0.0), end_w: std.simd.f32x4.splat(1.0),
+        arc: std.simd.f16x4.from_array([zero; 4]), ink: std.simd.f16x4.from_array([zero; 4]),
+        meta: std.simd.u32x4.from_array([0, 0, 0, ui.engine.STROKE_ARC])
+    }
+    let b = a
+    b.ctrl = std.simd.f32x4.from_array([0.0, 0.0, 1.0, 2.0])
+    assert same_stroke(a, b)
+    for lane in 0u64..4u64 {
+        let ink: [f16; 4] = [zero; 4]
+        ink[lane] = std.f16.from_bits(0x8000u16)
+        b.ink = std.simd.f16x4.from_array(ink)
+        assert same_stroke(a, b)
+        ink[lane] = std.f16.from_bits(1u16)
+        b.ink = std.simd.f16x4.from_array(ink)
+        assert !same_stroke(a, b)
+        ink[lane] = std.f16.from_bits(0x7e01u16)
+        b.ink = std.simd.f16x4.from_array(ink)
+        assert !same_stroke(b, b)
+    }
+}
