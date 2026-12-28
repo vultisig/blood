@@ -241,6 +241,8 @@ static bool win_wndclass_acquire(void) {
     wc.lpfnWndProc = blood_win_wndproc;
     wc.hInstance = hinst;
     wc.hCursor = NULL; // Managed per-window in WM_SETCURSOR
+    // The program's own icon, resource 1, for the title bar, the taskbar and Alt+Tab; without one, Windows' own for any program.
+    wc.hIcon = LoadIconW(hinst, MAKEINTRESOURCEW(1));
     wc.hbrBackground = NULL; // Avoid white GDI flash before first D3D12 frame
     wc.lpszClassName = g_wndclass_name;
     bool ok = false;
