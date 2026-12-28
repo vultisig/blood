@@ -464,6 +464,7 @@ priv fn cf_fact(mask: u16, on: LlvmTarget) -> Option<bool> fails { BodyGap } {
 test "a target fact is a constant of the target, and a CPU feature stays a question" {
     let rows: Vec<(LlvmTarget, u16)> = [
         (.X86_64Linux, TARGET_FACT_X86_64), (.X86_64Windows, TARGET_FACT_X86_64), (.X86_64MacOs, TARGET_FACT_X86_64),
+        (.X86_64Android, TARGET_FACT_X86_64),
         (.Aarch64Linux, TARGET_FACT_AARCH64), (.Aarch64Android, TARGET_FACT_AARCH64), (.Aarch64Windows, TARGET_FACT_AARCH64),
         (.Aarch64MacOs, TARGET_FACT_AARCH64),
         (.Aarch64Ios, TARGET_FACT_AARCH64 | TARGET_FACT_APPLE_APP), (.Aarch64IosSimulator, TARGET_FACT_AARCH64 | TARGET_FACT_APPLE_APP),
