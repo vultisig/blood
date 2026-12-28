@@ -16,6 +16,10 @@ pub const EV_MENU: u32 = 9u32
 pub const EV_QUIT: u32 = 10u32
 pub const EV_HOTKEY: u32 = 11u32
 pub const EV_BLUR: u32 = 12u32
+/// `EV_BLUR` `mods`: the keys go elsewhere, but a button pressed here is still down and its release will come.
+pub const BLUR_HELD: u32 = 1u32
+/// `EV_BLUR` `mods`: only the press is given up, since its release went elsewhere. The keys stay where they are.
+pub const BLUR_POINTER: u32 = 2u32
 pub const EV_FOCUS: u32 = 13u32
 pub const EV_MODS: u32 = 14u32
 /// Active IME preedit updated: `mods` = UTF-8 byte length (`0` = cleared), `a..b` = cursor byte range.
@@ -602,6 +606,7 @@ pub fn HostEvent.input(ev: ui.engine.HostEvent, pointer_x: f32, pointer_y: f32) 
             _ => .None
         }
     } else if ev.kind == ui.engine.EV_BLUR {
+        if ev.mods == ui.engine.BLUR_HELD { return .None }
         Option<ui.Input>.Some { value: ui.Input.Cancel }
     } else if ev.kind == ui.engine.EV_SELECT {
         if ev.a < 0 || ev.b < 0 { return .None }

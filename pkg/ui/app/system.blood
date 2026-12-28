@@ -477,7 +477,7 @@ fn next_routed<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> Option<(u64, ui.
     r.ev_i += 1u64
     let moves = ev.kind == ui.engine.EV_MOVE
     let drops = ev.kind == ui.engine.EV_UP && ui.engine.button_from_mods(ev.mods) is .Left
-    let quits = ev.kind == ui.engine.EV_BLUR
+    let quits = ev.kind == ui.engine.EV_BLUR && ev.mods != ui.engine.BLUR_HELD
     if !(moves || drops || quits) { return .Some((seq, ev)) }
     let .Some(ix) = find_live_seq(r, seq) else { return .Some((seq, ev)) }
     // A quick hand: the motion that began the drag and the release came together, and the app is yet to

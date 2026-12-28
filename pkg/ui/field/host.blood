@@ -40,7 +40,7 @@ pub fn field_ime_text(host: u64, ev: ui.engine.HostEvent) -> str needs { ui.Wind
 /// Call for the focused field before form shortcuts. Changed means the
 /// committed value changed; Handled includes selection-only and preedit edits.
 pub fn TextField.handle(mut f: TextField, host: u64, ev: ui.engine.HostEvent) -> FieldAction needs { ui.WindowHost } {
-    if ev.kind == ui.engine.EV_BLUR { f.blur(); return .Handled }
+    if ev.kind == ui.engine.EV_BLUR && ev.mods != ui.engine.BLUR_POINTER { f.blur(); return .Handled }
     if ev.kind == ui.engine.EV_PREEDIT {
         f.preedit(ui.field_ime_text(host, ev), ev.a.to_u64(), ev.b.to_u64())
         f.ended_preedit = false

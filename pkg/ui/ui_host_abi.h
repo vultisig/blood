@@ -64,7 +64,9 @@
 
 // HostEvent.kind values matching pkg/ui/shell_core.blood.
 #define UI_EV_HOTKEY      11u
-#define UI_EV_BLUR        12u
+#define UI_EV_BLUR        12u // mods: UI_BLUR_*
+#define UI_BLUR_HELD       1u // the keys go elsewhere, but a button pressed here is still down and its release will come
+#define UI_BLUR_POINTER    2u // only the press is given up: its release went elsewhere
 #define UI_EV_FOCUS       13u
 #define UI_EV_MODS        14u
 #define UI_EV_PREEDIT     15u

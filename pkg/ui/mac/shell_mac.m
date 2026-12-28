@@ -146,6 +146,7 @@ typedef struct MacShell {
     uint8_t            left_drag_owner;
     uint8_t            right_drag_owner;
     uint8_t            middle_drag_owner;
+    bool               held_over_blur; // the window lost the keys while Blood had a button down
     NSView            *left_drag_sibling;
     NSView            *right_drag_sibling;
     NSView            *middle_drag_sibling;
@@ -1368,6 +1369,7 @@ static inline double shell_overlay_edge_eps(double ui_sc) {
 }
 
 static inline void shell_clear_pointer_latch(MacShell *s) {
+    s->held_over_blur = false;
     s->left_drag_owner = 0u;
     s->right_drag_owner = 0u;
     s->middle_drag_owner = 0u;
@@ -1375,6 +1377,18 @@ static inline void shell_clear_pointer_latch(MacShell *s) {
     s->right_drag_sibling = nil;
     s->middle_drag_sibling = nil;
     s->pointer_on_sibling = false;
+}
+
+// Whether a button that was pressed on Blood's own view is still down.
+static inline bool shell_blood_holds(const MacShell *s) {
+    return s->left_drag_owner == 1u || s->right_drag_owner == 1u || s->middle_drag_owner == 1u;
+}
+
+// The release of a press that outlived the window's keys was lost after all: Blood gives the press up.
+static void shell_give_up_press(MacShell *s) {
+    if (!s->held_over_blur) return;
+    shell_clear_pointer_latch(s);
+    inbox_push(s, (HostEvent){ .kind = UI_EV_BLUR, .mods = UI_BLUR_POINTER, .t_ns = shell_now_ns(s) });
 }
 
 // True when a visible overlay blocks keyboard/drag delivery to `view` (legacy callers without
@@ -2360,11 +2374,15 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     {
         BORROW_SHELL(s, self.shellHandle);
         if (s) {
-            shell_clear_pointer_latch(s);
             win = s->window;
+            // The button is still down: AppKit goes on sending its motion and release here, and a press on
+            // the way to another program is one all the same. Under a sheet of the window they do not come.
+            bool held = shell_blood_holds(s) && !win.attachedSheet;
+            if (!held) shell_clear_pointer_latch(s);
+            s->held_over_blur = held;
             resync = s->tabbed || g_close_menu_tabbed || g_close_menu_desired;
             sys_caret_key(s, false);
-            inbox_push(s, (HostEvent){ .kind = UI_EV_BLUR, .t_ns = shell_now_ns(s) });
+            inbox_push(s, (HostEvent){ .kind = UI_EV_BLUR, .mods = held ? UI_BLUR_HELD : 0u, .t_ns = shell_now_ns(s) });
             post_wakeup_event();
         }
     }
@@ -3385,6 +3403,7 @@ static uint64_t blood_ui_poll_impl(
                 } else if (dst->window.attachedSheet && t != NSEventTypeFlagsChanged) {
                     // A sheet is over it: AppKit knows what the window behind may still get, and Blood
                     // must not take it first.
+                    if (t == NSEventTypeLeftMouseUp || t == NSEventTypeRightMouseUp || t == NSEventTypeOtherMouseUp) shell_give_up_press(dst);
                     end_shell_borrow(dst);
                     dst = NULL;
                     tl_live_poll.in_appkit_send = true;
@@ -3409,6 +3428,8 @@ static uint64_t blood_ui_poll_impl(
                         uint8_t *owner_ptr = NULL;
                         NSView *__strong *sib_ptr = NULL;
                         if (t == NSEventTypeMouseMoved) {
+                            // Motion without a button: the release was missed.
+                            if (([NSEvent pressedMouseButtons] & 7u) == 0u) shell_give_up_press(dst);
                             dst->left_drag_owner = 0u;
                             dst->right_drag_owner = 0u;
                             dst->middle_drag_owner = 0u;
@@ -3538,6 +3559,7 @@ static uint64_t blood_ui_poll_impl(
                             : (btn == UI_BUTTON_RIGHT ? &dst->right_drag_sibling : &dst->middle_drag_sibling);
                         uint8_t drag_owner = *owner_ptr;
                         *owner_ptr = 0u;
+                        if (!shell_blood_holds(dst)) dst->held_over_blur = false;
                         *sib_ptr = nil;
                         bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
                         if (drag_owner == 2u) {

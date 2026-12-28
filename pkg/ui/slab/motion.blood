@@ -340,6 +340,13 @@ pub fn Tracks.opacity(t: ui.engine.Tracks, id: ui.Id, rest: f32, t_ns: u64) -> u
     t.value(id, .Alpha, ui.clamp01(rest), t_ns)
 }
 
+/// Whether `prop` of `id` has yet to arrive.
+@budget(max_heap_allocs: 0)
+fn Tracks.under_way(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, t_ns: u64) -> bool {
+    let i = slot(t, id, prop)
+    i < t.items.len() && t.items[i].s.busy(t_ns)
+}
+
 /// Where `prop` of `id` goes, or `rest` when nothing moves it. An app's own animation may end anywhere.
 @budget(max_heap_allocs: 0)
 fn Tracks.end_of(t: ui.engine.Tracks, id: ui.Id, prop: ui.Prop, rest: f32) -> f32 {
@@ -859,12 +866,18 @@ pub fn hand_off(decl: ui.engine.Decl, t: ui.engine.Tracks, t_ns: u64, mut shown:
             if h.id == decl.id[i] {
                 let p = t.at(h.id, ui.Prop.Shared, t_ns).x
                 let to = shown.presented[i]
+                // Not after a page that is still on its way: that would lead it out over the edge first.
+                if in_turn(decl, i) && i < shown.rest_at.len() {
+                    // The page has arrived by the time that this has.
+                    to.x = shown.rest_at[i].x
+                    to.y = shown.rest_at[i].y
+                }
                 let nx = h.from.x + (to.x - h.from.x) * p
                 let ny = h.from.y + (to.y - h.from.y) * p
                 let nw = ui.nonneg_f32(h.from.w + (to.w - h.from.w) * p)
                 let nh = ui.nonneg_f32(h.from.h + (to.h - h.from.h) * p)
-                let dx = nx - to.x
-                let dy = ny - to.y
+                let dx = nx - shown.presented[i].x
+                let dy = ny - shown.presented[i].y
                 shown.presented[i] = ui.Rect { x: nx, y: ny, w: nw, h: nh }
                 let end = decl.end[i].to_u64()
                 let limit = if end < shown.presented.len() { end } else { shown.presented.len() }

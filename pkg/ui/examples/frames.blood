@@ -416,20 +416,23 @@ pub fn pauses(l: ui.FrameLog) -> str {
     for (name, least, most) in [("after-rest", 2_000_000_000u64, 4_000_000_000u64), ("after-0.3s", 200_000_000u64, 400_000_000u64), ("after-60ms", 1u64, 100_000_000u64)] {
         let (late, work, gpu): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
         let was: u64 = 0u64
+        let untold: u64 = 0u64
         for i in 0u64..l.len() {
             let s = l.at(i)
             // A frame without anything new is no letter.
-            if s.shown_ns == ui.FRAME_UNCHANGED || s.shown_ns == 0u64 { continue }
+            if s.shown_ns == ui.FRAME_UNCHANGED { continue }
             let gap = if was == 0u64 { 0u64 } else { s.submit_ns - was }
             was = s.submit_ns
-            if gap < least || gap > most || s.shown_ns == ui.FRAME_NEVER_SHOWN || s.shown_ns < s.submit_ns { continue }
+            if gap < least || gap > most { continue }
+            // The first after a long rest has no time from Metal, though it is seen: only Instruments tells.
+            if s.shown_ns == ui.FRAME_NEVER_SHOWN || s.shown_ns < s.submit_ns { untold += 1u64; continue }
             late.push(s.shown_ns - s.submit_ns)
             work.push(s.work_ns())
             gpu.push(s.gpu_ns.to_u64())
         }
         let n = late.len()
         let (a, b, c) = (ui.Spread.of(mut late), ui.Spread.of(mut work), ui.Spread.of(mut gpu))
-        out.push("${name} letters ${n} latency ${ui.frame_ms(a.median)} ${ui.frame_ms(a.p99)} ${ui.frame_ms(a.most)} work ${ui.frame_ms(b.median)} gpu ${ui.frame_ms(c.median)}\n")
+        out.push("${name} letters ${n + untold}, of which ${untold} without a time of display; latency ${ui.frame_ms(a.median)} ${ui.frame_ms(a.p99)} ${ui.frame_ms(a.most)} work ${ui.frame_ms(b.median)} gpu ${ui.frame_ms(c.median)}\n")
     }
     out
 }
