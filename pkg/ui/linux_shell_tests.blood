@@ -3222,6 +3222,7 @@ static int32_t named_key_code(xkb_keysym_t sym) { return sym == XKB_KEY_Return ?
 static uint64_t mono_ns(void) { return 1uLL; }
 static int g_fs_toggles = 0;
 static uint64_t toggle_fullscreen(LinuxShell *s) { (void)s; g_fs_toggles++; return 0u; }
+static xkb_keysym_t ctrl_letter(LinuxShell *, uint32_t, xkb_keysym_t sym) { return sym; }
 static bool compose_key(LinuxShell *, xkb_keysym_t, uint32_t, bool, uint64_t) { return false; }
 static HostEvent g_events[8];
 static int g_event_count = 0;
@@ -4655,6 +4656,8 @@ xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *) {
 
 static LinuxShell s = { .mu = PTHREAD_MUTEX_INITIALIZER, .wake_fds = { -1, -1 } };
 static bool x11;
+static const char *layouts = "us";
+static uint32_t group;
 static uint16_t held; // Shift 1, Ctrl 4, Alt 8, Super 64, as both back ends number them.
 
 enum { ESC = 1, E = 18, LSHIFT = 42, APOSTROPHE = 40, K = 37, X = 45, N = 49, SPACE = 57, MENU = 127 };
@@ -4688,9 +4691,9 @@ static void key(uint32_t code, bool repeat) {
 static void press(uint32_t code) { key(code, false); }
 
 static void hold(uint16_t mods) {
-    held = mods;
+    held = (uint16_t)(mods | (group << 13));
     if (x11) return;
-    kbd_mods(&s, NULL, 0, mods, 0, 0, 0);
+    kbd_mods(&s, NULL, 0, mods, 0, 0, group);
     assert(s.head != s.tail && s.inbox[s.head].kind == EV_MODS);
     s.head = (s.head + 1u) % INBOX_CAP;
 }
@@ -4705,7 +4708,7 @@ static void sent(uint32_t kind, int32_t value) {
 static void typed(int32_t ch) { sent(EV_TEXT, ch); none(); }
 
 static struct xkb_keymap *layout(const char *variant) {
-    struct xkb_rule_names names = { .rules = "evdev", .model = "pc105", .layout = "us", .variant = variant ? variant : "", .options = variant ? "compose:menu" : "" };
+    struct xkb_rule_names names = { .rules = "evdev", .model = "pc105", .layout = layouts, .variant = variant ? variant : "", .options = variant ? "compose:menu" : "" };
     struct xkb_keymap *map = xkb_keymap_new_from_names(s.xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
     assert(map);
     return map;
@@ -4748,6 +4751,48 @@ static void focus(bool on) {
 
 static void sequences(void) {
     focus(true);
+    s.x11_has_xkb = x11;
+    // Respect the currently resolved keysym first. A configured alternate
+    // Latin group supplies Ctrl shortcuts while Russian text is active.
+    for (unsigned first = 0; first < 2; first++) {
+        layouts = first ? "ru,us" : "us,ru";
+        group = first ? 0u : 1u;
+        load(NULL);
+        hold(0u); press(33); typed(0x430);
+        hold(4u);
+        press(33); sent(EV_KEY, 'f'); none();
+        press(30); sent(EV_KEY, 'a'); none();
+        press(46); sent(EV_KEY, 'c'); none();
+        press(47); sent(EV_KEY, 'v'); none();
+        key(47, true);
+        assert(s.inbox[s.head].mods == (MOD_PRIMARY | MOD_REPEAT));
+        sent(EV_KEY, 'v'); none();
+        hold(5u); press(33);
+        assert(s.inbox[s.head].mods == (MOD_PRIMARY | MOD_SHIFT));
+        sent(EV_KEY, 'f'); none();
+        hold(132u); press(33); sent(EV_KEY, 0x430); none(); // Ctrl+AltGr
+        hold(4u); press(16); sent(EV_KEY, 0x439); none(); // never synthesize Ctrl+Q
+        key_down_sym_repeat(&s, XKB_KEY_Cyrillic_a, 0x430u, false); sent(EV_KEY, 0x430); none(); // X11 core key
+#if UI_LINUX_HAS_TEXT_INPUT
+        s.ime_preedit_len = 1u;
+        press(33); sent(EV_KEY, 0x430); none();
+        s.ime_preedit_len = 0u;
+        s.ti_pending_preedit = true;
+        press(33); sent(EV_KEY, 0x430); none();
+        s.ti_pending_preedit = false;
+#endif
+        hold(12u); press(33); sent(EV_KEY, 0x430); none();
+        hold(64u); press(33); sent(EV_KEY, 0x430); none();
+    }
+    group = 0u;
+    layouts = "ru";
+    load(NULL); hold(4u); press(33); sent(EV_KEY, 0x430); none();
+    layouts = "fr,us";
+    load(NULL); hold(4u); press(16); sent(EV_KEY, 'a'); none();
+    layouts = "ru,us,de";
+    load(NULL); hold(4u); press(21); sent(EV_KEY, 0x43D); none(); // conflicting Y and Z
+    layouts = "us";
+    hold(0u);
     // The default Menu key invokes the same command as Shift+F10 once.
     // The compose:menu keymap below must retain its local Compose behavior.
     load(NULL);

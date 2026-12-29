@@ -661,6 +661,38 @@ static bool compose_key(LinuxShell *s, xkb_keysym_t sym, uint32_t mods, bool is_
     return s->compose_held;
 }
 
+// Match a Ctrl shortcut in another configured group when the active
+// letter has no ASCII form. Keep the active layout for ordinary text,
+// AltGr and ambiguous mappings. Never turn a letter into a shell quit.
+static xkb_keysym_t ctrl_letter(LinuxShell *s, uint32_t key, xkb_keysym_t sym) {
+    if (!s->xkb_map || sym < 128u) return sym;
+    uint32_t mods = xkb_mods(s->xkb_st);
+    if ((mods & ~MOD_SHIFT) != MOD_PRIMARY || xkb_keysym_to_lower(sym) == xkb_keysym_to_upper(sym)) return sym;
+    if (xkb_state_mod_name_is_active(s->xkb_st, "Mod5", XKB_STATE_MODS_EFFECTIVE) > 0) return sym; // AltGr
+    xkb_layout_index_t n = xkb_keymap_num_layouts_for_key(s->xkb_map, key);
+    if (n < 2u) return sym;
+    xkb_layout_index_t here = xkb_state_key_get_layout(s->xkb_st, key);
+    if (here >= n || xkb_state_key_get_level(s->xkb_st, key, here) > 1u) return sym;
+    xkb_keysym_t candidate = XKB_KEY_NoSymbol;
+    for (xkb_layout_index_t i = 0; i < n; i++) {
+        if (i == here) continue;
+        const xkb_keysym_t *syms = NULL;
+        if (xkb_keymap_key_get_syms_by_level(s->xkb_map, key, i, 0u, &syms) != 1 || !syms) continue;
+        xkb_keysym_t lower = xkb_keysym_to_lower(syms[0]);
+        if (lower < XKB_KEY_a || lower > XKB_KEY_z) continue;
+        if (lower == XKB_KEY_q || (candidate && candidate != lower)) return sym;
+        candidate = lower;
+    }
+    if (!candidate) return sym;
+#if UI_LINUX_HAS_TEXT_INPUT
+    pthread_mutex_lock(&s->mu);
+    bool composing = s->ime_preedit_len != 0u || s->ti_pending_preedit;
+    pthread_mutex_unlock(&s->mu);
+    if (composing) return sym;
+#endif
+    return candidate;
+}
+
 static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
     return is_repeat ? (mods | MOD_REPEAT) : mods;
 }
@@ -719,7 +751,7 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
 UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
     if (!s->xkb_st) return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
-    key_down_sym_repeat(s, sym, xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
+    key_down_sym_repeat(s, ctrl_letter(s, key, sym), xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
 }
 
 UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {
