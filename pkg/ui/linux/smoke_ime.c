@@ -9,6 +9,7 @@
 #if UI_LINUX_HAS_SHELL && UI_LINUX_HAS_TEXT_INPUT
 static LinuxShell window;
 static uint32_t enabled, disabled, rectangles, commits;
+static bool mode_pending;
 static int32_t left;
 
 uint32_t test_ime_version(struct wl_proxy *p) {
@@ -19,9 +20,15 @@ struct wl_proxy *test_ime_marshal(struct wl_proxy *p, uint32_t op, const struct 
                                   uint32_t version, uint32_t flags, ...) {
     assert(p == (struct wl_proxy *)window.ti && !iface && version == 1 && !flags);
     switch (op) {
-        case ZWP_TEXT_INPUT_V3_ENABLE: enabled++; break;
-        case ZWP_TEXT_INPUT_V3_DISABLE: disabled++; break;
-        case ZWP_TEXT_INPUT_V3_COMMIT: commits++; break;
+        // Sway retains the committed enable across surface changes. A
+        // reset and its replacement must be two separate transactions.
+        case ZWP_TEXT_INPUT_V3_ENABLE:
+            assert(!mode_pending && enabled == disabled);
+            mode_pending = true; enabled++; break;
+        case ZWP_TEXT_INPUT_V3_DISABLE:
+            assert(!mode_pending && enabled == disabled + 1);
+            mode_pending = true; disabled++; break;
+        case ZWP_TEXT_INPUT_V3_COMMIT: mode_pending = false; commits++; break;
         case ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE: {
             va_list args;
             va_start(args, flags);
@@ -64,29 +71,34 @@ int main(void) {
     ti_done(s, s->ti, 2);
     assert(!ui_ime_commit_queue_peek_len(&s->ime_commits));
     ti_enter(s, s->ti, s->wl_surf);
-    assert(enabled == 2 && commits == 3 && left == 12);
+    assert(disabled == 1 && enabled == 2 && commits == 4 && left == 12);
     ti_commit(s, s->ti, "late");
     assert(wayland_sync_ime_cursor(s, (UiImeCursor){0}));
-    assert(disabled == 1 && commits == 4);
-    ti_done(s, s->ti, 3);
+    assert(disabled == 2 && commits == 5);
+    ti_done(s, s->ti, 4);
     assert(!ui_ime_commit_queue_peek_len(&s->ime_commits));
     ti_leave(s, s->ti, s->wl_surf);
     ti_enter(s, s->ti, s->wl_surf);
-    assert(enabled == 2 && commits == 4);
+    assert(disabled == 2 && enabled == 2 && commits == 5);
     ti_leave(s, s->ti, s->wl_surf);
     cursor.x = 15.0f;
     assert(wayland_sync_ime_cursor(s, cursor));
     assert(wayland_sync_ime_cursor(s, (UiImeCursor){0}));
     ti_enter(s, s->ti, s->wl_surf);
-    assert(enabled == 2 && commits == 4);
+    assert(disabled == 2 && enabled == 2 && commits == 5);
     assert(wayland_sync_ime_cursor(s, cursor));
-    assert(enabled == 3 && left == 30 && commits == 5);
+    assert(enabled == 3 && left == 30 && commits == 6);
     ti_leave(s, s->ti, (void *)&other);
     ti_preedit(s, s->ti, "한", 0, 3);
-    ti_done(s, s->ti, 5);
+    ti_done(s, s->ti, 6);
     assert(s->ime_preedit_len == 3);
     ti_leave(s, s->ti, s->wl_surf);
     assert(!s->ime_preedit_len);
+    // A field may become inactive while the compositor ignores requests.
+    assert(wayland_sync_ime_cursor(s, (UiImeCursor){0}));
+    assert(disabled == 2 && commits == 6);
+    ti_enter(s, s->ti, s->wl_surf);
+    assert(disabled == 3 && enabled == 3 && commits == 7);
     pthread_mutex_destroy(&s->mu);
     puts("Wayland text input focus and composition passed");
 }

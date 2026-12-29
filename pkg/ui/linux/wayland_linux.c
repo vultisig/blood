@@ -1017,8 +1017,15 @@ static void ti_reset_pending(LinuxShell *s) {
 static void ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
     LinuxShell *s = d;
     if (ti != s->ti || surf != s->wl_surf) return;
-    // The compositor discards state on enter, even if the same field has
-    // the same cursor as before and Blood has no new geometry to send.
+    // A compositor may deactivate the input method on leave but retain
+    // this object's committed enable. Requests outside focus are ignored.
+    // Reset it on re-entry before restoring the current field, even if
+    // Blood has no new geometry to send.
+    if (s->ti_reset_on_enter) {
+        zwp_text_input_v3_disable(ti);
+        zwp_text_input_v3_commit(ti);
+        s->ti_reset_on_enter = false;
+    }
     s->ti_entered = true;
     s->ti_enabled = false;
     ti_reset_pending(s);
@@ -1027,6 +1034,7 @@ static void ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *s
 static void ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
     LinuxShell *s = d;
     if (ti != s->ti || surf != s->wl_surf) return;
+    if (s->ti_enabled) s->ti_reset_on_enter = true;
     s->ti_entered = false;
     s->ti_enabled = false;
     ti_reset_pending(s);

@@ -198,6 +198,7 @@ typedef struct LinuxShell {
     UiImeCursor                       ti_cursor;
     bool                              ti_entered;
     bool                              ti_enabled;
+    bool                              ti_reset_on_enter;
     bool                              ti_pending_preedit;
     bool                              ti_pending_commit;
     char                              ti_preedit_pend[UI_IME_BUF_CAP];
