@@ -500,6 +500,34 @@ static bool test_title_and_new_roles(bool *out_title_ok, bool *out_roles_ok) {
             ip->lpVtbl->Release(ip);
         }
     }
+    // The accessible row button advertises menu availability independently
+    // of its ordinary press. A retained Simple2 cannot bypass state changes.
+    nodes[1].role = UI_A11Y_ROLE_BUTTON;
+    nodes[1].actions = UI_A11Y_CAN_SHOW_MENU;
+    rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false);
+    IRawElementProviderSimple2 *row = NULL;
+    rok = rok && SUCCEEDED(item->simple.lpVtbl->QueryInterface(&item->simple, &UIA_IID_Simple2, (void **)&row)) && row;
+    if (row) {
+        IRawElementProviderSimple *base = NULL;
+        rok = rok && SUCCEEDED(row->lpVtbl->QueryInterface(row, &UIA_IID_IUnknown, (void **)&base)) && base == &item->simple;
+        if (base) base->lpVtbl->Release(base);
+        VARIANT v;
+        VariantInit(&v);
+        rok = rok && SUCCEEDED(row->lpVtbl->GetPropertyValue(row, UI_UIA_ControlTypePropertyId, &v))
+                  && v.vt == VT_I4 && v.lVal == UI_UIA_ButtonControlTypeId;
+        (void)VariantClear(&v);
+        g_act_calls = 0u;
+        rok = rok && row->lpVtbl->ShowContextMenu(row) == S_OK && g_act_calls == 1u
+                  && g_act_last == UI_A11Y_ACT_SHOW_MENU && g_act_node == 11uLL;
+        nodes[1].flags = UI_A11Y_FLAG_DISABLED;
+        rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false);
+        rok = rok && row->lpVtbl->ShowContextMenu(row) == UIA_E_ELEMENTNOTENABLED;
+        nodes[1].flags = 0u;
+        nodes[1].actions = 0u;
+        rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false);
+        rok = rok && row->lpVtbl->ShowContextMenu(row) == UIA_E_NOTSUPPORTED && g_act_calls == 1u;
+        row->lpVtbl->Release(row);
+    }
     if (menu) (void)node_release_impl(menu);
     if (item) (void)node_release_impl(item);
 

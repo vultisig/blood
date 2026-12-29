@@ -87,6 +87,8 @@ static const GUID UIA_IID_IUnknown =
     { 0x00000000u, 0x0000u, 0x0000u, { 0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x46u } };
 static const GUID UIA_IID_Simple =
     { 0xD6DD68D1u, 0x86FDu, 0x4332u, { 0x86u, 0x66u, 0x9Au, 0xBEu, 0xDEu, 0xA2u, 0xD2u, 0x4Cu } };
+static const GUID UIA_IID_Simple2 =
+    { 0xA0A839A9u, 0x8DA1u, 0x4A82u, { 0x80u, 0x6Au, 0x8Eu, 0x0Du, 0x44u, 0xE7u, 0x9Fu, 0x56u } };
 static const GUID UIA_IID_Fragment =
     { 0xF7063DA8u, 0x8359u, 0x439Cu, { 0x92u, 0x97u, 0xBBu, 0xC5u, 0x29u, 0x9Au, 0x7Du, 0x87u } };
 static const GUID UIA_IID_FragmentRoot =
@@ -465,6 +467,13 @@ static HRESULT a11y_dispatch_action_if(UiWinA11y *a, uint32_t action, uint64_t n
         ReleaseSRWLockShared(&a->mu);
         return UIA_E_ELEMENTNOTAVAILABLE;
     }
+    // A client can hold Simple2 across tree updates. Check the current
+    // node's advertised action under the same lock as dispatch.
+    if (action == UI_A11Y_ACT_SHOW_MENU &&
+        (!a->on_action || !(a->entries[ix].node.actions & UI_A11Y_CAN_SHOW_MENU))) {
+        ReleaseSRWLockShared(&a->mu);
+        return UIA_E_NOTSUPPORTED;
+    }
     if (pred && !pred(a->entries[ix].node.role)) {
         ReleaseSRWLockShared(&a->mu);
         return UIA_E_NOTSUPPORTED;
@@ -504,6 +513,7 @@ typedef struct UiWinUiaRoot {
 
 typedef struct UiWinUiaNode {
     IRawElementProviderSimple   simple;
+    IRawElementProviderSimple2  simple2;
     IRawElementProviderFragment frag;
     IInvokeProvider             invoke;
     IValueProvider              value;
@@ -871,6 +881,8 @@ static HRESULT node_qi_impl(UiWinUiaNode *self, REFIID riid, void **ppv) {
     *ppv = NULL;
     if (IsEqualIID(riid, &UIA_IID_IUnknown) || IsEqualIID(riid, &UIA_IID_Simple)) {
         *ppv = &self->simple;
+    } else if (IsEqualIID(riid, &UIA_IID_Simple2)) {
+        *ppv = &self->simple2;
     } else if (IsEqualIID(riid, &UIA_IID_Fragment)) {
         *ppv = &self->frag;
     } else if (IsEqualIID(riid, &UIA_IID_Invoke) && node_role_matches(self, role_is_invokable)) {
@@ -1038,6 +1050,46 @@ static HRESULT STDMETHODCALLTYPE node_simple_get_host(IRawElementProviderSimple 
     *pRetVal = NULL;
     return S_OK;
 }
+
+// Simple2 shares the node's identity, lifetime and properties with Simple.
+static IRawElementProviderSimple *node_simple_base(IRawElementProviderSimple2 *p) {
+    return &CONTAINER_OF(p, UiWinUiaNode, simple2)->simple;
+}
+static HRESULT STDMETHODCALLTYPE node_simple2_qi(IRawElementProviderSimple2 *p, REFIID riid, void **ppv) {
+    return node_simple_qi(node_simple_base(p), riid, ppv);
+}
+static ULONG STDMETHODCALLTYPE node_simple2_addref(IRawElementProviderSimple2 *p) {
+    return node_simple_addref(node_simple_base(p));
+}
+static ULONG STDMETHODCALLTYPE node_simple2_release(IRawElementProviderSimple2 *p) {
+    return node_simple_release(node_simple_base(p));
+}
+static HRESULT STDMETHODCALLTYPE node_simple2_opts(IRawElementProviderSimple2 *p, enum ProviderOptions *out) {
+    return node_simple_get_opts(node_simple_base(p), out);
+}
+static HRESULT STDMETHODCALLTYPE node_simple2_pattern(IRawElementProviderSimple2 *p, PATTERNID id, IUnknown **out) {
+    return node_simple_get_pattern(node_simple_base(p), id, out);
+}
+static HRESULT STDMETHODCALLTYPE node_simple2_prop(IRawElementProviderSimple2 *p, PROPERTYID id, VARIANT *out) {
+    return node_simple_get_prop(node_simple_base(p), id, out);
+}
+static HRESULT STDMETHODCALLTYPE node_simple2_host(IRawElementProviderSimple2 *p, IRawElementProviderSimple **out) {
+    return node_simple_get_host(node_simple_base(p), out);
+}
+static HRESULT STDMETHODCALLTYPE node_show_menu(IRawElementProviderSimple2 *p) {
+    UiWinUiaNode *self = CONTAINER_OF(p, UiWinUiaNode, simple2);
+    return a11y_dispatch_action(self->tree, UI_A11Y_ACT_SHOW_MENU, self->node_id);
+}
+static const IRawElementProviderSimple2Vtbl g_node_simple2_vtbl = {
+    .QueryInterface = node_simple2_qi,
+    .AddRef = node_simple2_addref,
+    .Release = node_simple2_release,
+    .get_ProviderOptions = node_simple2_opts,
+    .GetPatternProvider = node_simple2_pattern,
+    .GetPropertyValue = node_simple2_prop,
+    .get_HostRawElementProvider = node_simple2_host,
+    .ShowContextMenu = node_show_menu,
+};
 
 // --- Node: IRawElementProviderFragment ---
 static HRESULT STDMETHODCALLTYPE node_frag_qi(IRawElementProviderFragment *p, REFIID riid, void **ppv) {
@@ -1367,6 +1419,7 @@ static UiWinUiaNode *uia_node_create(UiWinA11y *tree, uint64_t node_id) {
     UiWinUiaNode *n = calloc(1u, sizeof(UiWinUiaNode));
     if (!n) return NULL;
     n->simple.lpVtbl = (IRawElementProviderSimpleVtbl *)&g_node_simple_vtbl;
+    n->simple2.lpVtbl = (IRawElementProviderSimple2Vtbl *)&g_node_simple2_vtbl;
     n->frag.lpVtbl = (IRawElementProviderFragmentVtbl *)&g_node_frag_vtbl;
     n->invoke.lpVtbl = (IInvokeProviderVtbl *)&g_node_invoke_vtbl;
     n->value.lpVtbl = (IValueProviderVtbl *)&g_node_value_vtbl;
