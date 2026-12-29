@@ -1005,16 +1005,28 @@ static void ti_copy_str(char *dst, uint32_t *len_out, const char *src) {
     *len_out = (uint32_t)n;
 }
 
-static void ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
-    (void)d; (void)ti; (void)surf;
-}
-static void ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
-    (void)ti; (void)surf;
-    LinuxShell *s = d;
+static void ti_reset_pending(LinuxShell *s) {
     s->ti_pending_preedit = false;
     s->ti_preedit_pend_len = 0u;
     s->ti_pending_commit = false;
     s->ti_commit_pend_len = 0u;
+}
+static void ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
+    LinuxShell *s = d;
+    if (ti != s->ti || surf != s->wl_surf) return;
+    // The compositor discards state on enter, even if the same field has
+    // the same cursor as before and Blood has no new geometry to send.
+    s->ti_entered = true;
+    s->ti_enabled = false;
+    ti_reset_pending(s);
+    if (s->ti_cursor.active) (void)wayland_sync_ime_cursor(s, s->ti_cursor);
+}
+static void ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
+    LinuxShell *s = d;
+    if (ti != s->ti || surf != s->wl_surf) return;
+    s->ti_entered = false;
+    s->ti_enabled = false;
+    ti_reset_pending(s);
     pthread_mutex_lock(&s->mu);
     bool had = s->ime_preedit_len > 0u;
     s->ime_preedit_len = 0u;
@@ -1025,6 +1037,7 @@ static void ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *s
 static void ti_preedit(void *d, struct zwp_text_input_v3 *ti, const char *text, int32_t cb, int32_t ce) {
     (void)ti;
     LinuxShell *s = d;
+    if (!s->ti_enabled) return;
     ti_copy_str(s->ti_preedit_pend, &s->ti_preedit_pend_len, text);
     s->ti_preedit_pend_begin = cb < 0 ? 0 : cb;
     s->ti_preedit_pend_end = ce < 0 ? s->ti_preedit_pend_begin : ce;
@@ -1033,6 +1046,7 @@ static void ti_preedit(void *d, struct zwp_text_input_v3 *ti, const char *text, 
 static void ti_commit(void *d, struct zwp_text_input_v3 *ti, const char *text) {
     (void)ti;
     LinuxShell *s = d;
+    if (!s->ti_enabled) return;
     ti_copy_str(s->ti_commit_pend, &s->ti_commit_pend_len, text);
     s->ti_pending_commit = true;
 }
@@ -1042,6 +1056,7 @@ static void ti_delete_surrounding(void *d, struct zwp_text_input_v3 *ti, uint32_
 static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
     (void)ti; (void)serial;
     LinuxShell *s = d;
+    if (!s->ti_enabled) return;
     uint64_t ts = mono_ns();
     pthread_mutex_lock(&s->mu);
     if (s->ti_pending_commit) {
@@ -1586,9 +1601,15 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next) {
     if (!s->ti) return 0u;
+    // Requests before enter or after leave are ignored. Remember only
+    // the cursor the caller allowed us to expose, never field contents.
+    s->ti_cursor = next;
+    if (!s->ti_entered) return 1u;
     if (next.active != 0u) {
         float ui_sc = ui_scale_of(s);
-        zwp_text_input_v3_enable(s->ti);
+        // Repeated enable resets a composition on some compositors.
+        if (!s->ti_enabled) zwp_text_input_v3_enable(s->ti);
+        s->ti_enabled = true;
         float cx = isfinite(next.x) ? fminf(fmaxf(next.x * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
         float cy = isfinite(next.y) ? fminf(fmaxf(next.y * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
         float cw_in = (isfinite(next.w) && next.w > 0.0f) ? next.w : 1.0f;
@@ -1600,6 +1621,9 @@ UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor ne
             (int32_t)lroundf(cx), (int32_t)lroundf(cy), (int32_t)lroundf(cw), (int32_t)lroundf(ch)
         );
     } else {
+        ti_reset_pending(s);
+        if (!s->ti_enabled) return 1u;
+        s->ti_enabled = false;
         zwp_text_input_v3_disable(s->ti);
     }
     zwp_text_input_v3_commit(s->ti);

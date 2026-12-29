@@ -195,6 +195,9 @@ typedef struct LinuxShell {
 #if UI_LINUX_HAS_TEXT_INPUT
     struct zwp_text_input_manager_v3 *ti_mgr;
     struct zwp_text_input_v3         *ti;
+    UiImeCursor                       ti_cursor;
+    bool                              ti_entered;
+    bool                              ti_enabled;
     bool                              ti_pending_preedit;
     bool                              ti_pending_commit;
     char                              ti_preedit_pend[UI_IME_BUF_CAP];
