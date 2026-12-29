@@ -222,6 +222,7 @@ typedef struct LinuxShell {
     struct xkb_keymap    *xkb_map;
     struct xkb_state     *xkb_st;
     struct xkb_compose_state *compose; // NULL without a Compose table: keys then type as they are
+    uint32_t              compose_mode; // UiImeCursor.active, before secure input disables the compositor IME
     bool                  compose_held; // the last key went into a sequence, so its repeats type nothing
     int32_t               rep_rate;
     int32_t               rep_delay_ms;

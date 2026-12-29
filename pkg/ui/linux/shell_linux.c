@@ -2023,6 +2023,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     if (s->kind == UI_SURFACE_HEADLESS) s->custom_headless = true;
     s->rep_active = false;
     compose_reset(s);
+    s->compose_mode = 0u;
 #if UI_LINUX_HAS_TEXT_INPUT
     s->ime_preedit_len = 0u;
     s->ime_preedit[0] = '\0';
@@ -2448,6 +2449,12 @@ uint64_t blood_ui_a11y_announce(uint64_t host, const uint8_t *text, uint64_t tex
 uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint64_t count) {
     BORROW_SHELL(s, host);
     if (!s || s->dead || !cursor || count == 0u) return 0u;
+    // Local XKB Compose also runs without a compositor IME. A dead key must not
+    // cross input modes, but a caret refresh in the same mode keeps it pending.
+    if (s->compose_mode != cursor[0].active) {
+        compose_reset(s);
+        s->compose_mode = cursor[0].active;
+    }
 #if UI_LINUX_HAS_TEXT_INPUT
     UiImeCursor next = cursor[0];
     if (next.active == UI_IME_SECURE) next = (UiImeCursor){ 0 };

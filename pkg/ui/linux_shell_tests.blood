@@ -4560,6 +4560,35 @@ static void sequences(void) {
     focus(true);
     press(E); typed('e');
 
+    // Cursor refreshes preserve Compose. Changing input mode drops only the pending sequence.
+    uint64_t host = ui_host_table_alloc(&g_shells, &s);
+    assert(host);
+    UiImeCursor cursor = { .active = 1u };
+    (void)blood_ui_set_ime_cursor(host, &cursor, 1);
+    press(APOSTROPHE);
+    cursor.x = 20;
+    (void)blood_ui_set_ime_cursor(host, &cursor, 1);
+    press(E); typed(0xE9);
+    press(APOSTROPHE);
+    cursor.active = 0u;
+    (void)blood_ui_set_ime_cursor(host, &cursor, 1);
+    cursor.active = 1u;
+    (void)blood_ui_set_ime_cursor(host, &cursor, 1);
+    key(APOSTROPHE, true); none();
+    press(E); typed('e');
+    press(APOSTROPHE);
+    cursor.active = UI_IME_SECURE;
+    (void)blood_ui_set_ime_cursor(host, &cursor, 1);
+    press(E); typed('e');
+    press(APOSTROPHE);
+    (void)blood_ui_set_ime_cursor(host, &cursor, 1);
+    press(E); typed(0xE9);
+    press(APOSTROPHE);
+    cursor.active = 1u;
+    (void)blood_ui_set_ime_cursor(host, &cursor, 1);
+    press(E); typed('e');
+    assert(ui_host_table_release(&g_shells, host, NULL) == &s);
+
     // A new layout drops the sequence, and a key it took stays silent while held.
     press(APOSTROPHE);
     load("");
