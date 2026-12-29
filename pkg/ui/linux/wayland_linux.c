@@ -56,6 +56,7 @@ uint64_t blood_linux_layer_active(uint64_t handle) {
 
 #define WL_CLIP_MAX                   (4u * 1024u * 1024u)
 #define WL_CLIP_TIMEOUT_NS            100000000uLL
+#define WL_CLIP_IMAGE_FIRST_NS        200000000uLL
 #define WL_CLIP_HARD_TIMEOUT_NS       500000000uLL
 #define WL_CLIP_WRITE_TIMEOUT_NS      500000000uLL
 #define WL_CLIP_WRITE_HARD_TIMEOUT_NS 2000000000uLL
@@ -491,14 +492,16 @@ static void wl_clip_write_fd(int fd, const uint8_t *data, size_t nbytes) {
     }
 }
 
-static uint8_t *wl_clip_read_fd(int fd, size_t *out_len) {
+static uint8_t *wl_clip_read_fd(int fd, size_t *out_len, bool image) {
     if (out_len) *out_len = 0u;
     if (fd < 0 || !out_len) return NULL;
     uint8_t *tmp = NULL;
     size_t got_len = 0u, got_cap = 0u;
     bool eof = false, failed = false;
     uint64_t start_ns = mono_ns();
-    uint64_t deadline = wl_clip_add_ns(start_ns, WL_CLIP_TIMEOUT_NS);
+    // An image producer can take longer to start encoding than a plain
+    // text provider. Once bytes arrive the usual stall limit applies.
+    uint64_t deadline = wl_clip_add_ns(start_ns, image ? WL_CLIP_IMAGE_FIRST_NS : WL_CLIP_TIMEOUT_NS);
     uint64_t hard_end = wl_clip_add_ns(start_ns, WL_CLIP_HARD_TIMEOUT_NS);
     while (!eof && !failed) {
         short revents = 0;
@@ -1739,7 +1742,7 @@ UI_LINUX_INTERNAL uint64_t wayland_clipboard_read_kind(LinuxShell *s, uint8_t *o
     close(fds[1]);
     if (!wl_clip_flush_receive(s, fds[0])) return 0uLL;
     size_t got_len = 0u;
-    uint8_t *tmp = wl_clip_read_fd(fds[0], &got_len);
+    uint8_t *tmp = wl_clip_read_fd(fds[0], &got_len, image);
     close(fds[0]);
     if (!tmp || got_len == 0u) {
         ui_linux_wipe_free(&tmp, &got_len);

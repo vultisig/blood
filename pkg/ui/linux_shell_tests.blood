@@ -1649,7 +1649,7 @@ test "Wayland clipboard transfer keeps polling past 50 ms slices and bounds stal
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let wl = std.sys.Fs.read_text("pkg/ui/linux/wayland_linux.c")?
         assert wl.contains("if (!wl_clip_flush_receive(s, fds[0])) return 0uLL;")
-        assert wl.contains("uint8_t *tmp = wl_clip_read_fd(fds[0], &got_len);")
+        assert wl.contains("uint8_t *tmp = wl_clip_read_fd(fds[0], &got_len, image);")
         if std.os.target_os() != 0u8 { return }
         let clo = wl.find("#define WL_CLIP_MAX") ?? 0
         let chi = wl.find("#define WL_CLIP_PEND_TTL_NS") ?? 0
@@ -1668,6 +1668,7 @@ test "Wayland clipboard transfer keeps polling past 50 ms slices and bounds stal
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "pkg/ui/linux/ui_linux.h"
 "##
         src.push(wl[clo..chi])
         src.push(r##"
@@ -1767,16 +1768,20 @@ static bool run_w(const uint8_t *s, size_t n, uint64_t d, uint64_t gap, size_t s
     bool eq = !dst || (g_last_pos == n && memcmp(s, dst, n) == 0);
     free(dst); return ms >= lo && ms <= hi && (full ? eq : g_last_pos < n);
 }
-static bool run_r(const void *s, size_t n, uint64_t gap, size_t chunk,
+static bool run_input(const void *s, size_t n, bool image, uint64_t first, uint64_t gap, size_t chunk,
                   bool want, uint64_t lo, uint64_t hi) {
     int p[2]; if (pipe(p) != 0) return false;
     set_nb(p[0]); set_nb(p[1]); g_last_rev = 0;
-    g.p = (Peer){ p[1], true, false, s, NULL, n, 0, chunk, T0 + gap * MS, gap * MS };
-    if (gap == 0) step_peer();
-    size_t rlen = 0; uint8_t *out = wl_clip_read_fd(p[0], &rlen);
+    g.p = (Peer){ p[1], true, false, s, NULL, n, 0, chunk, T0 + first * MS, gap * MS };
+    if (first == 0) step_peer();
+    size_t rlen = 0; uint8_t *out = wl_clip_read_fd(p[0], &rlen, image);
     uint64_t ms = now_ms(); close(p[0]); g_last_pos = g.p.pos; reset();
     bool ok = want ? out && rlen == n && (!n || memcmp(out, s, n) == 0) : !out && !rlen;
     free(out); return ms >= lo && ms <= hi && ok;
+}
+static bool run_r(const void *s, size_t n, uint64_t gap, size_t chunk,
+                  bool want, uint64_t lo, uint64_t hi) {
+    return run_input(s, n, false, gap, gap, chunk, want, lo, hi);
 }
 static bool run_f(FCase c) {
     int p[2]; if (pipe(p) != 0) return false;
@@ -1820,6 +1825,12 @@ int main(void) {
     if (!run_r(NULL, 0, 5000, 0, false, 100, 499)) return 19;
     if (!run_r(buf, WL_CLIP_MAX, 0, 0, true, 0, 0)) return 20;
     if (!run_r(buf, WL_CLIP_MAX + 1, 0, 0, false, 0, 0) || g_last_pos != WL_CLIP_MAX + 1) return 21;
+    // Fake monotonic clock and pipe, no scheduling-dependent sleeps.
+    if (!run_input(buf, 8, true, 150, 0, 8, true, 150, 150)) return 32;
+    if (!run_input(buf, 8, false, 150, 0, 8, false, 100, 100)) return 33;
+    if (!run_input(buf, 8, true, 250, 0, 8, false, 200, 200)) return 34;
+    if (!run_input(buf, 8, true, 150, 150, 4, false, 250, 250) || g_last_pos != 4) return 35;
+    if (!run_input(buf, 20, true, 150, 50, 1, false, 500, 500)) return 36;
     const FCase fc[] = {
         { 0, 0, 0, 0, true, 0, 1, 0 }, { 1, 0, 1, POLLOUT, true, 0, 2, 50 },
         { 5, 0, 0, 0, false, 0, 1, 100 }, { 5, 0, 1, POLLOUT, false, 0, 2, 100 },
@@ -1837,7 +1848,7 @@ int main(void) {
         std.sys.write_text(cpath, src)?
         let built = run([
             cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror",
-            cpath, "-o", bpath.clone(),
+            "-I.", cpath, "-o", bpath.clone(),
         ])?
         assert_built(built)
         let ran = run([bpath])?
