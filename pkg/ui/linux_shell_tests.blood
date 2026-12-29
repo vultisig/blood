@@ -3222,7 +3222,7 @@ static int32_t named_key_code(xkb_keysym_t sym) { return sym == XKB_KEY_Return ?
 static uint64_t mono_ns(void) { return 1uLL; }
 static int g_fs_toggles = 0;
 static uint64_t toggle_fullscreen(LinuxShell *s) { (void)s; g_fs_toggles++; return 0u; }
-static xkb_keysym_t ctrl_letter(LinuxShell *, uint32_t, xkb_keysym_t sym) { return sym; }
+static xkb_keysym_t ctrl_letter(LinuxShell *, uint32_t, xkb_keysym_t sym, bool) { return sym; }
 static bool compose_key(LinuxShell *, xkb_keysym_t, uint32_t, bool, uint64_t) { return false; }
 static HostEvent g_events[8];
 static int g_event_count = 0;
@@ -4663,6 +4663,7 @@ static uint16_t held; // Shift 1, Ctrl 4, Alt 8, Super 64, as both back ends num
 enum { ESC = 1, E = 18, LSHIFT = 42, APOSTROPHE = 40, K = 37, X = 45, N = 49, SPACE = 57, MENU = 127 };
 
 static const char table_text[] =
+    "<Multi_key> <Cyrillic_a> <Cyrillic_a> : \"a\" a\n"
     "<dead_acute> <e> : \"\303\251\" eacute\n"
     "<dead_acute> <E> : \"\303\211\" Eacute\n"
     "<dead_acute> <space> : \"'\" apostrophe\n"
@@ -4777,6 +4778,7 @@ static void sequences(void) {
         s.ime_preedit_len = 1u;
         press(33); sent(EV_KEY, 0x430); none();
         s.ime_preedit_len = 0u;
+        key(33, true); sent(EV_KEY, 0x430); none();
         s.ti_pending_preedit = true;
         press(33); sent(EV_KEY, 0x430); none();
         s.ti_pending_preedit = false;
@@ -4791,6 +4793,17 @@ static void sequences(void) {
     load(NULL); hold(4u); press(16); sent(EV_KEY, 'a'); none();
     layouts = "ru,us,de";
     load(NULL); hold(4u); press(21); sent(EV_KEY, 0x43D); none(); // conflicting Y and Z
+    layouts = "de,fr";
+    load(NULL); hold(4u);
+    press(39); sent(EV_KEY, 0xF6); none(); // ö, not a second Ctrl+M
+    press(50); sent(EV_KEY, 'm'); none();
+    layouts = "ru,us";
+    load(""); hold(0u);
+    press(MENU); press(33); none(); press(33); typed('a');
+    press(MENU); none(); hold(4u);
+    press(33); sent(EV_KEY, 0x430); none(); // interrupted Compose, no shortcut
+    key(33, true); sent(EV_KEY, 0x430); none(); // holding must not start a shortcut
+    press(33); sent(EV_KEY, 'f'); none();
     layouts = "us";
     hold(0u);
     // The default Menu key invokes the same command as Shift+F10 once.

@@ -661,10 +661,31 @@ static bool compose_key(LinuxShell *s, xkb_keysym_t sym, uint32_t mods, bool is_
     return s->compose_held;
 }
 
+// Treat the active group's own binding as authoritative. For example,
+// Ctrl+ö on German must not become Ctrl+M from a second French layout.
+typedef struct {
+    struct xkb_state *state;
+    xkb_keysym_t letter;
+    bool found;
+} CtrlLetter;
+
+static void find_ctrl_letter(struct xkb_keymap *map, xkb_keycode_t key, void *data) {
+    CtrlLetter *match = data;
+    if (match->found) return;
+    xkb_layout_index_t layout = xkb_state_key_get_layout(match->state, key);
+    if (layout == XKB_LAYOUT_INVALID) return;
+    const xkb_keysym_t *syms = NULL;
+    if (xkb_keymap_key_get_syms_by_level(map, key, layout, 0u, &syms) == 1 && syms
+        && xkb_keysym_to_lower(syms[0]) == match->letter) match->found = true;
+}
+
 // Match a Ctrl shortcut in another configured group when the active
 // letter has no ASCII form. Keep the active layout for ordinary text,
 // AltGr and ambiguous mappings. Never turn a letter into a shell quit.
-static xkb_keysym_t ctrl_letter(LinuxShell *s, uint32_t key, xkb_keysym_t sym) {
+static xkb_keysym_t ctrl_letter(LinuxShell *s, uint32_t key, xkb_keysym_t sym, bool repeat) {
+    xkb_keysym_t initial = s->ctrl_repeat;
+    s->ctrl_repeat = XKB_KEY_NoSymbol;
+    if (repeat && !initial) return sym;
     if (!s->xkb_map || sym < 128u) return sym;
     uint32_t mods = xkb_mods(s->xkb_st);
     if ((mods & ~MOD_SHIFT) != MOD_PRIMARY || xkb_keysym_to_lower(sym) == xkb_keysym_to_upper(sym)) return sym;
@@ -683,13 +704,18 @@ static xkb_keysym_t ctrl_letter(LinuxShell *s, uint32_t key, xkb_keysym_t sym) {
         if (lower == XKB_KEY_q || (candidate && candidate != lower)) return sym;
         candidate = lower;
     }
-    if (!candidate) return sym;
+    if (!candidate || (repeat && candidate != initial)) return sym;
+    if (s->compose && xkb_compose_state_get_status(s->compose) == XKB_COMPOSE_COMPOSING) return sym;
+    CtrlLetter match = { .state = s->xkb_st, .letter = candidate };
+    xkb_keymap_key_for_each(s->xkb_map, find_ctrl_letter, &match);
+    if (match.found) return sym;
 #if UI_LINUX_HAS_TEXT_INPUT
     pthread_mutex_lock(&s->mu);
     bool composing = s->ime_preedit_len != 0u || s->ti_pending_preedit;
     pthread_mutex_unlock(&s->mu);
     if (composing) return sym;
 #endif
+    s->ctrl_repeat = candidate;
     return candidate;
 }
 
@@ -751,7 +777,7 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
 UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
     if (!s->xkb_st) return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
-    key_down_sym_repeat(s, ctrl_letter(s, key, sym), xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
+    key_down_sym_repeat(s, ctrl_letter(s, key, sym, is_repeat), xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
 }
 
 UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {
