@@ -11,6 +11,8 @@ static uint32_t   g_struct_calls = 0u;
 static uint32_t   g_prop_calls = 0u;
 static uint32_t   g_name_calls = 0u;
 static uint32_t   g_val_calls = 0u;
+static uint32_t   g_radio_changes = 0u;
+static bool       g_radio_selected = false;
 static uint32_t   g_toggle_calls = 0u;
 static uint32_t   g_focus_calls = 0u;
 static uint32_t   g_seen_toggle[256];
@@ -49,6 +51,10 @@ static HRESULT WINAPI mock_raise_prop(
     }
     UiWinUiaNode *node = (prov && prov->lpVtbl == &g_node_simple_vtbl) ? (UiWinUiaNode *)prov : NULL;
     if (node && node->node_id >= 1uLL && node->node_id <= 255uLL) {
+        if (prop_id == UI_UIA_SelectionItemIsSelectedPropertyId && new_v.vt == VT_BOOL) {
+            g_radio_changes++;
+            g_radio_selected = new_v.boolVal == VARIANT_TRUE;
+        }
         if (prop_id == UI_UIA_ToggleStatePropertyId && new_v.vt == VT_I4) {
             g_toggle_calls++;
             g_seen_toggle[node->node_id]++;
@@ -444,6 +450,50 @@ static bool test_title_and_new_roles(bool *out_title_ok, bool *out_roles_ok) {
         }
         rok = rok && rb->simple.lpVtbl->QueryInterface(&rb->simple, &UIA_IID_Toggle, (void **)&tp) == E_NOINTERFACE && tp == NULL;
 
+        IUnknown *pattern = NULL;
+        ISelectionItemProvider *radio = NULL;
+        rok = rok && SUCCEEDED(rb->simple.lpVtbl->GetPatternProvider(&rb->simple, UI_UIA_SelectionItemPatternId, &pattern)) && pattern;
+        if (pattern) {
+            rok = rok && SUCCEEDED(pattern->lpVtbl->QueryInterface(pattern, &UIA_IID_SelectionItem, (void **)&radio)) && radio;
+            pattern->lpVtbl->Release(pattern);
+        }
+        pattern = NULL;
+        rok = rok && SUCCEEDED(im->simple.lpVtbl->GetPatternProvider(&im->simple, UI_UIA_SelectionItemPatternId, &pattern)) && !pattern;
+        if (radio) {
+            BOOL on = FALSE;
+            IRawElementProviderSimple *group = &rb->simple;
+            rok = rok && SUCCEEDED(radio->lpVtbl->get_IsSelected(radio, &on)) && on
+                      && SUCCEEDED(radio->lpVtbl->get_SelectionContainer(radio, &group)) && !group
+                      && SUCCEEDED(radio->lpVtbl->Select(radio)) && g_act_calls == 1u
+                      && SUCCEEDED(radio->lpVtbl->AddToSelection(radio))
+                      && radio->lpVtbl->RemoveFromSelection(radio) == UIA_E_INVALIDOPERATION;
+            uint32_t changes = g_radio_changes;
+            nodes[0].flags = UI_A11Y_FLAG_SELECTABLE | UI_A11Y_FLAG_SELECTED;
+            rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false)
+                      && g_radio_changes == changes
+                      && SUCCEEDED(rb->simple.lpVtbl->GetPropertyValue(&rb->simple, UI_UIA_SelectionItemIsSelectedPropertyId, &v))
+                      && v.vt == VT_BOOL && v.boolVal == VARIANT_TRUE;
+            (void)VariantClear(&v);
+            nodes[0].flags = UI_A11Y_FLAG_SELECTABLE;
+            rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false)
+                      && g_radio_changes == changes + 1u && !g_radio_selected
+                      && SUCCEEDED(radio->lpVtbl->get_IsSelected(radio, &on)) && !on
+                      && radio->lpVtbl->AddToSelection(radio) == UIA_E_INVALIDOPERATION
+                      && SUCCEEDED(radio->lpVtbl->Select(radio))
+                      && g_act_calls == 2u && g_act_last == UI_A11Y_ACT_PRESS && g_act_node == 10uLL;
+            nodes[0].flags |= UI_A11Y_FLAG_DISABLED | UI_A11Y_FLAG_SELECTED;
+            rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false)
+                      && g_radio_changes == changes + 2u && g_radio_selected
+                      && radio->lpVtbl->Select(radio) == UIA_E_ELEMENTNOTENABLED;
+            nodes[0].role = UI_A11Y_ROLE_BUTTON;
+            nodes[0].flags = 0u;
+            rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false)
+                      && radio->lpVtbl->Select(radio) == UIA_E_NOTSUPPORTED
+                      && radio->lpVtbl->get_SelectionContainer(radio, &group) == UIA_E_NOTSUPPORTED
+                      && !group && g_act_calls == 2u;
+            radio->lpVtbl->Release(radio);
+        }
+
         rok = rok && SUCCEEDED(im->simple.lpVtbl->GetPropertyValue(&im->simple, UI_UIA_ControlTypePropertyId, &v))
                   && v.vt == VT_I4 && v.lVal == UI_UIA_ImageControlTypeId;
         (void)VariantClear(&v);
@@ -644,11 +694,11 @@ int main(void) {
     UiUiaPropBuf pb;
     uia_prop_buf_init(&pb);
     bool sc = false;
-    uia_record_prop_change(&pb, &sc, 42uLL, true, false, false);
+    uia_record_prop_change(&pb, &sc, 42uLL, true, false, false, false);
     pb.oom = true;
-    uia_record_prop_change(&pb, &sc, 42uLL, false, true, false);
-    uia_record_prop_change(&pb, &sc, 99uLL, true, false, false);
-    bool ok_oom = pb.len == 1u && pb.items[0].name && pb.items[0].value && !pb.items[0].toggle;
+    uia_record_prop_change(&pb, &sc, 42uLL, false, true, false, true);
+    uia_record_prop_change(&pb, &sc, 99uLL, true, false, false, false);
+    bool ok_oom = pb.len == 1u && pb.items[0].name && pb.items[0].value && !pb.items[0].toggle && pb.items[0].selection;
     uia_prop_buf_free(&pb);
 
     bool ok_val = false, ok_tog = false;
