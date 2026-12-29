@@ -55,6 +55,7 @@
 #define UI_UIA_ListControlTypeId                50008
 #define UI_UIA_MenuControlTypeId                50009
 #define UI_UIA_MenuItemControlTypeId            50011
+#define UI_UIA_HyperlinkControlTypeId           50005
 #define UI_UIA_RadioButtonControlTypeId         50013
 #define UI_UIA_TextControlTypeId                50020
 #define UI_UIA_GroupControlTypeId               50026
@@ -381,6 +382,7 @@ static void a11y_abs_origin_locked(const UiWinA11y *a, int32_t ix, double *out_x
 static uint8_t uia_role(uint8_t role) {
     switch (role) {
         case UI_A11Y_ROLE_RADIO_BUTTON:
+        case UI_A11Y_ROLE_LINK:
         case UI_A11Y_ROLE_IMAGE:
         case UI_A11Y_ROLE_MENU:
         case UI_A11Y_ROLE_MENU_ITEM: return role;
@@ -404,6 +406,7 @@ static LONG role_to_uia_control_type(uint8_t role) {
         case UI_A11Y_ROLE_SWITCH:      return UI_UIA_CheckBoxControlTypeId;
         case UI_A11Y_ROLE_DIALOG:      return UI_UIA_WindowControlTypeId;
         case UI_A11Y_ROLE_EMBED:        return UI_UIA_PaneControlTypeId;
+        case UI_A11Y_ROLE_LINK:         return UI_UIA_HyperlinkControlTypeId;
         case UI_A11Y_ROLE_RADIO_BUTTON: return UI_UIA_RadioButtonControlTypeId;
         case UI_A11Y_ROLE_IMAGE:        return UI_UIA_ImageControlTypeId;
         default:                        return UI_UIA_PaneControlTypeId;
@@ -417,6 +420,7 @@ static bool role_is_invokable(uint8_t role) {
         || role == UI_A11Y_ROLE_LIST_ITEM
         || role == UI_A11Y_ROLE_SWITCH
         || role == UI_A11Y_ROLE_MENU_ITEM
+        || role == UI_A11Y_ROLE_LINK
         || role == UI_A11Y_ROLE_RADIO_BUTTON;
 }
 
@@ -427,6 +431,7 @@ static bool role_is_focusable(uint8_t role) {
         || role == UI_A11Y_ROLE_LIST_ITEM
         || role == UI_A11Y_ROLE_EMBED
         || role == UI_A11Y_ROLE_MENU_ITEM
+        || role == UI_A11Y_ROLE_LINK
         || role == UI_A11Y_ROLE_RADIO_BUTTON;
 }
 
