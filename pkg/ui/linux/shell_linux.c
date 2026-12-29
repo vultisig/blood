@@ -1198,6 +1198,7 @@ uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int
 uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
     BORROW_SHELL(s, host);
     if (!s || !ev_buf || ev_cap == 0) return 0;
+    (void)linux_openers(false); // also reap after the last opener request
     if (s->kind == UI_SURFACE_HEADLESS) {
         pthread_mutex_lock(&s->mu);
         bool custom = s->custom_headless;

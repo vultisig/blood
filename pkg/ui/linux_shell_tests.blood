@@ -781,6 +781,95 @@ int main(void) {
     }
 }
 
+test "Linux desktop openers reserve, recover and reap every child" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include <spawn.h>
+#include <sys/wait.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <assert.h>
+#include <errno.h>
+#include <string.h>
+
+static _Atomic int launched, waited, failures, complete, interrupt, vanished;
+static pthread_barrier_t mocked_start, mocked_release;
+static int mock_spawn(pid_t *pid, const char *file, const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *at, char *const argv[], char *const env[]) {
+    assert(fa && at && env && !strcmp(file, "xdg-open") && !strcmp(argv[0], file));
+    assert(!strcmp(argv[1], "/synthetic/one file") && !argv[2]);
+    int n = atomic_fetch_add(&launched, 1);
+    if (failures) return ENOENT;
+    if (n < 16) { pthread_barrier_wait(&mocked_start); pthread_barrier_wait(&mocked_release); }
+    *pid = 2000 + n;
+    return 0;
+}
+static pid_t mock_wait(pid_t pid, int *status, int flags) {
+    assert(pid >= 2000 && pid < 2000 + launched && flags == WNOHANG);
+    if (status) *status = 0;
+    if (interrupt) { errno = EINTR; return -1; }
+    if (vanished) { errno = ECHILD; return -1; }
+    if (!complete) return 0;
+    waited++;
+    return pid;
+}
+#define posix_spawnp mock_spawn
+#define waitpid mock_wait
+#include "pkg/ui/linux/shell_linux.c"
+#undef waitpid
+#undef posix_spawnp
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+static uint64_t launch(void) {
+    static const uint8_t path[] = "/synthetic/one file";
+    return blood_linux_open_with_desktop(path, sizeof(path) - 1u);
+}
+static void *launch_one(void *unused) { (void)unused; assert(launch() == 1); return NULL; }
+
+int main(void) {
+    alarm(30);
+    assert(!blood_linux_open_with_desktop((const uint8_t *)"-bad", 4));
+    assert(!blood_linux_open_with_desktop((const uint8_t *)"file:/bad", 9));
+    assert(launched == 0);
+    assert(!pthread_barrier_init(&mocked_start, NULL, 17));
+    assert(!pthread_barrier_init(&mocked_release, NULL, 17));
+    // Hold all 16 calls in spawn until the 17th has been refused.
+    pthread_t threads[16];
+    for (int i = 0; i < 16; i++) assert(!pthread_create(&threads[i], NULL, launch_one, NULL));
+    pthread_barrier_wait(&mocked_start);
+    assert(!launch() && launched == 16);
+    pthread_barrier_wait(&mocked_release);
+    for (int i = 0; i < 16; i++) assert(!pthread_join(threads[i], NULL));
+    assert(!launch() && launched == 16);
+    interrupt = 1;
+    assert(!launch() && launched == 16);
+    interrupt = 0;
+    // ECHILD frees a slot. A failed spawn must give it back.
+    vanished = 1;
+    assert(launch() && launched == 17);
+    vanished = 0;
+    complete = 1;
+    failures = 1;
+    for (int i = 0; i < 24; i++) assert(!launch());
+    assert(waited == 1);
+    failures = 0;
+    assert(launch() && launched == 42);
+    assert(waited == 1);
+    // No more requests. The regular window poll reaps the last child.
+    static LinuxShell off = { .kind = UI_SURFACE_HEADLESS, .mu = PTHREAD_MUTEX_INITIALIZER };
+    uint64_t host = ui_host_table_alloc(&g_shells, &off);
+    HostEvent event = {0};
+    (void)blood_linux_poll(host, 0, &event, 1);
+    assert(waited == 2);
+    (void)blood_linux_poll(host, 0, &event, 1);
+    assert(waited == 2);
+    pthread_barrier_destroy(&mocked_start);
+    pthread_barrier_destroy(&mocked_release);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
 test "Linux fd watches wake Wayland and headless polls once, preserve overflow and isolate reused handles" {
     if std.os.target_os() != 0u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {

@@ -75,11 +75,38 @@ uint64_t blood_linux_set_symbols(const uint8_t *path, uint64_t len) {
     return access(g_linux_symbols, R_OK) == 0 ? 1uLL : 0uLL;
 }
 
+// Track only children we launched. Reserve before spawning so concurrent
+// calls cannot use the same slot, without holding the mutex across spawn.
+static pthread_mutex_t g_opener_mu = PTHREAD_MUTEX_INITIALIZER;
+static pid_t g_openers[16]; // 0 free, -1 reserved, positive PID to reap
+static _Atomic uint64_t g_opener_due;
+
+static int linux_openers(bool reserve) {
+    if (!reserve) {
+        uint64_t due = atomic_load(&g_opener_due);
+        if (!due || mono_ns() < due) return -1;
+    }
+    pthread_mutex_lock(&g_opener_mu);
+    int slot = -1;
+    bool active = false;
+    for (int k = 0; k < 16; k++) {
+        pid_t pid = g_openers[k];
+        if (pid > 0) {
+            pid_t r = waitpid(pid, NULL, WNOHANG);
+            if (r == pid || (r < 0 && errno == ECHILD)) g_openers[k] = 0;
+            else active = true; // EINTR leaves the child ours.
+        }
+        if (g_openers[k] == 0 && slot < 0) slot = k;
+    }
+    if (reserve && slot >= 0) g_openers[slot] = -1;
+    atomic_store(&g_opener_due, active ? mono_ns() + 250000000uLL : 0uLL);
+    pthread_mutex_unlock(&g_opener_mu);
+    return slot;
+}
+
 // Gives a link or a path to the desktop's own opener. No shell, and never an option: what does not begin
 // as a link of these kinds or a whole path is refused. 1 when the opener was started. Any thread.
 uint64_t blood_linux_open_with_desktop(const uint8_t *what, uint64_t len) {
-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    static pid_t started[16]; // reaped at a later call
     if (!what || len == 0uLL || len >= 65536uLL || memchr(what, 0, (size_t)len)) return 0uLL;
     char *arg = malloc((size_t)len + 1u);
     if (!arg) return 0uLL;
@@ -89,7 +116,8 @@ uint64_t blood_linux_open_with_desktop(const uint8_t *what, uint64_t len) {
     posix_spawn_file_actions_t fa;
     posix_spawnattr_t at;
     pid_t pid = 0;
-    if (ok && posix_spawn_file_actions_init(&fa) == 0) {
+    int slot = ok ? linux_openers(true) : -1;
+    if (slot >= 0 && posix_spawn_file_actions_init(&fa) == 0) {
         if (posix_spawnattr_init(&at) == 0) {
             sigset_t none, usual;
             sigemptyset(&none);
@@ -110,16 +138,13 @@ uint64_t blood_linux_open_with_desktop(const uint8_t *what, uint64_t len) {
     } else ok = false;
     ui_linux_wipe(arg, (size_t)len);
     free(arg);
-    if (!ok) return 0uLL;
-    pthread_mutex_lock(&mu);
-    uint32_t slot = 16u;
-    for (uint32_t k = 0u; k < 16u; k++) {
-        if (started[k] > 0 && waitpid(started[k], NULL, WNOHANG) != 0) started[k] = 0;
-        if (started[k] == 0 && slot == 16u) slot = k;
+    if (slot >= 0) {
+        pthread_mutex_lock(&g_opener_mu);
+        g_openers[slot] = ok ? pid : 0;
+        if (ok) atomic_store(&g_opener_due, 1uLL);
+        pthread_mutex_unlock(&g_opener_mu);
     }
-    if (slot < 16u) started[slot] = pid;
-    pthread_mutex_unlock(&mu);
-    return 1uLL;
+    return ok ? 1uLL : 0uLL;
 }
 
 // Shell.remember_frame("main") names the window to activate. Keep the
