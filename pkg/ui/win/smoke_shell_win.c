@@ -1533,6 +1533,36 @@ static bool test_live_key_parity(void) {
         && (seq[4].kind == UI_INBOX_EV_TEXT && seq[4].a == 0 && seq[4].b == 0x00E9)
         && (seq[5].kind == UI_EV_KEY_UP && seq[5].mods == UI_MOD_OPT && seq[5].a == '2' && seq[5].b == 0x50);
 
+    // Applications key releases once, without opening a menu on a
+    // repeated keydown, a modified press, or an unmatched keyup.
+    LPARAM apps_dn = (LPARAM)(uintptr_t)((0x15Du << 16) | 1u);
+    LPARAM apps_up = (LPARAM)(uintptr_t)(0xC0000001u | (0x15Du << 16));
+    memset(kbd, 0, sizeof(kbd));
+    kbd[VK_SHIFT] = kbd[VK_LSHIFT] = 0x80u;
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_KEYDOWN, VK_APPS, apps_dn);
+    memset(kbd, 0, sizeof(kbd));
+    (void)SetKeyboardState(kbd);
+    (void)SendMessageW(khw, WM_KEYUP, VK_APPS, apps_up);
+    (void)SendMessageW(khw, WM_KEYDOWN, VK_APPS, apps_dn);
+    (void)SendMessageW(khw, WM_KEYDOWN, VK_APPS, apps_dn | (1u << 30));
+    n = blood_ui_poll(kh, 0uLL, evs, 32uLL);
+    bool apps_ok = true;
+    for (uint64_t i = 0uLL; i < n; i++) {
+        if (evs[i].kind == UI_INBOX_EV_KEY || evs[i].kind == UI_EV_KEY_UP) apps_ok = false;
+    }
+    (void)SendMessageW(khw, WM_KEYUP, VK_APPS, apps_up);
+    (void)SendMessageW(khw, WM_KEYUP, VK_APPS, apps_up);
+    n = blood_ui_poll(kh, 0uLL, evs, 32uLL);
+    sn = 0uLL;
+    for (uint64_t i = 0uLL; i < n; i++) {
+        if (evs[i].kind != UI_INBOX_EV_KEY && evs[i].kind != UI_EV_KEY_UP) continue;
+        if (evs[i].kind != (sn == 0uLL ? UI_INBOX_EV_KEY : UI_EV_KEY_UP)
+            || evs[i].a != UI_KEY_F10 || evs[i].mods != UI_MOD_SHIFT || evs[i].b != 0x15D) apps_ok = false;
+        sn++;
+    }
+    apps_ok = apps_ok && sn == 2uLL;
+
     // 3. Alt+F, Alt+Numpad (both release orders + overlapping digits), Alt+F4, Alt+Shift+Space
     // (including release Shift + repeat), Win+Alt+Space, and bare Alt+Space (both release orders).
     LPARAM alt_f_lp = (LPARAM)(uintptr_t)((1u << 29) | (0x21u << 16) | 1u);
@@ -1643,10 +1673,10 @@ static bool test_live_key_parity(void) {
     if (had_kbd) (void)SetKeyboardState(saved_kbd);
     (void)blood_ui_close(kh);
 
-    bool ok = rollover_ok && f11_shift_ok && alt_ok;
+    bool ok = rollover_ok && f11_shift_ok && apps_ok && alt_ok;
     if (!ok) {
-        fprintf(stderr, "smoke_shell_win[key_parity]: rollover=%d f11_shift=%d alt=%d (sn=%llu km=%d/%d/%d/%d close=%d)\n",
-                rollover_ok, f11_shift_ok, alt_ok, (unsigned long long)sn,
+        fprintf(stderr, "smoke_shell_win[key_parity]: rollover=%d f11_shift=%d apps=%d alt=%d (sn=%llu km=%d/%d/%d/%d close=%d)\n",
+                rollover_ok, f11_shift_ok, apps_ok, alt_ok, (unsigned long long)sn,
                 km_after_alt_f, km_after_alt_shift_sp, km_after_win_alt_sp, km_after_bare_alt_sp, g_kp_sc_close_count);
     }
     return ok;

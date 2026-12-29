@@ -969,6 +969,7 @@ static inline bool win_is_alt_numpad(uint32_t vk, uint32_t mods, bool altgr) {
 // Alt+Space, Alt+Numpad digits) so repeats and key-ups keep the initial press decision even if
 // modifiers change before release.
 static inline uint16_t win_consumable_key_bit(uint32_t vk) {
+    if (vk == VK_APPS) return (uint16_t)(1u << 13); // 3..12 are reserved for the numpad.
     if (vk == VK_F11) return (uint16_t)(1u << 0);
     if (vk == VK_F4) return (uint16_t)(1u << 1);
     if (vk == VK_SPACE) return (uint16_t)(1u << 2);
@@ -976,6 +977,28 @@ static inline uint16_t win_consumable_key_bit(uint32_t vk) {
         return (uint16_t)(1u << (3u + (vk - VK_NUMPAD0)));
     }
     return 0u;
+}
+
+// Windows requests the context menu on release. Arm only a plain press
+// and enqueue a balanced Shift+F10 then, preserving the physical scan code.
+// Focus loss already clears consumed_keys. Do not split the pair on overflow.
+static void win_apps_key(WinShell *s, bool up, bool repeat, uint32_t mods, int32_t sc, uint64_t ts) {
+    if (repeat) return;
+    const uint16_t bit = win_consumable_key_bit(VK_APPS);
+    bool armed = (s->consumed_keys & bit) != 0u;
+    s->consumed_keys &= (uint16_t)~bit;
+    if (mods != 0u) return;
+    AcquireSRWLockExclusive(&s->mu);
+    if (s->ime_preedit_len == 0u) {
+        if (!up) s->consumed_keys |= bit;
+        else if (armed && (s->tail + 1u) % INBOX_CAP != s->head && (s->tail + 2u) % INBOX_CAP != s->head) {
+            HostEvent ev = { .kind = EV_KEY, .mods = UI_MOD_SHIFT, .a = UI_KEY_F10, .b = sc, .t_ns = ts };
+            (void)push_locked(s, ev);
+            ev.kind = UI_EV_KEY_UP;
+            (void)push_locked(s, ev);
+        }
+    }
+    ReleaseSRWLockExclusive(&s->mu);
 }
 
 int32_t ui_win_mapvk_char_to_scalar(uint32_t raw) {
@@ -2485,6 +2508,10 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             bool altgr = win_is_altgr();
             int32_t sc = win_lparam_scancode(lp);
             bool is_repeat = win_repeat_mod(lp) != 0u;
+            if (vk == VK_APPS && msg == WM_KEYDOWN) {
+                win_apps_key(s, false, is_repeat, mods, sc, ts);
+                return 0;
+            }
             uint16_t cbit = win_consumable_key_bit(vk);
             if (cbit != 0u) {
                 if (is_repeat) {
@@ -2562,6 +2589,10 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             int32_t sc = win_lparam_scancode(lp);
             maybe_push_mods(s, mods, ts);
             if (s->pending_char_sc == sc) win_clear_pending_char(s);
+            if (vk == VK_APPS && msg == WM_KEYUP) {
+                win_apps_key(s, true, false, mods, sc, ts);
+                return 0;
+            }
             uint16_t cbit = win_consumable_key_bit(vk);
             if (cbit != 0u && (s->consumed_keys & cbit) != 0u) {
                 s->consumed_keys &= (uint16_t)~cbit;
