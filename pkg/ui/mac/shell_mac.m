@@ -190,6 +190,10 @@ typedef struct MacShell {
     id                 display_link;
     bool               link_running;
     bool               in_live_resize;
+    // An ordinary edge drag on a unified window yields to the app between frames.
+    int                edge_drag_x, edge_drag_y;
+    NSPoint            edge_drag_start;
+    NSRect             edge_drag_frame;
     bool               in_set_frame_size;
     atomic_bool        sync_next_present;
     bool               shadow_dirty;
@@ -2205,24 +2209,6 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
         });
     }
 }
-- (void)handleQuitAppleEvent:(NSAppleEventDescriptor *)event
-              withReplyEvent:(NSAppleEventDescriptor *)replyEvent {
-    (void)event;
-    (void)replyEvent;
-    // AppKit's default kAEQuitApplication handler calls terminate:, which turns
-    // applicationShouldTerminate:'s NSTerminateCancel into userCanceledErr (-128) even when
-    // Blood proceeds to exit. Deliver EV_QUIT(UI_QUIT_APP) directly and leave the reply at noErr;
-    // because the host has no async quit-reply callback, a quit later declined by the app also
-    // answers noErr.
-    // Skip fan_out_quit_app() when no live windowed shell is open so an open headless shell does
-    // not latch a pending event that makes blood_ui_wait return before the deferred terminate:.
-    if (!any_live_windowed_shell() || fan_out_quit_app() == 0u) {
-        // Defer terminate: until after this handler returns so the noErr reply is sent first.
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [NSApp terminate:nil];
-        });
-    }
-}
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     (void)sender;
     PickReopenCtx ctx = { .handle = 0uLL, .prio = 0u };
@@ -3359,6 +3345,47 @@ static NSView *shell_hit_view(const MacShell *s, NSPoint win_pt) {
     return [root hitTest:local_pt];
 }
 
+// AppKit's modal resize loop can only place the previous declaration. For
+// unified windows, pass each plain edge drag back through the normal runner so
+// on_change and the app's view builder run before the next presentation.
+// Keep modified gestures, double clicks, sheets and fullscreen native.
+static bool begin_edge_drag(MacShell *s, NSEvent *event) {
+    s->edge_drag_x = s->edge_drag_y = 0;
+    NSWindow *win = s->window;
+    if (!s->unified_toolbar || s->is_panel || !win.isKeyWindow || win.attachedSheet ||
+        !(win.styleMask & NSWindowStyleMaskResizable) || (win.styleMask & NSWindowStyleMaskFullScreen) ||
+        event.clickCount != 1 || translate_mods(event.modifierFlags) || s->changing_fullscreen) return false;
+    NSPoint pt = [win convertPointToScreen:event.locationInWindow];
+    NSRect frame = win.frame;
+    if (!NSPointInRect(pt, NSInsetRect(frame, -6, -6))) return false;
+    s->edge_drag_x = pt.x <= NSMinX(frame) + 4 ? -1 : pt.x >= NSMaxX(frame) - 4 ? 1 : 0;
+    s->edge_drag_y = pt.y <= NSMinY(frame) + 4 ? -1 : pt.y >= NSMaxY(frame) - 4 ? 1 : 0;
+    if (!s->edge_drag_x && !s->edge_drag_y) return false;
+    s->edge_drag_start = pt;
+    s->edge_drag_frame = frame;
+    return true;
+}
+
+static NSRect edge_drag_bounds(MacShell *s, NSPoint pt) {
+    NSWindow *win = s->window;
+    NSRect f = s->edge_drag_frame;
+    NSSize lo = [win frameRectForContentRect:(NSRect){ NSZeroPoint, win.contentMinSize }].size;
+    NSSize hi = win.maxSize;
+    if (s->edge_drag_x) {
+        CGFloat w = f.size.width + s->edge_drag_x * round(pt.x - s->edge_drag_start.x);
+        w = MAX(MAX(lo.width, win.minSize.width), MIN(hi.width, w));
+        if (s->edge_drag_x < 0) f.origin.x = NSMaxX(f) - w;
+        f.size.width = w;
+    }
+    if (s->edge_drag_y) {
+        CGFloat h = f.size.height + s->edge_drag_y * round(pt.y - s->edge_drag_start.y);
+        h = MAX(MAX(lo.height, win.minSize.height), MIN(hi.height, h));
+        if (s->edge_drag_y < 0) f.origin.y = NSMaxY(f) - h;
+        f.size.height = h;
+    }
+    return [win constrainFrameRect:f toScreen:win.screen];
+}
+
 static uint64_t blood_ui_poll_impl(
     uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap,
     UiLiveEventFn on_live, uint64_t ctx
@@ -3445,7 +3472,25 @@ static uint64_t blood_ui_poll_impl(
                         || (is_middle_ev && t == NSEventTypeOtherMouseUp));
                     bool is_extra_mouse = (t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp || t == NSEventTypeOtherMouseDragged)
                         && !is_middle_ev;
-                    if (t == NSEventTypeMouseMoved || is_btn_drag) {
+                    if (t == NSEventTypeMouseMoved && !(NSEvent.pressedMouseButtons & 1u))
+                        dst->edge_drag_x = dst->edge_drag_y = 0;
+                    if (t == NSEventTypeLeftMouseDown && begin_edge_drag(dst, e)) {
+                        // No pointer down belongs to the content in this gesture.
+                        dst->left_drag_owner = 0u;
+                        dst->left_drag_sibling = nil;
+                    } else if ((dst->edge_drag_x || dst->edge_drag_y) &&
+                               (t == NSEventTypeLeftMouseDragged || t == NSEventTypeLeftMouseUp)) {
+                        NSWindow *win = dst->window;
+                        NSRect frame = edge_drag_bounds(dst, [win convertPointToScreen:e.locationInWindow]);
+                        if (t == NSEventTypeLeftMouseUp) dst->edge_drag_x = dst->edge_drag_y = 0;
+                        end_shell_borrow(dst);
+                        dst = NULL;
+                        // Outside sendEvent, setFrameSize queues EV_RESIZE for the runner.
+                        if (!NSEqualRects(frame, win.frame)) {
+                            [win setFrame:frame display:NO animate:NO];
+                            break;
+                        }
+                    } else if (t == NSEventTypeMouseMoved || is_btn_drag) {
                         uint8_t *owner_ptr = NULL;
                         NSView *__strong *sib_ptr = NULL;
                         if (t == NSEventTypeMouseMoved) {
@@ -3671,6 +3716,7 @@ static uint64_t blood_ui_poll_impl(
                         uint32_t mods = translate_mods(e.modifierFlags);
                         uint32_t key_mods = mods | (e.isARepeat ? UI_MOD_REPEAT : 0u);
                         int32_t named = named_key_code(e.keyCode);
+                        if (named == UI_KEY_TAB && ![NSApp isFullKeyboardAccessEnabled]) key_mods |= 32u;
                         int32_t hw_kc = (int32_t)e.keyCode;
                         // A Cmd chord the menu bar owns (Quit, Enter Full Screen, Minimize, Close) runs there
                         // and nowhere else; Edit chords stay with Blood fields when no hosted sibling owns focus.

@@ -187,7 +187,7 @@ fn owned_slot<Msg>(w: Scene<Msg>, owner: ui.Id, act: u16, key: Option<ui.KeyIn>)
 /// The next control in declaration order after the focus that a `Scroll` hides, when it comes
 /// before `visible`, the next one in sight. Without this Tab would pass over it.
 @budget(max_heap_allocs: 0)
-fn hidden_tab_stop<Msg>(w: Scene<Msg>, visible: ui.Id, reverse: bool) -> Option<ui.authority.Target> {
+fn hidden_tab_stop<Msg>(w: Scene<Msg>, visible: ui.Id, reverse: bool, fields: bool) -> Option<ui.authority.Target> {
     let n = w.slab.v.decl.len()
     if n == 0u64 || w.slab.shown.exiting_from.to_u64() != n { return .None }
     let from: u64 = if w.eph.focus.is_none() { n } else if w.slab.v.decl.find(w.eph.focus) is .Some(at) { at.to_u64() } else { n }
@@ -198,6 +198,7 @@ fn hidden_tab_stop<Msg>(w: Scene<Msg>, visible: ui.Id, reverse: bool) -> Option<
         if cur == n { continue }
         let id = w.slab.v.decl.id[cur]
         if id == visible || id == w.eph.focus { return .None }
+        if fields && !tab_editor(w, id) { continue }
         if w.control(id) is .Some(_) || !scrolled_out(w, cur) || ui.engine.is_no_tab_stop(w.slab.v.decl, id) { continue }
         let .Some(r) = w.authority.right(id.bits) else { continue }
         if !r.enabled || r.target.window != w.routing.window { continue }

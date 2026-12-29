@@ -192,6 +192,8 @@ pub struct Scene<Msg> {
     key_repeats: bool = false
     /// Hosts that map system Back to Escape can dismiss without switching to keyboard focus.
     pub escape_keeps_pointer_focus: bool = false
+    /// Apple keyboard navigation with Full Keyboard Access off.
+    pub field_tabs: bool = false
     /// Field id whose native platform text overlay has painted its first frame
     /// (`Id.none()` when none is drawn). Updated by platform hosts such as `ui.android`.
     pub platform_editor_drawn: ui.Id = ui.Id.none()
@@ -3976,9 +3978,16 @@ pub fn Scene.edit_field<A: App<Msg>, Msg: std.Clone>(mut w: Scene<Msg>, mut app:
     drv.edited()
 }
 
+/// Native editors and application-defined text inputs share one field order.
+@budget(max_heap_allocs: 0)
+fn tab_editor<Msg>(w: Scene<Msg>, id: ui.Id) -> bool {
+    if ui.engine.current_field(w, id) is .Some(f) { return !f.read_only }
+    ui.engine.has_editor_role(w.slab.v.decl, id)
+}
+
 /// Cycle confirmed, still-admitted controls, wrapping in either direction.
 @budget(max_heap_allocs: 0)
-fn tab_focus<Msg>(w: Scene<Msg>, reverse: bool) -> ui.Id {
+fn tab_focus<Msg>(w: Scene<Msg>, reverse: bool, fields: bool) -> ui.Id {
     let table = w.latch.routes()
     let n = w.routing.displayed.tabs.len()
     let first = ui.Id.none()
@@ -3990,6 +3999,10 @@ fn tab_focus<Msg>(w: Scene<Msg>, reverse: bool) -> ui.Id {
         if ui.authority.admit(w.authority, p) is .None { continue }
         let id = ui.Id { bits: target.owner.key }
         if id != w.eph.focus && ui.engine.is_no_tab_stop(w.slab.v.decl, id) { continue }
+        if fields && !tab_editor(w, id) {
+            if id == w.eph.focus { seen = true }
+            continue
+        }
         if first.is_none() { first = id }
         if seen { return id }
         if id == w.eph.focus { seen = true }
@@ -4237,8 +4250,15 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
     match key {
         ui.KeyIn.Tab => {
             clear_pending_focus(mut w)
-            let target = tab_focus(w, mods.shift)
-            if hidden_tab_stop(w, target, mods.shift) is .Some(stop) {
+            let fields = w.field_tabs
+            let target = tab_focus(w, mods.shift, fields)
+            let hidden = hidden_tab_stop(w, target, mods.shift, fields)
+            // With no next editor keep buttons reachable, including single-field forms.
+            if fields && hidden.is_none() && (target.is_none() || target == w.eph.focus) {
+                target = tab_focus(w, mods.shift, false)
+                hidden = hidden_tab_stop(w, target, mods.shift, false)
+            }
+            if hidden is .Some(stop) {
                 // It takes the focus once the scroll has brought its route into the frame.
                 if reveal_node(mut w, ui.Id { bits: stop.owner.key }) {
                     let _ = focus_button(mut w.eph, ui.Id.none())
