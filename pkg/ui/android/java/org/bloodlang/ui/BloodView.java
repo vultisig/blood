@@ -1023,6 +1023,15 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             case KeyEvent.KEYCODE_PAGE_UP: key = 63276; break;
             case KeyEvent.KEYCODE_PAGE_DOWN: key = 63277; break;
             case KeyEvent.KEYCODE_DEL: key = 127; break;
+            case KeyEvent.KEYCODE_FORWARD_DEL:
+                // Only a physical key in an ordinary text field. Leave composition,
+                // software-keyboard events and modified shortcuts to Android.
+                if (typing != 1 || !composing.isEmpty() || e.isCanceled()
+                        || (e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0
+                        || (e.getAction() != KeyEvent.ACTION_DOWN && e.getAction() != KeyEvent.ACTION_UP))
+                    return super.dispatchKeyEvent(e);
+                key = 63272;
+                break;
             default:
                 if (typing != 0 && (code == KeyEvent.KEYCODE_PASTE || (code == KeyEvent.KEYCODE_V && e.isCtrlPressed()))) {
                     if (e.getAction() == KeyEvent.ACTION_DOWN) paste();
@@ -1038,6 +1047,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
         if (key == 127 && typing == 0) return super.dispatchKeyEvent(e);
         boolean unmodified = !e.isShiftPressed() && !e.isCtrlPressed() && !e.isAltPressed() && !e.isMetaPressed();
+        if (code == KeyEvent.KEYCODE_FORWARD_DEL && !unmodified) return super.dispatchKeyEvent(e);
         boolean menuEnter = code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER;
         boolean menuKey = (key == 63232 || key == 63233 || menuEnter) && editor.forwardsArrows() && unmodified;
         if (editor.hasFocus() && key != 9 && key != 27 && !menuKey) return super.dispatchKeyEvent(e);

@@ -6,7 +6,10 @@ view=$here/../java/org/bloodlang/ui/BloodView.java
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 cat > "$d/Navigation.java" <<'JAVA'
-record KeyEvent(int getKeyCode, int getAction, int getRepeatCount, boolean isShiftPressed) {
+record KeyEvent(int getKeyCode, int getAction, int getRepeatCount, boolean isShiftPressed, int options) {
+    static final int FLAG_SOFT_KEYBOARD = 2, KEYCODE_FORWARD_DEL = 112;
+    KeyEvent(int code, int action, int repeat, boolean shift) { this(code, action, repeat, shift, 0); }
+    int getFlags() { return options & FLAG_SOFT_KEYBOARD; }
     static final int ACTION_DOWN = 0, ACTION_UP = 1, KEYCODE_HOME = 3, KEYCODE_BACK = 4,
         KEYCODE_DPAD_UP = 19, KEYCODE_DPAD_DOWN = 20, KEYCODE_DPAD_LEFT = 21,
         KEYCODE_DPAD_RIGHT = 22, KEYCODE_DPAD_CENTER = 23, KEYCODE_V = 50, KEYCODE_TAB = 61,
@@ -15,10 +18,10 @@ record KeyEvent(int getKeyCode, int getAction, int getRepeatCount, boolean isShi
         KEYCODE_MOVE_HOME = 122, KEYCODE_MOVE_END = 123, KEYCODE_NUMPAD_ENTER = 160,
         KEYCODE_PASTE = 279;
     KeyEvent(KeyEvent e) { this(e.getKeyCode, e.getAction, e.getRepeatCount, e.isShiftPressed); }
-    boolean isCanceled() { return false; }
-    boolean isCtrlPressed() { return false; }
-    boolean isAltPressed() { return false; }
-    boolean isMetaPressed() { return false; }
+    boolean isCanceled() { return (options & 4) != 0; }
+    boolean isCtrlPressed() { return (options & 8) != 0; }
+    boolean isAltPressed() { return (options & 16) != 0; }
+    boolean isMetaPressed() { return (options & 32) != 0; }
     int getUnicodeChar() { return 0; }
     long getEventTime() { return 9; }
 }
@@ -28,6 +31,7 @@ class Parent {
 class Navigation extends Parent {
     final java.util.Deque<KeyEvent> pendingKeys = new java.util.ArrayDeque<>();
     boolean changingFocus, backDown, focused;
+    String composing = "";
     int typing, backMode, kind, modifiers, wire, code, sent;
     final Navigation editor = this;
     boolean hasFocus() { return focused; }
@@ -57,6 +61,34 @@ cat >> "$d/Navigation.java" <<'JAVA'
         assert !dispatchKeyEvent(new KeyEvent(keyCode, 1, 0, false));
         assert sent == before + 3;
     }
+    void forwardDelete() {
+        int del = KeyEvent.KEYCODE_FORWARD_DEL, before = sent;
+        KeyEvent press = new KeyEvent(del, 0, 0, false);
+        focused = false;
+        for (int mode : new int[] {0, 2}) {
+            typing = mode;
+            assert !dispatchKeyEvent(press);
+        }
+        typing = 1;
+        focused = true;
+        assert !dispatchKeyEvent(press);
+        focused = false;
+        composing = "abc";
+        assert !dispatchKeyEvent(press);
+        composing = "";
+        for (int option : new int[] {2, 4, 8, 16, 32})
+            assert !dispatchKeyEvent(new KeyEvent(del, 0, 0, false, option));
+        assert !dispatchKeyEvent(new KeyEvent(del, 0, 0, true));
+        assert !dispatchKeyEvent(new KeyEvent(del, 2, 0, false));
+        assert sent == before;
+        assert dispatchKeyEvent(press);
+        assert kind == 7 && wire == 63272 && code == del && modifiers == 0;
+        assert dispatchKeyEvent(new KeyEvent(del, 0, 1, false));
+        assert kind == 7 && wire == 63272 && code == del && modifiers == 16;
+        assert dispatchKeyEvent(new KeyEvent(del, 1, 0, false));
+        assert kind == 18 && wire == 63272 && code == del && modifiers == 0;
+        assert sent == before + 3;
+    }
     public static void main(String[] args) {
         Navigation v = new Navigation();
         assert !v.dispatchKeyEvent(new KeyEvent(KeyEvent.KEYCODE_HOME, 0, 0, false));
@@ -66,7 +98,10 @@ cat >> "$d/Navigation.java" <<'JAVA'
         v.check(KeyEvent.KEYCODE_MOVE_END, 63275);
         v.check(KeyEvent.KEYCODE_PAGE_UP, 63276);
         v.check(KeyEvent.KEYCODE_PAGE_DOWN, 63277);
-        System.out.println("BloodView navigation, editor focus and system Home: ok");
+        v.typing = 1;
+        v.check(KeyEvent.KEYCODE_DEL, 127);
+        v.forwardDelete();
+        System.out.println("BloodView navigation, forward Delete, editor focus and system Home: ok");
     }
 }
 JAVA
