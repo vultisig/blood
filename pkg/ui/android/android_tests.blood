@@ -2957,3 +2957,35 @@ test "ViewBounds keeps the display shape and insets together across resizes" {
     assert !b.update(ui.engine.HostEvent { a: -1, ..size }, [])
     assert b.width == 360.5
 }
+
+priv fn reader_menu_draw(_app: DummyApp, mut root: ui.View<DummyMsg>) {
+    root.col("root", ui.Box { h: .Fill }) { v =>
+        v.button("plain", "Open", .Ping)
+        v.button("row", "Row", .Ping)
+        v.on_action(ui.ACT_SHOW_MENU, .Ping)
+        v.button("off", "Off", .Ping)
+        v.describe(ui.DISABLED, "")
+        v.on_action(ui.ACT_SHOW_MENU, .Ping)
+    }
+}
+
+test "Android reader projects and routes the menu action only on an enabled row" {
+    let (surface, _bytes, records) = project_reader_fixture(reader_menu_draw)
+    let row = ui.key("root").child("row")
+    let plain = ui.key("root").child("plain")
+    let off = ui.key("root").child("off")
+    let actions = 512u32
+    for id in [row, plain, off] {
+        let .Some(n) = find_reader_node(records.view_of(), id) else { assert false; return }
+        assert ((n.flags & actions) != 0u32) == (id == row)
+    }
+    let app = DummyApp {}
+    for id in [row, plain, off] {
+        let ev = ui.engine.HostEvent {
+            kind: ui.engine.EV_A11Y_ACTION, mods: ui.engine.A11Y_ACT_SHOW_MENU
+            a: id.bits.to_u32().to_i32(), b: (id.bits >> 32u64).to_u32().to_i32(), t_ns: 11u64
+        }
+        ui.android.route_with(mut surface.inner.window, mut app, ev, reader_menu_draw, dummy_app_on)
+        assert app.clicks == 1u64
+    }
+}

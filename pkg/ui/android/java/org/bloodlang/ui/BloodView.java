@@ -761,6 +761,12 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (ready) send(263, 0, reader.enabled ? 1 : 0, 0, System.nanoTime(), null);
     }
 
+    void accessMenu(long key) {
+        readerUrgent = true;
+        // EV_A11Y_ACTION / A11Y_ACT_SHOW_MENU. On EV_ACCESS_ACTION, 6 means scroll back.
+        send(17, 6, (int)key, (int)(key >>> 32), System.nanoTime(), null);
+    }
+
     void accessAction(int action, long key, String text) {
         readerUrgent = true;
         byte[] payload = text == null ? null : text.getBytes(java.nio.charset.StandardCharsets.UTF_8);

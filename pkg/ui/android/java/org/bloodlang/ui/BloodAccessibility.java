@@ -30,6 +30,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         "RadioButton", "ImageView"
     };
     private static final int FLAG_LIVE_POLITE = 256;
+    private static final int FLAG_SHOW_MENU = 512;
     // Virtual child id bit for a text field's non-focusable label node (keeps EditText contentDescription unset).
     private static final int FIELD_LABEL_BIT = 1 << 30;
     // TalkBack treats ids in the Android framework range as system actions.
@@ -358,6 +359,9 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         if (n.hold != null) {
             info.setLongClickable(true);
             info.addAction(new AccessibilityAction(ACTION_LONG_CLICK, n.hold));
+        } else if ((n.flags & FLAG_SHOW_MENU) != 0) {
+            info.setLongClickable(true);
+            info.addAction(AccessibilityAction.ACTION_LONG_CLICK);
         }
         for (int i = 0; i < n.actions.size(); i++)
             info.addAction(new AccessibilityAction(CUSTOM + i, n.actions.get(i)));
@@ -456,7 +460,13 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
             case ACTION_COLLAPSE: op = n.role == 8 ? 2 : 1; break;
             case ACTION_FOCUS: op = 2; break;
             case ACTION_LONG_CLICK:
-                if (n.hold == null) return false;
+                // An explicit, labeled long-click keeps the app's existing action.
+                if (n.hold == null) {
+                    if ((n.flags & FLAG_SHOW_MENU) == 0) return false;
+                    lastClickKey = n.key;
+                    host.accessMenu(n.key);
+                    return true;
+                }
                 op = 4;
                 text = n.hold;
                 break;

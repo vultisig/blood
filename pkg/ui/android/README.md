@@ -376,7 +376,12 @@ return the byte count and copy the projection when the buffer fits. An empty
 `Vec<ui.android.ReaderAction>` is fine. Add an entry for each extra named
 action on a node, setting `long_click` for its hold action.
 
-Route `EV_A11Y_ACTION` normally for press and focus. For `EV_ACCESS_ACTION`,
+An enabled node with `View.on_action(ui.ACT_SHOW_MENU, ...)` offers Android's
+standard long-click action to TalkBack. It sends `EV_A11Y_ACTION` with
+`A11Y_ACT_SHOW_MENU` and the node id. An explicit `long_click` reader action
+on the same node keeps its own label and `EV_ACCESS_ACTION` callback.
+
+Route `EV_A11Y_ACTION` normally for press, focus and menus. For `EV_ACCESS_ACTION`,
 `ui.engine.a11y_event_id(ev)` identifies the target and `ev.mods` the action:
 
 - `SCROLL_FORWARD` and `SCROLL_BACKWARD`: call `surface.scroll_page(ev)`.
