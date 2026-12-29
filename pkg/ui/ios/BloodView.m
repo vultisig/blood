@@ -91,6 +91,15 @@ static UIAccessibilityTraits traits(const UiA11yNode *node) {
     [view event:UI_EV_A11Y_ACTION mods:_field ? UI_A11Y_ACT_FOCUS : UI_A11Y_ACT_PRESS a:(int32_t)_node b:(int32_t)(_node >> 32)];
     return YES;
 }
+// Keep the command on the originating element. A stale rotor action may
+// outlive a row, or be delivered after its menu has been withdrawn.
+- (BOOL)showMenu:(UIAccessibilityCustomAction *)action {
+    BloodView *view = (BloodView *)self.accessibilityContainer;
+    if (!action || self.accessibilityCustomActions.firstObject != action ||
+        (self.accessibilityTraits & UIAccessibilityTraitNotEnabled) || view.spoken[@(_node)] != self) return NO;
+    [view event:UI_EV_A11Y_ACTION mods:UI_A11Y_ACT_SHOW_MENU a:(int32_t)_node b:(int32_t)(_node >> 32)];
+    return YES;
+}
 @end
 
 // ------------------------------------------------------------------ what Blood calls while one event is under way
@@ -563,6 +572,13 @@ uint64_t blood_ui_clipboard_forget(uint64_t h) {
         e.accessibilityLabel = span(p, n, node->label_at, node->label_len);
         e.accessibilityValue = span(p, n, node->value_at, node->value_len);
         e.accessibilityTraits = traits(node);
+        BOOL menu = (node->actions & UI_A11Y_CAN_SHOW_MENU) && !(node->flags & UI_A11Y_FLAG_DISABLED);
+        if (menu && !e.accessibilityCustomActions.count) {
+            NSString *name = NSLocalizedString(@"Show menu", @"VoiceOver action for a row with a context menu");
+            e.accessibilityCustomActions = @[[[UIAccessibilityCustomAction alloc] initWithName:name target:e selector:@selector(showMenu:)]];
+        } else if (!menu && e.accessibilityCustomActions.count) {
+            e.accessibilityCustomActions = nil;
+        }
         e.accessibilityFrameInContainerSpace = frame;
         next[key] = e;
         [ordered addObject:e];
