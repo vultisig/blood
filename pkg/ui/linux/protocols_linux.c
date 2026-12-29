@@ -4,6 +4,11 @@
 
 #if UI_LINUX_HAS_WAYLAND_PROTO && UI_LINUX_HAS_SHELL
 UI_LINUX_DEP_LIB("wayland-client");
+// wayland-scanner 1.23.1, wayland-protocols 1.44 (stable viewporter, staging fractional-scale).
+#include "third_party/viewporter-protocol.c"
+#undef WL_PRIVATE
+#include "third_party/fractional-scale-v1-protocol.c"
+#undef WL_PRIVATE
 #include "third_party/xdg-shell-protocol.c"
 #undef WL_PRIVATE
 #include "third_party/xdg-decoration-unstable-v1-protocol.c"

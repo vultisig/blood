@@ -5471,6 +5471,48 @@ int main(void) {
     wl_surf_l.enter(&s, s.wl_surf, two);
     unchanged();
 
+    // With either extension missing the existing output and buffer rules still apply.
+    WaylandRegistry *r = calloc(1, sizeof(*r));
+    assert(r);
+    r->shell = &s;
+    wl_registry_set_user_data(s.wl_reg, r);
+    reg_l.global(r, s.wl_reg, 21, wp_viewporter_interface.name, 1);
+    s.wl_comp_ver = 4u;
+    attach_fractional_scale(r);
+    assert(!r->viewport && !r->fractional);
+    follow_output_scale(&s);
+    rescaled(2.0f);
+    reg_l.global(r, s.wl_reg, 22, wp_fractional_scale_manager_v1_interface.name, 1);
+    s.wl_comp_ver = 2u;
+    attach_fractional_scale(r);
+    assert(!r->viewport && !r->fractional);
+    s.wl_comp_ver = 4u;
+    attach_fractional_scale(r);
+    assert(r->viewport && r->fractional);
+    unchanged();
+
+    // Use native pixels while leaving surface coordinates in logical points.
+    frac_l.preferred_scale(r, r->fractional, 150u);
+    rescaled(1.25f);
+    assert(r->view_w == 600 && r->view_h == 400 && s.wl_scale_pending);
+    frac_l.preferred_scale(r, r->fractional, 150u);
+    frac_l.preferred_scale(r, r->fractional, 0u);
+    out_l.scale(&s, two, 3);
+    out_l.done(&s, two);
+    unchanged();
+    s.ui_scale = 1.25f;
+    resize_gpu_for_shell(&s);
+    assert(gpu_scale == 1.5625f && r->view_w == 750 && r->view_h == 500);
+    resizes = 0;
+    s.ui_scale = 1.0f;
+    frac_l.preferred_scale(r, r->fractional, 240u);
+    rescaled(2.0f);
+    assert(r->view_w == -1 && r->view_h == -1);
+    frac_l.preferred_scale(r, r->fractional, UINT32_MAX);
+    rescaled(4.0f);
+    frac_l.preferred_scale(r, r->fractional, 90u);
+    rescaled(1.0f);
+
     teardown_wayland(&s);
     assert(s.out_n == 0u && !s.out_shows[1] && !s.wl_scale_pending);
     close(peer);

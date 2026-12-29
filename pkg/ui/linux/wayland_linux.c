@@ -9,6 +9,8 @@ UI_LINUX_DEP_LIB("wayland-client");
 #endif
 
 #include <signal.h>
+#include "third_party/viewporter-client-protocol.h"
+#include "third_party/fractional-scale-v1-client-protocol.h"
 
 #include "protocols/wlr-layer-shell-unstable-v1-client-protocol.h"
 // The host and its standalone smoke driver both build this backend via shell_linux.c.
@@ -33,6 +35,12 @@ void blood_linux_stage_layer(const LayerRequest *request, uint64_t count) {
 // One registry per window. Keep the role and its remap state with that registry.
 typedef struct {
     LinuxShell *shell;
+    struct wp_viewporter *viewporter;
+    struct wp_viewport *viewport;
+    struct wp_fractional_scale_manager_v1 *scale_manager;
+    struct wp_fractional_scale_v1 *fractional;
+    uint32_t preferred;
+    int32_t view_w, view_h;
     struct zwlr_layer_shell_v1 *manager;
     struct zwlr_layer_surface_v1 *surface;
     LayerRequest request;
@@ -903,8 +911,60 @@ static void out_mode(void *d, struct wl_output *o, uint32_t flags, int32_t w, in
         }
     }
 }
+// Buffer scale is integral. Only use a viewport for a non-integral
+// recommendation. The destination stays in the same surface coordinates
+// as input, independent of the physical scale of the output.
+UI_LINUX_INTERNAL bool wayland_viewport(LinuxShell *s) {
+    WaylandRegistry *reg = wayland_registry(s);
+    if (!reg || !reg->viewport || !reg->preferred) return false;
+    bool fractional = reg->preferred % 120u != 0u;
+    float zoom = ui_scale_of(s);
+    int32_t w = fractional ? (int32_t)lroundf(s->w_pt * zoom) : -1;
+    int32_t h = fractional ? (int32_t)lroundf(s->h_pt * zoom) : -1;
+    if (w == 0) w = 1;
+    if (h == 0) h = 1;
+    if (w != reg->view_w || h != reg->view_h) {
+        wp_viewport_set_destination(reg->viewport, w, h);
+        reg->view_w = w;
+        reg->view_h = h;
+        s->wl_scale_pending = true;
+    }
+    return fractional;
+}
+
+static void preferred_scale(void *data, struct wp_fractional_scale_v1 *object, uint32_t scale) {
+    WaylandRegistry *reg = data;
+    if (object != reg->fractional || !reg->viewport || !scale) return;
+    if (scale < 120u) scale = 120u;
+    if (scale > 480u) scale = 480u;
+    reg->preferred = scale;
+    LinuxShell *s = reg->shell;
+    float next = (float)scale / 120.0f;
+    if (next == s->scale) return;
+    s->scale = next;
+    if (s->gpu) {
+        resize_gpu_for_shell(s);
+        ui_linux_request_repaint(s);
+    }
+}
+static const struct wp_fractional_scale_v1_listener frac_l = { .preferred_scale = preferred_scale };
+
+static void attach_fractional_scale(WaylandRegistry *reg) {
+    LinuxShell *s = reg->shell;
+    if (reg->viewporter && reg->scale_manager && s->wl_comp_ver >= 3u) {
+        reg->view_w = reg->view_h = -1;
+        reg->viewport = wp_viewporter_get_viewport(reg->viewporter, s->wl_surf);
+        if (reg->viewport) {
+            reg->fractional = wp_fractional_scale_manager_v1_get_fractional_scale(reg->scale_manager, s->wl_surf);
+            if (reg->fractional) wp_fractional_scale_v1_add_listener(reg->fractional, &frac_l, reg);
+        }
+    }
+}
+
 // As sharp as the sharpest output the window is on; on none, it keeps the scale it has.
 static void follow_output_scale(LinuxShell *s) {
+    WaylandRegistry *reg = wayland_registry(s);
+    if (reg && reg->preferred) return;
     if (s->wl_comp_ver < 3u) return;
     int32_t sc = 0;
     for (uint32_t i = 0; i < s->out_n; i++) if (s->out_shows[i] && s->out_scale[i] > sc) sc = s->out_scale[i];
@@ -1163,6 +1223,10 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
     LinuxShell *s = state->shell;
     if (s->is_panel && !state->manager && strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
         state->manager = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, ver < 4u ? ver : 4u);
+    } else if (!s->is_panel && !state->viewporter && strcmp(iface, wp_viewporter_interface.name) == 0) {
+        state->viewporter = wl_registry_bind(reg, name, &wp_viewporter_interface, 1);
+    } else if (!s->is_panel && !state->scale_manager && strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0) {
+        state->scale_manager = wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface, 1);
     } else if (strcmp(iface, wl_compositor_interface.name) == 0 && !s->wl_comp) {
         uint32_t bind_ver = ver < 4u ? ver : 4u;
         s->wl_comp = wl_registry_bind(reg, name, &wl_compositor_interface, bind_ver);
@@ -1313,6 +1377,10 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     if (s->ti_mgr) { zwp_text_input_manager_v3_destroy(s->ti_mgr); s->ti_mgr = NULL; }
 #endif
     WaylandRegistry *reg = wayland_registry(s);
+    if (reg && reg->fractional) wp_fractional_scale_v1_destroy(reg->fractional);
+    if (reg && reg->viewport) wp_viewport_destroy(reg->viewport);
+    if (reg && reg->scale_manager) wp_fractional_scale_manager_v1_destroy(reg->scale_manager);
+    if (reg && reg->viewporter) wp_viewporter_destroy(reg->viewporter);
     if (reg && reg->surface) zwlr_layer_surface_v1_destroy(reg->surface);
     if (reg && reg->manager) {
         if (zwlr_layer_shell_v1_get_version(reg->manager) >= ZWLR_LAYER_SHELL_V1_DESTROY_SINCE_VERSION)
@@ -1383,6 +1451,7 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
         wl_surface_set_buffer_scale(s->wl_surf, sc);
         s->wl_buffer_scale = sc;
     }
+    attach_fractional_scale(reg);
     app_id_of(s->title, reg->app_id, sizeof(reg->app_id));
     if (reg->manager) {
         reg->request = has_staged_layer ? staged_layer : (LayerRequest){
