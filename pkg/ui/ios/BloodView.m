@@ -11,7 +11,7 @@ enum { Tick = 1, Resize, Move, Down, Up, Scroll, Key };
 // ui.ios.EV_SELECT, EV_EDGES and EV_EXTERNAL.
 enum { Select = 256, Edges = 257, External = 265 };
 // ui.ios.REQ_*. The upper 24 bits are ui.ios.TYPING_*.
-enum { WantsFrame = 1, WantsKeyboard = 2, Dragging = 16, Back = 32 };
+enum { WantsFrame = 1, WantsKeyboard = 2, Dragging = 16, Back = 32, RichSelection = 64 };
 enum { EventPaste = 266 }; // ui.ios.EV_PASTE
 enum { TypingNone = 0, TypingText = 1, TypingSecret = UI_IME_SECURE };
 
@@ -250,7 +250,8 @@ uint64_t blood_ui_clipboard_forget(uint64_t h) {
     NSString *_marked;
     NSRange _inMarked;
     CGRect _caret;
-    BOOL _byKeyboard;
+    BOOL _byKeyboard, _richSelection;
+    UIEditMenuInteraction *_editMenu API_AVAILABLE(ios(16.0));
     UITextInputStringTokenizer *_tokenizer;
 }
 @synthesize inputDelegate = _inputDelegate;
@@ -267,6 +268,10 @@ uint64_t blood_ui_clipboard_forget(uint64_t h) {
     _scroller.owner = self;
     _scroller.delegate = self;
     _scroller.hidden = YES;
+    if (@available(iOS 16.0, *)) {
+        _editMenu = [[UIEditMenuInteraction alloc] initWithDelegate:nil];
+        [self addInteraction:_editMenu];
+    }
     _scroller.scrollsToTop = NO;
     _scroller.directionalLockEnabled = YES;
     _scroller.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
@@ -395,6 +400,10 @@ uint64_t blood_ui_clipboard_forget(uint64_t h) {
     if (blood_last_trap_code()) { [self fail:@(blood_last_trap_msg())]; return NO; }
     if (kind == Tick) _retry = ui_metal_dropped_frames(_renderer) != dropped;
     _controlDrag = _finger && (asks & Dragging);
+    if (_richSelection && !(asks & RichSelection)) {
+        if (@available(iOS 16.0, *)) [_editMenu dismissMenu];
+    }
+    _richSelection = (asks & RichSelection) != 0;
     _back = (asks & Back) != 0;
     _edge.enabled = _back;
     _asked = asks & WantsKeyboard ? asks >> 8 : TypingNone;
@@ -491,6 +500,11 @@ uint64_t blood_ui_clipboard_forget(uint64_t h) {
     _controlDrag = NO;
     if (!_stopped) [self point:Up at:p];
     [self syncTyping];
+    if (@available(iOS 16.0, *)) {
+        if (!_stopped && _richSelection && self.isFirstResponder) {
+            [_editMenu presentEditMenuWithConfiguration:[UIEditMenuConfiguration configurationWithIdentifier:nil sourcePoint:p]];
+        }
+    }
 }
 
 // Also when the scroller takes the finger.

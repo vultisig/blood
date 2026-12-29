@@ -24,6 +24,8 @@ pub const EV_EXTERNAL: u32 = 265u32
 pub const EV_PASTE: u32 = 266u32
 /// `BloodView` sends Escape for a swipe from the left edge, and for VoiceOver's, while a page or a layer can close.
 pub const REQ_BACK: u32 = 32u32
+/// The focused rich editor has selected text. Never send the words themselves.
+pub const REQ_RICH_SELECTION: u32 = 64u32
 
 /// Keyboard kinds for `Surface.requests`' editor budget with `BloodView`, whose fields Blood draws and edits:
 /// `View.field`, `View.secret_field`, `View.secret_editor`, `View.rich_editor`.
@@ -603,6 +605,11 @@ pub fn route_text_with<A, Msg: std.Clone + std.Storable>(
 pub fn Surface.requests<Msg>(s: Surface<Msg>, editor_bytes: u32, dirty: bool) -> u32 requires editor_bytes <= 0xFFFFFF {
     let flags: u32 = if s.window.wants_frame() { REQ_WANTS_FRAME } else { 0u32 }
     if editor_bytes > 0u32 { flags = flags | REQ_WANTS_KEYBOARD | (editor_bytes << 8) }
+    if editor_bytes == TYPING_TEXT && ui.engine.current_field(s.window, s.window.eph.focus) is .Some(f) {
+        if f.rich.is_some() && !f.read_only && !ui.engine.input_selection(s.window, f.id, f).empty() {
+            flags = flags | REQ_RICH_SELECTION
+        }
+    }
     if dirty { flags = flags | REQ_SNAPSHOT }
     if s.window.is_dragging() { flags = flags | REQ_DRAGGING }
     flags
