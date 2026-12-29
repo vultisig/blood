@@ -122,6 +122,22 @@ uint64_t blood_linux_open_with_desktop(const uint8_t *what, uint64_t len) {
     return 1uLL;
 }
 
+// Shell.remember_frame("main") names the window to activate. Keep the
+// generation when it closes so a surviving secondary window or a reused
+// slot cannot take its place. Reopening the main frame updates the handle.
+static _Atomic uint64_t g_linux_main_frame;
+
+static void linux_visit_reopen(UiHostMatchFn visit, void *ctx) {
+    uint64_t host = atomic_load(&g_linux_main_frame);
+    if (!host) {
+        // Keep the existing behavior for applications without a named main frame.
+        (void)ui_host_table_for_each(&g_shells, visit, ctx);
+        return;
+    }
+    BORROW_SHELL(s, host);
+    if (s && !s->dead) (void)visit(s, ctx);
+}
+
 // Another start of this program found this one: its link (or none) is told as the system's, and the windows
 // come to the front. `token`: what the desktop gave that start for it (XDG_ACTIVATION_TOKEN); a Wayland
 // desktop raises nothing without one. Any thread.
@@ -138,7 +154,7 @@ uint64_t blood_linux_started_again(const uint8_t *link, uint64_t len, const uint
     if (token_len && token && !memchr(token, 0, (size_t)token_len)) memcpy(asked, token, (size_t)token_len);
     if (len) (void)ui_system_emit_open(false, link, len);
     (void)ui_system_emit_reopen(true);
-    (void)ui_host_table_for_each(&g_shells, linux_raise, asked);
+    linux_visit_reopen(linux_raise, asked);
     return 1uLL;
 }
 
@@ -153,6 +169,16 @@ uint64_t blood_linux_set_look(uint64_t bits) {
 
 static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_t *data, uint64_t len) {
     if (key == UI_SYS_FORGET_TEXTS) return linux_forget_texts(host);
+    if (key == UI_SYS_FRAME_NAME) {
+        // The shared decoder has checked the length-prefixed frame name.
+        if (len == 8u && !memcmp(data + 4, "main", 4u)) {
+            BORROW_SHELL(s, host);
+            if (s && !s->dead && !s->is_panel && !s->no_key &&
+                (s->kind == UI_SURFACE_XCB || s->kind == UI_SURFACE_WAYLAND))
+                atomic_store(&g_linux_main_frame, host);
+        }
+        return 0u; // No saved dimensions on Linux.
+    }
     if (key != UI_SYS_ACCEPT_FILES && key != UI_SYS_DROP_VERDICT) return 0u;
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0u;

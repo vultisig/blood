@@ -661,6 +661,67 @@ priv fn run_wayland_probe(probe: str) -> bool needs { std.sys.Fs, std.sys.Env, s
     ran.status is std.sys.Exit.Code { code: 0 }
 }
 
+test "Linux reopen targets one graphical main frame and ignores its former slot" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+UiText *ui_gpu_text(UiGpu *) { return NULL; }
+void ui_text_forget_words(UiText *) {}
+void ui_text_forget_measured(void) {}
+
+static bool visit(void *shell, void *ctx) {
+    LinuxShell *s = shell;
+    if (s->kind != UI_SURFACE_HEADLESS && !s->is_panel) {
+        assert(!*(LinuxShell **)ctx);
+        *(LinuxShell **)ctx = s;
+    }
+    return false;
+}
+
+static void target(LinuxShell *want) {
+    LinuxShell *found = NULL;
+    linux_visit_reopen(visit, &found);
+    assert(found == want);
+}
+
+int main(void) {
+    static LinuxShell off = { .kind = UI_SURFACE_HEADLESS };
+    static LinuxShell panel = { .kind = UI_SURFACE_XCB, .is_panel = true };
+    static LinuxShell help = { .kind = UI_SURFACE_XCB };
+    static LinuxShell main_frame = { .kind = UI_SURFACE_WAYLAND };
+    uint64_t a = ui_host_table_alloc(&g_shells, &off);
+    uint64_t b = ui_host_table_alloc(&g_shells, &panel);
+    target(NULL);
+    uint64_t c = ui_host_table_alloc(&g_shells, &help);
+    target(&help);
+    uint64_t d = ui_host_table_alloc(&g_shells, &main_frame);
+    assert(a && b && c && d);
+    const uint8_t name[] = {4, 0, 0, 0, 'm', 'a', 'i', 'n'};
+    assert(!blood_ui_system_set(d, UI_SYS_FRAME_NAME, name, sizeof name));
+    assert(!blood_ui_system_set(a, UI_SYS_FRAME_NAME, name, sizeof name));
+    assert(!blood_ui_system_set(b, UI_SYS_FRAME_NAME, name, sizeof name));
+    target(&main_frame);
+    assert(ui_host_table_release(&g_shells, d, NULL) == &main_frame);
+    target(NULL);
+    uint64_t e = ui_host_table_alloc(&g_shells, &main_frame);
+    assert(e && e != d);
+    target(NULL);
+    assert(!blood_ui_system_set(e, UI_SYS_FRAME_NAME, name, sizeof name));
+    target(&main_frame);
+    assert(ui_host_table_release(&g_shells, e, NULL) == &main_frame);
+    assert(ui_host_table_release(&g_shells, c, NULL) == &help);
+    assert(ui_host_table_release(&g_shells, b, NULL) == &panel);
+    assert(ui_host_table_release(&g_shells, a, NULL) == &off);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
 test "Linux fd watches wake Wayland and headless polls once, preserve overflow and isolate reused handles" {
     if std.os.target_os() != 0u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
