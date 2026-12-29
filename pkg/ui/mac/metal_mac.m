@@ -141,7 +141,7 @@ typedef struct {
     uint8_t  bytes[WIDTH_MAX_BYTES];
 } WidthCacheEntry;
 
-// Multiline CoreText frames, keyed by text bytes and layout box. Retained frames keep their
+// Multiline CoreText frames, keyed by text bytes, pitch and layout box. Retained frames keep their
 // lines; a hit skips attributed-string, paragraph-style and framesetter construction entirely.
 typedef struct {
     uint64_t hash;
@@ -150,6 +150,7 @@ typedef struct {
     uint64_t last_use;
     uint32_t len;
     uint16_t size_milli;
+    uint16_t pitch16;
     uint8_t  face;
     bool     used;
     uint8_t *text;
@@ -1428,12 +1429,23 @@ static inline uint64_t fnv1a_bytes(const uint8_t *bytes, uint32_t len) {
     return h == 0 ? 1uLL : h;
 }
 
+// Font.run_style packs pitch in bits 19..30 of indexed, banded lane 1.
+// A legacy clip rectangle can have arbitrary float bits in this lane.
+static uint16_t txb_run_pitch16(const TextRun *tr) {
+    const uint8_t flags = UI_RUN_BANDED | UI_RUN_CLIP_INDEX;
+    if ((tr->align & flags) != flags) return 0;
+    uint32_t style;
+    memcpy(&style, (const uint8_t *)&tr->clip + sizeof(uint32_t), sizeof(style));
+    return (uint16_t)((style >> 19u) & 4095u);
+}
+
 static uint64_t txb_frame_hash(const uint8_t *text, uint32_t len, uint16_t size_milli,
-                               uint8_t face, uint64_t width_milli, uint64_t height_milli) {
+                               uint8_t face, uint16_t pitch16, uint64_t width_milli, uint64_t height_milli) {
     uint64_t h = fnv1a_bytes(text, len);
     h = (h ^ (uint64_t)len) * 1099511628211uLL;
     h = (h ^ size_milli) * 1099511628211uLL;
     h = (h ^ face) * 1099511628211uLL;
+    h = (h ^ pitch16) * 1099511628211uLL;
     h = (h ^ width_milli) * 1099511628211uLL;
     h = (h ^ height_milli) * 1099511628211uLL;
     return h;
@@ -1442,10 +1454,10 @@ static uint64_t txb_frame_hash(const uint8_t *text, uint32_t len, uint16_t size_
 // Returns a retained cached frame for the exact key, or NULL. Four-slot linear probing keeps
 // lookups bounded while avoiding direct-map thrash between two nearby labels.
 static CTFrameRef txb_frame_cache_lookup(UiMetal *m, const uint8_t *text, uint32_t len,
-                                         uint16_t size_milli, uint8_t face,
+                                         uint16_t size_milli, uint8_t face, uint16_t pitch16,
                                          uint64_t width_milli, uint64_t height_milli) {
     if (!m || !text || len == 0) return NULL;
-    uint64_t h = txb_frame_hash(text, len, size_milli, face, width_milli, height_milli);
+    uint64_t h = txb_frame_hash(text, len, size_milli, face, pitch16, width_milli, height_milli);
     uint32_t base = (uint32_t)(h & (CTFRAME_CACHE_SIZE - 1));
     CTFrameRef found = NULL;
     os_unfair_lock_lock(&m->txb_frame_mu);
@@ -1453,7 +1465,7 @@ static CTFrameRef txb_frame_cache_lookup(UiMetal *m, const uint8_t *text, uint32
         CTFrameCacheEntry *e = &m->txb_frames[(base + i) & (CTFRAME_CACHE_SIZE - 1)];
         if (!e->used) break;
         if (e->hash == h && e->len == len && e->size_milli == size_milli && e->face == face &&
-            e->width_milli == width_milli && e->height_milli == height_milli &&
+            e->pitch16 == pitch16 && e->width_milli == width_milli && e->height_milli == height_milli &&
             e->frame && e->text && memcmp(e->text, text, len) == 0) {
             e->last_use = ++m->txb_frame_clock;
             found = (CTFrameRef)CFRetain(e->frame);
@@ -1467,14 +1479,14 @@ static CTFrameRef txb_frame_cache_lookup(UiMetal *m, const uint8_t *text, uint32
 // Stores a retained frame and a full copy of its text, evicting the coldest probed entry when
 // the four-slot window is full. Copy failure simply skips caching; rendering still proceeds.
 static void txb_frame_cache_store(UiMetal *m, const uint8_t *text, uint32_t len,
-                                  uint16_t size_milli, uint8_t face,
+                                  uint16_t size_milli, uint8_t face, uint16_t pitch16,
                                   uint64_t width_milli, uint64_t height_milli,
                                   CTFrameRef frame) {
     if (!m || !text || len == 0 || !frame) return;
     uint8_t *copy = malloc(len);
     if (!copy) return;
     memcpy(copy, text, len);
-    uint64_t h = txb_frame_hash(text, len, size_milli, face, width_milli, height_milli);
+    uint64_t h = txb_frame_hash(text, len, size_milli, face, pitch16, width_milli, height_milli);
     uint32_t base = (uint32_t)(h & (CTFRAME_CACHE_SIZE - 1));
     os_unfair_lock_lock(&m->txb_frame_mu);
     uint32_t slot = base;
@@ -1492,7 +1504,7 @@ static void txb_frame_cache_store(UiMetal *m, const uint8_t *text, uint32_t len,
     *dst = (CTFrameCacheEntry){
         .hash = h, .width_milli = width_milli, .height_milli = height_milli,
         .last_use = ++m->txb_frame_clock, .len = len, .size_milli = size_milli,
-        .face = face, .used = true, .text = copy, .frame = frame,
+        .face = face, .pitch16 = pitch16, .used = true, .text = copy, .frame = frame,
     };
     os_unfair_lock_unlock(&m->txb_frame_mu);
 }
@@ -4096,16 +4108,17 @@ static bool shape_runs_to_glyphs(
             double h_milli_d = round((double)tr->rect[3] * 1000.0);
             uint64_t width_milli = w_milli_d > 1e13 ? 10000000000000ull : (uint64_t)w_milli_d;
             uint64_t height_milli = h_milli_d > 1e13 ? 10000000000000ull : (uint64_t)h_milli_d;
-            CTFrameRef frame = txb_frame_cache_lookup(m, run_text, run_len, tr->size_milli, tr->face, width_milli, height_milli);
+            uint16_t pitch16 = txb_run_pitch16(tr);
+            CTFrameRef frame = txb_frame_cache_lookup(m, run_text, run_len, tr->size_milli, tr->face, pitch16, width_milli, height_milli);
             if (!frame) {
                 // The caller lends its text only until present returns. A cached CTFrame
                 // keeps its attributed string, so it needs an owning copy even on ASCII input.
                 CFStringRef str = mac_secret_string(run_text, run_len);
                 if (!str) continue;
-                // Match Blood layout's line box: ascent + descent + leading (1.0x metric
-                // height) with no paragraph spacing. CoreText's natural line height rounds up,
-                // which would drop trailing lines from an N-line box.
-                CGFloat line_h = CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font);
+                // The Blood layout can request a fixed pitch. Use the measured
+                // font height only for runs with automatic line spacing.
+                CGFloat line_h = pitch16 ? (CGFloat)pitch16 / 16.0
+                    : CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font);
                 if (!(line_h > 0.0) || !isfinite(line_h)) line_h = (CGFloat)tr->size_milli / 16.0;
                 CGFloat line_mult = 1.0;
                 CGFloat para_space = 0.0;
@@ -4135,7 +4148,7 @@ static bool shape_runs_to_glyphs(
                     m->trace.cur.line_builds++;
                     m->trace.cur.frame_builds++;
                 }
-                if (frame) txb_frame_cache_store(m, run_text, run_len, tr->size_milli, tr->face, width_milli, height_milli, frame);
+                if (frame) txb_frame_cache_store(m, run_text, run_len, tr->size_milli, tr->face, pitch16, width_milli, height_milli, frame);
                 if (path) CGPathRelease(path);
                 if (fs) CFRelease(fs);
                 CFRelease(astr);
