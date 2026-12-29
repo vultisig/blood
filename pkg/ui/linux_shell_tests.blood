@@ -6749,16 +6749,18 @@ typedef uint32_t xkb_keysym_t;
 #define XKB_KEY_Q 0x51u
 #define XKB_KEY_f 0x66u
 #define XKB_KEY_F 0x46u
-#define XKB_KEY_F11 0xFFBEu
+#define XKB_KEY_F11 0xFFC8u
+#define XKB_KEY_Left 0xFF51u
 #define XKB_KEY_space 0x20u
 struct xkb_state { uint32_t mods; };
 typedef struct LinuxShell { struct xkb_state *xkb_st; } LinuxShell;
 static uint32_t xkb_mods(struct xkb_state *st) { return st ? st->mods : 0u; }
 static uint32_t linux_key_event_mods(uint32_t m, bool r) { return r ? (m | MOD_REPEAT) : m; }
 static uint64_t mono_ns(void) { return 1uLL; }
-static int32_t named_key_code(xkb_keysym_t sym) { return sym == XKB_KEY_space ? 32 : 0; }
+static int32_t named_key_code(xkb_keysym_t sym) { return sym == XKB_KEY_space ? 32 : sym == XKB_KEY_Left ? 0xF702 : 0; }
 static uint32_t xkb_keysym_to_utf32(xkb_keysym_t sym) { return sym; }
-static uint64_t toggle_fullscreen(LinuxShell *s) { (void)s; return 0u; }
+static unsigned toggles;
+static uint64_t toggle_fullscreen(LinuxShell *s) { (void)s; toggles++; return 1u; }
 static bool compose_key(LinuxShell *, xkb_keysym_t, uint32_t, bool, uint64_t) { return false; }
 static HostEvent g_ev[16];
 static int g_n = 0;
@@ -6791,6 +6793,21 @@ int main(void) {
     if (g_ev[3].kind != EV_KEY || g_ev[3].a != 32) return 5;
     if (g_ev[4].kind != EV_KEY || g_ev[4].a != 'c' || g_ev[4].mods != (MOD_PRIMARY | MOD_REPEAT)) return 6;
     if (g_ev[5].kind != EV_QUIT) return 7;
+    key_down_sym_repeat(&s, XKB_KEY_Q, 'Q', true);
+    if (g_n != 6) return 8;
+    st.mods = MOD_PRIMARY | MOD_SUPER;
+    key_down_sym_repeat(&s, XKB_KEY_f, 'f', false);
+    key_down_sym_repeat(&s, XKB_KEY_f, 'f', true);
+    if (toggles != 1) return 9;
+    st.mods = 0u;
+    key_down_sym_repeat(&s, XKB_KEY_F11, 0, false);
+    key_down_sym_repeat(&s, XKB_KEY_F11, 0, true);
+    key_down_sym_repeat(&s, XKB_KEY_F11, 0, false);
+    if (toggles != 3 || g_n != 6) return 10;
+    key_down_sym_repeat(&s, XKB_KEY_Left, 0, true);
+    key_down_sym_repeat(&s, 'a', 'a', true);
+    if (g_n != 8 || g_ev[6].kind != EV_KEY || g_ev[6].a != 0xF702 || g_ev[6].mods != MOD_REPEAT) return 11;
+    if (g_ev[7].kind != EV_TEXT || g_ev[7].b != 'a' || g_ev[7].mods != MOD_REPEAT) return 12;
     return 0;
 }
 "##)
