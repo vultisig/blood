@@ -3289,12 +3289,14 @@ int main(void) {
     if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].mods != MOD_SHIFT || g_events[0].a != 13) return 13;
     reset_events();
 
-    // Ctrl+Q quits even on a repeat and never carries UI_MOD_REPEAT; F11 toggles fullscreen with no event.
+    // Quit and fullscreen run on the initial press only.
     set_key(&st, XKB_KEY_q, 'q', MOD_PRIMARY);
+    key_down(&s, 24u);
     key_down_repeat(&s, 24u, true);
     if (g_event_count != 1 || g_events[0].kind != EV_QUIT || g_events[0].mods != 0u) return 14;
     reset_events();
     set_key(&st, XKB_KEY_F11, 0u, 0u);
+    key_down(&s, 95u);
     key_down_repeat(&s, 95u, true);
     if (g_event_count != 0 || g_fs_toggles != 1) return 15;
 
