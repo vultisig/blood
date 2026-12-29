@@ -38,7 +38,7 @@ typedef struct {
     LayerRequest request;
     uint32_t requested_w, requested_h;
     bool closed;
-    char app_id[256]; // from the opening title: later titles do not rename the app
+    char app_id[256]; // fixed when opened, including across remaps
 } WaylandRegistry;
 
 static WaylandRegistry *wayland_registry(const LinuxShell *s) {
@@ -1240,8 +1240,28 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name) {
 }
 static const struct wl_registry_listener reg_l = { .global = reg_global, .global_remove = reg_remove };
 
-// The lowercase, dash-joined title as the window's app id.
+// An installed app can supply its desktop file basename on its window
+// thread. A localized title or a second window then keeps the same icon.
+static _Thread_local char desktop_id[256];
+
+uint64_t blood_linux_set_app_id(const uint8_t *id, uint64_t len) {
+    if (len >= sizeof desktop_id || (len && !id)) return 0u;
+    for (uint64_t i = 0; i < len; i++) {
+        uint8_t c = id[i];
+        if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+            !(c >= '0' && c <= '9') && c != '-' && c != '_' && c != '.') return 0u;
+    }
+    if (len) memcpy(desktop_id, id, len);
+    desktop_id[len] = 0;
+    return 1u;
+}
+
+// Without an explicit id, keep the lowercase, dash-joined opening title.
 static void app_id_of(const char *title, char *out, size_t cap) {
+    if (desktop_id[0]) {
+        snprintf(out, cap, "%s", desktop_id);
+        return;
+    }
     size_t o = 0;
     for (size_t i = 0; title[i] && o + 1 < cap; i++) {
         char c = title[i];

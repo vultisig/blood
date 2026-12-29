@@ -2917,6 +2917,7 @@ uint64_t blood_linux_clipboard_image(uint64_t host, uint8_t *out, uint64_t cap) 
     (void)host; (void)out; (void)cap; return 0uLL;
 }
 uint64_t blood_linux_open_with_desktop(const uint8_t *what, uint64_t len) { (void)what; (void)len; return 0uLL; }
+uint64_t blood_linux_set_app_id(const uint8_t *id, uint64_t len) { (void)id; (void)len; return 0uLL; }
 uint64_t blood_linux_set_symbols(const uint8_t *path, uint64_t len) { (void)path; (void)len; return 0uLL; }
 #endif
 

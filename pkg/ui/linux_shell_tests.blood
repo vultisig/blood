@@ -722,6 +722,39 @@ int main(void) {
     }
 }
 
+test "Linux Wayland windows share an explicit desktop id and otherwise use their titles" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+static void check(const char *title, const char *want) {
+    char id[256];
+    app_id_of(title, id, sizeof id);
+    assert(!strcmp(id, want));
+}
+
+int main(void) {
+    check("My Window", "my-window");
+    assert(blood_linux_set_app_id((const uint8_t *)"org.Test-1_ui", 13));
+    check("My Window", "org.Test-1_ui");
+    check("Hilfe", "org.Test-1_ui");
+    assert(!blood_linux_set_app_id(NULL, 1));
+    assert(!blood_linux_set_app_id((const uint8_t *)"a/b", 3));
+    assert(!blood_linux_set_app_id((const uint8_t *)"a\0b", 3));
+    uint8_t large[256];
+    memset(large, 'a', sizeof large);
+    assert(!blood_linux_set_app_id(large, sizeof large));
+    check("Another", "org.Test-1_ui");
+    assert(blood_linux_set_app_id(NULL, 0));
+    check("Help Window", "help-window");
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
 test "Linux fd watches wake Wayland and headless polls once, preserve overflow and isolate reused handles" {
     if std.os.target_os() != 0u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
