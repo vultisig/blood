@@ -215,9 +215,12 @@ UI_LINUX_INTERNAL uint32_t ui_linux_uri_paths(uint8_t *text, size_t len, UiSysSt
         uint8_t *line = text + at;
         size_t n = end - at;
         at = end + 1u;
-        if (n < 8u || strncasecmp((const char *)line, "file://", 7u) != 0) continue;
-        line += 7;
-        n -= 7u;
+        if (n < 6u || strncasecmp((const char *)line, "file:/", 6u) != 0) continue;
+        // RFC 8089 also allows file:/path. Keep its leading slash so that
+        // the authority below is empty and the path remains absolute.
+        size_t prefix = n >= 7u && line[6] == '/' ? 7u : 5u;
+        line += prefix;
+        n -= prefix;
         uint8_t *slash = memchr(line, '/', n);
         if (!slash) continue;
         size_t name = (size_t)(slash - line);

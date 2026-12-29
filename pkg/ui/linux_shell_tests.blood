@@ -755,6 +755,32 @@ int main(void) {
     }
 }
 
+test "Linux file drops accept local absolute paths with or without authority" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+
+int main(void) {
+    uint8_t uris[] = "file:/tmp/A%20B.jpg\r\nFILE://LOCALHOST/tmp/%C3%BC\nfile:///tmp/%23%3F\n"
+                     "file:relative\nfile://\nfile://other.invalid/file\nfile://localhost@remote.invalid/file\n"
+                     "https:///tmp/other\nfile:/bad%\nfile:/bad%00\nfile:/bad%g0\nfile:/\n";
+    UiSysStr paths[16];
+    uint32_t n = ui_linux_uri_paths(uris, sizeof uris - 1u, paths, 16);
+    assert(n == 4);
+    const char *expected[] = { "/tmp/A B.jpg", "/tmp/ü", "/tmp/#?", "/" };
+    for (uint32_t i = 0; i < n; i++) {
+        assert(paths[i].len == strlen(expected[i]));
+        assert(!memcmp(paths[i].ptr, expected[i], paths[i].len));
+    }
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
 test "Linux fd watches wake Wayland and headless polls once, preserve overflow and isolate reused handles" {
     if std.os.target_os() != 0u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
