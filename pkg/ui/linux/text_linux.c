@@ -662,6 +662,13 @@ static void emit_range(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const S
     }
 }
 
+static float line_origin(float x, float width, float advance, uint8_t align) {
+    uint8_t al = align & 0x03u;
+    if (al == 1 && advance < width) return x + (width - advance) * 0.5f;
+    if (al == 2 && advance < width) return x + (width - advance);
+    return x;
+}
+
 static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, const TextRun *tr) {
     float sc = t->scale;
     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
@@ -680,10 +687,7 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
         while (keep < n && w + shaped[keep].adv <= box_w - ell_adv) w += shaped[keep++].adv;
         tw = w + ell_adv;
     }
-    float ox = box_x;
-    uint8_t al = tr->align & 0x03u;
-    if (al == 1 && tw < box_w) ox += (box_w - tw) * 0.5f;
-    else if (al == 2 && tw < box_w) ox += box_w - tw;
+    float ox = line_origin(box_x, box_w, tw, tr->align);
     float base = ((tr->align & UI_RUN_TRIM_CAP) != 0u && f->cap_px > 0.0f)
         ? (tr->rect[1] * sc + (tr->rect[3] * sc + f->cap_px) * 0.5f)
         : (tr->rect[1] * sc + (tr->rect[3] * sc + f->ascent_px - f->descent_px) * 0.5f);
@@ -713,23 +717,25 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
         uint32_t start = 0;
         do {
             if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
-            float w = 0.0f;
+            float w = 0.0f, brk_w = 0.0f;
             uint32_t i = start, brk = UINT32_MAX;
             while (i < n) {
                 float a = shaped[i].adv;
                 bool space = s[p0 + shaped[i].cluster] == ' ';
                 if (w + a > box_w && i > start) {
                     // HostText.wrap consumes the first space if none in this run fit.
-                    if (space && brk != i - 1u) brk = i;
+                    if (space && brk != i - 1u) { brk = i; brk_w = w; }
                     break;
                 }
-                if (space) brk = i;
+                if (space) { brk = i; brk_w = w; }
                 w += a;
                 i++;
             }
             uint32_t end = i, next = i;
-            if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; }
-            emit_range(t, em, f, fb, shaped, start, end, box_x, base);
+            // Align the visible line without the discarded space or the next word.
+            if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; w = brk_w; }
+            float ox = line_origin(box_x, box_w, w, tr->align);
+            emit_range(t, em, f, fb, shaped, start, end, ox, base);
             lines++;
             base += pitch;
             start = next;

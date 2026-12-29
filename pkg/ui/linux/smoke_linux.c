@@ -491,11 +491,39 @@ static bool draws_every_instance(void) {
     return ok;
 }
 
+// A soft wrap can scan into the next word. Its first line must start
+// exactly where the same text starts alone or before an explicit break.
+static bool wrapped_alignment(void) {
+    UiText *t = ui_text_create(1.0f);
+    if (!t) return false;
+    static const char *const samples[] = { "AB", "AB\nWW", "AB WWWWWWWWWWWWWWW" };
+    bool ok = true;
+    for (uint8_t al = 0; al < 3 && ok; al++) {
+        float x = 0.0f;
+        for (unsigned i = 0; i < 3; i++) {
+            uint32_t len = (uint32_t)strlen(samples[i]);
+            TextRun r = run(10, 0, 96, i ? 120 : 24, 0, len, 16, 0);
+            r.align = al;
+            GlyphInst glyphs[32];
+            ClipRect clips[4];
+            uint32_t count = 0;
+            uint32_t n = ui_text_shape(t, &r, 1, (const uint8_t *)samples[i], len, false,
+                                      glyphs, 0, 32, clips, &count, 4, 0);
+            if (n < (i ? 4u : 2u)) { ok = false; break; }
+            if (!i) x = glyphs[0].pos[0];
+            else if (glyphs[0].pos[0] != x) { ok = false; break; }
+        }
+    }
+    ui_text_destroy(t);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--x11-origin")) return smoke_x11_origin();
     const char *png = NULL;
     for (int i = 1; i + 1 < argc; i++) if (strcmp(argv[i], "--headless-render") == 0) png = argv[i + 1];
     if (!png) { fprintf(stderr, "usage: smoke_linux --headless-render out.png [--frames N]\n"); return 2; }
+    if (!wrapped_alignment()) { fprintf(stderr, "smoke_linux: wrapped alignment failed\n"); return 2; }
     // Its window closes first: the PNG checked below is the one the main window writes.
     bool many_ok = draws_every_instance();
     printf("smoke_linux: many_instances=%s\n", many_ok ? "ok" : "FAILED");
