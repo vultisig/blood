@@ -694,8 +694,27 @@ static bool answer(UiLinuxA11y *a, DBusMessage *m, Who w, const char *i, const c
         int32_t all = chars(s);
         if (IS("GetText")) put_part(to, s, n[0], n[1]);
         else if (IS("GetStringAtOffset")) {
-            // A character by its own; every larger piece is the field.
-            int32_t from = u == 0u ? (n[0] < 0 ? 0 : n[0] > all ? all : n[0]) : 0, end = u == 0u ? (from < all ? from + 1 : all) : all;
+            int32_t from = 0, end = all;
+            if (u == 0u) {
+                from = n[0] < 0 ? 0 : n[0] > all ? all : n[0];
+                end = from < all ? from + 1 : all;
+            } else if (u == 3u || u == 4u) {
+                // AT-SPI line and paragraph granularity. Without layout
+                // information use explicit breaks. The terminator belongs
+                // to the previous line, including both scalars of CRLF.
+                const char *at = s;
+                int32_t next = 0;
+                while (*at) {
+                    bool stop = *at == '\n' || *at == '\r' || !strncmp(at, "\xE2\x80\xA9", 3u)
+                        || (u == 3u && !strncmp(at, "\xE2\x80\xA8", 3u));
+                    int32_t step = *at == '\r' && at[1] == '\n' ? 2 : 1;
+                    at = skip(at, step);
+                    next += step;
+                    if (!stop) continue;
+                    if (n[0] < next) { end = next; break; }
+                    from = next;
+                }
+            }
             put_part(to, s, from, end); put_i(to, from); put_i(to, end);
         } else if (IS("GetCharacterAtOffset")) {
             const uint8_t *c = (const uint8_t *)skip(s, n[0]);
