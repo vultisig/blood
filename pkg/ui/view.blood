@@ -2014,6 +2014,18 @@ fn is_input_handler_node(d: ui.engine.Decl, node: u64) -> bool {
     has_node_mark(d, node, .InputHandler)
 }
 
+@budget(max_heap_allocs: 0)
+fn has_editor_role(d: ui.engine.Decl, id: ui.Id) -> bool {
+    let .Some(node) = d.find(id) else { return false }
+    let at = mark_lower_bound(d, node)
+    while at < d.marks.len() && d.marks[at].node == node {
+        let m = d.marks[at]
+        if m.extra == ui.engine.MARK_ROLE && (m.aux0 == ui.engine.Role.TextField.raw().to_u32() || m.aux0 == ui.engine.Role.SecureField.raw().to_u32()) { return true }
+        at += 1u64
+    }
+    false
+}
+
 /// Whether `View.no_tab_stop` was said of `id`.
 @budget(max_heap_allocs: 0)
 fn is_no_tab_stop(d: ui.engine.Decl, id: ui.Id) -> bool {

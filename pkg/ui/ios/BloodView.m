@@ -813,7 +813,7 @@ uint64_t blood_ui_clipboard_forget(uint64_t h) {
     // While something is composed, the arrows and the rest are the keyboard's.
     if (!code || _marked) { [super pressesBegan:presses withEvent:event]; return; }
     UIKeyModifierFlags with = key.modifierFlags;
-    [self press:code mods:(with & UIKeyModifierCommand ? 1u : 0u) | (with & UIKeyModifierShift ? 2u : 0u)
+    [self press:code mods:(code == UI_KEY_TAB ? 32u : 0u) | (with & UIKeyModifierCommand ? 1u : 0u) | (with & UIKeyModifierShift ? 2u : 0u)
                           | (with & UIKeyModifierAlternate ? 4u : 0u) | (with & UIKeyModifierControl ? 8u : 0u)];
 }
 @end
