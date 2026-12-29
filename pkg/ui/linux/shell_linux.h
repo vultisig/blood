@@ -65,7 +65,10 @@
 // Keep PNG first so callers of the original PNG-only API never lose an offer.
 typedef enum { CLIP_TEXT, CLIP_PNG, CLIP_IMAGE } LinuxClipKind;
 static const char *const linux_clip_images[] = {
-    NULL, "image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"
+    NULL, "image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp",
+    // Freedesktop aliases, after all canonical types. X11 target atoms
+    // and Wayland offer strings preserve the spelling of MS.
+    "image/pjpeg", "image/x-bmp", "image/x-MS-bmp", "image/x-ms-bmp"
 };
 #define CLIP_IMAGE_COUNT (sizeof(linux_clip_images) / sizeof(linux_clip_images[0]) - 1u)
 

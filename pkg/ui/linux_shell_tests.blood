@@ -1796,6 +1796,12 @@ int main(void) {
     wl_clip_dd_selection(&cs, NULL, id);
     wl_clip_offer_ev(&cs, id, "image/svg+xml");
     assert(!cs.sel_image);
+    const char *aliases[] = { "image/pjpeg", "image/x-bmp", "image/x-MS-bmp", "image/x-ms-bmp" };
+    for (unsigned i = 0; i < 4; i++) {
+        cs.sel_image = 0;
+        wl_clip_offer_ev(&cs, id, aliases[i]);
+        assert(cs.sel_image && !strcmp(linux_clip_images[cs.sel_image], aliases[i]));
+    }
     wl_clip_offer_ev(&cs, id, "image/jpeg");
     assert(strcmp(linux_clip_images[cs.sel_image], "image/jpeg") == 0);
     wl_clip_offer_ev(&cs, id, "image/png");
