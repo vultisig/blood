@@ -12,6 +12,7 @@ enum { Tick = 1, Resize, Move, Down, Up, Scroll, Key };
 enum { Select = 256, Edges = 257, External = 265 };
 // ui.ios.REQ_*. The upper 24 bits are ui.ios.TYPING_*.
 enum { WantsFrame = 1, WantsKeyboard = 2, Dragging = 16, Back = 32 };
+enum { EventPaste = 266 }; // ui.ios.EV_PASTE
 enum { TypingNone = 0, TypingText = 1, TypingSecret = UI_IME_SECURE };
 
 static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
@@ -670,7 +671,9 @@ uint64_t blood_ui_clipboard_forget(uint64_t h) {
 - (void)paste:(id)sender {
     (void)sender;
     NSString *text = UIPasteboard.generalPasteboard.string;
-    if (text.length) [self insertText:text];
+    if (!text.length) return;
+    if (_typing == TypingSecret || _marked.length) { [self insertText:text]; return; }
+    [self type:text as:EventPaste mods:0 a:0 b:0];
 }
 
 - (BOOL)canPerformAction:(SEL)action withSender:(id)sender {

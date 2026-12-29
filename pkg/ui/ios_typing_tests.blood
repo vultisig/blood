@@ -2,7 +2,7 @@
 /// room that iOS takes. The Objective-C itself is compiled on macOS alone.
 namespace ui.ios_typing_tests
 
-priv struct Desk { store: ui.Secrets, name: ui.TextField, pw: ui.SecretText }
+priv struct Desk { store: ui.Secrets, name: ui.TextField, pw: ui.SecretText, pasted: bool = false }
 priv enum Said { Name { change: ui.FieldChange }, Pw { change: ui.FieldChange } }
 
 priv fn draw(s: Desk, mut v: ui.View<Said>) {
@@ -14,7 +14,7 @@ priv fn draw(s: Desk, mut v: ui.View<Said>) {
 
 priv fn on(mut s: Desk, move m: Said, move cmds: ui.Cmds<Said>) -> ui.Cmds<Said> {
     match move m {
-        .Name { change } => { let _ = s.name.apply_change(change) }
+        .Name { change } => { s.pasted = change.operation is .Paste; let _ = s.name.apply_change(change) }
         .Pw { change } => { let _ = s.pw.apply_change(change) }
     }
     move cmds
@@ -149,5 +149,18 @@ test "what an event copied is handed on once" {
         r.at.copied(0u64)
         assert r.at.window.secret_out is .None && r.at.window.secret_copy == .Refused
         r.s.store.close()
+    }
+}
+
+test "UIKit paste has its own edit operation and does not retain the pasted bytes" {
+    provide { ui.WindowHost } {
+        let r = rig()
+        r.focus("name")
+        r.type("a")
+        assert !r.s.pasted
+        r.at.window.clipboard = "prior"
+        r.send(ui.ios.EV_PASTE, 0u32, 0, 0, std.bytes.of_str("b"))
+        assert r.s.pasted && r.name() == "ab"
+        assert r.at.window.clipboard == "prior" && !r.at.window.clipboard_dirty
     }
 }

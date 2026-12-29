@@ -20,6 +20,8 @@ pub const EV_SELECT: u32 = ui.engine.EV_SELECT
 pub const EV_EDGES: u32 = 257u32
 /// `BloodView.post`: `a` and the payload are the app's own.
 pub const EV_EXTERNAL: u32 = 265u32
+/// Explicit UIKit paste, with the clipboard bytes supplied by the view.
+pub const EV_PASTE: u32 = 266u32
 /// `BloodView` sends Escape for a swipe from the left edge, and for VoiceOver's, while a page or a layer can close.
 pub const REQ_BACK: u32 = 32u32
 
@@ -575,6 +577,14 @@ pub fn route_text_with<A, Msg: std.Clone + std.Storable>(
     draw: |A, mut ui.View<Msg>| -> () from { draw },
     on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
 ) {
+    if ev.kind == EV_PASTE {
+        // Use the same focused-field edit as Cmd-V without retaining the incoming clipboard.
+        let prior = std.mem.replace(mut w.clipboard, ui.field_decode(text, text.len()))
+        w.input_with(mut app, .Key { key: .Char { ch: 118 }, mods: ui.Mods { cmd: true } }, draw, on)
+        std.text.zeroize(mut w.clipboard)
+        w.clipboard = move prior
+        return
+    }
     if ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT {
         let said = ui.field_decode(text, text.len())
         if ev.ime_input(move said) is .Some(put) { w.input_with(mut app, put, draw, on) }
