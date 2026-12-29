@@ -3174,6 +3174,9 @@ test "X11 and Linux key repeat classification helpers match UI_MOD_REPEAT contra
 #include <stdint.h>
 #include <stdio.h>
 #include "pkg/ui/ui_host_abi.h"
+#include <pthread.h>
+#define XKB_KEY_Menu 0xff67u
+#define push_locked push
 
 #define UI_LINUX_INTERNAL static
 #define MOD_PRIMARY 1u
@@ -3202,6 +3205,7 @@ struct xkb_state {
 
 typedef struct LinuxShell {
     struct xkb_state *xkb_st;
+    pthread_mutex_t mu;
 } LinuxShell;
 
 static xkb_keysym_t xkb_state_key_get_one_sym(struct xkb_state *st, uint32_t key) {
@@ -3246,7 +3250,7 @@ int main(void) {
     if (linux_key_event_mods(MOD_SHIFT, true) != (MOD_SHIFT | UI_MOD_REPEAT)) return 2;
     if (linux_key_event_mods(MOD_PRIMARY, true) != (MOD_PRIMARY | UI_MOD_REPEAT)) return 3;
 
-    LinuxShell s = { 0 };
+    LinuxShell s = { .mu = PTHREAD_MUTEX_INITIALIZER };
     key_down_repeat(&s, 38u, true);
     if (g_event_count != 0) return 4;
     key_down(&s, 38u);
@@ -3299,6 +3303,13 @@ int main(void) {
     key_down(&s, 95u);
     key_down_repeat(&s, 95u, true);
     if (g_event_count != 0 || g_fs_toggles != 1) return 15;
+
+    reset_events();
+    set_key(&st, XKB_KEY_Menu, 0u, 0u);
+    key_down(&s, 135u);
+    key_down_repeat(&s, 135u, true);
+    if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].a != UI_KEY_F10 || g_events[0].mods != MOD_SHIFT) return 16;
+    pthread_mutex_destroy(&s.mu);
 
     // X11: same detail+time release->press repeats, and consuming the press clears has_rel.
     bool has_rel = false;
@@ -3357,7 +3368,7 @@ int main(void) {
 }
 "##)
         std.sys.write_text(cpath, c_src)?
-        let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", cpath, "-o", exe.clone()]
+        let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-pthread", "-I.", cpath, "-o", exe.clone()]
         let built = run(argv)?
         assert built.status is std.sys.Exit.Code { code: 0 }
         let ran = run([exe])?
@@ -7073,6 +7084,9 @@ int main(void) {
         let ksrc: str = r##"#include <stdbool.h>
 #include <stdint.h>
 #include "pkg/ui/ui_host_abi.h"
+#include <pthread.h>
+#define XKB_KEY_Menu 0xff67u
+#define push_locked push
 #define UI_LINUX_INTERNAL static
 #define MOD_PRIMARY 1u
 #define MOD_SHIFT 2u
@@ -7091,7 +7105,7 @@ typedef uint32_t xkb_keysym_t;
 #define XKB_KEY_Left 0xFF51u
 #define XKB_KEY_space 0x20u
 struct xkb_state { uint32_t mods; };
-typedef struct LinuxShell { struct xkb_state *xkb_st; } LinuxShell;
+typedef struct LinuxShell { struct xkb_state *xkb_st; pthread_mutex_t mu; } LinuxShell;
 static uint32_t xkb_mods(struct xkb_state *st) { return st ? st->mods : 0u; }
 static uint32_t linux_key_event_mods(uint32_t m, bool r) { return r ? (m | MOD_REPEAT) : m; }
 static uint64_t mono_ns(void) { return 1uLL; }
@@ -7108,7 +7122,7 @@ static void push(LinuxShell *s, HostEvent ev) { (void)s; if (g_n < 16) g_ev[g_n+
         ksrc.push(r##"
 int main(void) {
     struct xkb_state st = { 0u };
-    LinuxShell s = { &st };
+    LinuxShell s = { .xkb_st = &st, .mu = PTHREAD_MUTEX_INITIALIZER };
     key_down_sym_repeat(&s, 0xE9u, 0xE9u, false);
     key_down_sym_repeat(&s, 0x10065E5u, 0x65E5u, false);
     key_down_sym_repeat(&s, 0x101F600u, 0x1F600u, false);
@@ -7146,11 +7160,15 @@ int main(void) {
     key_down_sym_repeat(&s, 'a', 'a', true);
     if (g_n != 8 || g_ev[6].kind != EV_KEY || g_ev[6].a != 0xF702 || g_ev[6].mods != MOD_REPEAT) return 11;
     if (g_ev[7].kind != EV_TEXT || g_ev[7].b != 'a' || g_ev[7].mods != MOD_REPEAT) return 12;
+    key_down_sym_repeat(&s, XKB_KEY_Menu, 0, false);
+    key_down_sym_repeat(&s, XKB_KEY_Menu, 0, true);
+    if (g_n != 9 || g_ev[8].kind != EV_KEY || g_ev[8].a != UI_KEY_F10 || g_ev[8].mods != MOD_SHIFT) return 13;
+    pthread_mutex_destroy(&s.mu);
     return 0;
 }
 "##)
         std.sys.write_text(kpath, ksrc)?
-        let kb = run([cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", kpath, "-o", kbin.clone()])?
+        let kb = run([cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-pthread", "-I.", kpath, "-o", kbin.clone()])?
         assert kb.status is std.sys.Exit.Code { code: 0 }
         let kr = run([kbin])?
         assert kr.status is std.sys.Exit.Code { code: 0 }
