@@ -2510,11 +2510,11 @@ void blood_ui_wait(uint64_t wait_ms) {
 
 #ifndef UI_LINUX_SHELL_UNITY
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
-UI_LINUX_INTERNAL uint64_t wayland_clipboard_read_kind(LinuxShell *s, uint8_t *out, uint64_t cap, bool png);
+UI_LINUX_INTERNAL uint64_t wayland_clipboard_read_kind(LinuxShell *s, uint8_t *out, uint64_t cap, LinuxClipKind kind);
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len, bool secret);
 UI_LINUX_INTERNAL bool wayland_clip_has_secret(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
-UI_LINUX_INTERNAL uint64_t x11_clipboard_read_kind(LinuxShell *s, uint8_t *out, uint64_t cap, bool png);
+UI_LINUX_INTERNAL uint64_t x11_clipboard_read_kind(LinuxShell *s, uint8_t *out, uint64_t cap, LinuxClipKind kind);
 UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len, bool secret);
 UI_LINUX_INTERNAL bool x11_clip_has_secret(LinuxShell *s);
 #endif
@@ -2532,16 +2532,30 @@ uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
 
 // Scan asks for an image only after text was unavailable. A single bounded copy keeps
 // binary data out of the pending text buffer used by ordinary clipboard reads.
-uint64_t blood_linux_clipboard_png(uint64_t host, uint8_t *out, uint64_t cap) {
+static uint64_t linux_clip_image(uint64_t host, uint8_t *out, uint64_t cap, LinuxClipKind kind) {
     BORROW_SHELL(s, host);
     if (!s || s->dead || !out || cap < 8uLL) return 0uLL;
     uint64_t n = 0uLL;
-    if (s->kind == UI_SURFACE_WAYLAND) n = wayland_clipboard_read_kind(s, out, cap, true);
-    if (s->kind == UI_SURFACE_XCB) n = x11_clipboard_read_kind(s, out, cap, true);
+    if (s->kind == UI_SURFACE_WAYLAND) n = wayland_clipboard_read_kind(s, out, cap, kind);
+    if (s->kind == UI_SURFACE_XCB) n = x11_clipboard_read_kind(s, out, cap, kind);
     static const uint8_t signature[] = { 137, 80, 78, 71, 13, 10, 26, 10 };
     if (n >= sizeof(signature) && memcmp(out, signature, sizeof(signature)) == 0) return n;
+    // Filter unrelated selections here. Full decoding and dimension limits belong to Blood.
+    if (kind == CLIP_IMAGE && n >= 12uLL &&
+        ((out[0] == 0xffu && out[1] == 0xd8u && out[2] == 0xffu) ||
+         (memcmp(out, "RIFF", 4) == 0 && memcmp(out + 8, "WEBP", 4) == 0) ||
+         memcmp(out, "GIF87a", 6) == 0 || memcmp(out, "GIF89a", 6) == 0 ||
+         memcmp(out, "BM", 2) == 0)) return n;
     if (n > 0uLL) ui_linux_wipe(out, (size_t)n);
     return 0uLL;
+}
+
+uint64_t blood_linux_clipboard_png(uint64_t host, uint8_t *out, uint64_t cap) {
+    return linux_clip_image(host, out, cap, CLIP_PNG);
+}
+
+uint64_t blood_linux_clipboard_image(uint64_t host, uint8_t *out, uint64_t cap) {
+    return linux_clip_image(host, out, cap, CLIP_IMAGE);
 }
 
 static uint64_t linux_clip_write(LinuxShell *s, const uint8_t *text, uint64_t len, bool secret) {
@@ -2885,6 +2899,9 @@ uint64_t blood_linux_started_again(const uint8_t *link, uint64_t len, const uint
     return 0uLL;
 }
 uint64_t blood_linux_clipboard_png(uint64_t host, uint8_t *out, uint64_t cap) {
+    (void)host; (void)out; (void)cap; return 0uLL;
+}
+uint64_t blood_linux_clipboard_image(uint64_t host, uint8_t *out, uint64_t cap) {
     (void)host; (void)out; (void)cap; return 0uLL;
 }
 uint64_t blood_linux_open_with_desktop(const uint8_t *what, uint64_t len) { (void)what; (void)len; return 0uLL; }

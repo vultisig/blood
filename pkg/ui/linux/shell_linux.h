@@ -61,6 +61,14 @@
 #  define UI_LINUX_INTERNAL
 #endif
 
+// Same priority for a Wayland offer and a sequence of X11 selection requests.
+// Keep PNG first so callers of the original PNG-only API never lose an offer.
+typedef enum { CLIP_TEXT, CLIP_PNG, CLIP_IMAGE } LinuxClipKind;
+static const char *const linux_clip_images[] = {
+    NULL, "image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"
+};
+#define CLIP_IMAGE_COUNT (sizeof(linux_clip_images) / sizeof(linux_clip_images[0]) - 1u)
+
 #define INBOX_CAP   256u
 #define BENCH_MAX   512u
 #define MAX_OUTPUTS 8u

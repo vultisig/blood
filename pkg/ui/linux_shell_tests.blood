@@ -1564,26 +1564,33 @@ int main(void) {
     }
 }
 
-test "Linux clipboard PNG offers coexist with text and expire on a new selection" {
+test "Linux clipboard image offers coexist with text and expire on a new selection" {
     if std.os.target_os() != 0u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
 #include <assert.h>
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
 int main(void) {
     WlClipState cs = {0};
     // The synthetic offer is only an identity. Never call Wayland with it.
     struct wl_data_offer *id = (struct wl_data_offer *)&cs;
     cs.pending_offers[0].offer = id;
+    wl_clip_offer_ev(&cs, id, "image/jpeg");
     wl_clip_offer_ev(&cs, id, "image/png");
+    wl_clip_offer_ev(&cs, id, "image/gif");
     wl_clip_offer_ev(&cs, id, "text/plain");
     wl_clip_dd_selection(&cs, NULL, id);
-    assert(cs.sel_png && strcmp(cs.sel_mime, "text/plain") == 0);
+    assert(cs.sel_image == 1u && strcmp(cs.sel_mime, "text/plain") == 0);
     cs.sel_offer = NULL;
     wl_clip_dd_selection(&cs, NULL, NULL);
-    assert(!cs.sel_png && !cs.sel_mime[0]);
+    assert(!cs.sel_image && !cs.sel_mime[0]);
     wl_clip_dd_selection(&cs, NULL, id);
+    wl_clip_offer_ev(&cs, id, "image/svg+xml");
+    assert(!cs.sel_image);
+    wl_clip_offer_ev(&cs, id, "image/jpeg");
+    assert(strcmp(linux_clip_images[cs.sel_image], "image/jpeg") == 0);
     wl_clip_offer_ev(&cs, id, "image/png");
-    assert(cs.sel_png && !cs.sel_mime[0]);
+    assert(cs.sel_image == 1u && !cs.sel_mime[0]);
     return 0;
 }
 "##

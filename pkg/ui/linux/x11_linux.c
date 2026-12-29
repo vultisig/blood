@@ -180,6 +180,7 @@ typedef struct X11ClipState {
     bool              read_ok;
     bool              read_incr;
     xcb_atom_t        read_target;
+    xcb_atom_t        read_type;
     uint8_t          *read_buf;
     size_t            read_len;
     size_t            read_cap;
@@ -189,7 +190,7 @@ static pthread_mutex_t g_x11_clip_mu = PTHREAD_MUTEX_INITIALIZER;
 static X11ClipState    g_x11_clip[UI_MAX_WINDOWS];
 
 UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
-UI_LINUX_INTERNAL uint64_t x11_clipboard_read_kind(LinuxShell *s, uint8_t *out, uint64_t cap, bool png);
+UI_LINUX_INTERNAL uint64_t x11_clipboard_read_kind(LinuxShell *s, uint8_t *out, uint64_t cap, LinuxClipKind kind);
 UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len, bool secret);
 
 static X11ClipState *x11_clip_find(const LinuxShell *s) {
@@ -301,7 +302,11 @@ static void x11_clip_read_prop(LinuxShell *s, X11ClipState *cs, xcb_atom_t prop)
         cs->read_ok = true;
         return;
     }
-    bool ok = (r->bytes_after == 0u) && x11_clip_append(cs, (const uint8_t *)xcb_get_property_value(r), (size_t)vlen);
+    // Finish a bounded INCR transfer before deciding what its type means.
+    // Reusing the same property halfway through would mix two requests.
+    if (cs->read_type == XCB_ATOM_NONE) cs->read_type = r->type;
+    bool ok = r->type == cs->read_type && r->bytes_after == 0u &&
+              x11_clip_append(cs, (const uint8_t *)xcb_get_property_value(r), (size_t)vlen);
     if (vlen > 0) ui_linux_wipe(xcb_get_property_value(r), (size_t)vlen);
     free(r);
     if (!ok) {
@@ -1643,19 +1648,20 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *tex
 }
 
 UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap) {
-    return x11_clipboard_read_kind(s, out, cap, false);
+    return x11_clipboard_read_kind(s, out, cap, CLIP_TEXT);
 }
 
-UI_LINUX_INTERNAL uint64_t x11_clipboard_read_kind(LinuxShell *s, uint8_t *out, uint64_t cap, bool png) {
-    if (png && (!out || cap == 0uLL)) return 0uLL;
+UI_LINUX_INTERNAL uint64_t x11_clipboard_read_kind(LinuxShell *s, uint8_t *out, uint64_t cap, LinuxClipKind kind) {
+    bool image = kind != CLIP_TEXT;
+    if (image && (!out || cap == 0uLL)) return 0uLL;
     if (!s || !s->xcb || !s->xwin) return 0uLL;
     if (xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
     X11ClipState *cs = x11_clip_find(s);
     if (!cs || cs->reading) return 0uLL;
     pump_x11(s);
     if (s->dead || xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
-    if (cs->owns_sel) return png ? 0uLL : x11_clip_copy_out(cs->buf, cs->len, out, cap);
-    if (!png && out && cap > 0uLL && cs->pend && cs->pend_len > 0u) {
+    if (cs->owns_sel) return image ? 0uLL : x11_clip_copy_out(cs->buf, cs->len, out, cap);
+    if (!image && out && cap > 0uLL && cs->pend && cs->pend_len > 0u) {
         bool fresh = (mono_ns() - cs->pend_ns) <= X11_CLIP_PEND_TTL_NS;
         uint64_t ret = fresh ? x11_clip_copy_out(cs->pend, cs->pend_len, out, cap) : 0uLL;
         x11_clip_clear_pend(cs);
@@ -1664,16 +1670,16 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read_kind(LinuxShell *s, uint8_t *out, 
         x11_clip_clear_pend(cs);
     }
     if (cs->atom_clipboard == XCB_ATOM_NONE || cs->atom_prop == XCB_ATOM_NONE) {
-        return !png && cs->has_local ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
+        return !image && cs->has_local ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
     }
     xcb_get_selection_owner_reply_t *own = xcb_get_selection_owner_reply(
         s->xcb, xcb_get_selection_owner(s->xcb, cs->atom_clipboard), NULL
     );
     xcb_window_t owner_win = own ? own->owner : XCB_WINDOW_NONE;
     free(own);
-    if (owner_win == s->xwin) return png ? 0uLL : x11_clip_copy_out(cs->buf, cs->len, out, cap);
+    if (owner_win == s->xwin) return image ? 0uLL : x11_clip_copy_out(cs->buf, cs->len, out, cap);
     if (owner_win == XCB_WINDOW_NONE) {
-        return !png && cs->has_local ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
+        return !image && cs->has_local ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
     }
     // Another client owns CLIPBOARD; discard any local fallback so stale text is never pasted.
     if (cs->has_local) {
@@ -1682,13 +1688,14 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read_kind(LinuxShell *s, uint8_t *out, 
         cs->secret = false;
     }
     xcb_atom_t targets[3] = { cs->atom_utf8, cs->atom_text_plain_utf8, XCB_ATOM_STRING };
-    if (png) {
-        targets[0] = intern(s->xcb, "image/png");
-        if (targets[0] == XCB_ATOM_NONE) return 0uLL;
-    }
+    uint32_t count = kind == CLIP_IMAGE ? CLIP_IMAGE_COUNT : (image ? 1u : 3u);
     int xfd = xcb_get_file_descriptor(s->xcb);
-    for (uint32_t ti = 0u; ti < (png ? 1u : 3u); ti++) {
-        xcb_atom_t tgt = targets[ti];
+    // All image targets share one deadline. Extend for INCR progress only.
+    uint64_t image_start = image ? mono_ns() : 0uLL;
+    cs->read_ok = false;
+    for (uint32_t ti = 0u; ti < count; ti++) {
+        if (image && mono_ns() >= image_start + X11_CLIP_TIMEOUT_NS) break;
+        xcb_atom_t tgt = image ? intern(s->xcb, linux_clip_images[ti + 1u]) : targets[ti];
         if (tgt == XCB_ATOM_NONE) continue;
         xcb_delete_property(s->xcb, s->xwin, cs->atom_prop);
         ui_linux_wipe_free(&cs->read_buf, &cs->read_len);
@@ -1698,9 +1705,10 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read_kind(LinuxShell *s, uint8_t *out, 
         cs->read_ok = false;
         cs->read_incr = false;
         cs->read_target = tgt;
+        cs->read_type = XCB_ATOM_NONE;
         xcb_convert_selection(s->xcb, s->xwin, cs->atom_clipboard, tgt, cs->atom_prop, XCB_CURRENT_TIME);
         xcb_flush(s->xcb);
-        uint64_t start_ns = mono_ns();
+        uint64_t start_ns = image ? image_start : mono_ns();
         uint64_t deadline = start_ns + X11_CLIP_TIMEOUT_NS;
         uint64_t hard_end = start_ns + X11_CLIP_HARD_TIMEOUT_NS;
         size_t last_len = 0u;
@@ -1728,8 +1736,19 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read_kind(LinuxShell *s, uint8_t *out, 
             }
         }
         cs->reading = false;
-        if (cs->read_ok) break;
-        if (!cs->read_done) break; // Timed out; avoid compounding waits across targets.
+        if (cs->read_ok) {
+            // Owners such as xclip may return their sole format for *any* request.
+            // Never pass image bytes to a text field, or arbitrary data to Scan.
+            if (!image) cs->read_ok = x11_clip_is_text_target(cs, cs->read_type);
+            else if (cs->read_type != tgt) {
+                cs->read_ok = false;
+                for (uint32_t i = 1u; i <= count; i++) {
+                    if (cs->read_type == intern(s->xcb, linux_clip_images[i])) { cs->read_ok = true; break; }
+                }
+            }
+            break;
+        }
+        if (!cs->read_done || cs->read_incr) break; // Timed out; avoid compounding waits across targets.
     }
     uint8_t *got = cs->read_buf;
     size_t got_len = cs->read_len;
