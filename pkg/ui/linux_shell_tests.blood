@@ -4694,7 +4694,7 @@ static void sent(uint32_t kind, int32_t value) {
 static void typed(int32_t ch) { sent(EV_TEXT, ch); none(); }
 
 static struct xkb_keymap *layout(const char *variant) {
-    struct xkb_rule_names names = { .rules = "evdev", .model = "pc105", .layout = "us", .variant = variant, .options = "compose:menu" };
+    struct xkb_rule_names names = { .rules = "evdev", .model = "pc105", .layout = "us", .variant = variant ? variant : "", .options = variant ? "compose:menu" : "" };
     struct xkb_keymap *map = xkb_keymap_new_from_names(s.xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
     assert(map);
     return map;
@@ -4737,6 +4737,25 @@ static void focus(bool on) {
 
 static void sequences(void) {
     focus(true);
+    // The default Menu key invokes the same command as Shift+F10 once.
+    // The compose:menu keymap below must retain its local Compose behavior.
+    load(NULL);
+    press(MENU);
+    sent(EV_KEY, UI_KEY_F10);
+    assert(s.inbox[(s.head + INBOX_CAP - 1u) % INBOX_CAP].mods == MOD_SHIFT);
+    key(MENU, true); none();
+    for (uint16_t m = 1; m <= 64; m *= 2) {
+        if (m != 1 && m != 4 && m != 8 && m != 64) continue;
+        hold(m); press(MENU); none(); hold(0);
+    }
+#if UI_LINUX_HAS_TEXT_INPUT
+    s.ime_preedit_len = 1u;
+    press(MENU); none();
+    s.ime_preedit_len = 0u;
+    s.ti_pending_preedit = true;
+    press(MENU); none();
+    s.ti_pending_preedit = false;
+#endif
     load("intl");
     press(E); typed('e');
     press(APOSTROPHE); none();

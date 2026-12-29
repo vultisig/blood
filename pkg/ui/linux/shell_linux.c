@@ -684,6 +684,20 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     // and nowhere else. Holding them must not toggle the window again
     // or queue another quit when the key starts repeating.
     bool primary = (mods & MOD_PRIMARY) != 0;
+    // Resolve the physical Menu key after Compose. X11 and Wayland both
+    // use a press-only EV_KEY, matching the desktop Shift+F10 binding.
+    if (sym == XKB_KEY_Menu && mods == 0u) {
+        if (is_repeat) return;
+        pthread_mutex_lock(&s->mu);
+#if UI_LINUX_HAS_TEXT_INPUT
+        if (s->ime_preedit_len == 0u && !s->ti_pending_preedit)
+#endif
+        {
+            (void)push_locked(s, (HostEvent){ .kind = EV_KEY, .mods = MOD_SHIFT, .a = UI_KEY_F10, .t_ns = ts });
+        }
+        pthread_mutex_unlock(&s->mu);
+        return;
+    }
     if (primary && (mods & MOD_SUPER) == 0 && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
         if (!is_repeat) push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = ts });
     } else if ((sym == XKB_KEY_F11 && mods == 0u) || ((mods & (MOD_PRIMARY | MOD_SUPER)) == (MOD_PRIMARY | MOD_SUPER) && (sym == XKB_KEY_f || sym == XKB_KEY_F))) {
