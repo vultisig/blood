@@ -1615,6 +1615,11 @@ test "Linux font metrics and clipboard ABI: FreeType metrics + Wayland/X11 selec
         assert stubs.contains("blood_ui_clipboard_read(") && stubs.contains("blood_ui_clipboard_write(")
         assert wl.contains("wl_data_device_manager_interface") && wl.contains("wl_data_source_offer(") && wl.contains("wl_data_offer_receive(")
         assert x11.contains("\"CLIPBOARD\"") && x11.contains("XCB_SELECTION_REQUEST") && x11.contains("\"INCR\"")
+        // Rejected image types consume the same startup budget. Text and INCR retain their shorter timeout.
+        assert x11.contains("if (image && mono_ns() >= image_start + X11_CLIP_IMAGE_FIRST_NS) break;")
+        assert x11.contains("start_ns = image ? image_start : mono_ns()")
+        assert x11.contains("start_ns + (image ? X11_CLIP_IMAGE_FIRST_NS : X11_CLIP_TIMEOUT_NS)")
+        assert x11.contains("ext = now + X11_CLIP_TIMEOUT_NS") && x11.contains("hard_end = start_ns + X11_CLIP_HARD_TIMEOUT_NS")
     }
 
     if std.os.target_os() != 0u8 { return }

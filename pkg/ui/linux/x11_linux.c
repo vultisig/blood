@@ -154,6 +154,7 @@ UI_LINUX_INTERNAL bool x11_set_panel_origin(LinuxShell *s, float x, float y) {
 
 #define X11_CLIP_MAX             (4u * 1024u * 1024u)
 #define X11_CLIP_TIMEOUT_NS      100000000uLL
+#define X11_CLIP_IMAGE_FIRST_NS  200000000uLL
 #define X11_CLIP_HARD_TIMEOUT_NS 500000000uLL
 #define X11_CLIP_PEND_TTL_NS     1000000000uLL
 
@@ -1690,11 +1691,13 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read_kind(LinuxShell *s, uint8_t *out, 
     xcb_atom_t targets[3] = { cs->atom_utf8, cs->atom_text_plain_utf8, XCB_ATOM_STRING };
     uint32_t count = kind == CLIP_IMAGE ? CLIP_IMAGE_COUNT : (image ? 1u : 3u);
     int xfd = xcb_get_file_descriptor(s->xcb);
-    // All image targets share one deadline. Extend for INCR progress only.
+    // A provider may first reject several targets or need time to encode.
+    // Share the image startup allowance across all requests. An INCR
+    // response starts the normal 100 ms progress rule.
     uint64_t image_start = image ? mono_ns() : 0uLL;
     cs->read_ok = false;
     for (uint32_t ti = 0u; ti < count; ti++) {
-        if (image && mono_ns() >= image_start + X11_CLIP_TIMEOUT_NS) break;
+        if (image && mono_ns() >= image_start + X11_CLIP_IMAGE_FIRST_NS) break;
         xcb_atom_t tgt = image ? intern(s->xcb, linux_clip_images[ti + 1u]) : targets[ti];
         if (tgt == XCB_ATOM_NONE) continue;
         xcb_delete_property(s->xcb, s->xwin, cs->atom_prop);
@@ -1709,7 +1712,7 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read_kind(LinuxShell *s, uint8_t *out, 
         xcb_convert_selection(s->xcb, s->xwin, cs->atom_clipboard, tgt, cs->atom_prop, XCB_CURRENT_TIME);
         xcb_flush(s->xcb);
         uint64_t start_ns = image ? image_start : mono_ns();
-        uint64_t deadline = start_ns + X11_CLIP_TIMEOUT_NS;
+        uint64_t deadline = start_ns + (image ? X11_CLIP_IMAGE_FIRST_NS : X11_CLIP_TIMEOUT_NS);
         uint64_t hard_end = start_ns + X11_CLIP_HARD_TIMEOUT_NS;
         size_t last_len = 0u;
         bool last_incr = false;
