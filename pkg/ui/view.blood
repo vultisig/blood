@@ -2020,6 +2020,20 @@ fn is_no_tab_stop(d: ui.engine.Decl, id: ui.Id) -> bool {
     false
 }
 
+/// A clipped item may have no entry in the visible accessibility tree.
+/// Read the last declared role, just as the semantics pass does.
+@budget(max_heap_allocs: 0)
+fn is_menu_item(d: ui.engine.Decl, id: ui.Id) -> bool {
+    let .Some(node) = d.find(id) else { return false }
+    let at = mark_lower_bound(d, node)
+    let menu = false
+    while at < d.marks.len() && d.marks[at].node == node {
+        if d.marks[at].extra == MARK_ROLE { menu = d.marks[at].aux0 == ui.engine.Role.MenuItem.raw().to_u32() }
+        at += 1u64
+    }
+    menu
+}
+
 /// Inserts `m` into `d.marks` preserving non-decreasing `node` preorder (O(1) fast path when
 /// appending at the back, keeping declaration order among marks on the same `node`).
 pub fn insert_mark_sorted(mut d: ui.engine.Decl, m: ui.engine.Mark) {
