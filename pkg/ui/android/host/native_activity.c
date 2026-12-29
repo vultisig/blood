@@ -1960,6 +1960,10 @@ static int blood_android_handle_key(BloodAndroidHost *host, const AInputEvent *e
         case AKEYCODE_DPAD_DOWN:    wire_key = UI_KEY_DOWN; break;
         case AKEYCODE_DPAD_LEFT:    wire_key = UI_KEY_LEFT; break;
         case AKEYCODE_DPAD_RIGHT:   wire_key = UI_KEY_RIGHT; break;
+        case AKEYCODE_MOVE_HOME:    wire_key = UI_KEY_HOME; break;
+        case AKEYCODE_MOVE_END:     wire_key = UI_KEY_END; break;
+        case AKEYCODE_PAGE_UP:      wire_key = UI_KEY_PAGE_UP; break;
+        case AKEYCODE_PAGE_DOWN:    wire_key = UI_KEY_PAGE_DOWN; break;
         case AKEYCODE_BACK:         return blood_android_handle_back(host, ev, true);
         default:
             // Leave system keys (Home, Volume, etc.) unhandled for Android.

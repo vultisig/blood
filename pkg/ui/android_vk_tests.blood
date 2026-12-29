@@ -181,6 +181,10 @@ int64_t AMotionEvent_getEventTime(const AInputEvent *motion_event);
 #define AKEYCODE_BUTTON_A 96
 #define AKEYCODE_ESCAPE 111
 #define AKEYCODE_HOME 3
+#define AKEYCODE_MOVE_HOME 122
+#define AKEYCODE_MOVE_END 123
+#define AKEYCODE_PAGE_UP 92
+#define AKEYCODE_PAGE_DOWN 93
 #define AKEYCODE_NUMPAD_ENTER 160
 #define AKEYCODE_GRAVE 68
 #define AKEYCODE_MINUS 69
@@ -2678,12 +2682,21 @@ int main(void) {
             CHECK(g_mock_last_key_mods == UI_MOD_SHIFT, 27);
             CHECK(g_mock_last_finish_handled == 1, 27);
         }
-        mock_send_key(&queue, AKEYCODE_DPAD_DOWN, AKEY_EVENT_ACTION_DOWN, 0, 0);
-        CHECK(g_mock_last_key == UI_KEY_DOWN && g_mock_last_key_mods == 0u, 27);
-        mock_send_key_repeat(&queue, AKEYCODE_DPAD_DOWN, 1);
-        CHECK(g_mock_last_key == UI_KEY_DOWN && g_mock_last_key_mods == UI_MOD_REPEAT, 27);
-        mock_send_key(&queue, AKEYCODE_DPAD_DOWN, AKEY_EVENT_ACTION_UP, 0, 0);
-        CHECK(g_mock_last_key == UI_KEY_DOWN && g_mock_last_key_mods == 0u, 27);
+        static const struct { int32_t code; int32_t key; } navigation[] = {
+            { AKEYCODE_DPAD_DOWN, UI_KEY_DOWN },
+            { AKEYCODE_MOVE_HOME, UI_KEY_HOME }, { AKEYCODE_MOVE_END, UI_KEY_END },
+            { AKEYCODE_PAGE_UP, UI_KEY_PAGE_UP }, { AKEYCODE_PAGE_DOWN, UI_KEY_PAGE_DOWN },
+        };
+        for (size_t i = 0; i < sizeof(navigation) / sizeof(navigation[0]); i++) {
+            int ups = g_mock_event_kind_counts[BLOOD_ANDROID_EV_KEY_UP];
+            mock_send_key(&queue, navigation[i].code, AKEY_EVENT_ACTION_DOWN, 0, 0);
+            CHECK(g_mock_last_key == navigation[i].key && g_mock_last_key_mods == 0u, 27);
+            mock_send_key_repeat(&queue, navigation[i].code, 1);
+            CHECK(g_mock_last_key == navigation[i].key && g_mock_last_key_mods == UI_MOD_REPEAT, 27);
+            mock_send_key(&queue, navigation[i].code, AKEY_EVENT_ACTION_UP, 0, 0);
+            CHECK(g_mock_event_kind_counts[BLOOD_ANDROID_EV_KEY_UP] == ups + 1, 27);
+            CHECK(g_mock_last_key == navigation[i].key && g_mock_last_key_mods == 0u, 27);
+        }
         g_mock_callbacks.onDestroy(&g_mock_activity);
     }
 

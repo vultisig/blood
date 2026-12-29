@@ -1017,6 +1017,11 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             case KeyEvent.KEYCODE_DPAD_DOWN: key = 63233; break;
             case KeyEvent.KEYCODE_DPAD_LEFT: key = 63234; break;
             case KeyEvent.KEYCODE_DPAD_RIGHT: key = 63235; break;
+            // Keyboard Home is distinct from Android's system Home.
+            case KeyEvent.KEYCODE_MOVE_HOME: key = 63273; break;
+            case KeyEvent.KEYCODE_MOVE_END: key = 63275; break;
+            case KeyEvent.KEYCODE_PAGE_UP: key = 63276; break;
+            case KeyEvent.KEYCODE_PAGE_DOWN: key = 63277; break;
             case KeyEvent.KEYCODE_DEL: key = 127; break;
             default:
                 if (typing != 0 && (code == KeyEvent.KEYCODE_PASTE || (code == KeyEvent.KEYCODE_V && e.isCtrlPressed()))) {
