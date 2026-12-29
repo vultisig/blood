@@ -4589,6 +4589,21 @@ static void sequences(void) {
     press(E); typed('e');
     assert(ui_host_table_release(&g_shells, host, NULL) == &s);
 
+    // Motion and secondary clicks do not break Compose. A primary click can
+    // switch fields before the next caret update, even in the same poll.
+    press(APOSTROPHE);
+    push_point(&s, EV_MOVE, 0u, 12.0, 4.0); sent(EV_MOVE, 64);
+    push_point(&s, EV_DOWN, UI_BUTTON_RIGHT << UI_BUTTON_SHIFT, 12.0, 4.0); sent(EV_DOWN, 64);
+    push_point(&s, EV_UP, UI_BUTTON_RIGHT << UI_BUTTON_SHIFT, 12.0, 4.0); sent(EV_UP, 64);
+    press(E); typed(0xE9);
+    press(APOSTROPHE);
+    push_point(&s, EV_DOWN, UI_BUTTON_LEFT << UI_BUTTON_SHIFT, 12.0, 4.0); sent(EV_DOWN, 64);
+    key(APOSTROPHE, true); none();
+    press(E); typed('e');
+    press(APOSTROPHE);
+    push_point(&s, EV_UP, UI_BUTTON_LEFT << UI_BUTTON_SHIFT, 12.0, 4.0); sent(EV_UP, 64);
+    press(E); typed(0xE9);
+
     // A new layout drops the sequence, and a key it took stays silent while held.
     press(APOSTROPHE);
     load("");

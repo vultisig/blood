@@ -399,6 +399,10 @@ UI_LINUX_INTERNAL int32_t clamp_fp16(double v) {
 }
 
 UI_LINUX_INTERNAL void push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt) {
+    // A primary press can focus another field before the next caret update.
+    // Drop only local Compose, even on a same-position click. The compositor
+    // owns its preedit and receives independent focus updates.
+    if (kind == EV_DOWN && (mods & UI_BUTTON_MASK) == (UI_BUTTON_LEFT << UI_BUTTON_SHIFT)) compose_reset(s);
     push(s, (HostEvent){ .kind = kind, .mods = mods, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
 }
 
