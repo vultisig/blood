@@ -459,6 +459,50 @@ static bool test_title_and_new_roles(bool *out_title_ok, bool *out_roles_ok) {
     if (rb) (void)node_release_impl(rb);
     if (im) (void)node_release_impl(im);
 
+    // A menu is a container. Its item keeps Invoke, which must recheck
+    // both enabled state and role even when a client holds the interface.
+    nodes[0].role = UI_A11Y_ROLE_MENU;
+    nodes[0].flags = 0u;
+    nodes[1].role = UI_A11Y_ROLE_MENU_ITEM;
+    rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false);
+    UiWinUiaNode *menu = uia_node_create(ta, 10uLL);
+    UiWinUiaNode *item = uia_node_create(ta, 11uLL);
+    rok = rok && menu && item;
+    if (menu && item) {
+        VARIANT v;
+        VariantInit(&v);
+        rok = rok && SUCCEEDED(menu->simple.lpVtbl->GetPropertyValue(&menu->simple, UI_UIA_ControlTypePropertyId, &v))
+                  && v.vt == VT_I4 && v.lVal == 50009;
+        (void)VariantClear(&v);
+        rok = rok && SUCCEEDED(item->simple.lpVtbl->GetPropertyValue(&item->simple, UI_UIA_ControlTypePropertyId, &v))
+                  && v.vt == VT_I4 && v.lVal == 50011;
+        (void)VariantClear(&v);
+        rok = rok && SUCCEEDED(item->simple.lpVtbl->GetPropertyValue(&item->simple, UI_UIA_IsKeyboardFocusablePropertyId, &v))
+                  && v.vt == VT_BOOL && v.boolVal == VARIANT_TRUE;
+        (void)VariantClear(&v);
+        IInvokeProvider *ip = NULL;
+        rok = rok && menu->simple.lpVtbl->QueryInterface(&menu->simple, &UIA_IID_Invoke, (void **)&ip) == E_NOINTERFACE && ip == NULL;
+        rok = rok && SUCCEEDED(item->simple.lpVtbl->QueryInterface(&item->simple, &UIA_IID_Invoke, (void **)&ip)) && ip;
+        if (ip) {
+            g_act_calls = 0u;
+            rok = rok && SUCCEEDED(ip->lpVtbl->Invoke(ip))
+                      && g_act_calls == 1u && g_act_last == UI_A11Y_ACT_PRESS && g_act_node == 11uLL;
+            nodes[1].flags = UI_A11Y_FLAG_DISABLED;
+            rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false);
+            rok = rok && SUCCEEDED(item->simple.lpVtbl->GetPropertyValue(&item->simple, UI_UIA_IsKeyboardFocusablePropertyId, &v))
+                      && v.vt == VT_BOOL && v.boolVal == VARIANT_FALSE;
+            (void)VariantClear(&v);
+            rok = rok && ip->lpVtbl->Invoke(ip) == UIA_E_ELEMENTNOTENABLED && g_act_calls == 1u;
+            nodes[1].flags = 0u;
+            nodes[1].role = UI_A11Y_ROLE_MENU;
+            rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false);
+            rok = rok && ip->lpVtbl->Invoke(ip) == UIA_E_NOTSUPPORTED && g_act_calls == 1u;
+            ip->lpVtbl->Release(ip);
+        }
+    }
+    if (menu) (void)node_release_impl(menu);
+    if (item) (void)node_release_impl(item);
+
     ui_win_a11y_set_hwnd(ta, NULL);
     ui_win_a11y_destroy(ta);
     *out_title_ok = tok;

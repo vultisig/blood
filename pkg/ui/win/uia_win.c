@@ -51,6 +51,8 @@
 #define UI_UIA_ImageControlTypeId               50006
 #define UI_UIA_ListItemControlTypeId            50007
 #define UI_UIA_ListControlTypeId                50008
+#define UI_UIA_MenuControlTypeId                50009
+#define UI_UIA_MenuItemControlTypeId            50011
 #define UI_UIA_RadioButtonControlTypeId         50013
 #define UI_UIA_TextControlTypeId                50020
 #define UI_UIA_GroupControlTypeId               50026
@@ -368,6 +370,18 @@ static void a11y_abs_origin_locked(const UiWinA11y *a, int32_t ix, double *out_x
     *out_y = ay;
 }
 
+// Keep roles implemented by the Windows provider. Use basic roles for
+// other extensions until their native control patterns are available.
+static uint8_t uia_role(uint8_t role) {
+    switch (role) {
+        case UI_A11Y_ROLE_RADIO_BUTTON:
+        case UI_A11Y_ROLE_IMAGE:
+        case UI_A11Y_ROLE_MENU:
+        case UI_A11Y_ROLE_MENU_ITEM: return role;
+        default: return ui_a11y_basic_role(role);
+    }
+}
+
 static LONG role_to_uia_control_type(uint8_t role) {
     switch (role) {
         case UI_A11Y_ROLE_GROUP:       return UI_UIA_GroupControlTypeId;
@@ -378,6 +392,8 @@ static LONG role_to_uia_control_type(uint8_t role) {
         case UI_A11Y_ROLE_HEADING:     return UI_UIA_TextControlTypeId;
         case UI_A11Y_ROLE_LABEL:       return UI_UIA_TextControlTypeId;
         case UI_A11Y_ROLE_BUTTON:      return UI_UIA_ButtonControlTypeId;
+        case UI_A11Y_ROLE_MENU:        return UI_UIA_MenuControlTypeId;
+        case UI_A11Y_ROLE_MENU_ITEM:   return UI_UIA_MenuItemControlTypeId;
         case UI_A11Y_ROLE_TEXT_FIELD:  return UI_UIA_EditControlTypeId;
         case UI_A11Y_ROLE_SWITCH:      return UI_UIA_CheckBoxControlTypeId;
         case UI_A11Y_ROLE_DIALOG:      return UI_UIA_WindowControlTypeId;
@@ -394,6 +410,7 @@ static bool role_is_invokable(uint8_t role) {
     return role == UI_A11Y_ROLE_BUTTON
         || role == UI_A11Y_ROLE_LIST_ITEM
         || role == UI_A11Y_ROLE_SWITCH
+        || role == UI_A11Y_ROLE_MENU_ITEM
         || role == UI_A11Y_ROLE_RADIO_BUTTON;
 }
 
@@ -403,6 +420,7 @@ static bool role_is_focusable(uint8_t role) {
         || role == UI_A11Y_ROLE_SWITCH
         || role == UI_A11Y_ROLE_LIST_ITEM
         || role == UI_A11Y_ROLE_EMBED
+        || role == UI_A11Y_ROLE_MENU_ITEM
         || role == UI_A11Y_ROLE_RADIO_BUTTON;
 }
 
@@ -1553,7 +1571,7 @@ bool ui_win_a11y_update(
     }
     for (uint64_t i = 0uLL; i < node_count; i++) {
         UiA11yNode basic = nodes[i];
-        basic.role = ui_a11y_basic_role(basic.role);
+        basic.role = uia_role(basic.role);
         const UiA11yNode *n = &basic;
         if (n->id == 0uLL) continue;
         int32_t ix = find_entry_locked(a, n->id);
