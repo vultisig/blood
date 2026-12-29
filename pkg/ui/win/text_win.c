@@ -1916,6 +1916,13 @@ static void face_metrics_px(const DWRITE_FONT_METRICS *fm, float em_px, float *a
     *line_px = fmaxf(*ascent_px + *descent_px + (gap > 0.0f ? gap : 0.0f), *ascent_px + *descent_px);
 }
 
+static float line_origin(float box_x, float box_w, float width, uint8_t align) {
+    uint8_t al = align & 0x03u;
+    if (al == 1u && width < box_w) return box_x + (box_w - width) * 0.5f;
+    if (al == 2u && width < box_w) return box_x + (box_w - width);
+    return box_x;
+}
+
 static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf8, uint32_t utf8_len, float em_px, const TextRun *tr) {
     FaceSlot *slot = &t->slots[fslot];
     float sc = t->scale;
@@ -1946,10 +1953,7 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
         while (keep < n && w + glyphs[keep].adv <= box_w - ell_adv) w += glyphs[keep++].adv;
         tw = w + ell_adv;
     }
-    float ox = box_x;
-    uint8_t al = tr->align & 0x03u;
-    if (al == 1u && tw < box_w) ox += (box_w - tw) * 0.5f;
-    else if (al == 2u && tw < box_w) ox += box_w - tw;
+    float ox = line_origin(box_x, box_w, tw, tr->align);
     float asc = 0.0f, desc = 0.0f, line = 0.0f;
     face_metrics_px(&slot->metrics, em_px, &asc, &desc, &line);
     float base = tr->rect[1] * sc + (tr->rect[3] * sc + asc - desc) * 0.5f;
@@ -1986,23 +1990,25 @@ static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *
         uint32_t start = 0u;
         do {
             if (base + desc > bottom + 0.5f) return;
-            float w = 0.0f;
+            // Preserve the advance just before each candidate break. The
+            // consumed space and any glyphs rolled back must not shift this line.
+            float w = 0.0f, before_break = 0.0f;
             uint32_t i = start, brk = UINT32_MAX;
             while (i < n) {
                 float a = glyphs[i].adv;
                 bool space = (glyphs[i].u16_cluster & UI_CLUSTER_SPACE) != 0u;
                 if (w + a > box_w && i > start) {
                     // HostText.wrap consumes the first space if none in this run fit.
-                    if (space && brk != i - 1u) brk = i;
+                    if (space && brk != i - 1u) { brk = i; before_break = w; }
                     break;
                 }
-                if (space) brk = i;
+                if (space) { brk = i; before_break = w; }
                 w += a;
                 i++;
             }
             uint32_t end = i, next = i;
-            if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1u; }
-            emit_range(t, em, glyphs, start, end, box_x, base);
+            if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1u; w = before_break; }
+            emit_range(t, em, glyphs, start, end, line_origin(box_x, box_w, w, tr->align), base);
             base += pitch;
             start = next;
         } while (start < n);
