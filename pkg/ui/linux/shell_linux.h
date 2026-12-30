@@ -230,7 +230,11 @@ typedef struct LinuxShell {
 
     // X11
     xcb_colormap_t    x11_argb_colormap;
+    // The window's events come on this one, and the window's thread alone may read it: a reply that another thread reads takes the
+    // events before it out of the socket into libxcb's memory, where a thread that waits on the socket does not see them.
     xcb_connection_t *xcb;
+    // For every other thread: the renderer's, which wait for each picture they show, and the one that answers a screen reader. NULL: `xcb`.
+    xcb_connection_t *xcb_side;
     xcb_window_t      xwin;
     xcb_window_t      xroot;
     bool              x11_positioned;
@@ -393,7 +397,9 @@ UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor ne
 
 // X11/XCB backend (x11_linux.c).
 UI_LINUX_INTERNAL void     configure_x11_window_size(LinuxShell *s);
-UI_LINUX_INTERNAL bool     x11_panel_origin(LinuxShell *s, float *xy);
+UI_LINUX_INTERNAL bool     x11_panel_origin(LinuxShell *s, xcb_connection_t *c, float *xy);
+UI_LINUX_INTERNAL xcb_connection_t *x11_side(const LinuxShell *s);
+UI_LINUX_INTERNAL UiSurface x11_surface(const LinuxShell *s);
 UI_LINUX_INTERNAL bool     x11_set_panel_origin(LinuxShell *s, float x, float y);
 UI_LINUX_INTERNAL void     sync_x11_min_size(LinuxShell *s);
 UI_LINUX_INTERNAL bool     open_x11(LinuxShell *s);

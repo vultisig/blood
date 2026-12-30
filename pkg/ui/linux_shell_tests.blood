@@ -11021,6 +11021,43 @@ int main(void) {
     }
 }
 
+test "X11 leaves the connection of its events to the window's thread: the renderer and a screen reader have another" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+static xcb_connection_t *g_on;
+xcb_translate_coordinates_cookie_t xcb_translate_coordinates(xcb_connection_t *c, xcb_window_t, xcb_window_t, int16_t, int16_t) {
+    g_on = c;
+    return (xcb_translate_coordinates_cookie_t){ 0 };
+}
+xcb_translate_coordinates_reply_t *xcb_translate_coordinates_reply(xcb_connection_t *c, xcb_translate_coordinates_cookie_t, xcb_generic_error_t **) {
+    assert(c == g_on);
+    xcb_translate_coordinates_reply_t *r = calloc(1u, sizeof *r);
+    r->same_screen = 1; r->dst_x = 7; r->dst_y = 9;
+    return r;
+}
+
+int main(void) {
+    static int events, side;
+    LinuxShell s = { .kind = UI_SURFACE_XCB, .wake_fds = { -1, -1 }, .scale = 1.0f, .xwin = 5u, .xroot = 1u };
+    s.xcb = (xcb_connection_t *)&events;
+    s.xcb_side = (xcb_connection_t *)&side;
+    UiSurface at = x11_surface(&s);
+    assert(at.display == &side && at.xcb_window == 5u && at.kind == UI_SURFACE_XCB);
+    float xy[2] = { 0 };
+    assert(x11_panel_origin(&s, x11_side(&s), xy) && g_on == s.xcb_side && xy[0] == 7.0f && xy[1] == 9.0f);
+    // The server gave no second one.
+    s.xcb_side = NULL;
+    assert(x11_surface(&s).display == &events && x11_side(&s) == s.xcb);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
 test "X11 asks for the window's display once, and anew after each event that may have changed it" {
     if std.os.target_os() != 0 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {

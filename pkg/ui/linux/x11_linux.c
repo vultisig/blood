@@ -123,10 +123,10 @@ UI_LINUX_INTERNAL void sync_x11_min_size(LinuxShell *s) {
     x11_apply_min_size(s);
 }
 
-UI_LINUX_INTERNAL bool x11_panel_origin(LinuxShell *s, float *xy) {
+UI_LINUX_INTERNAL bool x11_panel_origin(LinuxShell *s, xcb_connection_t *c, float *xy) {
     // A window manager can reparent the client; geometry alone is parent-relative.
     xcb_translate_coordinates_reply_t *tr = xcb_translate_coordinates_reply(
-        s->xcb, xcb_translate_coordinates(s->xcb, s->xwin, s->xroot, 0, 0), NULL);
+        c, xcb_translate_coordinates(c, s->xwin, s->xroot, 0, 0), NULL);
     if (!tr || !tr->same_screen) { free(tr); return false; }
     xy[0] = tr->dst_x / s->scale;
     xy[1] = tr->dst_y / s->scale;
@@ -1480,6 +1480,11 @@ static void x11_finish_withdraw(LinuxShell *s) {
     }
 }
 
+UI_LINUX_INTERNAL xcb_connection_t *x11_side(const LinuxShell *s) { return s->xcb_side ? s->xcb_side : s->xcb; }
+UI_LINUX_INTERNAL UiSurface x11_surface(const LinuxShell *s) {
+    return (UiSurface){ .kind = UI_SURFACE_XCB, .display = x11_side(s), .xcb_window = s->xwin };
+}
+
 UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     int screen_num = 0;
     s->xcb = xcb_connect(NULL, &screen_num);
@@ -1576,7 +1581,11 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
         s->x11_map_seq = (uint32_t)mc.sequence;
     }
     xcb_flush(s->xcb);
-    UiSurface sd = { .kind = UI_SURFACE_XCB, .display = s->xcb, .xcb_window = s->xwin };
+    // The server has the window before another connection names it.
+    free(xcb_get_input_focus_reply(s->xcb, xcb_get_input_focus(s->xcb), NULL));
+    s->xcb_side = xcb_connect(NULL, NULL);
+    if (s->xcb_side && xcb_connection_has_error(s->xcb_side)) { xcb_disconnect(s->xcb_side); s->xcb_side = NULL; }
+    UiSurface sd = x11_surface(s);
     s->gpu = ui_gpu_create(&sd, s->w_pt, s->h_pt, s->scale);
     s->kind = UI_SURFACE_XCB;
     return s->gpu != NULL;
@@ -2097,6 +2106,7 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     s->x11_xkb_names_len = 0u;
     if (s->xkb_st) { xkb_state_unref(s->xkb_st); s->xkb_st = NULL; }
     if (s->xkb_map) { xkb_keymap_unref(s->xkb_map); s->xkb_map = NULL; }
+    if (s->xcb_side) { xcb_disconnect(s->xcb_side); s->xcb_side = NULL; }
     if (s->xcb) {
         for (uint32_t i = 0u; i <= UI_CURSOR_RESIZE_NS; i++) {
             if (s->x11_cursors[i] != XCB_CURSOR_NONE) xcb_free_cursor(s->xcb, s->x11_cursors[i]);

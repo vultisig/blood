@@ -2694,7 +2694,7 @@ uint64_t blood_ui_panel_has_key_focus(uint64_t host) {
 uint64_t blood_ui_panel_origin(uint64_t host, float *xy_out, uint64_t xy_cap) {
     BORROW_SHELL(s, host);
     return s && !s->dead && s->kind == UI_SURFACE_XCB && xy_out && xy_cap >= 2
-        && x11_panel_origin(s, xy_out);
+        && x11_panel_origin(s, s->xcb, xy_out);
 }
 
 uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) {
@@ -2726,7 +2726,7 @@ static void a11y_place(void *ctx, UiLinuxA11yPlace *out) {
     *out = (UiLinuxA11yPlace){ .w = (float)s->w_pt, .h = (float)s->h_pt, .scale = effective_scale(s) };
     pthread_mutex_unlock(&s->mu);
     // A Wayland window is not told where it stands.
-    if (s->kind == UI_SURFACE_XCB && !s->dead && x11_panel_origin(s, at)) { out->x = at[0] * s->scale; out->y = at[1] * s->scale; }
+    if (s->kind == UI_SURFACE_XCB && !s->dead && x11_panel_origin(s, x11_side(s), at)) { out->x = at[0] * s->scale; out->y = at[1] * s->scale; }
 }
 static void a11y_open(LinuxShell *s) {
     if (s->a11y || s->kind == UI_SURFACE_HEADLESS) return;
