@@ -143,6 +143,22 @@ test "nor in the unused parts of the styles, in rows behind those of now" {
     }
 }
 
+test "nor in the styles of a window that has closed, which allocates nothing for it" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.FsSys, std.sys.SystemFs } {
+        let word = hidden_text()
+        let r = lock_rig("someword", .Door, 0u64)
+        strew(mut r.w, word)
+        std.text.zeroize(mut word)
+        assert search_self()?.0 >= 33u64
+        r.s.locked = true
+        r.w.wipe_all_texts()
+        for v in [r.w.slab.shown.style.cap(), r.w.slab.prev.style.cap(), r.w.slab.v.decl.styles.cap(), r.w.draft.decl.styles.cap()] { assert v == 0u64 }
+        // What made them, for this test, may have left one on the stack.
+        assert search_self()?.0 <= 11u64
+    }
+}
+
 test "pages, sheets and swaps that go hold dots for a secret, never its letters" {
     for busy in 1u64..3u64 {
         let r = lock_rig("someword", .Door, busy)

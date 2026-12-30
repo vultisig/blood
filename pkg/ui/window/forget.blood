@@ -20,7 +20,7 @@ pub fn put_drawn_bytes(mut b: Vec<u8>, text: [u8]) {
 /// The styles of now in a block of its own; the old one is zeroed as it goes. A `Style` has some thirty optional
 /// parts, and what lay on the stack where one was made stays in the bytes of a part that is not there: a user
 /// name, say. It goes along with each copy, and behind the rows of now lie those of longer frames.
-fn styles_anew(mut v: Vec<ui.Style>) { std.mem.wiping(|| again(mut v)) }
+fn styles_anew(mut v: Vec<ui.Style>) { if v.cap() > 0u64 { std.mem.wiping(|| again(mut v)) } }
 @inline(never)
 priv fn again(mut v: Vec<ui.Style>) {
     let new: Vec<ui.Style> = Vec.with_capacity<ui.Style>(v.cap())
@@ -28,8 +28,13 @@ priv fn again(mut v: Vec<ui.Style>) {
     v = move new
 }
 
+/// For a window that has closed: the block is zeroed and gone, and none is made in its place. Closing may not allocate.
+@budget(max_heap_allocs: 0)
+fn styles_gone(mut v: Vec<ui.Style>) { if v.cap() > 0u64 { std.mem.wiping(|| gone(mut v)) } }
+@inline(never)
+priv fn gone(mut v: Vec<ui.Style>) { v = [] }
+
 fn Shown.wipe_old_texts(mut s: Shown) {
-    styles_anew(mut s.style)
     std.crypto.wipe_spare(mut s.field_text)
     std.crypto.wipe_spare(mut s.fade_bytes)
 }
@@ -53,23 +58,32 @@ pub fn Scene.forget_drawn<Msg>(mut w: ui.Scene<Msg>) {
 
 fn View.wipe_texts<Msg>(mut v: ui.View<Msg>) {
     v.decl.clear()
-    ui.engine.styles_anew(mut v.decl.styles)
     std.crypto.Wipe.wipe_in_place(mut v.decl.bytes)
     v.reset_memo()
 }
 
 /// All but the frame just drawn. The one before it goes too: the next commit writes over it unread.
 fn Scene.wipe_old_texts<Msg>(mut w: ui.Scene<Msg>) {
+    w.wipe_but_styles()
+    ui.engine.styles_anew(mut w.slab.v.decl.styles)
+    ui.engine.styles_anew(mut w.slab.shown.style)
+    ui.engine.styles_anew(mut w.slab.prev.style)
+    ui.engine.styles_anew(mut w.draft.decl.styles)
+    match move w.probe_view {
+        .Some(old) => { ui.engine.styles_anew(mut old.decl.styles); w.probe_view = .Some(move old) }
+        .None => { w.probe_view = .None }
+    }
+}
+
+priv fn Scene.wipe_but_styles<Msg>(mut w: ui.Scene<Msg>) {
     w.slab.v.reset_memo()
     std.crypto.wipe_spare(mut w.slab.v.decl.bytes)
-    ui.engine.styles_anew(mut w.slab.v.decl.styles)
     w.draft.wipe_texts()
     match move w.probe_view {
         .Some(old) => { old.wipe_texts(); w.probe_view = .Some(move old) }
         .None => { w.probe_view = .None }
     }
     ui.engine.Shown.clear(mut w.slab.prev)
-    ui.engine.styles_anew(mut w.slab.prev.style)
     std.crypto.Wipe.wipe_in_place(mut w.slab.prev.field_text)
     std.crypto.Wipe.wipe_in_place(mut w.slab.prev.fade_bytes)
     w.prev_pose_gen = 0u64
@@ -83,15 +97,25 @@ fn Scene.wipe_old_texts<Msg>(mut w: ui.Scene<Msg>) {
     if !w.clipboard_dirty { std.text.zeroize(mut w.clipboard); w.clipboard = "" }
 }
 
-/// For a window that has closed: nothing is shown any more.
+/// For a window that has closed: nothing is shown any more. Called where nothing may be allocated.
+@budget(max_heap_allocs: 0)
 fn Scene.wipe_all_texts<Msg>(mut w: ui.Scene<Msg>) {
     w.clipboard_dirty = false
     w.slab.v.wipe_texts()
     w.eph.preedit_bytes.clear()
     w.slab.shown.field_text.clear()
     w.slab.shown.fade_bytes.clear()
-    w.wipe_old_texts()
+    w.wipe_but_styles()
     w.a11y.wipe_all_texts()
     w.slab.v.measure.wipe_all_texts()
     w.draft.measure.wipe_all_texts()
+    // Last: clearing a table puts its first style back in.
+    ui.engine.styles_gone(mut w.slab.v.decl.styles)
+    ui.engine.styles_gone(mut w.slab.shown.style)
+    ui.engine.styles_gone(mut w.slab.prev.style)
+    ui.engine.styles_gone(mut w.draft.decl.styles)
+    match move w.probe_view {
+        .Some(old) => { ui.engine.styles_gone(mut old.decl.styles); w.probe_view = .Some(move old) }
+        .None => { w.probe_view = .None }
+    }
 }
