@@ -700,6 +700,7 @@ priv fn assert_no_cdylib_embed(ir: str) {
         "@__blood_arena_thread_dtor",
         "@__blood_arena_key",
         "@__blood_trap_guard_reset",
+        "@__blood_export_regs_clear",
         "@blood_thread_enter",
         "@blood_thread_leave",
         "@blood_last_trap_code",
@@ -762,6 +763,7 @@ test "WASI runtime omits native cdylib embed glue and emits no-builtins matching
         "@pthread_setspecific",
         "define hidden void @__blood_arena_thread_attach()",
         "@__blood_trap_guard_reset",
+        "@__blood_export_regs_clear",
         "@blood_thread_enter",
         "@blood_cdylib_last_trap",
         "define hidden void @__blood_rt_thread_init() cold noinline #0 {\nentry:\n  ret void\n}\n",
@@ -1282,7 +1284,7 @@ test "native program runtime registers the thread-exit hook and flushes on C thr
     let dtor_clear = "${dtor_unmark}  store i8 0, ptr %ap, align 1\n"
     let dtor_darwin = "${dtor_head}${dtor_flush}${dtor_clear}  ret void\n}"
     let cdylib_only = [
-        "@__blood_trap_guard_reset", "@blood_thread_enter", "@blood_thread_leave",
+        "@__blood_trap_guard_reset", "@__blood_export_regs_clear", "@blood_thread_enter", "@blood_thread_leave",
         "@blood_last_trap_code", "@blood_last_trap_msg", "@blood_cdylib_last_trap",
     ]
     for ir in [lx.clone(), ma.clone(), wi.clone(), host.clone(), res.clone()] {

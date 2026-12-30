@@ -79,9 +79,10 @@ pub struct IrFnDef {
 ///
 /// The backend clears only registers the function's own CPU level names, while libc picks its
 /// `memcpy` by the CPU it runs on, so the wrapper clears the rest by itself ([[push_scrub_vregs]]):
-/// `WipeX64` or `WipeArm64` says how.
+/// `WipeX64` or `WipeArm64` says how. On Windows x64 (`win64`) the low halves of `xmm6` to `xmm15`
+/// are the caller's, so there only their upper halves are cleared.
 @derive(Copy)
-pub enum FrameScrub { Off, WipeX64 { avx: bool, avx512: bool }, WipeArm64 }
+pub enum FrameScrub { Off, WipeX64 { avx: bool, avx512: bool, win64: bool }, WipeArm64 }
 
 /// The symbol a `@scrub` definition's body is written under: `sym` (with its `@`) and `.scrub`
 /// inside the quotes a quoted symbol closes with.
@@ -145,15 +146,23 @@ priv fn scrub_ret_in_vector(ty: str) -> bool {
     ty.contains("<") || ty.contains("float") || ty.contains("double") || ty.contains("half")
 }
 
+/// The two for Windows x64, where a function hands back the low halves of `xmm6` to `xmm15` as it found
+/// them and the body already has: `xmm0` to `xmm5` zeroed, and with AVX each of the others
+/// moved to itself, which clears its upper half alone. Nothing is saved, so nothing is left of them.
+priv const SCRUB_AVX_WIN64: str = ".byte 0xc5,0xf9,0xef,0xc0,0xc5,0xf1,0xef,0xc9,0xc5,0xe9,0xef,0xd2,0xc5,0xe1,0xef,0xdb,0xc5,0xd9,0xef,0xe4,0xc5,0xd1,0xef,0xed,0xc5,0xf8,0x28,0xf6,0xc5,0xf8,0x28,0xff,0xc4,0x41,0x78,0x28,0xc0,0xc4,0x41,0x78,0x28,0xc9,0xc4,0x41,0x78,0x28,0xd2,0xc4,0x41,0x78,0x28,0xdb,0xc4,0x41,0x78,0x28,0xe4,0xc4,0x41,0x78,0x28,0xed,0xc4,0x41,0x78,0x28,0xf6,0xc4,0x41,0x78,0x28,0xff"
+priv const SCRUB_SSE_WIN64: str = ".byte 0x66,0x0f,0xef,0xc0,0x66,0x0f,0xef,0xc9,0x66,0x0f,0xef,0xd2,0x66,0x0f,0xef,0xdb,0x66,0x0f,0xef,0xe4,0x66,0x0f,0xef,0xed"
+
 /// Clears, before a `@scrub` wrapper's `ret`, the vector state. On x86-64 `xmm0` to `xmm15` unless the
 /// result is in one (the backend clears those then), and when the body calls out, or
 /// the build itself uses AVX-512 (`wide`), also what only the CPU it runs on decides: with AVX-512
 /// `zmm16` to `zmm31` and the masks `k0` to `k7`, and in a build without AVX the upper halves. A mask
 /// is worth clearing: libc's `memcmp` leaves in one which bytes of a guess were right. On arm64 the upper halves of `v8` to `v15`, which belong to no one (the
 /// lower halves are the caller's); the backend clears the rest.
-priv fn push_scrub_vregs(mut out: str, avx: bool, wide: bool, in_vector: bool) {
+priv fn push_scrub_vregs(mut out: str, avx: bool, wide: bool, in_vector: bool, win64: bool) {
+    let avx_low: str = if win64 { SCRUB_AVX_WIN64 } else { SCRUB_AVX }
+    let sse_low: str = if win64 { SCRUB_SSE_WIN64 } else { SCRUB_SSE }
     if !wide {
-        if !in_vector { out.push("  call void asm sideeffect \""); out.push(if avx { SCRUB_AVX } else { SCRUB_SSE }); out.push("\", \"\"()\n") }
+        if !in_vector { out.push("  call void asm sideeffect \""); out.push(if avx { avx_low } else { sse_low }); out.push("\", \"\"()\n") }
         return
     }
     out.push("  %__scrub_seen = load atomic i8, ptr @__blood_scrub_vregs monotonic, align 1\n  %__scrub_new = icmp eq i8 %__scrub_seen, 0\n  br i1 %__scrub_new, label %scrub_probe, label %scrub_known, !prof !{!\"branch_weights\", i32 1, i32 1000000}\n")
@@ -163,10 +172,28 @@ priv fn push_scrub_vregs(mut out: str, avx: bool, wide: bool, in_vector: bool) {
     out.push("scrub_avx512:\n  call void asm sideeffect \""); out.push(SCRUB_AVX512); out.push("\", \"~{xmm16},~{xmm17},~{xmm18},~{xmm19},~{xmm20},~{xmm21},~{xmm22},~{xmm23},~{xmm24},~{xmm25},~{xmm26},~{xmm27},~{xmm28},~{xmm29},~{xmm30},~{xmm31}\"()\n  call void asm sideeffect \""); out.push(SCRUB_MASKS); out.push("\", \"~{ecx},~{flags},~{k1},~{k2},~{k3},~{k4},~{k5},~{k6},~{k7}\"()\n  br label %scrub_low\n")
     out.push("scrub_low:\n")
     if in_vector { return }
-    if avx { out.push("  call void asm sideeffect \""); out.push(SCRUB_AVX); out.push("\", \"\"()\n"); return }
+    if avx { out.push("  call void asm sideeffect \""); out.push(avx_low); out.push("\", \"\"()\n"); return }
     out.push("  %__scrub_y = icmp uge i8 %__scrub_state, 2\n  br i1 %__scrub_y, label %scrub_avx, label %scrub_sse\n")
-    out.push("scrub_avx:\n  call void asm sideeffect \""); out.push(SCRUB_AVX); out.push("\", \"\"()\n  br label %scrub_ret\n")
-    out.push("scrub_sse:\n  call void asm sideeffect \""); out.push(SCRUB_SSE); out.push("\", \"\"()\n  br label %scrub_ret\nscrub_ret:\n")
+    out.push("scrub_avx:\n  call void asm sideeffect \""); out.push(avx_low); out.push("\", \"\"()\n  br label %scrub_ret\n")
+    out.push("scrub_sse:\n  call void asm sideeffect \""); out.push(sse_low); out.push("\", \"\"()\n  br label %scrub_ret\nscrub_ret:\n")
+}
+
+/// Zeroes the upper halves of `v8` to `v15` on arm64: the callee hands back the lower halves alone.
+priv const SCRUB_ARM64_HIGH: str = "  call void asm sideeffect \"mov v8.d[1], xzr\\0Amov v9.d[1], xzr\\0Amov v10.d[1], xzr\\0Amov v11.d[1], xzr\\0Amov v12.d[1], xzr\\0Amov v13.d[1], xzr\\0Amov v14.d[1], xzr\\0Amov v15.d[1], xzr\", \"\"()\n"
+
+/// The runtime's `@__blood_export_regs_clear`: what an embedded library's entry calls last before it
+/// returns to C. A register the entry's work left a secret in outlives every wipe of memory, and the
+/// next C function that saves its registers (a variadic one saves the vector arguments) writes it to
+/// the stack. So every register the ABI lets a call destroy is zeroed: `"zero-call-used-regs"` does what
+/// the build names, the rest as a `@scrub` wrapper does ([[push_scrub_vregs]]). It returns nothing, so no register
+/// is spared: the entry puts its result back in place afterwards. `noinline`, since a caller it was
+/// inlined into would not carry the attribute. Other targets than x86-64 and arm64 have none.
+pub fn write_export_regs_clear(mut out: str, link: str, target: LlvmTarget) {
+    let x64 = is_x86_64_target(target)
+    if x64 { out.push(SCRUB_VREGS_GLOBAL); out.push(scrub_vregs_probe_ir()) }
+    out.push("define "); out.push(link); out.push("void @__blood_export_regs_clear() noinline nounwind \"zero-call-used-regs\"=\""); out.push(if x64 { "all-gpr" } else { "all" }); out.push("\" #0 {\nentry:\n")
+    if x64 { out.push("  br label %scrub_done\nscrub_done:\n"); push_scrub_vregs(mut out, false, true, false, target_is_windows(target)) } else { out.push(SCRUB_ARM64_HIGH) }
+    out.push("  ret void\n}\n\n")
 }
 
 /// 64 bytes of zeros from `at` up.
@@ -216,8 +243,8 @@ priv fn push_ir_scrub_wrapper(mut out: str, d: IrFnDef) {
     out.push("scrub_done:\n")
     match d.scrub {
         .Off => {}
-        .WipeArm64 => out.push("  call void asm sideeffect \"mov v8.d[1], xzr\\0Amov v9.d[1], xzr\\0Amov v10.d[1], xzr\\0Amov v11.d[1], xzr\\0Amov v12.d[1], xzr\\0Amov v13.d[1], xzr\\0Amov v14.d[1], xzr\\0Amov v15.d[1], xzr\", \"\"()\n")
-        .WipeX64 { avx, avx512 } => push_scrub_vregs(mut out, avx, avx512 || scrub_body_calls(d.body), scrub_ret_in_vector(ty))
+        .WipeArm64 => out.push(SCRUB_ARM64_HIGH)
+        .WipeX64 { avx, avx512, win64 } => push_scrub_vregs(mut out, avx, avx512 || scrub_body_calls(d.body), scrub_ret_in_vector(ty), win64)
     }
     out.push("  ret ")
     if void { out.push("void") } else { out.push(ty); out.push(" %__scrub_ret") }

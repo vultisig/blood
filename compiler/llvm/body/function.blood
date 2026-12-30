@@ -155,7 +155,7 @@ priv fn frame_scrub(f: BirFunction, target: LlvmTarget, attrs: TargetCpuAttrs, l
     if !f.scrub { return FrameScrub.Off }
     if !(target_ptr_width(target) is PtrWidth.B64) { fail BodyGap { reason: "@scrub is not available on this target: it needs a 64-bit native stack" } }
     if linkage is IrLinkage.AvailableExternally { fail BodyGap { reason: "a @scrub function cannot be copied into another unit for inlining" } }
-    if is_x86_64_target(target) { FrameScrub.WipeX64 { avx: x86_attrs_have_avx(attrs), avx512: x86_attrs_have_avx512(attrs) } } else { FrameScrub.WipeArm64 }
+    if is_x86_64_target(target) { FrameScrub.WipeX64 { avx: x86_attrs_have_avx(attrs), avx512: x86_attrs_have_avx512(attrs), win64: target_is_windows(target) } } else { FrameScrub.WipeArm64 }
 }
 
 /// The frame takes the unit's glue ids for its walk, and `emit_function` hands them back.

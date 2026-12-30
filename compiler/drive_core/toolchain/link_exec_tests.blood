@@ -2337,7 +2337,7 @@ test "drive test_runner: link_flags_preserve_target and link_argv_replace_target
     assert !link_is_native_linux_clang(LINUX_X64, LINUX_X64, "gcc")
     for bad in [
         "", " \n", "linux-x64", "x86_64-Redhat-linux-gnu", "x86_64-unknown-linux-gnux32",
-        "x86_64-redhat-linux-gnu extra", "aarch64-unknown-linux-android28",
+        "x86_64-redhat-linux-gnu extra", "aarch64-unknown-linux-android31",
     ] {
         assert link_triple_matches_target(LINUX_X64, .Some(bad.clone())) is .None
     }
@@ -2444,7 +2444,7 @@ test "drive test_runner: link_elf_driver_triple_for stamp-caches, invalidates, s
         ) == .Some("x86_64-rocky-linux-gnu")
         assert link_test_read_text(log)? == "PROBE\n"
         let bad_entry2 = ClangDumpmachineCacheEntry {
-            key: pkey, triple: "aarch64-unknown-linux-android28",
+            key: pkey, triple: "aarch64-unknown-linux-android31",
             config_state: .Absent, config_guard: pguard,
         }
         assert toolchain_cache_write<ClangDumpmachineCacheEntry>(pcpath, bad_entry2)

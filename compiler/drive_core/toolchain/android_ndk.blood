@@ -34,9 +34,9 @@ priv fn android_ndk_sysroot_valid(sysroot: str, style: PathStyle) -> bool needs 
     host_path_is_dir(sysroot) && host_path_is_dir(android_ndk_sysroot_include(sysroot, style))
 }
 
-/// Whether `prebuilt_dir` holds a usable Android NDK LLVM toolchain for API 28 AArch64: executable
+/// Whether `prebuilt_dir` holds a usable Android NDK LLVM toolchain for API 31 AArch64: executable
 /// `bin/clang` and sibling `bin/ld.lld` (`.exe` on Windows), a `sysroot/usr/include` directory,
-/// and `sysroot/usr/lib/aarch64-linux-android/28/crtbegin_so.o`.
+/// and `sysroot/usr/lib/aarch64-linux-android/31/crtbegin_so.o`.
 priv fn android_ndk_prebuilt_complete(prebuilt_dir: str, style: PathStyle) -> bool needs { std.os.Libc } {
     if prebuilt_dir == "" { return false }
     let base = trim_trailing_seps_for(prebuilt_dir, style)
@@ -48,9 +48,9 @@ priv fn android_ndk_prebuilt_complete(prebuilt_dir: str, style: PathStyle) -> bo
     let sysroot = host_path_join(base, "sysroot", style)
     if !android_ndk_sysroot_valid(sysroot, style) { return false }
     let crt_rel = if style is PathStyle.Windows {
-        "usr\\lib\\aarch64-linux-android\\28\\crtbegin_so.o"
+        "usr\\lib\\aarch64-linux-android\\31\\crtbegin_so.o"
     } else {
-        "usr/lib/aarch64-linux-android/28/crtbegin_so.o"
+        "usr/lib/aarch64-linux-android/31/crtbegin_so.o"
     }
     host_path_is_file(host_path_join(sysroot, crt_rel, style))
 }
@@ -275,5 +275,5 @@ pub fn android_ndk_sysroot_for(cc_path: str) -> Option<str> needs { std.os.Libc 
 /// The refusal an Android build with no complete installed NDK (and no `BLOOD_CC`) gets before
 /// store work.
 pub fn android_ndk_missing_message() -> str {
-    "no complete Android NDK found (need clang, ld.lld, sysroot/usr/include, and API 28 crtbegin_so.o); install the Android NDK (API 28+) and set ANDROID_NDK_HOME or ANDROID_HOME, or set BLOOD_CC"
+    "no complete Android NDK found (need clang, ld.lld, sysroot/usr/include, and API 31 crtbegin_so.o); install the Android NDK (API 31+) and set ANDROID_NDK_HOME or ANDROID_HOME, or set BLOOD_CC"
 }

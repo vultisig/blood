@@ -886,7 +886,7 @@ test "an embedded @export never calls pthread_setspecific in wrappers, binds onc
         assert w.contains("${rest_blk}  br label %arena_release_chk")
         assert w.contains("arena_release_chk:\n  br i1 %arena_owned, label %release, label %done")
         assert w.contains("trap_exit:\n  %jp_tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_back = load volatile ptr, ptr %jp_save, align 8\n  store ptr %jp_back, ptr %jp_tp, align 8\n")
-        assert w.contains("%uw_save = alloca i64, align 8\n") && w.contains("store i64 %uwr_nv_t, ptr %uwr_p_t, align 8\n  ret i64 zeroinitializer")
+        assert w.contains("%uw_save = alloca i64, align 8\n") && w.contains("store i64 %uwr_nv_t, ptr %uwr_p_t, align 8\n  call void @__blood_export_regs_clear()\n  ret i64 zeroinitializer")
     }
 
     // `BirOp.RtStateSet(STATE_ARENA_BASE)` emits the non-null guarded attach on every non-Wasm
@@ -1001,6 +1001,7 @@ test "an embedded @export never calls pthread_setspecific in wrappers, binds onc
         write_thread_arena_attach(mut mod_ir, "internal ", target)
         write_thread_arena_dtor(mut mod_ir, "internal ", target, .None)
         write_trap_guard_reset(mut mod_ir, "internal ")
+        write_export_regs_clear(mut mod_ir, "internal ", target)
         write_arena_scratch_reset(mut mod_ir, "internal ", Option<UnitSym>.None)
         write_arena_foreign_exit(mut mod_ir, "internal ", 8, target)
         mod_ir = std.text.replace(mod_ir, "define internal void @__blood_arena_foreign_exit()", "define internal void @real_arena_foreign_exit()")

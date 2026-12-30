@@ -245,14 +245,14 @@ test "emit_cc_cpu_flag_for honors BLOOD_CPU overrides including generic, bare na
     assert emit_cc_cpu_flag_for("aarch64-unknown-linux-gnu", "") is Option.Some { value: "-march=armv8.2-a+dotprod+lse" }
     assert emit_cc_cpu_flag_for("arm64-unknown-linux-gnu", "") is Option.Some { value: "-march=armv8.2-a+dotprod+lse" }
     // Android arm64-v8a baseline is ARMv8.0-A; do not promote it to Linux's 8.2+dotprod+lse.
-    assert emit_cc_cpu_flag_for("aarch64-unknown-linux-android28", "") is Option.None
-    assert emit_cc_cpu_flag_for("aarch64-linux-android28", "") is Option.None
+    assert emit_cc_cpu_flag_for("aarch64-unknown-linux-android31", "") is Option.None
+    assert emit_cc_cpu_flag_for("aarch64-linux-android31", "") is Option.None
     assert emit_cc_cpu_flag_for("aarch64-linux-android", "") is Option.None
-    assert emit_cc_cpu_flag_for("aarch64-unknown-linux-android28", "cortex-a76") is Option.Some { value: "-mcpu=cortex-a76" }
-    for android in ["android-x64", "x86_64-unknown-linux-android28", "x86_64-linux-android34"] {
+    assert emit_cc_cpu_flag_for("aarch64-unknown-linux-android31", "cortex-a76") is Option.Some { value: "-mcpu=cortex-a76" }
+    for android in ["android-x64", "x86_64-unknown-linux-android31", "x86_64-linux-android34"] {
         assert emit_cc_cpu_flag_for(android, "") is Option.Some { value: "-march=x86-64-v2" }
     }
-    assert emit_cc_cpu_flag_for("x86_64-unknown-linux-android28", "generic") is Option.None
+    assert emit_cc_cpu_flag_for("x86_64-unknown-linux-android31", "generic") is Option.None
     assert emit_cc_cpu_flag_for("aarch64-unknown-linux-gnu", "-march=armv8-a+crypto") is Option.Some { value: "-march=armv8-a+crypto" }
     assert emit_cc_cpu_flag_for("arm64-apple-darwin", "") is Option.Some { value: "-mcpu=apple-m1" }
     assert emit_cc_cpu_flag_for("arm64-apple-darwin", "none") is Option.None
@@ -1552,8 +1552,8 @@ test "a Test build defaults to in-process libLLVM on Linux when installed and ho
         assert test_build_in_process_for("wasm32-unknown-unknown") == std.os.linux()
         assert test_build_in_process_for("wasm32-wasip1") == std.os.linux()
         assert !test_build_in_process_for("x86_64-pc-windows-msvc")
-        assert !test_build_in_process_for("aarch64-unknown-linux-android28")
-        assert !release_build_in_process_with("aarch64-unknown-linux-android28", blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off)
+        assert !test_build_in_process_for("aarch64-unknown-linux-android31")
+        assert !release_build_in_process_with("aarch64-unknown-linux-android31", blood.drive_core.LtoMode.Off, blood.drive_core.PgoMode.Off)
         let Option.Some { value: inproc } = emit_cc_digest_libllvm(cc_path.clone(), target.clone(), blood.drive_core.EmitPurpose.Test) else { return }
         if std.os.linux() {
             let def_info = emit_cc_digest(cc_path.clone(), target.clone(), blood.drive_core.EmitPurpose.Test)?
@@ -4415,7 +4415,7 @@ test "emit_cc_digest ignores BLOOD_CPU=x86-64-v3 for wasm32 and honors BLOOD_CPU
 test "cross-arch BLOOD_CPU honors target-arch overrides, isolates cache keys, enables android-arm64 dotprod, and preserves wasm32 generic/none" {
     let lx = blood.drive_core.LINUX_X64
     let mac = blood.drive_core.MACOS_ARM64
-    let android_triple = "aarch64-unknown-linux-android28"
+    let android_triple = "aarch64-unknown-linux-android31"
     let linux_arm_triple = "aarch64-unknown-linux-gnu"
     provide { std.os.Libc } {
         // Cross-arch x86_64 -> AArch64 honors AArch64 -march=armv*, -mcpu=*, bare AArch64 CPUs,
@@ -6527,8 +6527,8 @@ test "emit_drop_shared_obj_digests keeps only unshared owned objects with matchi
 }
 
 test "emit_cc_cpu_flag_for keeps android-arm64 on baseline ARMv8-A" {
-    assert emit_cc_cpu_flag_for("aarch64-unknown-linux-android28", "") is Option.None
-    assert emit_cc_cpu_flag_for("aarch64-linux-android28", "") is Option.None
+    assert emit_cc_cpu_flag_for("aarch64-unknown-linux-android31", "") is Option.None
+    assert emit_cc_cpu_flag_for("aarch64-linux-android31", "") is Option.None
     assert emit_cc_cpu_flag_for("android-arm64", "") is Option.None
     assert emit_cc_cpu_flag_for("aarch64-linux-android21", "") is Option.None
     assert emit_cc_cpu_flag_for("aarch64-unknown-linux-gnu", "") is Option.Some { value: "-march=armv8.2-a+dotprod+lse" }
@@ -6559,17 +6559,17 @@ test "Android sysroot flag helper avoids duplicates, stays target-bound, and for
     assert cc_flags_with_android_sysroot(["-O2", "-I", "--sysroot=/user"], Option.Some("/ndk/sr")) == ["--sysroot=/ndk/sr", "-O2", "-I", "--sysroot=/user"]
     assert cc_flags_with_android_sysroot(["--sysroot=/custom", "--sysroot="], Option.Some("/ndk/sr")) == ["--sysroot=/custom"]
 
-    let and_cc = CcIdentity { version: "clang", target: "aarch64-unknown-linux-android28", flags: ["-O2", "--sysroot=/ndk/sr"] }
+    let and_cc = CcIdentity { version: "clang", target: "aarch64-unknown-linux-android31", flags: ["-O2", "--sysroot=/ndk/sr"] }
     assert cc_identity_for_target(and_cc.clone(), blood.drive_core.ANDROID_ARM64).flags.contains("--sysroot=/ndk/sr")
     assert !cc_flags_have_sysroot(cc_identity_for_target(and_cc.clone(), blood.drive_core.LINUX_X64).flags)
-    let and_sep = CcIdentity { version: "clang", target: "aarch64-unknown-linux-android28", flags: ["-O2", "--sysroot", "/ndk/sr"] }
+    let and_sep = CcIdentity { version: "clang", target: "aarch64-unknown-linux-android31", flags: ["-O2", "--sysroot", "/ndk/sr"] }
     assert cc_flags_eq(cc_identity_for_target(and_sep, blood.drive_core.LINUX_X64).flags, ["-O2", "-ffile-compilation-dir=.", "-fdebug-compilation-dir=."])
 
-    let plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["/w/a.c"] }, "/objs", "/ndk/bin/clang", and_cc.clone(), "--target=aarch64-unknown-linux-android28", blood.drive_core.EmitPurpose.Dev)
+    let plan = NativePlan.for_spec(NativeLinkSpec { c_sources: ["/w/a.c"] }, "/objs", "/ndk/bin/clang", and_cc.clone(), "--target=aarch64-unknown-linux-android31", blood.drive_core.EmitPurpose.Dev)
     assert cc_test_count_flag(plan.c_flags, "--sysroot=/ndk/sr") == 1u64
-    let ovr = NativePlan.for_spec(NativeLinkSpec { c_sources: ["/w/a.c"], c_flags: ["--sysroot=/custom/sr"] }, "/objs", "/ndk/bin/clang", and_cc, "--target=aarch64-unknown-linux-android28", blood.drive_core.EmitPurpose.Dev)
+    let ovr = NativePlan.for_spec(NativeLinkSpec { c_sources: ["/w/a.c"], c_flags: ["--sysroot=/custom/sr"] }, "/objs", "/ndk/bin/clang", and_cc, "--target=aarch64-unknown-linux-android31", blood.drive_core.EmitPurpose.Dev)
     assert ovr.c_flags.contains("--sysroot=/custom/sr") && !ovr.c_flags.contains("--sysroot=/ndk/sr")
-    let masked = CcIdentity { version: "clang", target: "aarch64-unknown-linux-android28", flags: ["-Xclang", "--sysroot=/fake", "--sysroot=/a", "--sysroot=/b", "--sysroot"] }
+    let masked = CcIdentity { version: "clang", target: "aarch64-unknown-linux-android31", flags: ["-Xclang", "--sysroot=/fake", "--sysroot=/a", "--sysroot=/b", "--sysroot"] }
     assert native_plan_flags(blood.drive_core.EmitPurpose.Dev, masked, []) == ["-O0", "--sysroot=/b"]
 }
 
@@ -6610,7 +6610,7 @@ test "emit_cc_clang_identity_with keys Android by NDK sysroot and feeds native_p
         let cc_a = "$pb_a/bin/clang"
         let cc_b = "$pb_b/bin/clang"
         let cc_nosr = "$pb_nosr/bin/clang"
-        let stub = "#!/bin/sh\ncase \"$$1\" in\n  --version) echo 'Android (12345) clang version 18.0.2' ;;\n  -dumpmachine) echo 'aarch64-unknown-linux-android28' ;;\nesac\n"
+        let stub = "#!/bin/sh\ncase \"$$1\" in\n  --version) echo 'Android (12345) clang version 18.0.2' ;;\n  -dumpmachine) echo 'aarch64-unknown-linux-android31' ;;\nesac\n"
         cc_test_write_script(cc_a.clone(), stub.clone(), true)?
         cc_test_write_script(cc_b.clone(), stub.clone(), true)?
         cc_test_write_script(cc_nosr.clone(), stub, true)?
@@ -6624,13 +6624,13 @@ test "emit_cc_clang_identity_with keys Android by NDK sysroot and feeds native_p
         blood.drive_core.host_setenv("BLOOD_PGO_USE", "")
 
         let knobs = blood.drive_core.BuildKnobs {}
-        let id_a = emit_cc_clang_identity_with(cc_a.clone(), "aarch64-unknown-linux-android28", blood.drive_core.EmitPurpose.Dev, blood.drive_core.LinkKind.CDylib, knobs.clone())?
-        let id_b = emit_cc_clang_identity_with(cc_b, "aarch64-unknown-linux-android28", blood.drive_core.EmitPurpose.Dev, blood.drive_core.LinkKind.CDylib, knobs.clone())?
-        let id_nosr = emit_cc_clang_identity_with(cc_nosr, "aarch64-unknown-linux-android28", blood.drive_core.EmitPurpose.Dev, blood.drive_core.LinkKind.CDylib, knobs.clone())?
+        let id_a = emit_cc_clang_identity_with(cc_a.clone(), "aarch64-unknown-linux-android31", blood.drive_core.EmitPurpose.Dev, blood.drive_core.LinkKind.CDylib, knobs.clone())?
+        let id_b = emit_cc_clang_identity_with(cc_b, "aarch64-unknown-linux-android31", blood.drive_core.EmitPurpose.Dev, blood.drive_core.LinkKind.CDylib, knobs.clone())?
+        let id_nosr = emit_cc_clang_identity_with(cc_nosr, "aarch64-unknown-linux-android31", blood.drive_core.EmitPurpose.Dev, blood.drive_core.LinkKind.CDylib, knobs.clone())?
         let id_lin = emit_cc_clang_identity_with(cc_a.clone(), "x86_64-unknown-linux-gnu", blood.drive_core.EmitPurpose.Dev, blood.drive_core.LinkKind.Executable, knobs)?
 
         assert id_a.version == id_b.version
-        assert id_a.target == "aarch64-unknown-linux-android28"
+        assert id_a.target == "aarch64-unknown-linux-android31"
         assert cc_test_count_flag(id_a.flags, "--sysroot=$sr_a") == 1u64
         assert cc_test_count_flag(id_b.flags, "--sysroot=$sr_b") == 1u64
         assert !(id_a == id_b)
@@ -6647,7 +6647,7 @@ test "emit_cc_clang_identity_with keys Android by NDK sysroot and feeds native_p
         cc_test_write_script(arch_hdr.clone(), "/* asm */\n", false)?
         cc_test_write_script(outside.clone(), "/* out */\n", false)?
         cc_test_write_script(raw_sr.clone(), "/* raw */\n", false)?
-        let plan = NativePlan { objs_dir: "$dir/objs", cc_path: cc_a, cc: id_a, target_flag: "--target=aarch64-unknown-linux-android28" }
+        let plan = NativePlan { objs_dir: "$dir/objs", cc_path: cc_a, cc: id_a, target_flag: "--target=aarch64-unknown-linux-android31" }
         let memo = NativeProbeMemo.new()
         let (sys_roots, _) = np_system_header_roots(plan, mut memo)
         let Option.Some(c_stdio) = np_canon_path(mut memo, stdio) else { assert false; return }

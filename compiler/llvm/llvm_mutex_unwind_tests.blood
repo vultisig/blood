@@ -307,7 +307,7 @@ test "the emitted unwind poisons held critical sections before the scope unwind,
     assert al.contains("@syscall(i64 98, i64 %a, i32 129, i32 2147483647, i64 0, i64 0, i32 0)")
     assert !al.contains("@syscall(i64 202, i64 %a")
     assert al.contains("declare i64 @syscall(i64, ...) nounwind")
-    let an = unit_rt_ir(RtInput { target: "aarch64-unknown-linux-android28", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
+    let an = unit_rt_ir(RtInput { target: "aarch64-unknown-linux-android31", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
     assert an.contains("@syscall(i64 98, i64 %a, i32 129, i32 2147483647, i64 0, i64 0, i32 0)")
     assert !an.contains("@syscall(i64 202, i64 %a")
     assert an.contains("declare i64 @syscall(i64, ...) nounwind")

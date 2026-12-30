@@ -1370,9 +1370,9 @@ priv fn ltt_populate_android_ndk(
     }
     if with_crt {
         let crt_rel = if style is .Windows {
-            "usr\\lib\\aarch64-linux-android\\28"
+            "usr\\lib\\aarch64-linux-android\\31"
         } else {
-            "usr/lib/aarch64-linux-android/28"
+            "usr/lib/aarch64-linux-android/31"
         }
         let crt_dir = host_path_join(sysroot, crt_rel, style)
         std.os.mkdir_all(crt_dir)?
@@ -1466,9 +1466,9 @@ test "drive test_runner: Android NDK discovery, version ordering, sibling lld, a
         let _ = ltt_populate_android_ndk(ndk_crt_dir.clone(), tag, style, true, true, true, false)?
         let crt_dir_sr = host_path_join(android_ndk_prebuilt_in(ndk_crt_dir.clone(), tag, style), "sysroot", style)
         let crt_rel = if style is .Windows {
-            "usr\\lib\\aarch64-linux-android\\28\\crtbegin_so.o"
+            "usr\\lib\\aarch64-linux-android\\31\\crtbegin_so.o"
         } else {
-            "usr/lib/aarch64-linux-android/28/crtbegin_so.o"
+            "usr/lib/aarch64-linux-android/31/crtbegin_so.o"
         }
         let crt_as_dir = host_path_join(crt_dir_sr, crt_rel, style)
         std.os.mkdir_all(crt_as_dir)?
@@ -1480,9 +1480,9 @@ test "drive test_runner: Android NDK discovery, version ordering, sibling lld, a
         assert android_ndk_sysroot_for(cc_explicit) == Option.Some(want_sysroot.clone())
         assert android_ndk_sysroot_for(cc_no_inc) is Option.None
         assert android_ndk_sysroot_for(cc_bad_kinds) is Option.None
-        let wrapper_name = "aarch64-linux-android28-clang${std.os.EXE_SUFFIX}"
+        let wrapper_name = "aarch64-linux-android31-clang${std.os.EXE_SUFFIX}"
         ht_write_exec(path_join_sep(bin_dir.clone(), wrapper_name), true)?
-        assert android_ndk_sysroot_in_path_with("aarch64-linux-android28-clang", bin_dir.clone(), "", [], style) == Option.Some(want_sysroot)
+        assert android_ndk_sysroot_in_path_with("aarch64-linux-android31-clang", bin_dir.clone(), "", [], style) == Option.Some(want_sysroot)
         assert android_ndk_sysroot_in_path_with("missing-android-clang", bin_dir, "", [], style) is Option.None
     }
 
@@ -1606,7 +1606,7 @@ test "drive test_runner: Android NDK discovery, version ordering, sibling lld, a
         assert h_marker.contains("Android NDK") && h_marker.contains("ANDROID_NDK_HOME") && h_marker.contains("ANDROID_HOME") && h_marker.contains("BLOOD_CC")
     }
     assert cc_prereq_hint("/ndk/bin/clang", .Linux, CcFailure.Exit { stderr: "ld.lld: error: cannot open /opt/ndk/libc.so/: No such file or directory", target: Option.Some(ANDROID_ARM64) }) is Option.None
-    let h_ndk_target = cc_prereq_hint("/ndk/bin/clang", .MacOs, CcFailure.Exit { stderr: "clang: error: unsupported option '--target=aarch64-linux-android28'", target: Option.Some(ANDROID_ARM64) }) ?? ""
+    let h_ndk_target = cc_prereq_hint("/ndk/bin/clang", .MacOs, CcFailure.Exit { stderr: "clang: error: unsupported option '--target=aarch64-linux-android31'", target: Option.Some(ANDROID_ARM64) }) ?? ""
     assert h_ndk_target.contains("Android NDK") && h_ndk_target.contains("ANDROID_NDK_HOME") && h_ndk_target.contains("ANDROID_HOME") && h_ndk_target.contains("BLOOD_CC")
     let h_ndk_exec = cc_prereq_hint("/ndk/bin/clang", .MacOs, CcFailure.Exit { stderr: "clang: error: unable to execute command: Executable \"ld.lld\" doesn't exist!", target: Option.Some(ANDROID_ARM64) }) ?? ""
     assert h_ndk_exec.contains("Android NDK") && h_ndk_exec.contains("ANDROID_NDK_HOME") && h_ndk_exec.contains("ANDROID_HOME") && h_ndk_exec.contains("BLOOD_CC")
@@ -1623,7 +1623,7 @@ test "drive test_runner: Android NDK discovery, version ordering, sibling lld, a
 
     // Spawn failures carry the target: Android names the NDK, Linux keeps the Clang hint.
     let h_spawn_android = cc_prereq_hint("/ndk/bin/my-cc", .Linux, CcFailure.Spawn { target: Option.Some(ANDROID_ARM64) }) ?? ""
-    assert h_spawn_android.contains("Android NDK") && h_spawn_android.contains("aarch64-unknown-linux-android28")
+    assert h_spawn_android.contains("Android NDK") && h_spawn_android.contains("aarch64-unknown-linux-android31")
     assert h_spawn_android.contains("ANDROID_NDK_HOME") && h_spawn_android.contains("BLOOD_CC")
     let h_spawn_linux = cc_prereq_hint("clang", .Linux, CcFailure.Spawn { target: Option.Some(LINUX_X64) }) ?? ""
     assert h_spawn_linux.contains("apt install clang") && !h_spawn_linux.contains("Android NDK")
@@ -1640,7 +1640,7 @@ test "drive test_runner: Android sibling lld resolves bare compiler names via PA
         std.os.mkdir_all(bin_no_lld.clone())?
         std.os.mkdir_all(bin_ndk.clone())?
 
-        let cc_name = "aarch64-linux-android28-clang${std.os.EXE_SUFFIX}"
+        let cc_name = "aarch64-linux-android31-clang${std.os.EXE_SUFFIX}"
         let lld_name = "ld.lld${std.os.EXE_SUFFIX}"
         ht_write_exec(path_join_sep(bin_no_lld.clone(), cc_name.clone()), false)?
         ht_write_exec(path_join_sep(bin_ndk.clone(), cc_name.clone()), true)?
@@ -1650,7 +1650,7 @@ test "drive test_runner: Android sibling lld resolves bare compiler names via PA
         // On POSIX, the non-executable stub in `bin_no_lld` is skipped; on Windows, any regular
         // `.exe` counts as executable so omit `bin_no_lld` when verifying the sibling hit.
         let path_env = if style is .Windows { bin_ndk.clone() } else { "$bin_no_lld:$bin_ndk" }
-        assert android_ndk_sibling_lld_in_path("aarch64-linux-android28-clang", path_env.clone(), "", style) == LinkLld.At { path: lld_path.clone() }
+        assert android_ndk_sibling_lld_in_path("aarch64-linux-android31-clang", path_env.clone(), "", style) == LinkLld.At { path: lld_path.clone() }
         assert android_ndk_sibling_lld_in_path(cc_name.clone(), path_env.clone(), "", style) == LinkLld.At { path: lld_path }
         assert android_ndk_sibling_lld_in_path("missing-android-clang", path_env.clone(), "", style) == LinkLld.Absent
         assert android_ndk_sibling_lld_in_path("", path_env, "", style) == LinkLld.Absent
@@ -1898,8 +1898,8 @@ test "POSIX Android NDK sysroot and sibling lld canonicalize through symlinked b
         ht_write_exec("$pb_clean/bin/clang", true)?
         ht_write_exec("$pb_clean/bin/ld.lld", true)?
         std.os.mkdir_all("$pb_clean/sysroot/usr/include")?
-        std.os.mkdir_all("$pb_clean/sysroot/usr/lib/aarch64-linux-android/28")?
-        write_rsp("$pb_clean/sysroot/usr/lib/aarch64-linux-android/28/crtbegin_so.o", "")?
+        std.os.mkdir_all("$pb_clean/sysroot/usr/lib/aarch64-linux-android/31")?
+        write_rsp("$pb_clean/sysroot/usr/lib/aarch64-linux-android/31/crtbegin_so.o", "")?
         let ndk_31 = "$dir/ndk-31"
         let cc_31 = ltt_populate_android_ndk(ndk_31, tag, .Posix, false, true, true, true)?
         let bin_31_fd = std.os.DirFd.open_dir(path_parent_dir(cc_31))?
@@ -2141,7 +2141,7 @@ test "drive test_runner: Android link driver resolution matches cc_resolve_for_t
     // Explicit NDK driver paths stay untouched and classify as Clang for `CDylib` ThinLTO links.
     assert link_cc_program(LinkKind.CDylib, ANDROID_ARM64, "/opt/ndk/bin/clang", LtoMode.Thin) == "/opt/ndk/bin/clang"
     assert link_driver_is_clang(ANDROID_ARM64, LinkKind.CDylib, "/opt/ndk/bin/clang", LtoMode.Thin)
-    assert link_driver_is_clang(ANDROID_ARM64, LinkKind.CDylib, "aarch64-linux-android28-clang", LtoMode.Thin)
+    assert link_driver_is_clang(ANDROID_ARM64, LinkKind.CDylib, "aarch64-linux-android31-clang", LtoMode.Thin)
     assert !link_driver_is_clang(ANDROID_ARM64, LinkKind.CDylib, "", LtoMode.Thin)
     provide { std.os.Libc } {
         let names: Vec<str> = ["BLOOD_CC"]
@@ -2149,8 +2149,8 @@ test "drive test_runner: Android link driver resolution matches cc_resolve_for_t
         defer { letest_restore_env(names, saved) }
         host_unsetenv("BLOOD_CC")
         assert cc_resolve_for_target("/opt/ndk/bin/clang", ANDROID_ARM64) == "/opt/ndk/bin/clang"
-        assert cc_resolve_for_target("aarch64-linux-android28-clang", ANDROID_ARM64)
-            == "aarch64-linux-android28-clang"
+        assert cc_resolve_for_target("aarch64-linux-android31-clang", ANDROID_ARM64)
+            == "aarch64-linux-android31-clang"
         let want = cc_program_for(ANDROID_ARM64)
         for raw in ["", "clang", "clang.exe", "/usr/bin/clang"] {
             assert cc_resolve_for_target(raw, ANDROID_ARM64) == want
