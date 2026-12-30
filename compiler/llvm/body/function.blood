@@ -148,12 +148,13 @@ priv fn takes_buf_place_in(f: BirFunction, m: BirModule, memo: AbiMemo, abi: FnA
 }
 
 /// How `f`'s definition is written under `@scrub` ([[FrameScrub]]). The wrapper reads the stack
-/// pointer and writes 8-byte words, so it exists on the 64-bit native targets, and an
-/// `available_externally` copy would be inlined, so it cannot be one. Each is a gap, never a
-/// silent definition that wipes nothing.
+/// pointer and writes 8-byte words, so it exists on the native targets whose registers and stack
+/// words are 64 bits wide: the 64-bit ones, and `arm64_32`, whose pointers alone are narrower (the
+/// wrapper counts in `i64` and takes its addresses as `ptr`). An `available_externally` copy would
+/// be inlined, so it cannot be one. Each is a gap, never a silent definition that wipes nothing.
 priv fn frame_scrub(f: BirFunction, target: LlvmTarget, attrs: TargetCpuAttrs, linkage: IrLinkage) -> FrameScrub fails { BodyGap } {
     if !f.scrub { return FrameScrub.Off }
-    if !(target_ptr_width(target) is PtrWidth.B64) { fail BodyGap { reason: "@scrub is not available on this target: it needs a 64-bit native stack" } }
+    if !(target_ptr_width(target) is PtrWidth.B64 || target_is_arm64(target)) { fail BodyGap { reason: "@scrub is not available on this target: it needs a 64-bit native stack" } }
     if linkage is IrLinkage.AvailableExternally { fail BodyGap { reason: "a @scrub function cannot be copied into another unit for inlining" } }
     if is_x86_64_target(target) { FrameScrub.WipeX64 { avx: x86_attrs_have_avx(attrs), avx512: x86_attrs_have_avx512(attrs), win64: target_is_windows(target) } } else { FrameScrub.WipeArm64 }
 }
