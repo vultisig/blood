@@ -1483,6 +1483,10 @@ uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int
     return ok ? 1u : 0u;
 }
 
+// Between two pictures of something that moves. Without a graphics card the processor draws each: 30 a second, so that a waiting circle does
+// not take the processors from the work it waits for. What moves goes by the clock and lasts as long.
+UI_LINUX_INTERNAL uint64_t linux_tick_ns(const LinuxShell *s) { return s->gpu && ui_gpu_by_cpu(s->gpu) ? 33333333uLL : TICK_NS; }
+
 uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
     BORROW_SHELL(s, host);
     if (!s || !ev_buf || ev_cap == 0) return 0;
@@ -1577,7 +1581,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     }
     if (drive_ticks && now >= s->next_tick_ns) {
         push(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
-        s->next_tick_ns = now + TICK_NS;
+        s->next_tick_ns = now + linux_tick_ns(s);
     }
     return drain_events(s, host, ev_buf, ev_cap);
 }
@@ -2010,7 +2014,7 @@ static uint64_t present_scene(
     }
     if (!offscreen_only) {
         bool active = (flags & 1uLL) != 0;
-        if (active && !s->animating) s->next_tick_ns = mono_ns() + TICK_NS;
+        if (active && !s->animating) s->next_tick_ns = mono_ns() + linux_tick_ns(s);
         s->animating = active;
     }
     if (s->kind == UI_SURFACE_WAYLAND) {

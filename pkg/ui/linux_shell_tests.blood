@@ -11021,6 +11021,32 @@ int main(void) {
     }
 }
 
+test "Linux draws what moves 30 times a second where the processor does it, and 120 times with a graphics card" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+static bool g_cpu;
+bool ui_gpu_by_cpu(const UiGpu *) { return g_cpu; }
+
+int main(void) {
+    static int gpu;
+    LinuxShell s = { .wake_fds = { -1, -1 } };
+    assert(linux_tick_ns(&s) == TICK_NS);
+    s.gpu = (UiGpu *)&gpu;
+    assert(linux_tick_ns(&s) == TICK_NS);
+    g_cpu = true;
+    assert(linux_tick_ns(&s) == 33333333uLL);
+    s.gpu = NULL;
+    assert(linux_tick_ns(&s) == TICK_NS);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
 test "X11 leaves the connection of its events to the window's thread: the renderer and a screen reader have another" {
     if std.os.target_os() != 0 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
