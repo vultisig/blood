@@ -406,6 +406,40 @@ priv fn menu_focus_on(mut _s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui
     cmds
 }
 
+priv fn file_focus_draw(_s: App, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        v.scroll("form", ui.Box { h: .Fixed(60.0) }) { mut v =>
+            for i in 0..10u64 {
+                v.row_ix(i, ui.Box { h: .Fixed(30.0) }) { mut v =>
+                    if i == 7u64 { v.describe(ui.DISABLED, "") }
+                    v.button_box("b", "Row", .Fill, .Fixed(30.0), ui.StyleId.none(), .Nothing)
+                    if i == 4u64 { v.on_action(ui.ACT_INCREMENT, .Nothing) }
+                    if i == 5u64 { v.describe_role(.Link) }
+                    if i == 0u64 || i == 5u64 || i == 7u64 || i == 9u64 { v.on_action(ui.ACT_SHOW_MENU, .Menu) }
+                }
+            }
+        }
+    }
+}
+
+test "focus reveals enabled context menu buttons and ignores other roles and actions" {
+    let app = app_of(1)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(64, 300.0, 200.0)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, file_focus_draw)
+    let form = root().child("form")
+    for i in [4u64, 5u64, 6u64, 7u64, 9u64, 0u64] {
+        ui.dispatch_with(mut w, mut app, .Pick { at: i }, file_focus_draw, menu_focus_on)
+        for _frame in 0..2u64 { let _ = w.step_with(app, mut sh, ui.OutlineText {}, file_focus_draw) }
+        if i == 9u64 || i == 0u64 {
+            assert w.focused() == stop(i)
+            let r = w.rect_of(stop(i)) ?? ui.Rect.zero()
+            assert r.h > 0.0 && r.y >= 0.0 && r.y + r.h <= 60.0
+        }
+        assert (w.scroll_of(form) > 0.0) == (i == 9u64)
+    }
+}
+
 test "explicit menu focus reveals commands but leaves disabled items and ordinary buttons alone" {
     let app = app_of(1)
     let sh = ui.FakeShell {}
