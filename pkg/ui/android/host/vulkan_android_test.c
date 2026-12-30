@@ -2282,7 +2282,9 @@ void blood_android_text_atlas_set_encoded(BloodAndroidTextAtlas *a, bool encoded
 
 static bool g_atlas_set_scale_ok = false;
 static int g_atlas_forgets, g_text_forgets;
-void blood_android_text_atlas_forget(BloodAndroidTextAtlas *a) { (void)a; g_atlas_forgets++; }
+static bool g_atlas_secret, g_color_secret;
+void blood_android_text_atlas_forget(BloodAndroidTextAtlas *a) { (void)a; g_atlas_forgets++; g_atlas_secret = g_color_secret = false; }
+bool blood_android_text_atlas_secret(const BloodAndroidTextAtlas *a) { return a != NULL && (a == &g_color ? g_color_secret : g_atlas_secret); }
 void blood_android_text_forget(BloodAndroidText *t) { (void)t; g_text_forgets++; }
 bool blood_android_text_atlas_set_scale(BloodAndroidTextAtlas *a, float scale) {
     (void)a; (void)scale;
@@ -3361,6 +3363,36 @@ static int run_text_tests(void) {
     g_dirty_x0 = 0u; g_dirty_x1 = 256u;
     g_color_x0 = 0u; g_color_x1 = 256u; g_color_y0 = 0u; g_color_y1 = 256u;
     g_mask_gen = 0u;
+    // 12a. The buffer that carried a secret's line is wiped once its frame is over, or by the next
+    // prepare for the same slot, and one that carried other text is left alone.
+    {
+        blood_vk_text_wipe_slot(vtup, 0u);
+        blood_vk_text_wipe_slot(vtup, 1u);
+        const uint8_t *st = vtup->mask.staging[0].mapped;
+        g_atlas_secret = true;
+        g_dirty_enabled = true; g_dirty_y0 = 20u; g_dirty_y1 = 24u;
+        CHECK(blood_vk_text_prepare(vtup, 0u, &g_run_zero, 2u, NULL, 0u, NULL, 0u, &prep));
+        CHECK(st == vtup->mask.staging[0].mapped && memcmp(st, g_pixels_data + 20u * 256u, 1024u) == 0);
+        blood_vk_text_commit_submit(vtup, true);
+        CHECK(blood_vk_text_slot_secret(vtup, 0u) && !blood_vk_text_slot_secret(vtup, 1u) && blood_vk_text_shows_secret(vtup));
+        // The other slot's frame uploads nothing, and does not touch what the GPU may still read.
+        CHECK(blood_vk_text_prepare(vtup, 1u, &g_run_zero, 2u, NULL, 0u, NULL, 0u, &prep) && !prep.has_upload);
+        CHECK(blood_vk_text_slot_secret(vtup, 0u) && memcmp(st, g_pixels_data + 20u * 256u, 1024u) == 0);
+        CHECK(blood_vk_text_prepare(vtup, 0u, &g_run_zero, 2u, NULL, 0u, NULL, 0u, &prep));
+        size_t left = 0u;
+        for (size_t i = 0u; i < 1024u; ++i) left += st[i] != 0u;
+        CHECK(left == 0u && !blood_vk_text_slot_secret(vtup, 0u));
+        // The next frame has no text at all: it still writes over the texture.
+        int forgets = g_atlas_forgets;
+        g_dirty_enabled = true;
+        CHECK(blood_vk_text_prepare(vtup, 0u, NULL, 0u, NULL, 0u, NULL, 0u, &prep));
+        CHECK(g_atlas_forgets == forgets + 1 && prep.has_upload && prep.total_quads == 0u && !blood_vk_text_slot_secret(vtup, 0u));
+        blood_vk_text_commit_submit(vtup, true);
+        CHECK(blood_vk_text_prepare(vtup, 0u, NULL, 0u, NULL, 0u, NULL, 0u, &prep));
+        CHECK(g_atlas_forgets == forgets + 1 && !prep.has_upload);
+        g_dirty_enabled = false;
+        g_atlas_forgets = 0;
+    }
     // 13. Pipeline rebuild device-lost latch; destroy order and GPU cleanup.
     g_seq = 0;
     g_atlas_destroy_calls = 0;
@@ -3561,7 +3593,12 @@ bool blood_vk_text_rebuild_pipeline(
 }
 
 static int g_pass_forgets;
-void blood_vk_text_forget(BloodVkText *vt) { (void)vt; g_pass_forgets++; }
+static bool g_pass_shows;
+static uint32_t g_pass_slots; // a bit for each slot with a secret in it
+void blood_vk_text_forget(BloodVkText *vt) { (void)vt; g_pass_forgets++; g_pass_shows = false; }
+bool blood_vk_text_slot_secret(const BloodVkText *vt, uint32_t i) { (void)vt; return (g_pass_slots >> i & 1u) != 0u; }
+bool blood_vk_text_shows_secret(const BloodVkText *vt) { (void)vt; return g_pass_shows; }
+void blood_vk_text_wipe_slot(BloodVkText *vt, uint32_t i) { (void)vt; g_pass_slots &= ~(1u << i); }
 void blood_vk_text_set_fonts(BloodVkText *vt, struct BloodAndroidFonts *fonts) {
     (void)vt; (void)fonts;
 }
@@ -3676,9 +3713,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_DeviceWaitIdle(VkDevice device) {
 }
 
 static VkResult g_wait_fences_rc = VK_SUCCESS;
+static uint64_t g_wait_fences_timeout;
 static VKAPI_ATTR VkResult VKAPI_CALL stub_WaitForFences(
     VkDevice device, uint32_t count, const VkFence *fences, VkBool32 wait_all,
     uint64_t timeout) {
+    g_wait_fences_timeout = timeout;
     (void)device; (void)count; (void)fences; (void)wait_all; (void)timeout;
     g_wait_fences_calls++;
     return g_wait_fences_rc;
@@ -4790,6 +4829,28 @@ static int run_renderer_tests(void) {
     g_text_device_lost = false;
     g_text_write_garbage = false;
     g_acquire_rc = VK_SUCCESS;
+
+    // 1a. Another frame's buffer with a secret's line in it: while the secret is shown it is wiped
+    // only if the GPU is done with it, once it is hidden the frame waits for that, and so does a lock.
+    r.frame_index = 0u;
+    g_pass_slots = 2u; g_pass_shows = true; g_wait_fences_rc = VK_TIMEOUT;
+    vk_wipe_text_slots(&r, 0u);
+    CHECK(g_pass_slots == 2u && g_wait_fences_timeout == 0u && !r.device_lost);
+    g_wait_fences_rc = VK_SUCCESS;
+    vk_wipe_text_slots(&r, 0u);
+    CHECK(g_pass_slots == 0u);
+    g_pass_slots = 3u; g_pass_shows = false;
+    vk_wipe_text_slots(&r, 0u);
+    CHECK(g_pass_slots == 1u && g_wait_fences_timeout == UINT64_MAX);
+    g_pass_slots = 3u; g_pass_shows = true;
+    ops->forget_texts(&r);
+    CHECK(g_pass_forgets == 1 && g_pass_slots == 0u && g_wait_fences_timeout == UINT64_MAX);
+    // A whole frame does it too.
+    g_text_ok = true; g_pass_slots = 2u;
+    CHECK(present_frame(&r, NULL, 0u) != 0u && g_pass_slots == 0u);
+    init_renderer(&r);
+    g_text_ok = false;
+    g_text_prepare_calls = g_acquire_calls = g_commit_submit_calls = 0;
 
     // 2. First non-DEVICE_LOST text prepare failure drops the frame.
     CHECK(present_frame(&r, NULL, 0u) == 0u);

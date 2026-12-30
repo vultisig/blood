@@ -784,6 +784,8 @@ void blood_android_text_atlas_forget(BloodAndroidTextAtlas *a) {
     if (a->color) forget_plane(a->color);
 }
 
+bool blood_android_text_atlas_secret(const BloodAndroidTextAtlas *a) { return a != NULL && a->secret; }
+
 void blood_android_text_atlas_clear(BloodAndroidTextAtlas *a) {
     if (!a) return;
     clear_plane(a);

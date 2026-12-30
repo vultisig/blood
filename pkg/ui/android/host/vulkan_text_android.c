@@ -43,6 +43,7 @@ typedef struct VtMappedBuf {
     VkDeviceMemory mem;
     void *mapped;
     size_t cap;
+    size_t secret; // bytes from the start that the line of a secret may be in
 } VtMappedBuf;
 
 typedef struct VtFrame {
@@ -120,7 +121,14 @@ static uint32_t vt_find_memory_type(
     return UINT32_MAX;
 }
 
+static void vt_wipe_buf(VtMappedBuf *b) {
+    volatile uint8_t *p = b->mapped;
+    if (p != NULL) for (size_t i = 0u; i < b->secret; ++i) p[i] = 0u;
+    b->secret = 0u;
+}
+
 static void vt_destroy_buf(const BloodVkTextVk *vk, VtMappedBuf *b) {
+    vt_wipe_buf(b);
     if (b->mem != VK_NULL_HANDLE) {
         if (b->mapped != NULL) { vk->UnmapMemory(vk->device, b->mem); b->mapped = NULL; }
         vk->FreeMemory(vk->device, b->mem, NULL);
@@ -578,6 +586,7 @@ static bool vt_stage(BloodVkText *vt, VtPlane *p, BloodAndroidTextAtlas *atlas,
             return false;
         }
         uint8_t *dst = (uint8_t *)p->staging[frame_idx].mapped;
+        if (blood_android_text_atlas_secret(atlas)) p->staging[frame_idx].secret = upload_bytes;
         const uint8_t *src = pixels + (size_t)p->pending_y0 * src_row_bytes
             + (size_t)p->pending_x0 * stride;
         if (copy_w == vt->dim) {
@@ -600,7 +609,11 @@ BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
     memset(out, 0, sizeof(*out));
     if (vt == NULL || vt->atlas == NULL || vt->pipeline == VK_NULL_HANDLE) return true;
     if (frame_idx >= BLOOD_VK_TEXT_FRAMES) return false;
-    if (nr == 0u || runs == NULL || (nb > 0u && bytes == NULL) ||
+    blood_vk_text_wipe_slot(vt, frame_idx);
+    // A frame without any text is one that shows no secret too, and takes it from the texture.
+    bool had_secret = blood_vk_text_shows_secret(vt);
+    bool empty = nr == 0u;
+    if ((empty && !had_secret) || (!empty && runs == NULL) || (nb > 0u && bytes == NULL) ||
         (nc > 0u && clips == NULL)) {
         return true;
     }
@@ -618,13 +631,14 @@ BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
     if (!vt_ensure_scratch(vt, run_n)) return false;
 
     uint32_t base_n = 0u, ov_n = 0u;
-    if (!blood_android_text_atlas_shape(
+    if (empty) blood_android_text_atlas_forget(vt->atlas);
+    else if (!blood_android_text_atlas_shape(
             vt->atlas, runs, run_n, bytes, nb, clips, nc, vt->scratch, run_n, &base_n, &ov_n)) {
         return false;
     }
     if (base_n > run_n || ov_n > run_n - base_n) return false;
     uint32_t total = base_n + ov_n;
-    if (total == 0u) return true;
+    if (total == 0u && !(had_secret && !blood_vk_text_shows_secret(vt))) return true;
 
     if (!vt_stage(vt, &vt->mask, vt->atlas, 1u, frame_idx, &out->device_lost)) return false;
     uint32_t height;
@@ -786,6 +800,23 @@ BLOOD_VK_INTERNAL float blood_vk_text_measure(
     float qpt = vt_quantize_pt(pt);
     return blood_android_text_measure(vt->text, p, n, qpt * vt->measure_scale, weight, family, len)
         / vt->measure_scale;
+}
+
+BLOOD_VK_INTERNAL bool blood_vk_text_slot_secret(const BloodVkText *vt, uint32_t frame_idx) {
+    return vt != NULL && frame_idx < BLOOD_VK_TEXT_FRAMES
+        && (vt->mask.staging[frame_idx].secret > 0u || vt->color.staging[frame_idx].secret > 0u);
+}
+
+BLOOD_VK_INTERNAL bool blood_vk_text_shows_secret(const BloodVkText *vt) {
+    uint32_t height;
+    return vt != NULL && vt->atlas != NULL && (blood_android_text_atlas_secret(vt->atlas)
+        || blood_android_text_atlas_secret(blood_android_text_atlas_color(vt->atlas, &height)));
+}
+
+BLOOD_VK_INTERNAL void blood_vk_text_wipe_slot(BloodVkText *vt, uint32_t frame_idx) {
+    if (vt == NULL || frame_idx >= BLOOD_VK_TEXT_FRAMES) return;
+    vt_wipe_buf(&vt->mask.staging[frame_idx]);
+    vt_wipe_buf(&vt->color.staging[frame_idx]);
 }
 
 BLOOD_VK_INTERNAL void blood_vk_text_forget(BloodVkText *vt) {
