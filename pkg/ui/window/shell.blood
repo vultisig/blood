@@ -1810,6 +1810,7 @@ impl ui.engine.Backend for ui.Window {
     fn projects_paint() -> bool { false }
     fn forget_drawn(mut sh: ui.Window) {
         wipe_old_window_texts(mut sh)
-        sh.forgets = sh.core.host_handle() != 0u64
+        // A phone's window has no host of its own: `ui.ios.Surface` tells its view.
+        sh.forgets = true
     }
 }

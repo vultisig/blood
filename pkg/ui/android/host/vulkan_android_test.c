@@ -22,6 +22,12 @@
 #if defined(TEST_ANDROID_TEXT)
 
 #include <math.h>
+
+static const void *has_bytes(const void *in, size_t n, const void *what, size_t len) {
+    const uint8_t *at = in;
+    for (size_t i = 0u; i + len <= n; ++i) if (!memcmp(at + i, what, len)) return at + i;
+    return NULL;
+}
 #include <stdarg.h>
 #include <jni.h>
 
@@ -869,6 +875,10 @@ static int run_android_text_tests(void) {
     CHECK(blood_android_text_measure(text, word, 3, 15, 1, NULL, 0) > 0);
     CHECK(blood_android_text_measure(text, (const uint8_t *)"ony", 3, 15, 1, NULL, 0) > 0);
     CHECK(g_width_calls == calls + 4);
+    CHECK(has_bytes(text, sizeof(*text), "ony", 3) != NULL);
+    blood_android_text_forget(text);
+    CHECK(has_bytes(text, sizeof(*text), "one", 3) == NULL && has_bytes(text, sizeof(*text), "ony", 3) == NULL);
+    calls = g_width_calls - 4;
     uint32_t tight = (1024u | 64u) << 8;
     CHECK(blood_android_text_measure(text, word, 3, 14, tight, NULL, 0) > 0);
     CHECK(g_width_calls == calls + 5 && nearf(g_spacing, -1.0f / 64.0f));
@@ -1328,6 +1338,40 @@ static int run_text_atlas_perf_tests(void) {
     out_p = a;
     CHECK(atlas_get_or_insert(a, 0u, 224u, buf, 2u, NULL, 0u, blue, &out_e, &out_p) == LOOKUP_FULL);
     CHECK(out_p == cp && fc.raster_calls == raster_before + 1u);
+    // The line of a secret goes from the keys and the pixels with the first frame that shows none,
+    // and the next upload takes it from the texture.
+    {
+        fc.color = false;
+        BloodAndroidTextAtlas *f = blood_android_text_atlas_create(256u, 1.0f, &src);
+        CHECK(f != NULL);
+        const uint8_t words[] = "hunter2plain";
+        TextRun hidden = make_test_run(0u, 7u, 224u, 255u, 0u, 0u);
+        TextRun plain = make_test_run(7u, 5u, 224u, 255u, 0u, 0u);
+        TextRun both[2] = { hidden, plain };
+        both[0].align = (uint8_t)((both[0].align & ~3u) | UI_RUN_SECRET);
+        CHECK(blood_android_text_atlas_shape(f, both, 2u, words, 12u, NULL, 0u, q, 3u, &bn, &on) && bn == 2u);
+        uint32_t rasters = fc.raster_calls;
+        CHECK(blood_android_text_atlas_shape(f, both, 2u, words, 12u, NULL, 0u, q, 3u, &bn, &on) && bn == 2u);
+        CHECK(fc.raster_calls == rasters); // Kept while it is on the screen.
+        CHECK(has_bytes(f->key_arena, f->key_cap, "hunter2", 7u) != NULL);
+        CHECK(blood_android_text_atlas_take_dirty_rect(f, &x0, &y0, &x1, &y1));
+        uint64_t gen = blood_android_text_atlas_generation(f);
+        CHECK(blood_android_text_atlas_shape(f, &plain, 1u, words, 12u, NULL, 0u, q, 3u, &bn, &on) && bn == 1u);
+        CHECK(has_bytes(f->key_arena, f->key_cap, "hunter2", 7u) == NULL && blood_android_text_atlas_generation(f) == gen + 1u);
+        size_t lit = 0u;
+        for (size_t i = 0u; i < (size_t)f->dim * f->height; ++i) lit += f->pixels[i] != 0u;
+        CHECK(lit == (size_t)fc.w * fc.h);
+        CHECK(blood_android_text_atlas_take_dirty_rect(f, &x0, &y0, &x1, &y1) && x0 == 0u && x1 == 256u && y0 == 0u && y1 >= 1u + fc.h);
+        // With none of it, frames keep what they have.
+        CHECK(blood_android_text_atlas_shape(f, &plain, 1u, words, 12u, NULL, 0u, q, 3u, &bn, &on));
+        CHECK(blood_android_text_atlas_generation(f) == gen + 1u);
+        // A lock: every word.
+        blood_android_text_atlas_forget(f);
+        CHECK(has_bytes(f->key_arena, f->key_cap, "plain", 5u) == NULL && f->entry_count == 0u);
+        CHECK(blood_android_text_atlas_take_dirty_rect(f, &x0, &y0, &x1, &y1) && y1 >= 1u + fc.h);
+        blood_android_text_atlas_destroy(f);
+        fc.color = true;
+    }
     // Clearing color plane leaves it non-dirty until the next insert, which is full-width.
     clear_plane(cp);
     CHECK(!blood_android_text_atlas_take_dirty_rect(cp, &x0, &y0, &x1, &y1));
@@ -1762,6 +1806,36 @@ static int run_text_atlas_compact_tests(void) {
             CHECK(blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1));
             CHECK(x0 == 0u && x1 == 256u && y0 == 0u && y1 == 1u);
         }
+
+        // 5. The line of a secret, drawn before the plane was full and made room: the first frame that
+        //    shows none takes it from the keys, the pixels and all rows of the texture.
+        blood_android_text_atlas_forget(a);
+        fc.w = 200u;
+        fc.h = 20u;
+        gpu = (uint8_t *)calloc(gpu_bytes, 1u);
+        CHECK(gpu != NULL);
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            TextRun tr = make_test_run(i * 2u, 2u, 224u, 200u, 50u, (uint8_t)(10u + i));
+            if (i == 4u) tr.align = (uint8_t)((tr.align & ~3u) | UI_RUN_SECRET);
+            else a->secret = p->secret = false; // The four before are plain, in frames of their own.
+            CHECK(blood_android_text_atlas_shape(a, &tr, 1u, keys, klen, NULL, 0u, q, 2u, &bn, &on) && bn == 1u);
+        }
+        CHECK(p->secret && blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1) && y1 > 100u);
+        sim_gpu_upload(gpu, p, x0, y0, x1, y1);
+        // Only the secret's line is new enough to stay, and it moves to the top.
+        for (uint32_t i = 0u; i < BLOOD_ATLAS_HASH_CAP; ++i)
+            if (p->entries[i].used && p->entries[i].y < 80u) p->entries[i].last_used = 0u;
+        CHECK(compact_plane(p, a->frame_seq) && p->entry_count == 1u && p->secret);
+        CHECK(blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1) && y1 < 40u);
+        sim_gpu_upload(gpu, p, x0, y0, x1, y1);
+        CHECK(blood_android_text_atlas_shape(a, NULL, 0u, keys, klen, NULL, 0u, q, 2u, &bn, &on));
+        CHECK(!p->secret && p->entry_count == 0u && has_bytes(p->key_arena, p->key_cap, keys + 8u, 2u) == NULL);
+        CHECK(blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1));
+        sim_gpu_upload(gpu, p, x0, y0, x1, y1);
+        size_t left = 0u;
+        for (size_t i = 0u; i < gpu_bytes; ++i) left += gpu[i] != 0u || p->pixels[i] != 0u;
+        CHECK(left == 0u);
+        free(gpu);
 
         blood_android_text_atlas_destroy(a);
     }
@@ -2207,6 +2281,9 @@ void blood_android_text_atlas_set_encoded(BloodAndroidTextAtlas *a, bool encoded
 }
 
 static bool g_atlas_set_scale_ok = false;
+static int g_atlas_forgets, g_text_forgets;
+void blood_android_text_atlas_forget(BloodAndroidTextAtlas *a) { (void)a; g_atlas_forgets++; }
+void blood_android_text_forget(BloodAndroidText *t) { (void)t; g_text_forgets++; }
 bool blood_android_text_atlas_set_scale(BloodAndroidTextAtlas *a, float scale) {
     (void)a; (void)scale;
     return g_atlas_set_scale_ok;
@@ -3340,6 +3417,9 @@ static int run_text_tests(void) {
     float mw = blood_vk_text_measure(vt_enc, mword, 3u, 12.0f * 1.3f, 0u, NULL, 0u);
     CHECK(g_measure_calls == 1 && g_measure_last_size == (998.0f / 64.0f) * 2.625f);
     CHECK(fabsf(mw - 11.0f / 2.625f) < 1e-6f);
+    blood_vk_text_forget(NULL);
+    blood_vk_text_forget(vt_enc);
+    CHECK(g_atlas_forgets == 1 && g_text_forgets == 1);
     (void)blood_vk_text_measure(vt_enc, mword, 3u, 998.0f / 64.0f, 0u, NULL, 0u);
     CHECK(g_measure_last_size == (998.0f / 64.0f) * 2.625f);
     // 16 sp at 1.3x (20.2 dp) stays above 53.0 px at 420 dpi (2.625 px/dp).
@@ -3480,6 +3560,8 @@ bool blood_vk_text_rebuild_pipeline(
     return false;
 }
 
+static int g_pass_forgets;
+void blood_vk_text_forget(BloodVkText *vt) { (void)vt; g_pass_forgets++; }
 void blood_vk_text_set_fonts(BloodVkText *vt, struct BloodAndroidFonts *fonts) {
     (void)vt; (void)fonts;
 }
@@ -4698,6 +4780,8 @@ static int run_renderer_tests(void) {
     CHECK(ops->resize == blood_vk_resize);
     CHECK(ops->measure_text == blood_vk_measure_text);
     CHECK(ops->font_metrics == blood_vk_font_metrics);
+    ops->forget_texts(NULL);
+    CHECK(g_pass_forgets == 0);
 
     struct BloodAndroidRenderer r;
     init_renderer(&r);

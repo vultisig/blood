@@ -170,6 +170,9 @@
 // Bits 0..1 of TextRun.align for a run of a secret (ui.engine.RUN_SECRET): left, and nothing of its
 // text goes into a cache. UI_FACE_SECRET says the same in the `face` of blood_ui_field_offsets.
 #define UI_RUN_SECRET 3u
+
+// Of the keys of ui_system.h the one that the phones' hosts take too.
+#define UI_SYS_FORGET_TEXTS 34u // no data: drop the words that the text caches hold
 #define UI_FACE_SECRET 0x80000000u
 // UiA11yNode.role discriminants matching pkg/ui/a11y.blood's Role.raw().
 #define UI_A11Y_ROLE_GROUP       0u

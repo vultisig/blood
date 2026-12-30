@@ -148,8 +148,15 @@ uint64_t blood_ui_image_release(uint64_t h, uint64_t image) {
 }
 
 uint64_t blood_ui_toggle_fullscreen(uint64_t h) { (void)h; return 0; }
-// A desktop's menus, panels and native views.
-uint64_t blood_ui_system_set(uint64_t h, uint64_t op, const uint8_t *data, uint64_t len) { (void)h; (void)op; (void)data; (void)len; return 0; }
+// A desktop's menus, panels and native views: none. The words of the frames before go at a lock.
+uint64_t blood_ui_system_set(uint64_t h, uint64_t op, const uint8_t *data, uint64_t len) {
+    (void)data;
+    if (op != UI_SYS_FORGET_TEXTS || len) return 0;
+    UiMetal *m = view_of(h).renderer;
+    if (!m) return 0;
+    ui_metal_forget_texts(m);
+    return 1;
+}
 
 uint64_t blood_ui_present_frame(uint64_t h, const QuadInst *q, uint64_t nq, const TriInst *tri, uint64_t nt,
     const IconRun *icons, uint64_t ni, const TextRun *runs, uint64_t nr, const uint8_t *bytes, uint64_t nb,
