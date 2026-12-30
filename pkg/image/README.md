@@ -118,7 +118,7 @@ producers write zeroed or uninitialized alpha bytes.
 `MAX_REDUCED_PIXELS` (268 million, 16,384 a side), comes out smaller, its longest side at least `side` where 67 million points allow
 that. Resize it to what you want. A photo of 108 million points and 32 MB takes about 220 MB as a baseline JPEG and 375 MB as a
 progressive one, whose coefficients have to be held. PNG, GIF and uncompressed BMP are read by rows, each point the mean of its area;
-a PNG's unpacked rows are held, up to `MAX_REDUCED_RAW`. WebP and the others keep the usual limit.
+a PNG's unpacked rows are held, up to `MAX_REDUCED_RAW`, and a GIF's color numbers, one byte a point. WebP and the others keep the usual limit.
 
 ## Open a JPEG that breaks off
 
