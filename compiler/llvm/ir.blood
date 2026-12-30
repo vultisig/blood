@@ -1103,6 +1103,8 @@ pub fn shard_layout(target: LlvmTarget) -> str {
         | .Aarch64MacCatalyst | .Aarch64Tvos | .Aarch64TvosSimulator
         | .Aarch64Xros | .Aarch64XrosSimulator
         | .Aarch64Watchos | .Aarch64WatchosSimulator => "e-m:o-i64:64-i128:128-n32:64-S128",
+        // As clang 18 states it for `arm64_32-apple-watchos`: the arm64 layout with 32-bit pointers.
+        .Arm64_32Watchos => "e-m:o-p:32:32-i64:64-i128:128-n32:64-S128",
         LlvmTarget.X86_64Linux | LlvmTarget.X86_64Android => "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128",
         LlvmTarget.X86_64MacOs => "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128",
         LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android => "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",

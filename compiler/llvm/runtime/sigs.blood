@@ -422,7 +422,7 @@ pub fn target_setjmp_abi(t: LlvmTarget) -> TargetSetjmpAbi {
         | LlvmTarget.Aarch64Xros
         | LlvmTarget.Aarch64XrosSimulator
         | LlvmTarget.Aarch64Watchos
-        | LlvmTarget.Aarch64WatchosSimulator
+        | LlvmTarget.Aarch64WatchosSimulator | LlvmTarget.Arm64_32Watchos
         | LlvmTarget.Wasm32Unknown
         | LlvmTarget.Wasm32Wasi => {
             let nonlazy = target_uses_nonlazybind(t)

@@ -203,6 +203,9 @@ pub enum LlvmTarget {
     Aarch64WatchosSimulator,
     Aarch64Android,
     X86_64Android,
+    /// watchOS on the ILP32 watches (Series 4 to 8, SE, first Ultra): A64 instructions, 32-bit
+    /// pointers, `long` and `size_t`.
+    Arm64_32Watchos,
 }
 
 /// The instruction set a target's emitted code runs on.
@@ -333,8 +336,8 @@ pub struct TargetProfile {
     endian: Endian,
 }
 
-/// All nineteen machine profiles in canonical order, projected from [[TargetSpec.profile]].
-pub const TARGET_PROFILES: [TargetProfile; 19] = [
+/// All twenty machine profiles in canonical order, projected from [[TargetSpec.profile]].
+pub const TARGET_PROFILES: [TargetProfile; 20] = [
     target_profile(.Aarch64MacOs), target_profile(.X86_64MacOs),
     target_profile(.X86_64Linux), target_profile(.Aarch64Linux),
     target_profile(.X86_64Windows), target_profile(.Aarch64Windows),
@@ -344,7 +347,7 @@ pub const TARGET_PROFILES: [TargetProfile; 19] = [
     target_profile(.Aarch64TvosSimulator), target_profile(.Aarch64Xros),
     target_profile(.Aarch64XrosSimulator), target_profile(.Aarch64Watchos),
     target_profile(.Aarch64WatchosSimulator), target_profile(.Aarch64Android),
-    target_profile(.X86_64Android),
+    target_profile(.X86_64Android), target_profile(.Arm64_32Watchos),
 ]
 
 /// The `TargetProfile` for `t`, projected via [[TargetSpec.profile]] with zero heap allocation.
@@ -375,6 +378,7 @@ priv fn target_names(t: LlvmTarget) -> (str, str) {
             ("watchos-sim-arm64", "arm64-apple-watchos10.4-simulator"),
         LlvmTarget.Aarch64Android => ("android-arm64", "aarch64-unknown-linux-android31"),
         LlvmTarget.X86_64Android => ("android-x64", "x86_64-unknown-linux-android31"),
+        LlvmTarget.Arm64_32Watchos => ("watchos-arm64_32", "arm64_32-apple-watchos10.4"),
     }
 }
 
@@ -552,6 +556,8 @@ pub enum AppleApp {
     Tvos(AppleSlice),
     VisionOs(AppleSlice),
     WatchOs(AppleSlice),
+    /// The ILP32 watch device slice (`arm64_32`); it has no simulator of its own.
+    WatchOs32,
 }
 
 /// Darwin destinations: macOS (arm64 or x86_64) and arm64-only Apple app slices.
@@ -615,6 +621,7 @@ pub fn TargetSpec.from_llvm(t: LlvmTarget) -> TargetSpec {
         .Aarch64WatchosSimulator => TargetSpec.apple_app(.WatchOs(.Simulator)),
         .Aarch64Android => .Android(.Aarch64),
         .X86_64Android => .Android(.X86_64),
+        .Arm64_32Watchos => TargetSpec.apple_app(.WatchOs32),
     }
 }
 
@@ -632,6 +639,7 @@ pub fn TargetSpec.llvm_target(s: TargetSpec) -> LlvmTarget {
         .Darwin(.App(.VisionOs(.Simulator))) => .Aarch64XrosSimulator,
         .Darwin(.App(.WatchOs(.Device))) => .Aarch64Watchos,
         .Darwin(.App(.WatchOs(.Simulator))) => .Aarch64WatchosSimulator,
+        .Darwin(.App(.WatchOs32)) => .Arm64_32Watchos,
         .Linux { arch: .X86_64, .. } => .X86_64Linux,
         .Linux { arch: .Aarch64, .. } => .Aarch64Linux,
         .Windows(.X86_64) => .X86_64Windows,
@@ -696,6 +704,8 @@ pub fn TargetSpec.default_cpu_flag(s: TargetSpec) -> Option<str> {
         .Darwin(.MacOs(.X86_64)) | .Linux { arch: .X86_64, .. } | .Windows(.X86_64) =>
             .Some("-march=x86-64-v3"),
         .Darwin(.MacOs(.Aarch64)) => .Some("-mcpu=apple-m1"),
+        // The oldest ILP32 watch: no dot product, no SHA-3.
+        .Darwin(.App(.WatchOs32)) => .Some("-mcpu=apple-s4"),
         .Darwin(.App(app)) =>
             if apple_os_runs_on_mac(apple_app_os(app)) { .Some("-mcpu=apple-m1") } else { .None },
         .Linux { arch: .Aarch64, .. } => .Some("-march=armv8.2-a+dotprod+lse"),
@@ -720,13 +730,16 @@ priv fn apple_app_os(app: AppleApp) -> TargetOsKind {
         .VisionOs(.Simulator) => .VisionOsSimulator,
         .WatchOs(.Device) => .WatchOs,
         .WatchOs(.Simulator) => .WatchOsSimulator,
+        .WatchOs32 => .WatchOs,
     }
 }
 
 /// The `TargetProfile` for `s`, projected directly with zero heap allocation.
 pub fn TargetSpec.profile(s: TargetSpec) -> TargetProfile {
     let arch = s.arch()
-    let ptr_width: PtrWidth = match arch { .Aarch64 | .X86_64 => .B64, .Wasm32 => .B32 }
+    let ptr_width: PtrWidth = if s is .Darwin(.App(.WatchOs32)) { .B32 } else {
+        match arch { .Aarch64 | .X86_64 => .B64, .Wasm32 => .B32 }
+    }
     let (os, c_abi, c_narrow_int_ext, c_bool_ext, weak_strategy, blame_section): (
         TargetOsKind, CAbi, CNarrowIntExt, CBoolExt, WeakStrategy, BlameSection,
     ) = match s {
@@ -734,6 +747,8 @@ pub fn TargetSpec.profile(s: TargetSpec) -> TargetProfile {
             (.MacOs, .Aapcs64, .SignZeroExt, .ZeroExt, .MachOWeak, .MachOText),
         .Darwin(.MacOs(.X86_64)) =>
             (.MacOs, .SysV64, .SignZeroExt, .ZeroExt, .MachOWeak, .MachOText),
+        .Darwin(.App(.WatchOs32)) =>
+            (.WatchOs, .Aapcs64Ilp32, .SignZeroExt, .ZeroExt, .MachOWeak, .MachOText),
         .Darwin(.App(app)) =>
             (apple_app_os(app), .Aapcs64, .SignZeroExt, .ZeroExt, .MachOWeak, .MachOText),
         .Linux { arch: .X86_64, .. } =>
@@ -804,7 +819,7 @@ priv fn triple_vendor_is_distro(part: str) -> bool {
 }
 
 priv fn triple_arch_named(part: str) -> Option<TargetArch> {
-    if part == "aarch64" || part == "arm64" {
+    if part == "aarch64" || part == "arm64" || part == "arm64_32" {
         .Some(TargetArch.Aarch64)
     } else if part == "x86_64" || part == "amd64" {
         .Some(TargetArch.X86_64)
@@ -981,6 +996,9 @@ priv fn parse_triple_checked(name: str) -> Result<TargetSpec, AppleTripleRejecti
     let n: u64 = parts.len()
     if n < 2 || n > 4 { return .Err(.Unrecognized) }
     let .Some(arch) = triple_arch_named(parts[0]) else { return .Err(.Unrecognized) }
+    // `arm64_32` is A64 code with 32-bit pointers: the one row that differs from its LP64 twin
+    // by the name of the processor alone.
+    let ilp32: bool = parts[0] == "arm64_32"
     let vendor: ParsedVendor = ParsedVendor.None
     let os: TargetOsKind = TargetOsKind.Unknown
     let os_part: str = ""
@@ -1059,7 +1077,7 @@ priv fn parse_triple_checked(name: str) -> Result<TargetSpec, AppleTripleRejecti
     }
     if !triple_env_matches(os, resolved_env) { return .Err(.Unrecognized) }
     for p in TARGET_PROFILES {
-        if p.arch == arch && p.os == os {
+        if p.arch == arch && p.os == os && (p.target is .Arm64_32Watchos) == ilp32 {
             // An Apple triple may name its OS version. Explicit versions below the canonical floor
             // (including `darwin<N>` below `DARWIN_MIN_MAJOR`, since LLVM maps Darwin 24 to macOS
             // 15.0) are refused rather than silently raised; an omitted version takes the floor.

@@ -616,7 +616,7 @@ priv fn write_mutex_unwind(mut out: str, link: str, target: LlvmTarget) {
         LlvmTarget.Aarch64MacOs | LlvmTarget.X86_64MacOs | LlvmTarget.Aarch64Ios
         | LlvmTarget.Aarch64IosSimulator | LlvmTarget.Aarch64MacCatalyst | LlvmTarget.Aarch64Tvos
         | LlvmTarget.Aarch64TvosSimulator | LlvmTarget.Aarch64Xros | LlvmTarget.Aarch64XrosSimulator
-        | LlvmTarget.Aarch64Watchos | LlvmTarget.Aarch64WatchosSimulator => {
+        | LlvmTarget.Aarch64Watchos | LlvmTarget.Aarch64WatchosSimulator | LlvmTarget.Arm64_32Watchos => {
             out.push(DECL_FUTEX_OS_SYNC_WAKE_ALL_LINE)
             out.push("\ndefine internal void @__blood_futex_wake_all(i64 %a) cold noinline #0 {\n")
             out.push("entry:\n  %p = inttoptr i64 %a to ptr\n")

@@ -169,7 +169,7 @@ priv fn hdr_transparent_scalar_abi_wrap(p: compiler.TargetProfile, scalar: compi
     let row = compiler.scalar_row(scalar)
     if row.float { return p.c_abi is compiler.CAbi.Win64 }
     (row.bits < 32u64 && p.c_narrow_int_ext is compiler.CNarrowIntExt.SignZeroExt)
-        || (row.bits < 64u64 && p.c_abi is compiler.CAbi.Aapcs64 && p.is_darwin())
+        || (row.bits < 64u64 && p.c_abi is compiler.CAbi.Aapcs64 | compiler.CAbi.Aapcs64Ilp32 && p.is_darwin())
 }
 
 /// Render a `@repr(transparent)` wrapper around a C pointer handle as a target-width pointer
@@ -274,9 +274,9 @@ priv fn hdr_emit_struct(mut hs: HdrEmitState, def: u32, lh: blood.link.LayoutId)
         let abi_wrap = inner_ty.to_u64() < hs.st.module.types.len() && match hs.st.module.types[inner_ty.to_u64()] {
             compiler.BirTypeNode.Scalar { scalar } => hdr_transparent_scalar_abi_wrap(profile, scalar)
             compiler.BirTypeNode.Bool => profile.c_bool_ext is compiler.CBoolExt.ZeroExt
-                || (profile.c_abi is compiler.CAbi.Aapcs64 && profile.is_darwin())
+                || (profile.c_abi is compiler.CAbi.Aapcs64 | compiler.CAbi.Aapcs64Ilp32 && profile.is_darwin())
             compiler.BirTypeNode.Simd { .. } => profile.c_abi is compiler.CAbi.Win64
-                || (profile.c_abi is compiler.CAbi.Aapcs64 && lay.size < 8u64)
+                || (profile.c_abi is compiler.CAbi.Aapcs64 | compiler.CAbi.Aapcs64Ilp32 && lay.size < 8u64)
             compiler.BirTypeNode.Enum { def: edef } => if compiler.enum_at(hs.st.module, edef) is .Some(eat) {
                 let e = hs.st.module.enums[eat.to_u64()]
                 e.repr is compiler.BirRepr.Tag { tag } && !hdr_enum_has_payload(e) && hdr_transparent_scalar_abi_wrap(profile, tag)

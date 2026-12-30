@@ -75,6 +75,7 @@ priv fn target_test_cases() -> Vec<TargetSpecCase> {
         },
         TargetSpecCase { target: ANDROID_ARM64, llvm_target: compiler.LlvmTarget.Aarch64Android, arch: compiler.TargetArch.Aarch64, os: compiler.TargetOsKind.Android, obj_format: compiler.ObjFormat.Elf, env: compiler.ParsedEnv.Android, short: "android-arm64", triple: "aarch64-unknown-linux-android31" },
         TargetSpecCase { target: ANDROID_X64, llvm_target: compiler.LlvmTarget.X86_64Android, arch: compiler.TargetArch.X86_64, os: compiler.TargetOsKind.Android, obj_format: compiler.ObjFormat.Elf, env: compiler.ParsedEnv.Android, short: "android-x64", triple: "x86_64-unknown-linux-android31" },
+        TargetSpecCase { target: WATCHOS_ARM64_32, llvm_target: .Arm64_32Watchos, arch: .Aarch64, os: .WatchOs, obj_format: .MachO, env: .Darwin, short: "watchos-arm64_32", triple: "arm64_32-apple-watchos10.4" },
     ]
 }
 
@@ -474,7 +475,7 @@ test "invalid names, bare architectures and unsupported combinations fail Target
     }
 }
 
-test "all twenty-one canonical targets differ in equality, ordering, hash, Show, triple and Pack bytes" {
+test "all twenty-two canonical targets differ in equality, ordering, hash, Show, triple and Pack bytes" {
     let a: Target = Target.parse("macos-arm64")?
     let b: Target = Target.parse("aarch64-apple-darwin")?
     assert a == b
@@ -486,7 +487,7 @@ test "all twenty-one canonical targets differ in equality, ordering, hash, Show,
     assert !(MACOS_ARM64 == MACOS_X64)
 
     let all = target_test_all_canonical()
-    assert all.len() == 21
+    assert all.len() == 22
     for i in 0..all.len() {
         let ti = all[i]
         assert Target.parse(ti.triple())? == ti
@@ -586,7 +587,7 @@ test "refuses x86_64 and wasm32 Apple app device, simulator and Catalyst triples
     }
 }
 
-test "cartesian arch-vendor-os-env matrix accepts only aliases of the twenty-one canonical targets" {
+test "cartesian arch-vendor-os-env matrix accepts only aliases of the twenty-two canonical targets" {
     let arches: [str; 3] = ["aarch64", "x86_64", "wasm32"]
     let vendors: [str; 3] = ["apple", "pc", "unknown"]
     let oses: [str; 9] = ["darwin", "linux", "windows", "wasi", "unknown", "ios", "tvos", "xros", "watchos"]

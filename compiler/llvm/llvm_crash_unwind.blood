@@ -43,7 +43,7 @@ priv fn posix_crash_target_layout(target: LlvmTarget) -> Option<CrashTargetLayou
         | LlvmTarget.Aarch64Xros
         | LlvmTarget.Aarch64XrosSimulator
         | LlvmTarget.Aarch64Watchos
-        | LlvmTarget.Aarch64WatchosSimulator => .Some(CrashTargetLayout {
+        | LlvmTarget.Aarch64WatchosSimulator | LlvmTarget.Arm64_32Watchos => .Some(CrashTargetLayout {
             sigbus: 10, sig_unblock: 2, sa_size: 16, sa_handler_off: 0, sa_flags_off: 12, sa_flags: DARWIN_SA_FLAGS,
             st_size_off: 8, st_flags_off: 16, si_addr_off: 24, mc_ptr_off: .Some(48),
             fp_off: 248, sp_off: 264, pc_off: 272, lr_off: .Some(256), ret_sub: 4, map_anon: 4096,

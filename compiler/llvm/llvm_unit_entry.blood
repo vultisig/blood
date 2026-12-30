@@ -48,7 +48,7 @@ priv fn entry_test_done_open_flags(target: LlvmTarget) -> Option<i32> {
         | .Aarch64Ios | .Aarch64IosSimulator | .Aarch64MacCatalyst
         | .Aarch64Tvos | .Aarch64TvosSimulator
         | .Aarch64Xros | .Aarch64XrosSimulator
-        | .Aarch64Watchos | .Aarch64WatchosSimulator =>
+        | .Aarch64Watchos | .Aarch64WatchosSimulator | .Arm64_32Watchos =>
             .Some(std.os.O_WRONLY | DARWIN_O_CREAT | DARWIN_O_EXCL | DARWIN_O_CLOEXEC | std.os.o_nofollow_for(false, .Aarch64))
         .X86_64MacOs =>
             .Some(std.os.O_WRONLY | DARWIN_O_CREAT | DARWIN_O_EXCL | DARWIN_O_CLOEXEC | std.os.o_nofollow_for(false, .X86_64))

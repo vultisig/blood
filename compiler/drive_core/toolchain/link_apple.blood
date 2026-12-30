@@ -287,11 +287,6 @@ pub fn apple_target_refusal(target: str) -> Option<str> {
     if !raw_is_apple_shape(parts) { return .None }
     let arch = parts[0]
     let last = parts[parts.len() - 1]
-    if arch == "arm64_32" || last == "arm64_32" {
-        return .Some(
-            "arm64_32 (ILP32 watchOS) is not supported: Apple app slices are arm64 LP64 only"
-        )
-    }
     if arch == "arm64e" || last == "arm64e" {
         return .Some("arm64e is not a supported Apple ABI: Apple app slices are arm64 only")
     }

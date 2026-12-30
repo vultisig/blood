@@ -31,8 +31,10 @@ pub const VISIONOS_ARM64: Target =
 /// Apple Silicon visionOS simulator (arm64 host).
 pub const VISIONOS_SIM_ARM64: Target =
     Target { spec: compiler.TargetSpec.apple_app(.VisionOs(.Simulator)) }
-/// Apple Silicon watchOS device, LP64 arm64 only (never arm64_32).
+/// Apple Silicon watchOS device, LP64 arm64 (Series 9 and later).
 pub const WATCHOS_ARM64: Target = Target { spec: compiler.TargetSpec.apple_app(.WatchOs(.Device)) }
+/// watchOS on the ILP32 watches (`arm64_32`: Series 4 to 8, SE, first Ultra).
+pub const WATCHOS_ARM64_32: Target = Target { spec: compiler.TargetSpec.apple_app(.WatchOs32) }
 /// Apple Silicon watchOS simulator, LP64 arm64 only (never arm64_32).
 pub const WATCHOS_SIM_ARM64: Target =
     Target { spec: compiler.TargetSpec.apple_app(.WatchOs(.Simulator)) }

@@ -147,7 +147,7 @@ priv fn sha256_plan(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -> 
         | LlvmTarget.Aarch64Xros
         | LlvmTarget.Aarch64XrosSimulator
         | LlvmTarget.Aarch64Watchos
-        | LlvmTarget.Aarch64WatchosSimulator => {
+        | LlvmTarget.Aarch64WatchosSimulator | LlvmTarget.Arm64_32Watchos => {
             if isa is .NeonCrypto && crypto.sha256 { ("@__blood_sha256_arm", .Arm) } else { ("@__blood_sha256_scalar", .Scalar) }
         }
         LlvmTarget.X86_64Linux | LlvmTarget.X86_64Android | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => {
