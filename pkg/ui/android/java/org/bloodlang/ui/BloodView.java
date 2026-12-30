@@ -15,6 +15,7 @@ import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.Choreographer;
 import android.view.DisplayCutout;
+import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -78,6 +79,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private final Object insetsLock = new Object();
     private int insetsSeq;
     private int pendingEdgesFont;
+    private boolean pendingEdgesRound;
     private long pendingEdgesNs;
     private byte[] pendingEdges;
     private boolean hasPendingIme;
@@ -128,6 +130,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     public BloodView(Context context, Blending blending, SurfaceMode surfaceMode) {
         super(context);
+        symbols = context.getApplicationContext();
         this.blending = blending;
         this.surfaceMode = surfaceMode;
         config = ViewConfiguration.get(context);
@@ -224,7 +227,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             // the render thread (including on quick reattach).
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT);
             try {
-                token = open(getContext(), restored,
+                token = open(getContext(), restored == null || restored.length == 0 ? initial : restored,
                         blending == Blending.SRGB, surfaceMode == SurfaceMode.TRANSLUCENT);
             } finally {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY);
@@ -409,6 +412,38 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         send(focused ? FOCUS : BLUR, 0, 0, 0, System.nanoTime(), null);
     }
 
+    // Symbols that the app's screens name (View.system_symbol), as drawables of the app: `lock.fill` is
+    // R.drawable.symbol_lock_fill, drawn as a mask in the color the screen asks for.
+    private static volatile Context symbols;
+
+    private static int symbolId(String name) {
+        Context app = symbols;
+        return app == null ? 0 : app.getResources().getIdentifier("symbol_" + name.replace('.', '_'), "drawable", app.getPackageName());
+    }
+
+    private static boolean hasSymbol(String name) { return symbolId(name) != 0; }
+
+    private static byte[] drawSymbol(String name, int px) {
+        android.graphics.drawable.Drawable shape = symbols.getDrawable(symbolId(name)).mutate();
+        android.graphics.Bitmap map = android.graphics.Bitmap.createBitmap(px, px, android.graphics.Bitmap.Config.ARGB_8888);
+        shape.setBounds(0, 0, px, px);
+        shape.draw(new android.graphics.Canvas(map));
+        int[] all = new int[px * px];
+        map.getPixels(all, 0, px, 0, 0, px, px);
+        map.recycle();
+        byte[] mask = new byte[all.length];
+        for (int i = 0; i < all.length; i++) mask[i] = (byte)(all[i] >>> 24);
+        return mask;
+    }
+
+    private volatile byte[] initial;
+
+    /**
+     * What `blood_android_open` gets when Android restores no snapshot: where the
+     * app's files are, its language. Call before the View is attached.
+     */
+    public void setInitialSnapshot(byte[] state) { initial = state.clone(); }
+
     /** Read on the UI thread before handling an Activity shortcut. */
     public boolean isComposingText() {
         return editor.hasFocus() &&
@@ -563,14 +598,15 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (Build.VERSION.SDK_INT >= 30) putEdges(data, current, imeHoldPx);
         else putLegacyEdges(data, current);
         int fontScale = Math.round(getResources().getConfiguration().fontScale * 1000);
-        queueEdges(fontScale, System.nanoTime(), data.array());
+        queueEdges(fontScale, current.isRound(), System.nanoTime(), data.array());
     }
 
-    private void queueEdges(int fontScale, long ns, byte[] data) {
+    private void queueEdges(int fontScale, boolean round, long ns, byte[] data) {
         Handler owner = worker;
         if (owner == null) return;
         synchronized (insetsLock) {
             pendingEdgesFont = fontScale;
+            pendingEdgesRound = round;
             pendingEdgesNs = ns;
             pendingEdges = data;
             insetsSeq++;
@@ -596,6 +632,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private int drainInsets(Handler owner, boolean request) {
         byte[] edgeBytes;
         int edgeFont;
+        boolean edgeRound;
         long edgeNs;
         boolean ime;
         int imePhase, imeHeight, imeLow;
@@ -605,6 +642,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         synchronized (insetsLock) {
             edgeBytes = pendingEdges;
             edgeFont = pendingEdgesFont;
+            edgeRound = pendingEdgesRound;
             edgeNs = pendingEdgesNs;
             pendingEdges = null;
             ime = hasPendingIme;
@@ -618,7 +656,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             seq = insetsSeq;
         }
         if (worker != owner || token == 0) return seq;
-        if (edgeBytes != null) dispatch(owner, EDGES, 0, edgeFont, 0, edgeNs, edgeBytes, request);
+        if (edgeBytes != null) dispatch(owner, EDGES, 0, edgeFont, edgeRound ? 1 : 0, edgeNs, edgeBytes, request);
         if (ime) dispatch(owner, IME, imePhase, imeHeight, imeLow, imeNs, imeUpper, request);
         return seq;
     }
@@ -723,6 +761,12 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (ready) send(263, 0, reader.enabled ? 1 : 0, 0, System.nanoTime(), null);
     }
 
+    void accessMenu(long key) {
+        readerUrgent = true;
+        // EV_A11Y_ACTION / A11Y_ACT_SHOW_MENU. On EV_ACCESS_ACTION, 6 means scroll back.
+        send(17, 6, (int)key, (int)(key >>> 32), System.nanoTime(), null);
+    }
+
     void accessAction(int action, long key, String text) {
         readerUrgent = true;
         byte[] payload = text == null ? null : text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
@@ -780,6 +824,99 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         lastNavigationKey = android.os.SystemClock.uptimeMillis();
         changingFocus = false;
         while (!changingFocus && !pendingKeys.isEmpty()) dispatchKeyEvent(pendingKeys.removeFirst());
+    }
+
+    // A field that Blood draws and edits (ui.android.TYPING_*). This View is the
+    // keyboard's editor and keeps no text: each piece goes on as it comes.
+    private int typing;
+    private String composing = "";
+
+    private void typeInto(int kind) {
+        if (kind == typing) return;
+        boolean was = typing != 0;
+        typing = kind;
+        composing = "";
+        android.view.inputmethod.InputMethodManager ime = getContext().getSystemService(android.view.inputmethod.InputMethodManager.class);
+        if (kind == 0) {
+            if (editor.fieldId() == 0) ime.hideSoftInputFromWindow(getWindowToken(), 0);
+            ime.restartInput(this);
+            return;
+        }
+        requestFocus();
+        ime.restartInput(this);
+        if (!was) post(() -> { if (typing != 0) ime.showSoftInput(this, 0); });
+    }
+
+    private void commit(String text, boolean composed) {
+        send(16, composed ? 1 : 0, 0, 0, System.nanoTime(), text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private void compose(String text) {
+        composing = text;
+        send(15, text.isEmpty() ? 0 : 1, text.length(), text.length(), System.nanoTime(), text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    /** The clipboard's text into the field that is typed into. */
+    private void paste() {
+        byte[] text = BloodClipboard.read(getContext());
+        if (typing == 0 || text == null || text.length == 0) return;
+        send(16, 0, 0, 0, System.nanoTime(), text);
+    }
+
+    private void press(int key) {
+        send(7, 0, key, 0, System.nanoTime(), null);
+        send(18, 0, key, 0, System.nanoTime(), null);
+    }
+
+    @Override public boolean onCheckIsTextEditor() { return typing != 0; }
+
+    @Override public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo info) {
+        if (typing == 0) return null;
+        info.inputType = android.text.InputType.TYPE_CLASS_TEXT | (typing == 2
+                ? android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                : android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        info.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE | android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN
+                | android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                | (typing == 2 ? android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0);
+        info.initialSelStart = info.initialSelEnd = 0;
+        return new android.view.inputmethod.BaseInputConnection(this, false) {
+            @Override public boolean commitText(CharSequence text, int caret) {
+                boolean composed = !composing.isEmpty();
+                composing = "";
+                String all = text.toString();
+                if (all.equals("\n")) press(13);
+                else commit(all, composed);
+                return true;
+            }
+            @Override public boolean setComposingText(CharSequence text, int caret) {
+                compose(text.toString());
+                return true;
+            }
+            // The keyboard asks for a composition over text it has been told nothing of.
+            @Override public boolean setComposingRegion(int start, int end) { return true; }
+            @Override public boolean finishComposingText() {
+                if (composing.isEmpty()) return true;
+                String all = composing;
+                composing = "";
+                commit(all, true);
+                return true;
+            }
+            @Override public boolean deleteSurroundingText(int before, int after) {
+                for (int i = 0; i < before; i++) press(127);
+                return true;
+            }
+            @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) { return deleteSurroundingText(before, after); }
+            @Override public boolean performContextMenuAction(int id) {
+                if (id != android.R.id.paste && id != android.R.id.pasteAsPlainText) return false;
+                paste();
+                return true;
+            }
+            @Override public boolean performEditorAction(int action) {
+                finishComposingText();
+                press(13);
+                return true;
+            }
+        };
     }
 
     private int backMode;
@@ -863,6 +1000,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             return true;
         }
         if (changingFocus) {
+            // A context menu must never target the next focused control.
+            if (e.getKeyCode() == KeyEvent.KEYCODE_F10) return super.dispatchKeyEvent(e);
             pendingKeys.addLast(new KeyEvent(e));
             return true;
         }
@@ -880,9 +1019,46 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             case KeyEvent.KEYCODE_DPAD_DOWN: key = 63233; break;
             case KeyEvent.KEYCODE_DPAD_LEFT: key = 63234; break;
             case KeyEvent.KEYCODE_DPAD_RIGHT: key = 63235; break;
-            default: return super.dispatchKeyEvent(e);
+            // Keyboard Home is distinct from Android's system Home.
+            case KeyEvent.KEYCODE_MOVE_HOME: key = 63273; break;
+            case KeyEvent.KEYCODE_MOVE_END: key = 63275; break;
+            case KeyEvent.KEYCODE_PAGE_UP: key = 63276; break;
+            case KeyEvent.KEYCODE_PAGE_DOWN: key = 63277; break;
+            case KeyEvent.KEYCODE_DEL: key = 127; break;
+            case KeyEvent.KEYCODE_F10:
+                if (typing != 0 || editor.hasFocus() || !composing.isEmpty() || e.isCanceled()
+                        || !e.hasModifiers(KeyEvent.META_SHIFT_ON)
+                        || (e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0
+                        || (e.getAction() != KeyEvent.ACTION_DOWN && e.getAction() != KeyEvent.ACTION_UP))
+                    return super.dispatchKeyEvent(e);
+                if (e.getRepeatCount() != 0) return true;
+                key = 63245;
+                break;
+            case KeyEvent.KEYCODE_FORWARD_DEL:
+                // Only a physical key in an ordinary text field. Leave composition,
+                // software-keyboard events and modified shortcuts to Android.
+                if (typing != 1 || !composing.isEmpty() || e.isCanceled()
+                        || (e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0
+                        || (e.getAction() != KeyEvent.ACTION_DOWN && e.getAction() != KeyEvent.ACTION_UP))
+                    return super.dispatchKeyEvent(e);
+                key = 63272;
+                break;
+            default:
+                if (typing != 0 && (code == KeyEvent.KEYCODE_PASTE || (code == KeyEvent.KEYCODE_V && e.isCtrlPressed()))) {
+                    if (e.getAction() == KeyEvent.ACTION_DOWN) paste();
+                    return true;
+                }
+                if (typing == 0 || e.isCtrlPressed() || e.isMetaPressed() || e.getUnicodeChar() == 0) return super.dispatchKeyEvent(e);
+                if (e.getAction() == KeyEvent.ACTION_DOWN) commit(new String(Character.toChars(e.getUnicodeChar())), false);
+                return true;
         }
+        if (typing != 0 && key == 32) {
+            if (e.getAction() == KeyEvent.ACTION_DOWN) commit(" ", false);
+            return true;
+        }
+        if (key == 127 && typing == 0) return super.dispatchKeyEvent(e);
         boolean unmodified = !e.isShiftPressed() && !e.isCtrlPressed() && !e.isAltPressed() && !e.isMetaPressed();
+        if (code == KeyEvent.KEYCODE_FORWARD_DEL && !unmodified) return super.dispatchKeyEvent(e);
         boolean menuEnter = code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER;
         boolean menuKey = (key == 63232 || key == 63233 || menuEnter) && editor.forwardsArrows() && unmodified;
         if (editor.hasFocus() && key != 9 && key != 27 && !menuKey) return super.dispatchKeyEvent(e);
@@ -1246,6 +1422,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             boolean readerBusy = velocity != null || moving || frameImeMoving || (flags & FRAME) != 0;
             byte[] tree = sampleReader(owner, live, readerBusy, afterTab);
             byte[] state = (flags & 2) != 0 ? editorState(token) : null;
+            int typing = (flags & 2) != 0 && (state == null || state.length == 0) ? flags >>> 8 : 0;
             android.graphics.Typeface font = state == null ? null : typeface(token, state[68] & 255);
             boolean hasSpans = state != null && state.length >= 96
                     && (state[92] | state[93] | state[94] | state[95]) != 0;
@@ -1261,6 +1438,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     editor.sync(state, density, font, mediumFont);
                     if (frameImeMoving) editor.commitImeMove(true);
                     else if (imeAnimations == 0 && !imeStepActive) editor.commitImeMove(false);
+                    typeInto(typing);
                     if (afterTab) resumeKeys();
                 }
                 if (inFlightId == frameId) {
@@ -1713,9 +1891,16 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     @Override public boolean onGenericMotionEvent(MotionEvent e) {
         if (e.getActionMasked() != MotionEvent.ACTION_SCROLL) return super.onGenericMotionEvent(e);
         long ns = e.getEventTime() * 1000000L;
-        send(MOVE, 0, dp(e.getX()), dp(e.getY()), ns, null);
-        send(SCROLL, 0, dp(-e.getAxisValue(MotionEvent.AXIS_HSCROLL) * config.getScaledHorizontalScrollFactor()),
-                dp(e.getAxisValue(MotionEvent.AXIS_VSCROLL) * config.getScaledVerticalScrollFactor()), ns, null);
+        // A crown has no pointer. Target the center of the focused view, not
+        // the event's (0, 0), which is outside a round screen. Positive scroll
+        // moves content down, as with a positive vertical wheel delta.
+        boolean rotary = e.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER);
+        float axis = rotary ? e.getAxisValue(MotionEvent.AXIS_SCROLL) : 0;
+        float dx = axis != 0 ? 0 : -e.getAxisValue(MotionEvent.AXIS_HSCROLL);
+        float dy = axis != 0 ? axis : e.getAxisValue(MotionEvent.AXIS_VSCROLL);
+        send(MOVE, 0, dp(rotary ? getWidth() / 2f : e.getX()), dp(rotary ? getHeight() / 2f : e.getY()), ns, null);
+        send(SCROLL, 0, dp(dx * config.getScaledHorizontalScrollFactor()),
+                dp(dy * config.getScaledVerticalScrollFactor()), ns, null);
         return true;
     }
 }

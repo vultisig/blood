@@ -189,9 +189,25 @@ pub fn cancel<Msg>(mut w: ui.Scene<Msg>) {
     ui.ios.cancel(mut w)
 }
 
+/// A physical forward Delete can outlive its field during a focus change.
+/// Custom editors may request the same keyboard. Do not route their keystroke
+/// to a form or list command.
+priv fn skip_forward_delete<Msg>(w: ui.Scene<Msg>, ev: ui.engine.HostEvent) -> bool {
+    if (ev.kind != ui.engine.EV_KEY && ev.kind != ui.engine.EV_KEY_UP) ||
+        ev.a != ui.engine.HOST_KEY_DELETE || ev.b != 112 { return false }
+    let id = w.focused()
+    if (ev.mods & 15u32) != 0 || id.is_none() || w.field_route(id).is_none() ||
+        !w.platform_editor_drawn.is_none() || w.slab.shown.ime_cursor.active != TYPING_TEXT { return true }
+    for f in w.slab.v.fields {
+        if f.id == id { return !(f.input_owner is .Scene) || f.read_only || f.secret.is_some() }
+    }
+    true
+}
+
 /// Route one host wire event into the scene, cancelling active presses/drags on
 /// resize or scroll and ignoring out-of-order `EV_TICK` timestamps.
 pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, ev: ui.engine.HostEvent) {
+    if skip_forward_delete(w, ev) { return }
     if ev.kind == EV_EDITOR_READY {
         note_editor_ready(mut w, ev)
         return
@@ -214,6 +230,7 @@ pub fn route_with<A, Msg: std.Clone + std.Storable>(
     draw: |A, mut ui.View<Msg>| -> () from { draw },
     on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
 ) {
+    if skip_forward_delete(w, ev) { return }
     if ev.kind == EV_EDITOR_READY {
         note_editor_ready(mut w, ev)
         return

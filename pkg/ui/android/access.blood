@@ -17,6 +17,7 @@ priv const TAG_FOCUS_REQ: u32 = 13u32
 priv const TAG_PANE_TITLE: u32 = 14u32
 priv const TAG_LOCALE: u32 = 15u32
 priv const FLAG_LIVE_POLITE: u32 = 256u32
+priv const FLAG_SHOW_MENU: u32 = 512u32
 
 /// Scroll the requested viewport, even when another list covers its centre.
 pub fn Surface.scroll_page<Msg>(mut s: Surface<Msg>, ev: ui.engine.HostEvent) -> bool {
@@ -195,6 +196,9 @@ pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> 
         append_id(mut bytes, id.bits)
         append_u32(mut bytes, sem.role.basic().raw().to_u32())
         let wire_flags = sem.flags.to_u32() | (if eff_live { FLAG_LIVE_POLITE } else { 0u32 })
+        if (sem.actions & ui.ACT_SHOW_MENU) != 0u16 && (sem.flags & ui.DISABLED) == 0u8 {
+            wire_flags = wire_flags | FLAG_SHOW_MENU
+        }
         append_u32(mut bytes, wire_flags)
         append_id(mut bytes, parent_bits)
         if sem.role is .ScrollView || sem.role is .List {

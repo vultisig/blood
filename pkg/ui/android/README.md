@@ -128,6 +128,15 @@ x and y (1/16 dp). Apply this even when the ratio is 1. Lifting a finger
 ends the pair; the remaining finger cannot tap. Handle these two events
 before routing common window events.
 
+For watch layouts, keep a `ui.android.ViewBounds {}` in the model. Call
+`bounds.update(ev, data)` on resize and edge events. It returns true when
+geometry changes. Continue routing resize to the scene. The full width,
+height and combined insets are in dp. On a round screen, use the shorter
+full dimension as the diameter and intersect the layout with the insets
+once, including any chin. The center of a non-square surface may be offset.
+The `EV_EDGES` payload stays 64 bytes. The font scale remains in `a`,
+and `b` is 1 for round screens or 0 for rectangular screens and older hosts.
+
 During a keyboard animation on API 30+, `ui.android.EV_IME` reports each
 Android sample. `a` is the current height, `b` the lower bound and the
 payload a little-endian u32 upper bound, all above navigation in sixteenths
@@ -152,6 +161,14 @@ motion below touch slop, goes to Blood until release or cancellation. Leave
 the bit clear elsewhere so the enclosing list can scroll.
 
 `Surface.requests` reports an active `View.on_drag` gesture (such as `ui.kit.slider`) in `REQ_DRAGGING` (`BLOOD_ANDROID_REQ_DRAGGING`). When that bit is set on press, sideways movement past touch slop stays with the control as `EV_MOVE` / `EV_UP`, while vertical movement still scrolls the enclosing list. Touch-down on a plain text field defers focus until release so starting a scroll on a field never focuses it or opens the soft keyboard.
+
+### Rotary input
+
+Give `BloodView` focus to receive rotary encoder events. A crown has no pointer,
+so place the watch's scrolling content under the center of the view. The view
+uses `AXIS_SCROLL` with the same sign and scale as `AXIS_VSCROLL`, falling
+back to the wheel axes when the rotary delta is zero. Mouse input retains
+the pointer position and both wheel axes.
 
 ## Keys and Back
 
@@ -276,6 +293,8 @@ The dynamic symbol table contains `ANativeActivity_onCreate`. Android `cdylib`s 
 ## Check & test
 
 ```sh
+sh pkg/ui/android/tests/rotary.sh  # JVM fixtures, JDK 17+
+sh pkg/ui/android/tests/round-insets.sh
 clang -std=c23 -Wall -Wextra -Werror -x c-header -fsyntax-only pkg/ui/android/AndroidApp.h
 CC="/path/to/ndk/toolchains/llvm/prebuilt/<host-tag>/bin/aarch64-linux-android28-clang"
 "$CC" -std=c23 -Wall -Wextra -Werror -x c-header -fsyntax-only -I pkg/ui pkg/ui/android/host/android_renderer.h
@@ -357,7 +376,12 @@ return the byte count and copy the projection when the buffer fits. An empty
 `Vec<ui.android.ReaderAction>` is fine. Add an entry for each extra named
 action on a node, setting `long_click` for its hold action.
 
-Route `EV_A11Y_ACTION` normally for press and focus. For `EV_ACCESS_ACTION`,
+An enabled node with `View.on_action(ui.ACT_SHOW_MENU, ...)` offers Android's
+standard long-click action to TalkBack. It sends `EV_A11Y_ACTION` with
+`A11Y_ACT_SHOW_MENU` and the node id. An explicit `long_click` reader action
+on the same node keeps its own label and `EV_ACCESS_ACTION` callback.
+
+Route `EV_A11Y_ACTION` normally for press, focus and menus. For `EV_ACCESS_ACTION`,
 `ui.engine.a11y_event_id(ev)` identifies the target and `ev.mods` the action:
 
 - `SCROLL_FORWARD` and `SCROLL_BACKWARD`: call `surface.scroll_page(ev)`.

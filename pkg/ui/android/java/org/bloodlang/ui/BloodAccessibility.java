@@ -30,6 +30,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         "RadioButton", "ImageView"
     };
     private static final int FLAG_LIVE_POLITE = 256;
+    private static final int FLAG_SHOW_MENU = 512;
     // Virtual child id bit for a text field's non-focusable label node (keeps EditText contentDescription unset).
     private static final int FIELD_LABEL_BIT = 1 << 30;
     // TalkBack treats ids in the Android framework range as system actions.
@@ -263,6 +264,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         if (id == HOST_VIEW_ID) {
             AccessibilityNodeInfo root = AccessibilityNodeInfo.obtain(host);
             host.onInitializeAccessibilityNodeInfo(root);
+            if (Build.VERSION.SDK_INT >= 34 && host.isAccessibilityDataSensitive()) root.setAccessibilityDataSensitive(true);
             for (int child : roots) root.addChild(host, child);
             return root;
         }
@@ -271,6 +273,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         if (n == null || (fieldLabel && (n.role != 8 || n.label.isEmpty()))) return null;
         AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain();
         info.setSource(host, id);
+        if (Build.VERSION.SDK_INT >= 34 && host.isAccessibilityDataSensitive()) info.setAccessibilityDataSensitive(true);
         if (fieldLabel) info.setParent(host, n.id);
         else if (n.parent == null) info.setParent(host);
         else info.setParent(host, n.parent.id);
@@ -358,6 +361,9 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         if (n.hold != null) {
             info.setLongClickable(true);
             info.addAction(new AccessibilityAction(ACTION_LONG_CLICK, n.hold));
+        } else if ((n.flags & FLAG_SHOW_MENU) != 0) {
+            info.setLongClickable(true);
+            info.addAction(AccessibilityAction.ACTION_LONG_CLICK);
         }
         for (int i = 0; i < n.actions.size(); i++)
             info.addAction(new AccessibilityAction(CUSTOM + i, n.actions.get(i)));
@@ -390,6 +396,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         if (host.getParent() == null) return;
         AccessibilityEvent e = AccessibilityEvent.obtain(event);
         e.setSource(host, n.id);
+        if (Build.VERSION.SDK_INT >= 34 && host.isAccessibilityDataSensitive()) e.setAccessibilityDataSensitive(true);
         e.setPackageName(host.getContext().getPackageName());
         if (event == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             e.setContentChangeTypes(changeTypes);
@@ -456,7 +463,13 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
             case ACTION_COLLAPSE: op = n.role == 8 ? 2 : 1; break;
             case ACTION_FOCUS: op = 2; break;
             case ACTION_LONG_CLICK:
-                if (n.hold == null) return false;
+                // An explicit, labeled long-click keeps the app's existing action.
+                if (n.hold == null) {
+                    if ((n.flags & FLAG_SHOW_MENU) == 0) return false;
+                    lastClickKey = n.key;
+                    host.accessMenu(n.key);
+                    return true;
+                }
                 op = 4;
                 text = n.hold;
                 break;

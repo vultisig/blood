@@ -2880,3 +2880,147 @@ test "Android keyboard focus state layer fades 45 ms in and 150 ms out, snapping
     assert focus_layer_alpha_at(s.inner.shell.core.fb, card_at).0 == 0.0
     assert (s.requests(0u32, false) & ui.android.REQ_WANTS_FRAME) == 0u32
 }
+
+priv enum TypedMsg { Pw { change: ui.FieldChange }, Clock }
+priv struct TypedApp { secrets: ui.Secrets, pw: ui.SecretText, clocks: u64 = 0u64 }
+priv fn typed_draw(s: TypedApp, mut v: ui.View<TypedMsg>) {
+    v.col("root", ui.Box {}) { mut v => v.secret_field("pw", "Password", s.pw, false, ui.FieldSpec {}, |move c| TypedMsg.Pw { change: move c }) }
+}
+priv fn typed_on(mut s: TypedApp, move msg: TypedMsg, move cmds: ui.Cmds<TypedMsg>) -> ui.Cmds<TypedMsg> {
+    match move msg { .Pw { change } => { let _ = s.pw.apply_change(change) }, .Clock => s.clocks += 1u64 }
+    cmds
+}
+priv fn typed_is(s: TypedApp, want: str) -> bool { s.pw.with_bytes(|b: [u8]| -> bool { (std.text.from_utf8_slice(b) ?? "") == want }) ?? false }
+
+test "what the keyboard sends goes into the secret field that has the focus, however many pieces come before a frame" {
+    provide { ui.WindowHost } {
+        let secrets = ui.Secrets.new()
+        let pw = secrets.text()
+        let app = TypedApp { secrets: move secrets, pw }
+        let s = ui.android.Surface.new<TypedMsg>(64u64, ui.tokens.Theme.Light)
+        ui.android.route_with(mut s.inner.window, mut app, ev(ui.engine.EV_RESIZE, 400 * 16, 300 * 16, 1u64), typed_draw, typed_on)
+        s.frame_with(app, 0u64, typed_draw)
+        assert s.typing() == ui.android.TYPING_NONE
+        s.inner.window.input_with(mut app, .Focus { id: ui.key("root").child("pw") }, typed_draw, typed_on)
+        s.frame_with(app, 0u64, typed_draw)
+        assert s.typing() == ui.android.TYPING_SECRET
+        // Three pieces and no frame between them.
+        for piece in ["ab", " ", "é"] {
+            ui.android.route_text_with(mut s.inner.window, mut app, ev(ui.engine.EV_COMMIT, 0, 0, 2u64), std.bytes.of_str(piece), typed_draw, typed_on)
+        }
+        assert typed_is(app, "ab é")
+        // The app's own message, right before the frame, and typing goes on after it.
+        s.inner.send_with(mut app, .Clock, { mut a, move m, mut c => c = typed_on(mut a, move m, move c) })
+        s.frame_with(app, 0u64, typed_draw)
+        assert app.clocks == 1u64
+        ui.android.route_text_with(mut s.inner.window, mut app, ev(ui.engine.EV_COMMIT, 0, 0, 3u64), std.bytes.of_str("9"), typed_draw, typed_on)
+        assert typed_is(app, "ab é9")
+    }
+}
+
+test "View.within is what a screen is told, and the root keeps the surface when it is put back" {
+    let app = DummyApp {}
+    let w = ui.Scene.open<DummyMsg>(32, 240.0, 400.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, { _a, mut v =>
+        v.col("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 40.0, right: 0.0, bottom: 160.0 } }) }) { mut v =>
+            v.within(ui.Size { w: 240.0, h: 200.0 })
+            assert v.vp().h == 200.0
+            v.col("in", ui.Box { w: .Fill, min_h: v.vp().h, h: .Fill }) { _v => () }
+            v.within(ui.Size { w: 240.0, h: 400.0 })
+        }
+    })
+    let .Some(root) = w.rect_of(ui.key("root")) else { assert false; return }
+    let .Some(inside) = w.rect_of(ui.key("root").child("in")) else { assert false; return }
+    assert root.h == 400.0 && inside.y == 40.0 && inside.h == 200.0
+}
+
+test "ViewBounds keeps the display shape and insets together across resizes" {
+    let b = ui.android.ViewBounds {}
+    let data: [u8; 64] = [0u8; 64]
+    std.bytes.store_u32_le_slice(mut data, 4u64, 64u32)
+    std.bytes.store_u32_le_slice(mut data, 28u64, 128u32)
+    std.bytes.store_u32_le_slice(mut data, 44u64, 224u32)
+    let crown = ui.engine.HostEvent { kind: ui.android.EV_EDGES, mods: 0, a: 1250, b: 1, t_ns: 0 }
+    let size = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, a: 3072, b: 3072, ..crown }
+    assert b.update(crown, data)
+    assert b.round && b.insets.top == 4.0 && b.insets.bottom == 14.0
+    assert b.update(size, [])
+    assert b.width == 192.0 && b.height == 192.0 && b.round
+    assert !b.update(size, [])
+    let phone = ui.engine.HostEvent { b: 0, ..crown }
+    assert !b.update(phone, data[0u64..63u64]) && b.round
+    assert b.update(phone, data)
+    assert !b.round && b.insets.bottom == 14.0
+    assert b.update(ui.engine.HostEvent { a: 5768, b: 12800, ..size }, [])
+    assert b.width == 360.5 && b.height == 800.0 && !b.round
+    assert !b.update(ui.engine.HostEvent { a: -1, ..size }, [])
+    assert b.width == 360.5
+}
+
+priv fn reader_menu_draw(_app: DummyApp, mut root: ui.View<DummyMsg>) {
+    root.col("root", ui.Box { h: .Fill }) { v =>
+        v.button("plain", "Open", .Ping)
+        v.button("row", "Row", .Ping)
+        v.on_action(ui.ACT_SHOW_MENU, .Ping)
+        v.button("off", "Off", .Ping)
+        v.describe(ui.DISABLED, "")
+        v.on_action(ui.ACT_SHOW_MENU, .Ping)
+    }
+}
+
+test "Android reader projects and routes the menu action only on an enabled row" {
+    let (surface, _bytes, records) = project_reader_fixture(reader_menu_draw)
+    let row = ui.key("root").child("row")
+    let plain = ui.key("root").child("plain")
+    let off = ui.key("root").child("off")
+    let actions = 512u32
+    for id in [row, plain, off] {
+        let .Some(n) = find_reader_node(records.view_of(), id) else { assert false; return }
+        assert ((n.flags & actions) != 0u32) == (id == row)
+    }
+    let app = DummyApp {}
+    for id in [row, plain, off] {
+        let ev = ui.engine.HostEvent {
+            kind: ui.engine.EV_A11Y_ACTION, mods: ui.engine.A11Y_ACT_SHOW_MENU
+            a: id.bits.to_u32().to_i32(), b: (id.bits >> 32u64).to_u32().to_i32(), t_ns: 11u64
+        }
+        ui.android.route_with(mut surface.inner.window, mut app, ev, reader_menu_draw, dummy_app_on)
+        assert app.clicks == 1u64
+    }
+}
+
+test "hardware forward Delete edits the focused Android field by grapheme only" {
+    let s = ui.android.Surface.new<AndroidFieldMsg>(48u64, ui.tokens.Theme.Dark)
+    let app = AndroidFieldApp {}
+    ui.android.route_with(mut s.inner.window, mut app, android_field_ev(ui.engine.EV_RESIZE, 0, 240 * 16, 80 * 16, 1), android_field_draw, android_field_on)
+    let _ = s.inner.window.step_with(app, mut s.inner.shell, ui.OutlineText {}, android_field_draw)
+    let field = ui.key("root").child("field")
+    s.inner.window.input_with(mut app, .Focus { id: field }, android_field_draw, android_field_on)
+    let _ = s.inner.window.step_with(app, mut s.inner.shell, ui.OutlineText {}, android_field_draw)
+    assert s.typing() == ui.android.TYPING_TEXT
+    ui.android.route_text_with(mut s.inner.window, mut app, android_field_ev(ui.engine.EV_COMMIT, 0, 0, 0, 2), std.bytes.of_str("aéb"), android_field_draw, android_field_on)
+    assert app.text == "aéb"
+    let delete = android_field_ev(ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_DELETE, 112, 3)
+    ui.android.route_with(mut s.inner.window, mut app, delete, android_field_draw, android_field_on)
+    assert app.text == "aéb"
+    for i in 0..2 {
+        ui.android.route_with(mut s.inner.window, mut app, android_field_ev(ui.engine.EV_KEY, 0, 63234, 21, 4 + i), android_field_draw, android_field_on)
+    }
+    let _ = s.inner.window.step_with(app, mut s.inner.shell, ui.OutlineText {}, android_field_draw)
+    for mods in [1u32, 2, 4, 8] {
+        ui.android.route_with(mut s.inner.window, mut app, android_field_ev(ui.engine.EV_KEY, mods, ui.engine.HOST_KEY_DELETE, 112, 6), android_field_draw, android_field_on)
+        assert app.text == "aéb"
+    }
+    s.inner.window.platform_editor_drawn = field
+    ui.android.route_with(mut s.inner.window, mut app, delete, android_field_draw, android_field_on)
+    s.inner.window.platform_editor_drawn = ui.Id.none()
+    assert app.text == "aéb"
+    ui.android.route_text_with(mut s.inner.window, mut app, android_field_ev(ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_DELETE, 112, 7), [], android_field_draw, android_field_on)
+    assert app.text == "ab"
+    ui.android.route_with(mut s.inner.window, mut app, android_field_ev(ui.engine.EV_KEY_UP, 0, ui.engine.HOST_KEY_DELETE, 112, 8), android_field_draw, android_field_on)
+    assert app.text == "ab"
+    s.inner.window.input_with(mut app, .Focus { id: ui.Id.none() }, android_field_draw, android_field_on)
+    ui.android.route_with(mut s.inner.window, mut app, delete, android_field_draw, android_field_on)
+    assert app.text == "ab"
+}

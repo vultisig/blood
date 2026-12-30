@@ -769,6 +769,67 @@ void blood_android_text_destroy(BloodAndroidText *t) {
     free(t);
 }
 
+static jclass g_symbol_view;
+static jmethodID g_symbol_has, g_symbol_draw;
+enum { SYMBOL_SLOTS = 256, SYMBOL_NAME = 63 };
+// Whether there is one is asked once for a name: a frame may draw hundreds. Guarded by `mu`.
+static struct { uint8_t len, known; char name[SYMBOL_NAME]; } g_symbols[SYMBOL_SLOTS];
+
+void blood_android_symbols_bind(JNIEnv *env, jclass view) {
+    if (!jni_smid(env, view, "hasSymbol", "(Ljava/lang/String;)Z", &g_symbol_has)
+        || !jni_smid(env, view, "drawSymbol", "(Ljava/lang/String;I)[B", &g_symbol_draw)) return;
+    if (g_symbol_view == NULL) g_symbol_view = (jclass)(*env)->NewGlobalRef(env, view);
+}
+
+bool blood_android_symbol_known(BloodAndroidText *t, const uint8_t *name, uint64_t len) {
+    if (t == NULL || g_symbol_view == NULL || len == 0u || len > SYMBOL_NAME) return false;
+    uint32_t hash = 2166136261u;
+    for (uint64_t i = 0; i < len; ++i) hash = (hash ^ name[i]) * 16777619u;
+    JNIEnv *env = NULL;
+    bool attached = false;
+    if (!text_enter(t, &env, &attached)) return false;
+    uint32_t at = (hash ^ (hash >> 16)) % SYMBOL_SLOTS;
+    if (g_symbols[at].len != len || memcmp(g_symbols[at].name, name, (size_t)len) != 0) {
+        jstring s = jni_new_string_utf8(env, name, (size_t)len, NULL);
+        jboolean has = s != NULL && (*env)->CallStaticBooleanMethod(env, g_symbol_view, g_symbol_has, s);
+        if (jni_clear_exc(env)) has = JNI_FALSE;
+        jni_unref_local(env, s);
+        g_symbols[at].len = (uint8_t)len;
+        g_symbols[at].known = has;
+        memcpy(g_symbols[at].name, name, (size_t)len);
+    }
+    bool known = g_symbols[at].known;
+    text_leave(t, attached);
+    return known;
+}
+
+static bool symbol_rasterize(BloodAndroidText *t, const uint8_t *name, uint64_t len, float size_pt, float scale,
+                             BloodAndroidTextBitmap *out) {
+    float pt = size_milli_quantize(size_pt), cap[4] = {0};
+    long px = lroundf(pt * scale);
+    if (px < 1 || px > BLOOD_TEXT_MAX_PX_DIM || (uint64_t)px * (uint64_t)px > BLOOD_TEXT_MAX_PIXELS) return false;
+    if (!blood_android_text_font_metrics(t, size_pt, 0u, cap)) return false;
+    JNIEnv *env = NULL;
+    bool attached = false, ok = false;
+    if (!text_enter(t, &env, &attached)) return false;
+    size_t n = (size_t)px * (size_t)px;
+    jstring s = jni_new_string_utf8(env, name, (size_t)len, NULL);
+    jbyteArray mask = s == NULL ? NULL : (jbyteArray)(*env)->CallStaticObjectMethod(env, g_symbol_view, g_symbol_draw, s, (jint)px);
+    if (!jni_clear_exc(env) && mask != NULL && (size_t)(*env)->GetArrayLength(env, mask) == n && (out->alpha = malloc(n)) != NULL) {
+        (*env)->GetByteArrayRegion(env, mask, 0, (jsize)n, (jbyte *)out->alpha);
+        ok = !jni_clear_exc(env);
+        if (!ok) { free(out->alpha); out->alpha = NULL; }
+    }
+    jni_unref_local(env, mask);
+    jni_unref_local(env, s);
+    text_leave(t, attached);
+    if (!ok) return false;
+    out->width = out->height = (uint32_t)px;
+    out->baseline_y = (int32_t)lroundf(((float)px + cap[3] * scale) * 0.5f);
+    out->advance_dp = pt;
+    return true;
+}
+
 // The slot this text belongs in, or NULL for text that is not remembered.
 static TextWidth *width_slot(BloodAndroidText *t, const uint8_t *text, uint64_t len, float pt, uint32_t face,
                              uint64_t family_len) {
@@ -831,6 +892,7 @@ float blood_android_text_measure(
     if (!valid_text_args(t, text, text_len, family, family_len)) return 0.0f;
     float pt = size_milli_quantize(size_pt);
     if (pt == 0.0f) return 0.0f;
+    if (text[0] == BLOOD_ANDROID_SYMBOL) return pt;
 
     JNIEnv *env = NULL;
     bool attached = false;
@@ -1023,6 +1085,7 @@ bool blood_android_text_rasterize_locale(
     if (!valid_text_args(t, text, text_len, family, family_len) || out == NULL) return false;
     if (locale_len > 0u && locale == NULL) return false;
     if (!isfinite(scale) || !(scale > 0.0f)) return false;
+    if (text[0] == BLOOD_ANDROID_SYMBOL) return symbol_rasterize(t, text + 1, text_len - 1u, size_pt, scale, out);
 
     float pt = size_milli_quantize(size_pt);
     if (pt == 0.0f) return false;
