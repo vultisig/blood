@@ -365,7 +365,7 @@ uint64_t blood_ui_clipboard_forget(uint64_t h) {
     if (!_handle) {
         _handle = blood_ios_open(_state.bytes, _state.length);
         _state = nil;
-        if (!_handle) { [self fail:@(blood_last_trap_msg())]; return; }
+        if (!_handle) { [self fail:[NSString stringWithFormat:@"trap %d", (int)blood_last_trap_code()]]; return; }
         if (_opened) _opened(_handle);
     }
     _size = size;
@@ -397,7 +397,7 @@ uint64_t blood_ui_clipboard_forget(uint64_t h) {
     g_handle = 0;
     g_view = nil;
     _inFlight = NO;
-    if (blood_last_trap_code()) { [self fail:@(blood_last_trap_msg())]; return NO; }
+    if (blood_last_trap_code()) { [self fail:[NSString stringWithFormat:@"trap %d", (int)blood_last_trap_code()]]; return NO; }
     if (kind == Tick) _retry = ui_metal_dropped_frames(_renderer) != dropped;
     _controlDrag = _finger && (asks & Dragging);
     if (_richSelection && !(asks & RichSelection)) {

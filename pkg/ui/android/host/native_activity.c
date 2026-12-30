@@ -861,12 +861,11 @@ static bool blood_android_dispatch_pinned(
     }
 
     if (blood_last_trap_code() != 0) {
-        const char *msg = blood_last_trap_msg();
         __android_log_print(
             ANDROID_LOG_ERROR,
             BLOOD_ANDROID_LOG_TAG,
-            "Blood frame failed: %s",
-            msg != NULL ? msg : "");
+            "Blood frame failed: trap %d",
+            (int)blood_last_trap_code());
         host->trapped = true;
         host->wants_frame = false;
         host->retry = false;
@@ -1058,12 +1057,11 @@ static void blood_android_configure_window_pinned(BloodAndroidHost *host, bool f
             goto done;
         }
         if (h == 0uLL || blood_last_trap_code() != 0) {
-            const char *msg = blood_last_trap_msg();
             __android_log_print(
                 ANDROID_LOG_ERROR,
                 BLOOD_ANDROID_LOG_TAG,
-                "Cannot open Blood surface: %s",
-                msg != NULL ? msg : "");
+                "Cannot open Blood surface: trap %d",
+                (int)blood_last_trap_code());
             if (h != 0uLL) {
                 (void)blood_android_close(h);
             }
@@ -2199,12 +2197,11 @@ static void *blood_android_on_save_instance_state(ANativeActivity *activity, siz
         goto done;
     }
     if (blood_last_trap_code() != 0) {
-        const char *msg = blood_last_trap_msg();
         __android_log_print(
             ANDROID_LOG_ERROR,
             BLOOD_ANDROID_LOG_TAG,
-            "Snapshot size query failed: %s",
-            msg != NULL ? msg : "");
+            "Snapshot size query failed: trap %d",
+            (int)blood_last_trap_code());
         goto done;
     }
     if (n == 0uLL) {
@@ -2234,12 +2231,11 @@ static void *blood_android_on_save_instance_state(ANativeActivity *activity, siz
         goto done;
     }
     if (blood_last_trap_code() != 0) {
-        const char *msg = blood_last_trap_msg();
         __android_log_print(
             ANDROID_LOG_ERROR,
             BLOOD_ANDROID_LOG_TAG,
-            "Snapshot serialization failed: %s",
-            msg != NULL ? msg : "");
+            "Snapshot serialization failed: trap %d",
+            (int)blood_last_trap_code());
         free(buf);
         goto done;
     }
