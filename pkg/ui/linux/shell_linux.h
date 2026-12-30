@@ -11,6 +11,7 @@
 #include "third_party/xdg-shell-client-protocol.h"
 #include "third_party/xdg-decoration-unstable-v1-client-protocol.h"
 #include "third_party/cursor-shape-v1-client-protocol.h"
+#include "third_party/xdg-activation-v1-client-protocol.h"
 #if UI_LINUX_HAS_TEXT_INPUT
 #include "third_party/text-input-unstable-v3-client-protocol.h"
 #endif
@@ -60,6 +61,17 @@
 #  define UI_LINUX_INTERNAL
 #endif
 
+// Same priority for a Wayland offer and a sequence of X11 selection requests.
+// Keep PNG first so callers of the original PNG-only API never lose an offer.
+typedef enum { CLIP_TEXT, CLIP_PNG, CLIP_IMAGE } LinuxClipKind;
+static const char *const linux_clip_images[] = {
+    NULL, "image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp",
+    // Freedesktop aliases, after all canonical types. X11 target atoms
+    // and Wayland offer strings preserve the spelling of MS.
+    "image/pjpeg", "image/x-bmp", "image/x-MS-bmp", "image/x-ms-bmp"
+};
+#define CLIP_IMAGE_COUNT (sizeof(linux_clip_images) / sizeof(linux_clip_images[0]) - 1u)
+
 #define INBOX_CAP   256u
 #define BENCH_MAX   512u
 #define MAX_OUTPUTS 8u
@@ -98,6 +110,11 @@ typedef struct LinuxPosts {
     uint64_t  quit_pending_ns;
 } LinuxPosts;
 
+enum {
+    XDND_AWARE, XDND_ENTER, XDND_POSITION, XDND_STATUS, XDND_LEAVE, XDND_DROP, XDND_FINISHED,
+    XDND_SELECTION, XDND_TYPE_LIST, XDND_ACTION_COPY, XDND_URI_LIST, XDND_PROP, XDND_ATOMS
+};
+
 typedef struct LinuxShell {
     UiSurfaceKind kind;
     UiGpu        *gpu;
@@ -116,6 +133,18 @@ typedef struct LinuxShell {
     bool          ignores_mouse;
     bool          activating;
     uint64_t      next_tick_ns;
+    // When the copied secret leaves the clipboard, on the clock that runs in sleep too; 0: there is none.
+    uint64_t      clip_secret_until_ns;
+    bool          symbols_asked; // the app's font of symbols was given to this window's text
+    // Files dragged over the window (system_linux.inc).
+    bool          drop_accepts; // the app takes files
+    bool          drop_takes;   // the view under the drag does
+    bool          drop_known;   // and it has said so in this drag
+    double        drop_x, drop_y;
+    xcb_atom_t    xdnd[XDND_ATOMS];
+    xcb_window_t  xdnd_from;
+    uint32_t      xdnd_version;
+    bool          xdnd_files;
     char          title[256];
 
     // Headless: the PNG close writes, and how many events the input script runs before it quits.
@@ -144,6 +173,7 @@ typedef struct LinuxShell {
     uint32_t              wl_seat_ver;
     struct wl_keyboard   *wl_kbd;
     struct wl_pointer    *wl_ptr;
+    struct xdg_activation_v1 *activation;
     struct wp_cursor_shape_manager_v1 *cur_mgr;
     struct wp_cursor_shape_device_v1 *cur_dev;
     uint32_t              cur_kind;
@@ -168,6 +198,10 @@ typedef struct LinuxShell {
 #if UI_LINUX_HAS_TEXT_INPUT
     struct zwp_text_input_manager_v3 *ti_mgr;
     struct zwp_text_input_v3         *ti;
+    UiImeCursor                       ti_cursor;
+    bool                              ti_entered;
+    bool                              ti_enabled;
+    bool                              ti_reset_on_enter;
     bool                              ti_pending_preedit;
     bool                              ti_pending_commit;
     char                              ti_preedit_pend[UI_IME_BUF_CAP];
@@ -191,6 +225,8 @@ typedef struct LinuxShell {
     struct xkb_keymap    *xkb_map;
     struct xkb_state     *xkb_st;
     struct xkb_compose_state *compose; // NULL without a Compose table: keys then type as they are
+    uint32_t              compose_mode; // UiImeCursor.active, before secure input disables the compositor IME
+    xkb_keysym_t          ctrl_repeat; // only repeat a shortcut started by the initial key press
     bool                  compose_held; // the last key went into a sequence, so its repeats type nothing
     int32_t               rep_rate;
     int32_t               rep_delay_ms;
@@ -319,6 +355,7 @@ UI_LINUX_INTERNAL void     ui_linux_ime_queue_commit_locked(LinuxShell *s, const
 UI_LINUX_INTERNAL void     sync_wayland_min_size(LinuxShell *s);
 UI_LINUX_INTERNAL void     teardown_wayland(LinuxShell *s);
 UI_LINUX_INTERNAL bool     open_wayland(LinuxShell *s);
+UI_LINUX_INTERNAL bool     wayland_viewport(LinuxShell *s);
 UI_LINUX_INTERNAL bool     wayland_wait(LinuxShell *s, uint64_t host, int timeout);
 UI_LINUX_INTERNAL void     wayland_dispatch_pending(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_request_frame(LinuxShell *s);

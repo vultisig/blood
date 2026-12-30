@@ -438,7 +438,7 @@ test "W1-A: ui_ime.h validates full RFC-3629 UTF-8 forward (no interior invalid 
     }
 }
 
-test "W1-A: shell_linux.c eliminates raw pointer casts, gates off UI_CAP_A11Y, coalesces EV_MOVE, snaps buffer_scale, handles UI_PRESENT_OFFSCREEN, and package.blood declares optional desktop libs" {
+test "W1-A: shell_linux.c eliminates raw pointer casts, joins AT-SPI, coalesces EV_MOVE, snaps buffer_scale, handles UI_PRESENT_OFFSCREEN, and package.blood declares optional desktop libs" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let c: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.c")?
         let wl: str = std.sys.Fs.read_text("pkg/ui/linux/wayland_linux.c")?
@@ -451,12 +451,12 @@ test "W1-A: shell_linux.c eliminates raw pointer casts, gates off UI_CAP_A11Y, c
         assert c.contains("#include \"../ui_host_table.h\"")
         assert c.contains("UI_HOST_BORROW(LinuxShell")
         assert c.contains("ui_host_table_close(&g_shells, host, wake_shell_for_close, close_shell_deferred)")
-        assert c.contains("#define UI_LINUX_A11Y_ENABLED 0")
+        assert c.contains("#define UI_LINUX_A11Y_ENABLED 1")
         assert c.contains("UI_PRESENT_OFFSCREEN")
         assert c.contains("s->wl_comp_ver >= 3u")
         assert wl.contains("fstat(fd, &st)")
         assert c.contains("snap_pt_for_buffer_scale(")
-        assert ax.contains("dbus_connection_set_exit_on_disconnect(conn, FALSE);")
+        assert ax.contains("dbus_connection_set_exit_on_disconnect(c, FALSE);")
         assert h.contains("section(\".blood.deplibs\")") && !h.contains("__asm__")
         for opt in [
             "optional=wayland-client", "optional=xkbcommon", "optional=xcb", "optional=xcb-randr",
@@ -645,9 +645,10 @@ priv fn run_wayland_probe(probe: str) -> bool needs { std.sys.Fs, std.sys.Env, s
     defer std.r#test.TempDir.close_quiet(move td)
     let cpath: str = td.join("wayland.c")?
     let bpath: str = td.join("wayland.bin")?
-    // No probe links the GPU, so every one needs its limit.
-    std.sys.write_text(cpath, "${probe}\nuint32_t ui_gpu_max_dim(const UiGpu *) { return UI_MAX_IMAGE_DIM; }\n")?
-    let argv: Vec<str> = ["clang-23", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-pthread", "-I."]
+    // No probe links the GPU, so every one needs its limit; nor the text, whose symbols are asked for.
+    std.sys.write_text(cpath, "#define _GNU_SOURCE 1\n${probe}\nuint32_t ui_gpu_max_dim(const UiGpu *) { return UI_MAX_IMAGE_DIM; }\nbool ui_text_set_symbols(UiText *, const char *) { return false; }\nuint32_t ui_text_symbol(const UiText *, const uint8_t *, uint32_t, char[5]) { return 0u; }\n")?
+    // Nor does one link the adapter for screen readers.
+    let argv: Vec<str> = ["clang-23", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-pthread", "-I.", "-DUI_LINUX_A11Y_ENABLED=0"]
     for f in cflags { argv.push(f.clone()) }
     for a in [
         cpath, "pkg/ui/linux/protocols_linux.c", "-ffunction-sections", "-Wl,--gc-sections",
@@ -658,6 +659,215 @@ priv fn run_wayland_probe(probe: str) -> bool needs { std.sys.Fs, std.sys.Env, s
     if !(built.status is std.sys.Exit.Code { code: 0 }) { return false }
     let ran = run([bpath])?
     ran.status is std.sys.Exit.Code { code: 0 }
+}
+
+test "Linux reopen targets one graphical main frame and ignores its former slot" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+UiText *ui_gpu_text(UiGpu *) { return NULL; }
+void ui_text_forget_words(UiText *) {}
+void ui_text_forget_measured(void) {}
+
+static bool visit(void *shell, void *ctx) {
+    LinuxShell *s = shell;
+    if (s->kind != UI_SURFACE_HEADLESS && !s->is_panel) {
+        assert(!*(LinuxShell **)ctx);
+        *(LinuxShell **)ctx = s;
+    }
+    return false;
+}
+
+static void target(LinuxShell *want) {
+    LinuxShell *found = NULL;
+    linux_visit_reopen(visit, &found);
+    assert(found == want);
+}
+
+int main(void) {
+    static LinuxShell off = { .kind = UI_SURFACE_HEADLESS };
+    static LinuxShell panel = { .kind = UI_SURFACE_XCB, .is_panel = true };
+    static LinuxShell help = { .kind = UI_SURFACE_XCB };
+    static LinuxShell main_frame = { .kind = UI_SURFACE_WAYLAND };
+    uint64_t a = ui_host_table_alloc(&g_shells, &off);
+    uint64_t b = ui_host_table_alloc(&g_shells, &panel);
+    target(NULL);
+    uint64_t c = ui_host_table_alloc(&g_shells, &help);
+    target(&help);
+    uint64_t d = ui_host_table_alloc(&g_shells, &main_frame);
+    assert(a && b && c && d);
+    const uint8_t name[] = {4, 0, 0, 0, 'm', 'a', 'i', 'n'};
+    assert(!blood_ui_system_set(d, UI_SYS_FRAME_NAME, name, sizeof name));
+    assert(!blood_ui_system_set(a, UI_SYS_FRAME_NAME, name, sizeof name));
+    assert(!blood_ui_system_set(b, UI_SYS_FRAME_NAME, name, sizeof name));
+    target(&main_frame);
+    assert(ui_host_table_release(&g_shells, d, NULL) == &main_frame);
+    target(NULL);
+    uint64_t e = ui_host_table_alloc(&g_shells, &main_frame);
+    assert(e && e != d);
+    target(NULL);
+    assert(!blood_ui_system_set(e, UI_SYS_FRAME_NAME, name, sizeof name));
+    target(&main_frame);
+    assert(ui_host_table_release(&g_shells, e, NULL) == &main_frame);
+    assert(ui_host_table_release(&g_shells, c, NULL) == &help);
+    assert(ui_host_table_release(&g_shells, b, NULL) == &panel);
+    assert(ui_host_table_release(&g_shells, a, NULL) == &off);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "Linux Wayland windows share an explicit desktop id and otherwise use their titles" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+
+static void check(const char *title, const char *want) {
+    char id[256];
+    app_id_of(title, id, sizeof id);
+    assert(!strcmp(id, want));
+}
+
+int main(void) {
+    check("My Window", "my-window");
+    assert(blood_linux_set_app_id((const uint8_t *)"org.Test-1_ui", 13));
+    check("My Window", "org.Test-1_ui");
+    check("Hilfe", "org.Test-1_ui");
+    assert(!blood_linux_set_app_id(NULL, 1));
+    assert(!blood_linux_set_app_id((const uint8_t *)"a/b", 3));
+    assert(!blood_linux_set_app_id((const uint8_t *)"a\0b", 3));
+    uint8_t large[256];
+    memset(large, 'a', sizeof large);
+    assert(!blood_linux_set_app_id(large, sizeof large));
+    check("Another", "org.Test-1_ui");
+    assert(blood_linux_set_app_id(NULL, 0));
+    check("Help Window", "help-window");
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "Linux file drops accept local absolute paths with or without authority" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+
+int main(void) {
+    uint8_t uris[] = "file:/tmp/A%20B.jpg\r\nFILE://LOCALHOST/tmp/%C3%BC\nfile:///tmp/%23%3F\n"
+                     "file:relative\nfile://\nfile://other.invalid/file\nfile://localhost@remote.invalid/file\n"
+                     "https:///tmp/other\nfile:/bad%\nfile:/bad%00\nfile:/bad%g0\nfile:/\n";
+    UiSysStr paths[16];
+    uint32_t n = ui_linux_uri_paths(uris, sizeof uris - 1u, paths, 16);
+    assert(n == 4);
+    const char *expected[] = { "/tmp/A B.jpg", "/tmp/ü", "/tmp/#?", "/" };
+    for (uint32_t i = 0; i < n; i++) {
+        assert(paths[i].len == strlen(expected[i]));
+        assert(!memcmp(paths[i].ptr, expected[i], paths[i].len));
+    }
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "Linux desktop openers reserve, recover and reap every child" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include <spawn.h>
+#include <sys/wait.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <assert.h>
+#include <errno.h>
+#include <string.h>
+
+static _Atomic int launched, waited, failures, complete, interrupt, vanished;
+static pthread_barrier_t mocked_start, mocked_release;
+static int mock_spawn(pid_t *pid, const char *file, const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *at, char *const argv[], char *const env[]) {
+    assert(fa && at && env && !strcmp(file, "xdg-open") && !strcmp(argv[0], file));
+    assert(!strcmp(argv[1], "/synthetic/one file") && !argv[2]);
+    int n = atomic_fetch_add(&launched, 1);
+    if (failures) return ENOENT;
+    if (n < 16) { pthread_barrier_wait(&mocked_start); pthread_barrier_wait(&mocked_release); }
+    *pid = 2000 + n;
+    return 0;
+}
+static pid_t mock_wait(pid_t pid, int *status, int flags) {
+    assert(pid >= 2000 && pid < 2000 + launched && flags == WNOHANG);
+    if (status) *status = 0;
+    if (interrupt) { errno = EINTR; return -1; }
+    if (vanished) { errno = ECHILD; return -1; }
+    if (!complete) return 0;
+    waited++;
+    return pid;
+}
+#define posix_spawnp mock_spawn
+#define waitpid mock_wait
+#include "pkg/ui/linux/shell_linux.c"
+#undef waitpid
+#undef posix_spawnp
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+static uint64_t launch(void) {
+    static const uint8_t path[] = "/synthetic/one file";
+    return blood_linux_open_with_desktop(path, sizeof(path) - 1u);
+}
+static void *launch_one(void *unused) { (void)unused; assert(launch() == 1); return NULL; }
+
+int main(void) {
+    alarm(30);
+    assert(!blood_linux_open_with_desktop((const uint8_t *)"-bad", 4));
+    assert(!blood_linux_open_with_desktop((const uint8_t *)"file:/bad", 9));
+    assert(launched == 0);
+    assert(!pthread_barrier_init(&mocked_start, NULL, 17));
+    assert(!pthread_barrier_init(&mocked_release, NULL, 17));
+    // Hold all 16 calls in spawn until the 17th has been refused.
+    pthread_t threads[16];
+    for (int i = 0; i < 16; i++) assert(!pthread_create(&threads[i], NULL, launch_one, NULL));
+    pthread_barrier_wait(&mocked_start);
+    assert(!launch() && launched == 16);
+    pthread_barrier_wait(&mocked_release);
+    for (int i = 0; i < 16; i++) assert(!pthread_join(threads[i], NULL));
+    assert(!launch() && launched == 16);
+    interrupt = 1;
+    assert(!launch() && launched == 16);
+    interrupt = 0;
+    // ECHILD frees a slot. A failed spawn must give it back.
+    vanished = 1;
+    assert(launch() && launched == 17);
+    vanished = 0;
+    complete = 1;
+    failures = 1;
+    for (int i = 0; i < 24; i++) assert(!launch());
+    assert(waited == 1);
+    failures = 0;
+    assert(launch() && launched == 42);
+    assert(waited == 1);
+    // No more requests. The regular window poll reaps the last child.
+    static LinuxShell off = { .kind = UI_SURFACE_HEADLESS, .mu = PTHREAD_MUTEX_INITIALIZER };
+    uint64_t host = ui_host_table_alloc(&g_shells, &off);
+    HostEvent event = {0};
+    (void)blood_linux_poll(host, 0, &event, 1);
+    assert(waited == 2);
+    (void)blood_linux_poll(host, 0, &event, 1);
+    assert(waited == 2);
+    pthread_barrier_destroy(&mocked_start);
+    pthread_barrier_destroy(&mocked_release);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
 }
 
 test "Linux fd watches wake Wayland and headless polls once, preserve overflow and isolate reused handles" {
@@ -1563,6 +1773,46 @@ int main(void) {
     }
 }
 
+test "Linux clipboard image offers coexist with text and expire on a new selection" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+int main(void) {
+    WlClipState cs = {0};
+    // The synthetic offer is only an identity. Never call Wayland with it.
+    struct wl_data_offer *id = (struct wl_data_offer *)&cs;
+    cs.pending_offers[0].offer = id;
+    wl_clip_offer_ev(&cs, id, "image/jpeg");
+    wl_clip_offer_ev(&cs, id, "image/png");
+    wl_clip_offer_ev(&cs, id, "image/gif");
+    wl_clip_offer_ev(&cs, id, "text/plain");
+    wl_clip_dd_selection(&cs, NULL, id);
+    assert(cs.sel_image == 1u && strcmp(cs.sel_mime, "text/plain") == 0);
+    cs.sel_offer = NULL;
+    wl_clip_dd_selection(&cs, NULL, NULL);
+    assert(!cs.sel_image && !cs.sel_mime[0]);
+    wl_clip_dd_selection(&cs, NULL, id);
+    wl_clip_offer_ev(&cs, id, "image/svg+xml");
+    assert(!cs.sel_image);
+    const char *aliases[] = { "image/pjpeg", "image/x-bmp", "image/x-MS-bmp", "image/x-ms-bmp" };
+    for (unsigned i = 0; i < 4; i++) {
+        cs.sel_image = 0;
+        wl_clip_offer_ev(&cs, id, aliases[i]);
+        assert(cs.sel_image && !strcmp(linux_clip_images[cs.sel_image], aliases[i]));
+    }
+    wl_clip_offer_ev(&cs, id, "image/jpeg");
+    assert(strcmp(linux_clip_images[cs.sel_image], "image/jpeg") == 0);
+    wl_clip_offer_ev(&cs, id, "image/png");
+    assert(cs.sel_image == 1u && !cs.sel_mime[0]);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
 test "Linux font metrics and clipboard ABI: FreeType metrics + Wayland/X11 selection wiring, headless guard, and live C23 check" {
     provide { std.sys.FsSys, std.sys.SystemFs } {
         let t: str = std.sys.Fs.read_text("pkg/ui/linux/text_linux.c")?
@@ -1572,7 +1822,7 @@ test "Linux font metrics and clipboard ABI: FreeType metrics + Wayland/X11 selec
         assert t.contains("bool ui_text_font_metrics(") && t.contains("FT_TRUETYPE_TABLES_H")
         assert c.contains("ui_text_font_metrics(t, size_pt, (uint32_t)face, m)")
         assert c.contains("wayland_clipboard_read(s, out, cap)") && c.contains("x11_clipboard_read(s, out, cap)")
-        assert c.contains("wayland_clipboard_write(s, text, (size_t)len)") && c.contains("x11_clipboard_write(s, text, (size_t)len)")
+        assert c.contains("wayland_clipboard_write(s, text, (size_t)len, secret)") && c.contains("x11_clipboard_write(s, text, (size_t)len, secret)")
         assert !c.contains("Phase 1 leaves FreeType metrics")
         let stub_ix = c.find("#else") ?? 0
         assert stub_ix > 0
@@ -1580,6 +1830,11 @@ test "Linux font metrics and clipboard ABI: FreeType metrics + Wayland/X11 selec
         assert stubs.contains("blood_ui_clipboard_read(") && stubs.contains("blood_ui_clipboard_write(")
         assert wl.contains("wl_data_device_manager_interface") && wl.contains("wl_data_source_offer(") && wl.contains("wl_data_offer_receive(")
         assert x11.contains("\"CLIPBOARD\"") && x11.contains("XCB_SELECTION_REQUEST") && x11.contains("\"INCR\"")
+        // Rejected image types consume the same startup budget. Text and INCR retain their shorter timeout.
+        assert x11.contains("if (image && mono_ns() >= image_start + X11_CLIP_IMAGE_FIRST_NS) break;")
+        assert x11.contains("start_ns = image ? image_start : mono_ns()")
+        assert x11.contains("start_ns + (image ? X11_CLIP_IMAGE_FIRST_NS : X11_CLIP_TIMEOUT_NS)")
+        assert x11.contains("ext = now + X11_CLIP_TIMEOUT_NS") && x11.contains("hard_end = start_ns + X11_CLIP_HARD_TIMEOUT_NS")
     }
 
     if std.os.target_os() != 0u8 { return }
@@ -1614,7 +1869,7 @@ test "Wayland clipboard transfer keeps polling past 50 ms slices and bounds stal
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let wl = std.sys.Fs.read_text("pkg/ui/linux/wayland_linux.c")?
         assert wl.contains("if (!wl_clip_flush_receive(s, fds[0])) return 0uLL;")
-        assert wl.contains("uint8_t *tmp = wl_clip_read_fd(fds[0], &got_len);")
+        assert wl.contains("uint8_t *tmp = wl_clip_read_fd(fds[0], &got_len, image);")
         if std.os.target_os() != 0u8 { return }
         let clo = wl.find("#define WL_CLIP_MAX") ?? 0
         let chi = wl.find("#define WL_CLIP_PEND_TTL_NS") ?? 0
@@ -1633,6 +1888,7 @@ test "Wayland clipboard transfer keeps polling past 50 ms slices and bounds stal
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "pkg/ui/linux/ui_linux.h"
 "##
         src.push(wl[clo..chi])
         src.push(r##"
@@ -1732,16 +1988,20 @@ static bool run_w(const uint8_t *s, size_t n, uint64_t d, uint64_t gap, size_t s
     bool eq = !dst || (g_last_pos == n && memcmp(s, dst, n) == 0);
     free(dst); return ms >= lo && ms <= hi && (full ? eq : g_last_pos < n);
 }
-static bool run_r(const void *s, size_t n, uint64_t gap, size_t chunk,
+static bool run_input(const void *s, size_t n, bool image, uint64_t first, uint64_t gap, size_t chunk,
                   bool want, uint64_t lo, uint64_t hi) {
     int p[2]; if (pipe(p) != 0) return false;
     set_nb(p[0]); set_nb(p[1]); g_last_rev = 0;
-    g.p = (Peer){ p[1], true, false, s, NULL, n, 0, chunk, T0 + gap * MS, gap * MS };
-    if (gap == 0) step_peer();
-    size_t rlen = 0; uint8_t *out = wl_clip_read_fd(p[0], &rlen);
+    g.p = (Peer){ p[1], true, false, s, NULL, n, 0, chunk, T0 + first * MS, gap * MS };
+    if (first == 0) step_peer();
+    size_t rlen = 0; uint8_t *out = wl_clip_read_fd(p[0], &rlen, image);
     uint64_t ms = now_ms(); close(p[0]); g_last_pos = g.p.pos; reset();
     bool ok = want ? out && rlen == n && (!n || memcmp(out, s, n) == 0) : !out && !rlen;
     free(out); return ms >= lo && ms <= hi && ok;
+}
+static bool run_r(const void *s, size_t n, uint64_t gap, size_t chunk,
+                  bool want, uint64_t lo, uint64_t hi) {
+    return run_input(s, n, false, gap, gap, chunk, want, lo, hi);
 }
 static bool run_f(FCase c) {
     int p[2]; if (pipe(p) != 0) return false;
@@ -1785,6 +2045,12 @@ int main(void) {
     if (!run_r(NULL, 0, 5000, 0, false, 100, 499)) return 19;
     if (!run_r(buf, WL_CLIP_MAX, 0, 0, true, 0, 0)) return 20;
     if (!run_r(buf, WL_CLIP_MAX + 1, 0, 0, false, 0, 0) || g_last_pos != WL_CLIP_MAX + 1) return 21;
+    // Fake monotonic clock and pipe, no scheduling-dependent sleeps.
+    if (!run_input(buf, 8, true, 150, 0, 8, true, 150, 150)) return 32;
+    if (!run_input(buf, 8, false, 150, 0, 8, false, 100, 100)) return 33;
+    if (!run_input(buf, 8, true, 250, 0, 8, false, 200, 200)) return 34;
+    if (!run_input(buf, 8, true, 150, 150, 4, false, 250, 250) || g_last_pos != 4) return 35;
+    if (!run_input(buf, 20, true, 150, 50, 1, false, 500, 500)) return 36;
     const FCase fc[] = {
         { 0, 0, 0, 0, true, 0, 1, 0 }, { 1, 0, 1, POLLOUT, true, 0, 2, 50 },
         { 5, 0, 0, 0, false, 0, 1, 100 }, { 5, 0, 1, POLLOUT, false, 0, 2, 100 },
@@ -1802,7 +2068,7 @@ int main(void) {
         std.sys.write_text(cpath, src)?
         let built = run([
             cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror",
-            cpath, "-o", bpath.clone(),
+            "-I.", cpath, "-o", bpath.clone(),
         ])?
         assert_built(built)
         let ran = run([bpath])?
@@ -2908,6 +3174,9 @@ test "X11 and Linux key repeat classification helpers match UI_MOD_REPEAT contra
 #include <stdint.h>
 #include <stdio.h>
 #include "pkg/ui/ui_host_abi.h"
+#include <pthread.h>
+#define XKB_KEY_Menu 0xff67u
+#define push_locked push
 
 #define UI_LINUX_INTERNAL static
 #define MOD_PRIMARY 1u
@@ -2936,6 +3205,7 @@ struct xkb_state {
 
 typedef struct LinuxShell {
     struct xkb_state *xkb_st;
+    pthread_mutex_t mu;
 } LinuxShell;
 
 static xkb_keysym_t xkb_state_key_get_one_sym(struct xkb_state *st, uint32_t key) {
@@ -2952,6 +3222,7 @@ static int32_t named_key_code(xkb_keysym_t sym) { return sym == XKB_KEY_Return ?
 static uint64_t mono_ns(void) { return 1uLL; }
 static int g_fs_toggles = 0;
 static uint64_t toggle_fullscreen(LinuxShell *s) { (void)s; g_fs_toggles++; return 0u; }
+static xkb_keysym_t ctrl_shortcut(LinuxShell *, uint32_t, xkb_keysym_t sym, bool) { return sym; }
 static bool compose_key(LinuxShell *, xkb_keysym_t, uint32_t, bool, uint64_t) { return false; }
 static HostEvent g_events[8];
 static int g_event_count = 0;
@@ -2980,7 +3251,7 @@ int main(void) {
     if (linux_key_event_mods(MOD_SHIFT, true) != (MOD_SHIFT | UI_MOD_REPEAT)) return 2;
     if (linux_key_event_mods(MOD_PRIMARY, true) != (MOD_PRIMARY | UI_MOD_REPEAT)) return 3;
 
-    LinuxShell s = { 0 };
+    LinuxShell s = { .mu = PTHREAD_MUTEX_INITIALIZER };
     key_down_repeat(&s, 38u, true);
     if (g_event_count != 0) return 4;
     key_down(&s, 38u);
@@ -3023,14 +3294,23 @@ int main(void) {
     if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].mods != MOD_SHIFT || g_events[0].a != 13) return 13;
     reset_events();
 
-    // Ctrl+Q quits even on a repeat and never carries UI_MOD_REPEAT; F11 toggles fullscreen with no event.
+    // Quit and fullscreen run on the initial press only.
     set_key(&st, XKB_KEY_q, 'q', MOD_PRIMARY);
+    key_down(&s, 24u);
     key_down_repeat(&s, 24u, true);
     if (g_event_count != 1 || g_events[0].kind != EV_QUIT || g_events[0].mods != 0u) return 14;
     reset_events();
     set_key(&st, XKB_KEY_F11, 0u, 0u);
+    key_down(&s, 95u);
     key_down_repeat(&s, 95u, true);
     if (g_event_count != 0 || g_fs_toggles != 1) return 15;
+
+    reset_events();
+    set_key(&st, XKB_KEY_Menu, 0u, 0u);
+    key_down(&s, 135u);
+    key_down_repeat(&s, 135u, true);
+    if (g_event_count != 1 || g_events[0].kind != EV_KEY || g_events[0].a != UI_KEY_F10 || g_events[0].mods != MOD_SHIFT) return 16;
+    pthread_mutex_destroy(&s.mu);
 
     // X11: same detail+time release->press repeats, and consuming the press clears has_rel.
     bool has_rel = false;
@@ -3089,7 +3369,7 @@ int main(void) {
 }
 "##)
         std.sys.write_text(cpath, c_src)?
-        let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", cpath, "-o", exe.clone()]
+        let argv: Vec<str> = [cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-pthread", "-I.", cpath, "-o", exe.clone()]
         let built = run(argv)?
         assert built.status is std.sys.Exit.Code { code: 0 }
         let ran = run([exe])?
@@ -4376,11 +4656,14 @@ xcb_generic_event_t *xcb_poll_for_event(xcb_connection_t *) {
 
 static LinuxShell s = { .mu = PTHREAD_MUTEX_INITIALIZER, .wake_fds = { -1, -1 } };
 static bool x11;
+static const char *layouts = "us";
+static uint32_t group;
 static uint16_t held; // Shift 1, Ctrl 4, Alt 8, Super 64, as both back ends number them.
 
 enum { ESC = 1, E = 18, LSHIFT = 42, APOSTROPHE = 40, K = 37, X = 45, N = 49, SPACE = 57, MENU = 127 };
 
 static const char table_text[] =
+    "<Multi_key> <Cyrillic_a> <Cyrillic_a> : \"a\" a\n"
     "<dead_acute> <e> : \"\303\251\" eacute\n"
     "<dead_acute> <E> : \"\303\211\" Eacute\n"
     "<dead_acute> <space> : \"'\" apostrophe\n"
@@ -4409,9 +4692,9 @@ static void key(uint32_t code, bool repeat) {
 static void press(uint32_t code) { key(code, false); }
 
 static void hold(uint16_t mods) {
-    held = mods;
+    held = (uint16_t)(mods | (group << 13));
     if (x11) return;
-    kbd_mods(&s, NULL, 0, mods, 0, 0, 0);
+    kbd_mods(&s, NULL, 0, mods, 0, 0, group);
     assert(s.head != s.tail && s.inbox[s.head].kind == EV_MODS);
     s.head = (s.head + 1u) % INBOX_CAP;
 }
@@ -4426,7 +4709,7 @@ static void sent(uint32_t kind, int32_t value) {
 static void typed(int32_t ch) { sent(EV_TEXT, ch); none(); }
 
 static struct xkb_keymap *layout(const char *variant) {
-    struct xkb_rule_names names = { .rules = "evdev", .model = "pc105", .layout = "us", .variant = variant, .options = "compose:menu" };
+    struct xkb_rule_names names = { .rules = "evdev", .model = "pc105", .layout = layouts, .variant = variant ? variant : "", .options = variant ? "compose:menu" : "" };
     struct xkb_keymap *map = xkb_keymap_new_from_names(s.xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
     assert(map);
     return map;
@@ -4469,6 +4752,111 @@ static void focus(bool on) {
 
 static void sequences(void) {
     focus(true);
+    s.x11_has_xkb = x11;
+    // Ctrl+Shift+7/8 name the digits, even on layouts where typing
+    // Shift+7/8 produces punctuation. Keep ordinary text unchanged.
+    for (unsigned i = 0; i < 3; i++) {
+        layouts = (const char *[]){"us", "de", "fr"}[i];
+        load(NULL);
+        hold(1u);
+        press(8); typed((int[]){'&', '/', '7'}[i]);
+        press(9); typed((int[]){'*', '(', '8'}[i]);
+        hold(5u);
+        press(8);
+        assert(s.inbox[s.head].mods == (MOD_PRIMARY | MOD_SHIFT));
+        sent(EV_KEY, '7'); none();
+        key(8, true);
+        assert(s.inbox[s.head].mods == (MOD_PRIMARY | MOD_SHIFT | MOD_REPEAT));
+        sent(EV_KEY, '7'); none();
+        press(9); sent(EV_KEY, '8'); none();
+    }
+    layouts = "us";
+    load("");
+    hold(133u); press(8); sent(EV_KEY, '&'); none(); // AltGr
+    hold(13u); press(8); sent(EV_KEY, '&'); none(); // Alt
+    hold(5u); press(12); sent(EV_KEY, '_'); none(); // punctuation
+    press(71); sent(EV_KEY, 0xF729); none(); // keypad Home
+    hold(0u); press(MENU); none();
+    hold(5u); press(8); sent(EV_KEY, '&'); none();
+    key(8, true); sent(EV_KEY, '&'); none();
+#if UI_LINUX_HAS_TEXT_INPUT
+    s.ime_preedit_len = 1u;
+    press(9); sent(EV_KEY, '*'); none();
+    s.ime_preedit_len = 0u;
+    key(9, true); sent(EV_KEY, '*'); none();
+#endif
+    // Respect the currently resolved keysym first. A configured alternate
+    // Latin group supplies Ctrl shortcuts while Russian text is active.
+    for (unsigned first = 0; first < 2; first++) {
+        layouts = first ? "ru,us" : "us,ru";
+        group = first ? 0u : 1u;
+        load(NULL);
+        hold(0u); press(33); typed(0x430);
+        hold(4u);
+        press(33); sent(EV_KEY, 'f'); none();
+        press(30); sent(EV_KEY, 'a'); none();
+        press(46); sent(EV_KEY, 'c'); none();
+        press(47); sent(EV_KEY, 'v'); none();
+        key(47, true);
+        assert(s.inbox[s.head].mods == (MOD_PRIMARY | MOD_REPEAT));
+        sent(EV_KEY, 'v'); none();
+        hold(5u); press(33);
+        assert(s.inbox[s.head].mods == (MOD_PRIMARY | MOD_SHIFT));
+        sent(EV_KEY, 'f'); none();
+        hold(132u); press(33); sent(EV_KEY, 0x430); none(); // Ctrl+AltGr
+        hold(4u); press(16); sent(EV_KEY, 0x439); none(); // never synthesize Ctrl+Q
+        key_down_sym_repeat(&s, XKB_KEY_Cyrillic_a, 0x430u, false); sent(EV_KEY, 0x430); none(); // X11 core key
+#if UI_LINUX_HAS_TEXT_INPUT
+        s.ime_preedit_len = 1u;
+        press(33); sent(EV_KEY, 0x430); none();
+        s.ime_preedit_len = 0u;
+        key(33, true); sent(EV_KEY, 0x430); none();
+        s.ti_pending_preedit = true;
+        press(33); sent(EV_KEY, 0x430); none();
+        s.ti_pending_preedit = false;
+#endif
+        hold(12u); press(33); sent(EV_KEY, 0x430); none();
+        hold(64u); press(33); sent(EV_KEY, 0x430); none();
+    }
+    group = 0u;
+    layouts = "ru";
+    load(NULL); hold(4u); press(33); sent(EV_KEY, 0x430); none();
+    layouts = "fr,us";
+    load(NULL); hold(4u); press(16); sent(EV_KEY, 'a'); none();
+    layouts = "ru,us,de";
+    load(NULL); hold(4u); press(21); sent(EV_KEY, 0x43D); none(); // conflicting Y and Z
+    layouts = "de,fr";
+    load(NULL); hold(4u);
+    press(39); sent(EV_KEY, 0xF6); none(); // ö, not a second Ctrl+M
+    press(50); sent(EV_KEY, 'm'); none();
+    layouts = "ru,us";
+    load(""); hold(0u);
+    press(MENU); press(33); none(); press(33); typed('a');
+    press(MENU); none(); hold(4u);
+    press(33); sent(EV_KEY, 0x430); none(); // interrupted Compose, no shortcut
+    key(33, true); sent(EV_KEY, 0x430); none(); // holding must not start a shortcut
+    press(33); sent(EV_KEY, 'f'); none();
+    layouts = "us";
+    hold(0u);
+    // The default Menu key invokes the same command as Shift+F10 once.
+    // The compose:menu keymap below must retain its local Compose behavior.
+    load(NULL);
+    press(MENU);
+    sent(EV_KEY, UI_KEY_F10);
+    assert(s.inbox[(s.head + INBOX_CAP - 1u) % INBOX_CAP].mods == MOD_SHIFT);
+    key(MENU, true); none();
+    for (uint16_t m = 1; m <= 64; m *= 2) {
+        if (m != 1 && m != 4 && m != 8 && m != 64) continue;
+        hold(m); press(MENU); none(); hold(0);
+    }
+#if UI_LINUX_HAS_TEXT_INPUT
+    s.ime_preedit_len = 1u;
+    press(MENU); none();
+    s.ime_preedit_len = 0u;
+    s.ti_pending_preedit = true;
+    press(MENU); none();
+    s.ti_pending_preedit = false;
+#endif
     load("intl");
     press(E); typed('e');
     press(APOSTROPHE); none();
@@ -4508,6 +4896,50 @@ static void sequences(void) {
     focus(false);
     focus(true);
     press(E); typed('e');
+
+    // Cursor refreshes preserve Compose. Changing input mode drops only the pending sequence.
+    uint64_t host = ui_host_table_alloc(&g_shells, &s);
+    assert(host);
+    UiImeCursor cursor = { .active = 1u };
+    (void)blood_ui_set_ime_cursor(host, &cursor, 1);
+    press(APOSTROPHE);
+    cursor.x = 20;
+    (void)blood_ui_set_ime_cursor(host, &cursor, 1);
+    press(E); typed(0xE9);
+    press(APOSTROPHE);
+    cursor.active = 0u;
+    (void)blood_ui_set_ime_cursor(host, &cursor, 1);
+    cursor.active = 1u;
+    (void)blood_ui_set_ime_cursor(host, &cursor, 1);
+    key(APOSTROPHE, true); none();
+    press(E); typed('e');
+    press(APOSTROPHE);
+    cursor.active = UI_IME_SECURE;
+    (void)blood_ui_set_ime_cursor(host, &cursor, 1);
+    press(E); typed('e');
+    press(APOSTROPHE);
+    (void)blood_ui_set_ime_cursor(host, &cursor, 1);
+    press(E); typed(0xE9);
+    press(APOSTROPHE);
+    cursor.active = 1u;
+    (void)blood_ui_set_ime_cursor(host, &cursor, 1);
+    press(E); typed('e');
+    assert(ui_host_table_release(&g_shells, host, NULL) == &s);
+
+    // Motion and secondary clicks do not break Compose. A primary click can
+    // switch fields before the next caret update, even in the same poll.
+    press(APOSTROPHE);
+    push_point(&s, EV_MOVE, 0u, 12.0, 4.0); sent(EV_MOVE, 64);
+    push_point(&s, EV_DOWN, UI_BUTTON_RIGHT << UI_BUTTON_SHIFT, 12.0, 4.0); sent(EV_DOWN, 64);
+    push_point(&s, EV_UP, UI_BUTTON_RIGHT << UI_BUTTON_SHIFT, 12.0, 4.0); sent(EV_UP, 64);
+    press(E); typed(0xE9);
+    press(APOSTROPHE);
+    push_point(&s, EV_DOWN, UI_BUTTON_LEFT << UI_BUTTON_SHIFT, 12.0, 4.0); sent(EV_DOWN, 64);
+    key(APOSTROPHE, true); none();
+    press(E); typed('e');
+    press(APOSTROPHE);
+    push_point(&s, EV_UP, UI_BUTTON_LEFT << UI_BUTTON_SHIFT, 12.0, 4.0); sent(EV_UP, 64);
+    press(E); typed(0xE9);
 
     // A new layout drops the sequence, and a key it took stays silent while held.
     press(APOSTROPHE);
@@ -5160,6 +5592,48 @@ int main(void) {
     s.wl_comp_ver = 2u;
     wl_surf_l.enter(&s, s.wl_surf, two);
     unchanged();
+
+    // With either extension missing the existing output and buffer rules still apply.
+    WaylandRegistry *r = calloc(1, sizeof(*r));
+    assert(r);
+    r->shell = &s;
+    wl_registry_set_user_data(s.wl_reg, r);
+    reg_l.global(r, s.wl_reg, 21, wp_viewporter_interface.name, 1);
+    s.wl_comp_ver = 4u;
+    attach_fractional_scale(r);
+    assert(!r->viewport && !r->fractional);
+    follow_output_scale(&s);
+    rescaled(2.0f);
+    reg_l.global(r, s.wl_reg, 22, wp_fractional_scale_manager_v1_interface.name, 1);
+    s.wl_comp_ver = 2u;
+    attach_fractional_scale(r);
+    assert(!r->viewport && !r->fractional);
+    s.wl_comp_ver = 4u;
+    attach_fractional_scale(r);
+    assert(r->viewport && r->fractional);
+    unchanged();
+
+    // Use native pixels while leaving surface coordinates in logical points.
+    frac_l.preferred_scale(r, r->fractional, 150u);
+    rescaled(1.25f);
+    assert(r->view_w == 600 && r->view_h == 400 && s.wl_scale_pending);
+    frac_l.preferred_scale(r, r->fractional, 150u);
+    frac_l.preferred_scale(r, r->fractional, 0u);
+    out_l.scale(&s, two, 3);
+    out_l.done(&s, two);
+    unchanged();
+    s.ui_scale = 1.25f;
+    resize_gpu_for_shell(&s);
+    assert(gpu_scale == 1.5625f && r->view_w == 750 && r->view_h == 500);
+    resizes = 0;
+    s.ui_scale = 1.0f;
+    frac_l.preferred_scale(r, r->fractional, 240u);
+    rescaled(2.0f);
+    assert(r->view_w == -1 && r->view_h == -1);
+    frac_l.preferred_scale(r, r->fractional, UINT32_MAX);
+    rescaled(4.0f);
+    frac_l.preferred_scale(r, r->fractional, 90u);
+    rescaled(1.0f);
 
     teardown_wayland(&s);
     assert(s.out_n == 0u && !s.out_shows[1] && !s.wl_scale_pending);
@@ -6700,6 +7174,9 @@ int main(void) {
         let ksrc: str = r##"#include <stdbool.h>
 #include <stdint.h>
 #include "pkg/ui/ui_host_abi.h"
+#include <pthread.h>
+#define XKB_KEY_Menu 0xff67u
+#define push_locked push
 #define UI_LINUX_INTERNAL static
 #define MOD_PRIMARY 1u
 #define MOD_SHIFT 2u
@@ -6714,16 +7191,18 @@ typedef uint32_t xkb_keysym_t;
 #define XKB_KEY_Q 0x51u
 #define XKB_KEY_f 0x66u
 #define XKB_KEY_F 0x46u
-#define XKB_KEY_F11 0xFFBEu
+#define XKB_KEY_F11 0xFFC8u
+#define XKB_KEY_Left 0xFF51u
 #define XKB_KEY_space 0x20u
 struct xkb_state { uint32_t mods; };
-typedef struct LinuxShell { struct xkb_state *xkb_st; } LinuxShell;
+typedef struct LinuxShell { struct xkb_state *xkb_st; pthread_mutex_t mu; } LinuxShell;
 static uint32_t xkb_mods(struct xkb_state *st) { return st ? st->mods : 0u; }
 static uint32_t linux_key_event_mods(uint32_t m, bool r) { return r ? (m | MOD_REPEAT) : m; }
 static uint64_t mono_ns(void) { return 1uLL; }
-static int32_t named_key_code(xkb_keysym_t sym) { return sym == XKB_KEY_space ? 32 : 0; }
+static int32_t named_key_code(xkb_keysym_t sym) { return sym == XKB_KEY_space ? 32 : sym == XKB_KEY_Left ? 0xF702 : 0; }
 static uint32_t xkb_keysym_to_utf32(xkb_keysym_t sym) { return sym; }
-static uint64_t toggle_fullscreen(LinuxShell *s) { (void)s; return 0u; }
+static unsigned toggles;
+static uint64_t toggle_fullscreen(LinuxShell *s) { (void)s; toggles++; return 1u; }
 static bool compose_key(LinuxShell *, xkb_keysym_t, uint32_t, bool, uint64_t) { return false; }
 static HostEvent g_ev[16];
 static int g_n = 0;
@@ -6733,7 +7212,7 @@ static void push(LinuxShell *s, HostEvent ev) { (void)s; if (g_n < 16) g_ev[g_n+
         ksrc.push(r##"
 int main(void) {
     struct xkb_state st = { 0u };
-    LinuxShell s = { &st };
+    LinuxShell s = { .xkb_st = &st, .mu = PTHREAD_MUTEX_INITIALIZER };
     key_down_sym_repeat(&s, 0xE9u, 0xE9u, false);
     key_down_sym_repeat(&s, 0x10065E5u, 0x65E5u, false);
     key_down_sym_repeat(&s, 0x101F600u, 0x1F600u, false);
@@ -6756,11 +7235,30 @@ int main(void) {
     if (g_ev[3].kind != EV_KEY || g_ev[3].a != 32) return 5;
     if (g_ev[4].kind != EV_KEY || g_ev[4].a != 'c' || g_ev[4].mods != (MOD_PRIMARY | MOD_REPEAT)) return 6;
     if (g_ev[5].kind != EV_QUIT) return 7;
+    key_down_sym_repeat(&s, XKB_KEY_Q, 'Q', true);
+    if (g_n != 6) return 8;
+    st.mods = MOD_PRIMARY | MOD_SUPER;
+    key_down_sym_repeat(&s, XKB_KEY_f, 'f', false);
+    key_down_sym_repeat(&s, XKB_KEY_f, 'f', true);
+    if (toggles != 1) return 9;
+    st.mods = 0u;
+    key_down_sym_repeat(&s, XKB_KEY_F11, 0, false);
+    key_down_sym_repeat(&s, XKB_KEY_F11, 0, true);
+    key_down_sym_repeat(&s, XKB_KEY_F11, 0, false);
+    if (toggles != 3 || g_n != 6) return 10;
+    key_down_sym_repeat(&s, XKB_KEY_Left, 0, true);
+    key_down_sym_repeat(&s, 'a', 'a', true);
+    if (g_n != 8 || g_ev[6].kind != EV_KEY || g_ev[6].a != 0xF702 || g_ev[6].mods != MOD_REPEAT) return 11;
+    if (g_ev[7].kind != EV_TEXT || g_ev[7].b != 'a' || g_ev[7].mods != MOD_REPEAT) return 12;
+    key_down_sym_repeat(&s, XKB_KEY_Menu, 0, false);
+    key_down_sym_repeat(&s, XKB_KEY_Menu, 0, true);
+    if (g_n != 9 || g_ev[8].kind != EV_KEY || g_ev[8].a != UI_KEY_F10 || g_ev[8].mods != MOD_SHIFT) return 13;
+    pthread_mutex_destroy(&s.mu);
     return 0;
 }
 "##)
         std.sys.write_text(kpath, ksrc)?
-        let kb = run([cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", kpath, "-o", kbin.clone()])?
+        let kb = run([cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-pthread", "-I.", kpath, "-o", kbin.clone()])?
         assert kb.status is std.sys.Exit.Code { code: 0 }
         let kr = run([kbin])?
         assert kr.status is std.sys.Exit.Code { code: 0 }
@@ -6795,7 +7293,7 @@ test "X11 configure size, WM_SIZE_HINTS, WM_CLASS, repaint drain latch, and Wayl
         assert id_body.contains("x11_format_wm_class(")
 
         let px_ix = x11.find("UI_LINUX_INTERNAL void pump_x11(") ?? 0
-        let px_end = x11.find("UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len) {") ?? 0
+        let px_end = x11.find("UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len, bool secret) {") ?? 0
         assert px_ix > 0 && px_end > px_ix
         let px_body: str = x11[px_ix..px_end].clone()
         assert px_body.contains("if (exposed) ui_linux_request_repaint(s);")
@@ -7480,7 +7978,13 @@ typedef struct LinuxShell {
     size_t    icon_text_len;
     ClipRect *icon_clips;
     size_t    icon_clips_cap;
+    bool symbols_asked;
 } LinuxShell;
+// No font of an app's own symbols here: the lookup below is the toolkit's.
+#define UI_FACE_SYMBOLS 14u
+static char g_linux_symbols[1];
+static bool ui_text_set_symbols(UiText *t, const char *path) { (void)t; (void)path; return false; }
+static uint32_t ui_text_symbol(const UiText *t, const uint8_t *name, uint32_t len, char out[5]) { (void)t; (void)name; (void)len; (void)out; return 0u; }
 
 static int g_dummy_text = 1;
 static float g_measure_scale = 0.5f;

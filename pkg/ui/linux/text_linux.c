@@ -102,8 +102,13 @@ static inline const uint8_t *shape_entry_bytes(const ShapeEntry *e) {
     return (const uint8_t *)e->buf + (size_t)e->glyph_count * sizeof(Shaped);
 }
 
+#define SYMBOL_CAP 512u
+typedef struct { char name[64]; uint32_t len, code; } Symbol;
+
 struct UiText {
     FT_Library   ft;
+    Symbol       symbols[SYMBOL_CAP];
+    uint32_t     symbol_n;
     float        scale;
     FaceFile     faces[UI_FACE_SLOTS];
     FaceFile     fallback;
@@ -308,6 +313,44 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     forget_shapes(t);
     t->faces[face] = found;
     return found.set;
+}
+
+bool ui_text_set_symbols(UiText *t, const char *path) {
+    if (!t || !path || strlen(path) >= PATH_CAP) return false;
+    FT_Face face = NULL;
+    if (FT_New_Face(t->ft, path, 0, &face) != 0) return false;
+    t->symbol_n = 0u;
+    FT_UInt gid = 0u;
+    for (FT_ULong c = FT_Get_First_Char(face, &gid); gid != 0u && t->symbol_n < SYMBOL_CAP; c = FT_Get_Next_Char(face, c, &gid)) {
+        Symbol *s = &t->symbols[t->symbol_n];
+        // Of the private area alone: a font of letters has no symbols.
+        if (c < 0xE000u || c > 0xF8FFu || FT_Get_Glyph_Name(face, gid, s->name, sizeof(s->name)) != 0) continue;
+        s->len = (uint32_t)strnlen(s->name, sizeof(s->name));
+        if (s->len == 0u || s->len >= sizeof(s->name) - 1u) continue; // cut short, it could be taken for another
+        s->code = (uint32_t)c;
+        t->symbol_n++;
+    }
+    FT_Done_Face(face);
+    if (t->symbol_n == 0u) return false;
+    FaceFile *ff = &t->faces[UI_FACE_SYMBOLS];
+    snprintf(ff->path, sizeof(ff->path), "%s", path);
+    ff->index = 0;
+    ff->set = true;
+    return true;
+}
+
+uint32_t ui_text_symbol(const UiText *t, const uint8_t *name, uint32_t len, char out[5]) {
+    if (!t || !name) return 0u;
+    for (uint32_t i = 0u; i < t->symbol_n; i++) {
+        const Symbol *s = &t->symbols[i];
+        if (s->len != len || memcmp(s->name, name, len) != 0) continue;
+        out[0] = (char)(0xE0u | s->code >> 12);
+        out[1] = (char)(0x80u | (s->code >> 6 & 0x3Fu));
+        out[2] = (char)(0x80u | (s->code & 0x3Fu));
+        out[3] = 0;
+        return 3u;
+    }
+    return 0u;
 }
 
 // Slot 'slot' at 'size_milli', made on first use and kept in a small LRU; a slot nobody filled
@@ -619,6 +662,13 @@ static void emit_range(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const S
     }
 }
 
+static float line_origin(float x, float width, float advance, uint8_t align) {
+    uint8_t al = align & 0x03u;
+    if (al == 1 && advance < width) return x + (width - advance) * 0.5f;
+    if (al == 2 && advance < width) return x + (width - advance);
+    return x;
+}
+
 static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, const TextRun *tr) {
     float sc = t->scale;
     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
@@ -637,10 +687,7 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
         while (keep < n && w + shaped[keep].adv <= box_w - ell_adv) w += shaped[keep++].adv;
         tw = w + ell_adv;
     }
-    float ox = box_x;
-    uint8_t al = tr->align & 0x03u;
-    if (al == 1 && tw < box_w) ox += (box_w - tw) * 0.5f;
-    else if (al == 2 && tw < box_w) ox += box_w - tw;
+    float ox = line_origin(box_x, box_w, tw, tr->align);
     float base = ((tr->align & UI_RUN_TRIM_CAP) != 0u && f->cap_px > 0.0f)
         ? (tr->rect[1] * sc + (tr->rect[3] * sc + f->cap_px) * 0.5f)
         : (tr->rect[1] * sc + (tr->rect[3] * sc + f->ascent_px - f->descent_px) * 0.5f);
@@ -670,23 +717,25 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
         uint32_t start = 0;
         do {
             if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
-            float w = 0.0f;
+            float w = 0.0f, brk_w = 0.0f;
             uint32_t i = start, brk = UINT32_MAX;
             while (i < n) {
                 float a = shaped[i].adv;
                 bool space = s[p0 + shaped[i].cluster] == ' ';
                 if (w + a > box_w && i > start) {
                     // HostText.wrap consumes the first space if none in this run fit.
-                    if (space && brk != i - 1u) brk = i;
+                    if (space && brk != i - 1u) { brk = i; brk_w = w; }
                     break;
                 }
-                if (space) brk = i;
+                if (space) { brk = i; brk_w = w; }
                 w += a;
                 i++;
             }
             uint32_t end = i, next = i;
-            if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; }
-            emit_range(t, em, f, fb, shaped, start, end, box_x, base);
+            // Align the visible line without the discarded space or the next word.
+            if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; w = brk_w; }
+            float ox = line_origin(box_x, box_w, w, tr->align);
+            emit_range(t, em, f, fb, shaped, start, end, ox, base);
             lines++;
             base += pitch;
             start = next;
@@ -866,6 +915,9 @@ bool ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4])
 
 #else
 #include <errno.h>
+
+bool ui_text_set_symbols(UiText *t, const char *path) { (void)t; (void)path; return false; }
+uint32_t ui_text_symbol(const UiText *t, const uint8_t *name, uint32_t len, char out[5]) { (void)t; (void)name; (void)len; (void)out; return 0u; }
 
 UiText *ui_text_create(float scale) {
     (void)scale;

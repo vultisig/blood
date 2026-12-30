@@ -23,6 +23,7 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #endif
 #endif
 #include "../ui_host_abi.h"
+#include <stdlib.h>
 #include <string.h>
 
 // Overwrites words of the screen before their memory is given back or used again.
@@ -31,6 +32,26 @@ static inline void ui_linux_wipe(void *p, size_t n) {
     memset(p, 0, n);
     __asm__ __volatile__("" : : "r"(p) : "memory"); // Keeps the store.
 }
+
+// Gives back what may have held a copied or pasted secret, and forgets where it was.
+static inline void ui_linux_wipe_free(uint8_t **p, size_t *len) {
+    ui_linux_wipe(*p, *len);
+    free(*p);
+    *p = NULL;
+    *len = 0u;
+}
+// realloc would leave the old block as it was. `used` bytes are carried over; NULL: the old block stays.
+static inline uint8_t *ui_linux_wipe_grow(uint8_t *old, size_t used, size_t cap) {
+    uint8_t *n = malloc(cap);
+    if (!n) return NULL;
+    if (old && used > 0u) memcpy(n, old, used);
+    ui_linux_wipe(old, used);
+    free(old);
+    return n;
+}
+// The type KDE's Klipper and other clipboard managers look for: with the value "secret" they keep
+// the copy out of their history. One that does not know it keeps the text all the same.
+#define UI_LINUX_SECRET_HINT "x-kde-passwordManagerHint"
 
 // Optional desktop headers: headless Linux hosts without -dev packages compile fail-closed stubs
 // (NULL / 0 / false with errno = ENOSYS) instead of failing the whole batch at C compile time.
@@ -152,7 +173,17 @@ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64
 
 // Optional AT-SPI D-Bus accessibility bridge (a11y_linux.c -> shell_linux.c).
 typedef struct UiLinuxA11y UiLinuxA11y;
-UiLinuxA11y *ui_linux_a11y_create(const char *title);
+// Where the window is, in pixels of the screen (0, 0 where the desktop does not say), its size in
+// points and pixels a point.
+typedef struct UiLinuxA11yPlace { float x, y, w, h, scale; } UiLinuxA11yPlace;
+// Both are called on the adapter's thread, until ui_linux_a11y_destroy returns.
+typedef struct UiLinuxA11yHost {
+    void *ctx;
+    void (*act)(void *ctx, uint32_t action, uint64_t node);
+    void (*place)(void *ctx, UiLinuxA11yPlace *out);
+} UiLinuxA11yHost;
+UiLinuxA11y *ui_linux_a11y_create(const char *title, UiLinuxA11yHost host);
+void         ui_linux_a11y_active(UiLinuxA11y *a, bool active);
 bool         ui_linux_a11y_update(
     UiLinuxA11y *a,
     const UiA11yNode *nodes, uint64_t node_count,
@@ -173,6 +204,12 @@ void           ui_text_set_scale(UiText *t, float scale);
 // Starts the atlas over, and answers true, when a glyph has not fit or the scale or a face has changed
 // since the last call; every glyph shaped before it must be shaped again.
 bool           ui_text_begin_frame(UiText *t);
+// The app's own symbols: a font file in which each glyph is NAMED as its symbol ("lock.fill") and has a
+// character code of its own. True when FreeType reads it and it has one. ui_text_symbol: the UTF-8 of the
+// glyph of that name, to draw as a run of face UI_FACE_SYMBOLS; 0 when there is none.
+#define UI_FACE_SYMBOLS 14u
+bool           ui_text_set_symbols(UiText *t, const char *path);
+uint32_t       ui_text_symbol(const UiText *t, const uint8_t *name, uint32_t len, char out[5]);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 // Shapes the runs of one layer into glyphs from out[start], each glyph clipped by a rect this
 // appends to clips; answers how many glyphs it wrote.
