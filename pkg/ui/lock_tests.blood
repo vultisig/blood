@@ -110,6 +110,39 @@ test "after a lock with forget_drawn and one frame no word is left in memory, al
     }
 }
 
+priv fn part(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, at)) }
+/// Sixteen bytes of the word as a colour: what the stack may leave in a style's part that is not there.
+@inline(never)
+priv fn strewn(word: str, at: u64) -> ui.Style {
+    let b: [u8] = word
+    ui.Style { bg: .Some(ui.Color { r: part(b, at), g: part(b, at + 4u64), b: part(b, at + 8u64), a: part(b, at + 12u64) }) }
+}
+
+@inline(never)
+priv fn strew(mut w: ui.Scene<LockMsg>, word: str) {
+    let last = w.slab.shown.style.len() - 1u64
+    w.slab.shown.style[last] = strewn(word, 0u64)
+    w.slab.prev.style[last] = strewn(word, 0u64)
+    w.slab.v.decl.styles.push(strewn(word, 0u64))
+}
+
+test "nor in the unused parts of the styles, in rows behind those of now" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.FsSys, std.sys.SystemFs } {
+        let word = hidden_text()
+        let r = lock_rig("someword", .Door, 0u64)
+        assert search_self()?.0 == COPY
+        strew(mut r.w, word)
+        std.text.zeroize(mut word)
+        // Eleven pieces of six bytes in each: three styles, and what made them has left on the stack.
+        assert search_self()?.0 >= 33u64
+        r.s.locked = true
+        r.w.forget_drawn()
+        r.frame(.Rebuild(.Msg), 0u64)
+        assert "${search_self()?.0}" == "0"
+    }
+}
+
 test "pages, sheets and swaps that go hold dots for a secret, never its letters" {
     for busy in 1u64..3u64 {
         let r = lock_rig("someword", .Door, busy)
