@@ -332,7 +332,8 @@ pub const TLS_BYTES: u64 = 512u64;
 /// - bit 29: `CACHE_NOCACHE_ON` (`BLOOD_RT_NOCACHE=1`)
 /// - bit 30: `CACHE_SCRUB_ON` (`BLOOD_RT_SCRUB=1`)
 /// - bit 31: `CACHE_SAN_INIT` (sanitizer flags latched for this thread)
-/// - bits 32..33: reserved
+/// - bit 32: reserved
+/// - bit 33: `CACHE_WIPE_ON` (freed blocks are zeroed, [[rt_wipe_frees]] in `std/rt/buf.blood`)
 /// - bits 34..37: `TLS_FLAG_UNWIND_LOCKS_MASK` (outer-held runtime lock mask across `rt_try_run`)
 /// - bit 38: `CACHE_PROF_LIVE_ON` (`BLOOD_PROFILE_HEAP_LIVE=1`, defined in `std/rt/buf.blood`)
 /// - bit 39: [[TLS_FLAG_PREEMPT_ACTIVE]] (reentrancy guard for [[pool_preempt_poll]])
@@ -342,7 +343,7 @@ pub const TLS_BYTES: u64 = 512u64;
 pub const TLS_FLAGS: u64 = 0u64;
 /// Bits 34..37 of [[TLS_FLAGS]]: bitmask of runtime pool, injector, scope-meta, and blocking locks
 /// already held by this thread on entry to an enclosing `rt_try_run` frame so nested
-/// `unwind_recover_self_locks` leaves them for the outer unlock (leaving bits 32..33 reserved).
+/// `unwind_recover_self_locks` leaves them for the outer unlock (leaving bits 32..33 alone).
 priv const TLS_FLAG_UNWIND_LOCKS_SHIFT: u64 = 34u64;
 priv const TLS_FLAG_UNWIND_LOCKS_MASK: u64 = 0x3C_0000_0000u64;
 /// Bit 39 of [[TLS_FLAGS]]: set while [[pool_preempt_poll]] is yielding so nested safepoints

@@ -100,6 +100,11 @@ BLOOD_ANDROID_EXPORT void blood_android_text_atlas_destroy(BloodAndroidTextAtlas
 // mark `[0, dim) x [0, 1)` dirty on the mask plane, and increment the atlas generation.
 // Safe to call with `NULL`.
 BLOOD_ANDROID_EXPORT void blood_android_text_atlas_clear(BloodAndroidTextAtlas *a);
+// `clear`, with the font metrics kept and all that was drawn marked dirty, so that the texture
+// loses it too. For a lock: the keys of this atlas are whole texts.
+void blood_android_text_atlas_forget(BloodAndroidTextAtlas *a);
+// Whether the line of a secret is, or lately was, in this plane's pixels.
+bool blood_android_text_atlas_secret(const BloodAndroidTextAtlas *a);
 void blood_android_text_atlas_set_encoded(BloodAndroidTextAtlas *a, bool encoded);
 
 // Update the display scale (px/dp). If `scale` differs from the current scale (and is

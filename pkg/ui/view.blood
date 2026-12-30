@@ -3846,6 +3846,8 @@ pub const MARK_TAG: u8 = 71u8
 pub const MARK_IN_VIEW: u8 = 72u8
 /// Tab passes over the node (`View.no_tab_stop`).
 pub const MARK_NO_TAB: u8 = 73u8
+/// The word for a node's role (`View.describe_role_word`).
+pub const MARK_ROLE_WORD: u8 = 74u8
 
 /// What `View.describe` said about node `node`: its flags, and a value of `value_len` bytes
 /// of `Decl.bytes` from `value_at`.
@@ -4029,6 +4031,14 @@ pub fn View.describe_live_polite<Msg>(mut v: ui.View<Msg>) {
 
 pub fn View.describe_click_label<Msg>(mut v: ui.View<Msg>, label: str) {
     push_text_mark(mut v, ui.engine.MARK_CLICK_LABEL, label)
+}
+
+/// What a screen reader calls the node's role, in the person's language, such as "Link" or "Tab". Only for
+/// Android, which has no word of its own for `Role.Link`, `Role.Tab` and `Role.MenuItem` and would say
+/// "Button"; the other systems have theirs and pass this over. Say the role too, with `View.describe_role`.
+/// An empty word changes nothing.
+pub fn View.describe_role_word<Msg>(mut v: ui.View<Msg>, word: str) {
+    push_text_mark(mut v, ui.engine.MARK_ROLE_WORD, word)
 }
 
 pub fn View.describe_traversal<Msg>(mut v: ui.View<Msg>, index: i32) {

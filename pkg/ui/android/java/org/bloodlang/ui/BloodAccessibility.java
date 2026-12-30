@@ -29,6 +29,26 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         "TextView", "Button", "EditText", "Switch", "ViewGroup", "View",
         "RadioButton", "ImageView"
     };
+    // Roles of access.blood past that table: what Android calls them, and the role they behave as.
+    private static final int CHECK_BOX = 65, TAB_LIST = 67, POP_UP = 73;
+
+    private static String saidClass(int told) {
+        switch (told) {
+            case CHECK_BOX: return "android.widget.CheckBox";
+            case TAB_LIST: return "android.widget.TabWidget";
+            case POP_UP: return "android.widget.Spinner";
+            default: return null;
+        }
+    }
+
+    private static int basic(int told) {
+        switch (told) {
+            case CHECK_BOX: return 12;
+            case TAB_LIST: return 0;
+            case POP_UP: return 7;
+            default: return told;
+        }
+    }
     private static final int FLAG_LIVE_POLITE = 256;
     private static final int FLAG_SHOW_MENU = 512;
     // Virtual child id bit for a text field's non-focusable label node (keeps EditText contentDescription unset).
@@ -41,15 +61,19 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
     private static final int TAG_EXPAND = 16;
     private static final int TAG_COLLAPSE = 17;
     private static final int TAG_DISMISS = 18;
+    private static final int TAG_ROLE_WORD = 19;
+    // Where AndroidX puts a role in words, which TalkBack says in place of the class's own.
+    private static final String ROLE_WORD = "AccessibilityNodeInfo.roleDescription";
     private static final class Node {
         long key;
         int id, role, flags;
+        String said;
         Node parent;
         int scrollY, maxScrollY;
         ArrayList<Integer> children = new ArrayList<>();
         Rect bounds;
         String label, value, hold, clickLabel, paneTitle, locale;
-        String expandLabel, collapseLabel, dismissLabel;
+        String expandLabel, collapseLabel, dismissLabel, roleWord;
         int rangeKind, traversal, traversalBefore;
         float rangeCur, rangeMin, rangeMax;
         long focusSeq;
@@ -104,6 +128,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
 
     private static String className(Node n) {
         if (n.rangeKind == 3) return "android.widget.SeekBar";
+        if (n.said != null) return n.said;
         String pkg = (n.role == 0 || n.role == 10 || n.role == 11) ? "android.view." : "android.widget.";
         return pkg + CLASSES[n.role];
     }
@@ -146,7 +171,9 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
             n.key = data.getLong();
             Integer old = previous.get(n.key);
             n.id = old == null ? next++ : old;
-            n.role = data.getInt();
+            int told = data.getInt();
+            n.role = basic(told);
+            n.said = saidClass(told);
             n.flags = data.getInt();
             n.parent = byKey.get(data.getLong());
             if (n.parent != null) n.parent.children.add(n.id);
@@ -182,6 +209,8 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
                     n.paneTitle = string(data);
                 } else if (action == 15) {
                     n.locale = string(data);
+                } else if (action == TAG_ROLE_WORD) {
+                    n.roleWord = string(data);
                 } else if (action == TAG_EXPAND || action == TAG_COLLAPSE || action == TAG_DISMISS) {
                     if (data.remaining() < 4) {
                         data.position(data.limit());
@@ -319,6 +348,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         }
         info.setPackageName(host.getContext().getPackageName());
         info.setClassName(fieldLabel ? "android.view.View" : className(n));
+        if (!fieldLabel && n.roleWord != null) info.getExtras().putCharSequence(ROLE_WORD, withLocale(n.roleWord, n.locale));
         if (!fieldLabel && n.paneTitle != null && Build.VERSION.SDK_INT >= 28) info.setPaneTitle(n.paneTitle);
         Rect relative = new Rect(n.bounds);
         if (fieldLabel) relative.offset(-n.bounds.left, -n.bounds.top);

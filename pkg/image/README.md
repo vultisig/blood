@@ -112,6 +112,28 @@ profile data follows. Both `decode` and `bmp_decode_dib` accept bottom-up
 per MSDN. Bitfield alpha is returned verbatim without un-premultiplying; some clipboard
 producers write zeroed or uninitialized alpha bytes.
 
+## Open a picture larger than 32 million points
+
+`decode_reduced(bytes, side)` gives what `decode` gives for a picture within `DEFAULT_MAX_PIXELS`. A larger one, up to
+`MAX_REDUCED_PIXELS` (268 million, 16,384 a side), comes out smaller, its longest side at least `side` where 67 million points allow
+that. Resize it to what you want. A photo of 108 million points and 32 MB takes about 220 MB as a baseline JPEG and 375 MB as a
+progressive one, whose coefficients have to be held. PNG, GIF and uncompressed BMP are read by rows, each point the mean of its area;
+a PNG's unpacked rows are held, up to `MAX_REDUCED_RAW`. WebP and the others keep the usual limit.
+
+## Open a JPEG that breaks off
+
+A download that was not finished, or a copy that was cut short: `decode` refuses it. `jpeg_decode_with(bytes, caps,
+JpegOptions { cut: true })` and the last argument of `decode_reduced` take it: what is there is decoded, and the rest is gray. The header
+and the first row of blocks have to be whole, and data that is wrong before its end is refused as ever. Leave it off for a camera's
+frames, where half a picture is worse than none.
+
+## Mark a picture that is a secret
+
+`decode_secret`, `decode_reduced_secret`, `jpeg_decode_with_secret`, `png_encode_secret`, `jpeg_encode_secret` and `resize_secret`
+give the same bytes as the plain functions, and leave none of them behind: every heap block they free is
+zeroed first (`std.mem.wiping`), and then the stack below them. The picture that goes in and what comes out
+are the caller's to wipe. Not on wasm32.
+
 ## Choose how the intermediate samples round
 
 `image.resize(src, w, h)` uses high-precision premultiplied Lanczos3. It delays

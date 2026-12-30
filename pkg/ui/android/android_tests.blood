@@ -2881,6 +2881,44 @@ priv fn reader_fade_after(_s: DummyApp, mut v: ui.View<DummyMsg>) {
     }
 }
 
+priv fn reader_roles_draw(_s: DummyApp, mut v: ui.View<DummyMsg>) {
+    let none = ui.StyleId.none()
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.button_box("box", "Agree", .Fixed(40.0), .Fixed(20.0), none, .Ping)
+        v.describe_role(.CheckBox)
+        v.describe(ui.CHECKED, "")
+        v.button_box("popup", "Currency", .Fixed(40.0), .Fixed(20.0), none, .Ping)
+        v.describe_role(.PopUpButton)
+        v.button_box("link", "Terms", .Fixed(40.0), .Fixed(20.0), none, .Ping)
+        v.describe_role(.Link)
+        v.describe_role_word("Verweis")
+        v.describe_role_word("")
+        v.button_box("tab", "Send", .Fixed(40.0), .Fixed(20.0), none, .Ping)
+        v.describe_role(.Tab)
+        v.describe(ui.SELECTED, "")
+    }
+}
+
+test "Android reader names the roles that Android has a word for, and the nearest of the others" {
+    let (_s, bytes, recs) = project_reader_fixture(reader_roles_draw)
+    let root = ui.key("root")
+    let want: [(str, ui.engine.Role, u8); 4] = [
+        ("box", .CheckBox, ui.CHECKED), ("popup", .PopUpButton, 0u8), ("link", .Button, 0u8), ("tab", .Button, ui.SELECTED),
+    ]
+    for (key, role, flags) in want {
+        let .Some(n) = find_reader_node(recs.view_of(), root.child(key)) else { assert false; return }
+        assert n.role == role.raw().to_u32()
+        assert (n.flags & (ui.CHECKED | ui.SELECTED).to_u32()) == flags.to_u32()
+    }
+    // The app's own word for a role goes with the one it was said of, and with no other.
+    let tags: Vec<ReaderTextTag> = []
+    let nodes = decode_reader_nodes_with_tags(bytes.view_of(), mut tags)
+    assert tags.len() == 1u64 && tags[0u64].tag == 19u32 && nodes[tags[0u64].node].id == root.child("link").bits
+    assert std.text.from_utf8_lossy(bytes.view_of()[tags[0u64].at..tags[0u64].at + tags[0u64].len]) == "Verweis"
+    // BloodAccessibility.java writes these three out.
+    assert ui.engine.Role.CheckBox.raw() == 65u8 && ui.engine.Role.TabList.raw() == 67u8 && ui.engine.Role.PopUpButton.raw() == 73u8
+}
+
 test "Android reader encodes semantics tags, focus-request stack, and live or click-label nodes" {
     let (_s, _bytes, recs) = project_reader_fixture(reader_marks_draw)
     let d = recs.view_of()

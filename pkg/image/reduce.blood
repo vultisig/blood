@@ -1,0 +1,230 @@
+/// Pictures too large to hold whole: a photo of 50 or 108 million points, made smaller while it is read.
+namespace image
+
+/// The most points of a source that [[decode_reduced]] opens; `caps` may ask for less. 16,384 by 16,384.
+pub const MAX_REDUCED_PIXELS: u64 = 268_435_456
+/// The most a PNG's rows may take when they are unpacked for it: 128 million points of three bytes.
+pub const MAX_REDUCED_RAW: u64 = 402_653_184
+/// Decodes a picture of at most [[DEFAULT_MAX_PIXELS]] as [[decode]] does. A larger one is made smaller while it is read, and
+/// not held whole, when `side` goes into its longest side twice or more: a PNG, a GIF and an uncompressed BMP to `side` itself, each point
+/// the mean of the area it covers; a JPEG by its transform to 1/2, 1/4 or 1/8, and an interlaced PNG by its first five passes to 1/2, and
+/// these only as far as the longest side stays at least `side`. Those of one channel come out at `side` in any case. The caller resizes
+/// what is still larger than it wants.
+///
+/// `cut`: a JPEG whose data breaks off is taken too, see `JpegOptions.cut`.
+///
+/// What comes out has at most [[MAX_RASTER_PIXELS]], even if that is less than was asked for. A BMP of runs is decoded whole, up to
+/// that size; the formats not named here keep the usual limit. Of a GIF it is the first image.
+pub fn decode_reduced(bytes: [u8], side: u32, max_pixels: u64 = MAX_REDUCED_PIXELS, cut: bool = false) -> Image fails { Error } {
+    let caps = Caps { max_pixels: std.num.min(max_pixels, MAX_REDUCED_PIXELS) }
+    let source = image_source(bytes, caps)?
+    let header = source.header
+    let points = header.w.to_u64() * header.h.to_u64()
+    if points > caps.max_pixels { fail .PixelLimit { w: header.w, h: header.h } }
+    if points <= DEFAULT_MAX_PIXELS {
+        return match move source.raster {
+            .Jpeg(frame) => jpeg.decode_frame(bytes, header, move frame, caps, JpegOptions { cut })?,
+            other => decode_raster_verified(bytes, header, move other, caps, .Fancy)?,
+        }
+    }
+    let whole = Caps { max_pixels: MAX_RASTER_PIXELS }
+    let k = divisor(header.w, header.h, side)
+    let (w, h) = fitted(header.w, header.h, side)
+    let same = w == header.w && h == header.h
+    // Under twice what is wanted it is quicker to hold it whole; one of a byte to a point would take four times as much then.
+    let hold = same || (k == 1 && header.channels > 1)
+    match move source.raster {
+        .Jpeg(frame) => jpeg.decode_frame(bytes, header, move frame, caps, JpegOptions { scale: if k >= 8 { 1 } else if k >= 4 { 2 } else if k >= 2 { 4 } else { 8 }, cut })?,
+        .Png(frame) => if hold || (frame.interlace != 0 && k == 1) { png_decode_frame(bytes, header, frame, whole, .Libpng)? } else { png_decode_frame_reduced(bytes, header, frame, w, h, caps)? },
+        .Bmp => if hold { bmp_decode(bytes, header, whole)? } else { bmp_decode_reduced(bytes, header, w, h, caps)? },
+        .Gif => if same { gif_decode(bytes, header, whole)? } else { gif_decode_reduced(bytes, header, w, h, caps)? },
+        _ => fail .PixelLimit { w: header.w, h: header.h },
+    }
+}
+
+/// How often the longest side has `side` in it, and more where the rest would still be too large.
+priv fn divisor(w: u32, h: u32, side: u32) -> u64 {
+    let (w, h) = (w.to_u64(), h.to_u64())
+    let k = std.num.max(1u64, std.num.max(w, h) / std.num.max(1u32, side).to_u64())
+    while ((w + k - 1) / k) * ((h + k - 1) / k) > MAX_RASTER_PIXELS { k += 1 }
+    k
+}
+
+/// The size with `side` as the longest side, or the picture's own where that is not longer.
+priv fn fitted(w: u32, h: u32, side: u32) -> (u32, u32) {
+    let (w, h) = (w.to_u64(), h.to_u64())
+    let long = std.num.max(w, h)
+    let s = std.num.min(std.num.max(1u32, side).to_u64(), long)
+    loop {
+        let (a, b) = (std.num.max(1u64, (w * s + long / 2) / long), std.num.max(1u64, (h * s + long / 2) / long))
+        if a * b <= MAX_RASTER_PIXELS { return (a.to_u32(), b.to_u32()) }
+        s -= std.num.max(1u64, s / 64)
+    }
+}
+
+/// Rows of straight RGBA, from the top, into a smaller picture: each of its points is the mean of the area it covers, and a colour
+/// counts by its alpha. Lengths are counted in parts of a point, `w * ow` to a row and `h * oh` to a column, so that nothing is rounded
+/// before the end. The largest sum is 255 * 255 * `w * h`, which is under 2^45.
+/// `ends`: for each column that comes out, its first point of the source that is not wholly in it, and how much of that one is.
+priv struct Smaller { w: u64, h: u64, opaque: bool, ends: Vec<u32>, line: Vec<u64>, sums: Vec<u64>, y: u64, out: Image }
+
+fn Smaller.new(w: u32, h: u32, ow: u32, oh: u32, opaque: bool) -> Smaller fails { Error } {
+    if ow == 0 || oh == 0 || ow > w || oh > h { fail .Malformed }
+    if w.to_u64() * h.to_u64() > MAX_REDUCED_PIXELS { fail .PixelLimit { w, h } }
+    let bytes = pixel_bytes(ow, oh, MAX_RASTER_PIXELS)?
+    let n = ow.to_u64() * 4
+    let ends: Vec<u32> = Vec.with_capacity(ow.to_u64() * 2)
+    for o in 1..ow.to_u64() + 1 { ends.push((o * w.to_u64() / ow.to_u64()).to_u32()); ends.push((o * w.to_u64() % ow.to_u64()).to_u32()) }
+    Smaller { w: w.to_u64(), h: h.to_u64(), opaque, ends: move ends, line: Vec.filled(n, 0), sums: Vec.filled(n, 0), y: 0, out: Image { w: ow, h: oh, pixels: Vec.filled(bytes, 0) } }
+}
+
+/// The four parts of a point, its colours times its alpha unless all are opaque.
+@inline
+priv fn parts(p: u32, opaque: bool) -> simd<u32, 4> {
+    let v = std.simd.u32x4.from_array([p & 255, (p >> 8) & 255, (p >> 16) & 255, p >> 24])
+    if opaque { v } else { let a = p >> 24; v * std.simd.u32x4.from_array([a, a, a, 1]) }
+}
+@inline
+priv fn wide(v: simd<u32, 4>) -> simd<u64, 4> {
+    let a = v.to_array()
+    std.simd.u64x4.from_array([a[0].to_u64(), a[1].to_u64(), a[2].to_u64(), a[3].to_u64()])
+}
+
+fn Smaller.row(mut s: Smaller, rgba: [u8]) fails { Error } {
+    if s.y >= s.h || rgba.len() < s.w * 4 { fail .Malformed }
+    let (w, ow, opaque) = (s.w, s.out.w.to_u64(), s.opaque)
+    let ends = s.ends.view_of()
+    let line = s.line.view_of_mut()
+    let each = std.simd.u64x4.splat(ow)
+    // What the point before the first left for the next.
+    let left = std.simd.u64x4.splat(0)
+    let x: u64 = 0
+    for o in 0..ow {
+        let last = ends[o * 2].to_u64()
+        let sum = left
+        while x < last {
+            // 66,051 points of 255 * 255 are the most that 32 bits hold.
+            let stop = std.num.min(last, x + 65536)
+            let some = std.simd.u32x4.splat(0)
+            while x < stop { some = some + parts(std.bytes.load_u32_le(rgba, x * 4), opaque); x += 1 }
+            sum = sum + wide(some) * each
+        }
+        let part = ends[o * 2 + 1].to_u64()
+        if part == 0 { left = std.simd.u64x4.splat(0) } else {
+            let p = wide(parts(std.bytes.load_u32_le(rgba, x * 4), opaque))
+            sum = sum + p * std.simd.u64x4.splat(part)
+            left = p * std.simd.u64x4.splat(ow - part)
+            x += 1
+        }
+        std.simd.u64x4.store_slice(sum, mut line, o * 4)
+    }
+    let oh = s.out.h.to_u64()
+    let from = s.y * oh
+    let to = from + oh
+    let end = (from / s.h + 1) * s.h
+    let sums = s.sums.view_of_mut()
+    s.y += 1
+    let here = std.simd.u64x4.splat(std.num.min(to, end) - from)
+    for o in 0..ow { std.simd.u64x4.store_slice(std.simd.u64x4.load_slice(sums, o * 4) + std.simd.u64x4.load_slice(line, o * 4) * here, mut sums, o * 4) }
+    if to < end { return }
+    let n = w * s.h
+    let dst = s.out.pixels.slice_mut((end / s.h - 1) * ow * 4, end / s.h * ow * 4)
+    for o in 0..ow {
+        let i = o * 4
+        let q = if opaque { n } else { sums[i + 3] }
+        // By f64, which is faster than by integers and exact: the sums are under 2^45, and a quotient of at most 255 that is no whole number
+        // is at least 1 / `q`, over 2^-36, away from one.
+        let by = std.num.max(q, 1).to_f64()
+        for c in 0..3u64 { dst[i + c] = ((sums[i + c] + q / 2).to_f64() / by).to_u8() }
+        dst[i + 3] = if opaque { 255 } else { ((q + n / 2).to_f64() / n.to_f64()).to_u8() }
+    }
+    let next = std.simd.u64x4.splat(to - end)
+    for o in 0..ow { std.simd.u64x4.store_slice(std.simd.u64x4.load_slice(line, o * 4) * next, mut sums, o * 4) }
+}
+
+fn Smaller.done(move s: Smaller) -> Image fails { Error } {
+    if s.y != s.h { fail .Malformed }
+    move s.out
+}
+
+priv fn png_decode_frame_reduced(data: [u8], header: Header, frame: PngFrame, ow: u32, oh: u32, caps: Caps) -> Image fails { Error } {
+    let (layout, palette_count) = png_layout(data, header, frame, .Libpng)?
+    let expected = png_raw_size(header.w, header.h, layout.channels, layout.depth, frame.interlace)?
+    if expected > MAX_REDUCED_RAW { fail .PixelLimit { w: header.w, h: header.h } }
+    let spill: Vec<u8> = []
+    let first = frame.idat
+    let spilled = png_collect_idat(data, first, frame.chunks, caps.max_chunks, mut spill)?
+    let rows = png.inflate_rows(if spilled { spill.view_of() } else { data[first.payload..first.payload + first.len] }, expected, caps.max_chunks)?
+    let colors = png_colors(data, frame, palette_count)
+    let raw = rows.view_of_mut()
+    if frame.interlace != 0 {
+        // Its first five passes are every second point of every second row; the last two are not needed.
+        let (w, h) = ((header.w - 1) / 2 + 1, (header.h - 1) / 2 + 1)
+        let out = Image { w, h, pixels: Vec.filled(pixel_bytes(w, h, MAX_RASTER_PIXELS)?, 0) }
+        let pixels = out.pixels.view_of_mut()
+        let at: u64 = 0
+        for i in 0..5u64 {
+            let p = ADAM7[i]
+            let (pw, ph) = pass_size(header.w, header.h, p.x0, p.y0, p.dx, p.dy)
+            png_decode_pass(mut raw, mut at, PngPass { x0: p.x0 / 2, y0: p.y0 / 2, dx: p.dx / 2, dy: p.dy / 2, w: pw, h: ph }, w, layout, colors, mut pixels)?
+        }
+        return out
+    }
+    let row_bytes = png_row_bytes(header.w, layout.channels, layout.depth)
+    let (stride, bpp) = (row_bytes + 1, std.num.max(1u64, (layout.channels * layout.depth).to_u64() / 8))
+    let area = Smaller.new(header.w, header.h, ow, oh, !header.has_alpha)?
+    let line: Vec<u8> = Vec.filled(header.w.to_u64() * 4, 255)
+    for y in 0..header.h.to_u64() {
+        let at = y * stride + 1
+        png_unfilter_row(mut raw, raw[at - 1], at, at, if y > 0 { at - stride } else { 0 }, row_bytes, bpp, y > 0)?
+        let to = line.view_of_mut()
+        png_emit_row(raw[at..at + row_bytes], header.w, layout, colors, mut to, 0, 4)?
+        area.row(line)?
+    }
+    Smaller.done(move area)?
+}
+
+/// Some rows at a time, by the decoder of a whole BMP.
+priv fn bmp_decode_reduced(data: [u8], header: Header, ow: u32, oh: u32, caps: Caps) -> Image fails { Error } {
+    let layout = bmp_parse_layout(data, 14, .Some(le32(data, 10).to_u64()), caps)?
+    if layout.header != header { fail .Malformed }
+    if layout.compression == 1 || layout.compression == 2 { return bmp_decode(data, header, Caps { max_pixels: MAX_RASTER_PIXELS })? }
+    let stride = bmp_row_stride(header.w, layout.bits)
+    require(data, layout.pixel_offset, stride * header.h.to_u64())?
+    // A palette has to end before the first point, wherever the rows of a band begin.
+    if layout.bits <= 8 { let _ = bmp_read_palette(data[0..layout.pixel_offset], layout.dib, layout.bits, if layout.dib == 12 { 0 } else { le32(data, 14 + 32) }, layout.metadata_end)? }
+    let area = Smaller.new(header.w, header.h, ow, oh, !header.has_alpha)?
+    let row_bytes = header.w.to_u64() * 4
+    let y: u32 = 0
+    while y < header.h {
+        let n = std.num.min(16u32, header.h - y)
+        let from = if layout.top_down { y } else { header.h - y - n }
+        let band = bmp_decode_layout(data, 14, BmpLayout { header: Header { h: n, ..header }, pixel_offset: layout.pixel_offset + from.to_u64() * stride, ..layout }, caps)?
+        for i in 0..n.to_u64() { area.row(band.pixels.slice(i * row_bytes, (i + 1) * row_bytes))? }
+        y += n
+    }
+    Smaller.done(move area)?
+}
+
+priv fn gif_decode_reduced(data: [u8], header: Header, ow: u32, oh: u32, caps: Caps) -> Image fails { Error } {
+    let reader = gif_reader_new(data, header, caps, .Some((ow, oh)))?
+    if gif_next(data, mut reader)? is .None { fail .Malformed }
+    let .Some(area) = std.mem.replace(mut reader.area, .None) else { fail .Malformed }
+    Smaller.done(move area)?
+}
+
+/// The first image of a GIF, row by row of the canvas; `fill`: what shows where the image is not.
+priv fn gif_draw_area(mut area: Smaller, indices: [u8], rect: Rect, frame_w: u32, frame_h: u32, interlaced: bool, colors: [u32; 256], fill: u32) fails { Error } {
+    // From the row of the image to the place where it lies in the stream.
+    let at: Vec<u32> = Vec.filled(frame_h.to_u64(), 0)
+    for i in 0..frame_h { at[if interlaced { gif_interlaced_row(i, frame_h) } else { i }.to_u64()] = i }
+    let line: Vec<u8> = Vec.filled(area.w * 4, 0)
+    for y in 0..area.h.to_u32() {
+        let dst = line.view_of_mut()
+        if rect.w.to_u64() < area.w || rect.h.to_u64() < area.h { for x in 0..area.w { std.bytes.store_u32_le_slice(mut dst, x * 4, fill) } }
+        if y >= rect.y && y - rect.y < rect.h && rect.w > 0 {
+            gif_blit_opaque_span(indices, at[(y - rect.y).to_u64()].to_u64() * frame_w.to_u64(), mut dst, rect.x.to_u64(), rect.w.to_u64(), colors)
+        }
+        area.row(line)?
+    }
+}

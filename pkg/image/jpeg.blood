@@ -20,6 +20,9 @@ pub enum JpegConversion { Scalar, Pillow }
 pub struct JpegOptions {
     scale: u32 = 8,
     conversion: JpegConversion = .Pillow,
+    /// Takes a JPEG whose data breaks off, such as a download that was not finished: what is there is decoded, and the rest is
+    /// gray. Its header and its first row of blocks have to be whole. Anything else that is wrong is refused as ever.
+    cut: bool = false,
 }
 
 /// Scaled JPEG, in eighths. The portable scaled ABI uses scalar IJG range

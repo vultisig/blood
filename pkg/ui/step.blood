@@ -1974,6 +1974,12 @@ priv fn drain_sink<Msg>(mut sink: ui.Cmds<Msg>, mut dst: Vec<ui.Effect<Msg>>) {
     }
 }
 
+/// Where a pointer goes down is kept for `Cmds.tap_origin`; a key ends it.
+fn note_down<Msg>(mut w: ui.Scene<Msg>, ev: ui.Input) {
+    if ev is ui.Input.Down { x, y } { w.cmd_buf.remember_down(.Some((x, y)), w.now_ns) }
+    if ev is ui.Input.Key { .. } { w.cmd_buf.remember_down(.None, w.now_ns) }
+}
+
 /// Internal to `pkg/ui`: marks a rebuild and takes the reusable `Cmds` sink before calling `on`.
 fn dispatch_prepare<Msg>(mut w: ui.Scene<Msg>) -> ui.Cmds<Msg> {
     w.hover_only_paint = false
@@ -1981,6 +1987,7 @@ fn dispatch_prepare<Msg>(mut w: ui.Scene<Msg>) -> ui.Cmds<Msg> {
     let sink = move w.cmd_buf
     w.cmd_buf = ui.Cmds.new<Msg>()
     sink.now = w.now_ns
+    sink.pressed_control = w.eph.press
     sink
 }
 
@@ -1992,6 +1999,7 @@ pub fn start_refresh_draft<Msg>(mut w: ui.Scene<Msg>) {
 
 /// Internal to `pkg/ui`: moves `sink`'s effects onto `w.cmd_pending` and returns `sink` to `w`.
 pub fn dispatch_enqueue<Msg>(mut w: ui.Scene<Msg>, move sink: ui.Cmds<Msg>) {
+    sink.key_activation = false
     drain_sink(mut sink, mut w.cmd_pending)
     w.cmd_buf = move sink
 }
@@ -3330,6 +3338,7 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
     drop_stashed(mut w)
     w.input_pending_msg.clear()
     w.input_pending_grip = .None
+    ui.note_down(mut w, ev)
     if ev is ui.Input.Key { .. } { w.key_handled = false }
     w.key_repeats = meta.repeat
     let meta = if meta.time_ns != 0u64 {
@@ -4633,6 +4642,7 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
                     if w.key_repeats { w.key_handled = true; return (.Idle, .Done) }
                     if take_pick_msg(mut w, p, .Primary) is .Some(msg) {
                         let _ = w.eph.press_to(ui.Id.none())
+                        w.cmd_buf.key_activation = true
                         return (.Idle, .Send { msg: move msg })
                     }
                 }
@@ -5191,6 +5201,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
                 match take_pick_msg(mut w, p, .Primary) {
                     .Some(msg) => {
                         let _ = w.eph.press_to(ui.Id.none())
+                        w.cmd_buf.key_activation = true
                         .Send { msg: move msg }
                     }
                     .None => .Done

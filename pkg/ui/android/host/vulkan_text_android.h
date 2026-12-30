@@ -177,6 +177,16 @@ BLOOD_VK_INTERNAL bool blood_vk_text_font_metrics(
     uint32_t face,
     float out[4]);
 
+// Drops the texts that the caches hold, between two frames.
+BLOOD_VK_INTERNAL void blood_vk_text_forget(BloodVkText *vt);
+
+// The buffers that carry pixels to the texture keep the line of a secret after the GPU has read it.
+// Whether slot `frame_idx` holds one, whether one is still shown, and the wipe, which is for a slot
+// whose fence has signaled. `blood_vk_text_prepare` wipes the slot it is called for by itself.
+BLOOD_VK_INTERNAL bool blood_vk_text_slot_secret(const BloodVkText *vt, uint32_t frame_idx);
+BLOOD_VK_INTERNAL bool blood_vk_text_shows_secret(const BloodVkText *vt);
+BLOOD_VK_INTERNAL void blood_vk_text_wipe_slot(BloodVkText *vt, uint32_t frame_idx);
+
 #ifdef __cplusplus
 }
 #endif

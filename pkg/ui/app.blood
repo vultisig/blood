@@ -56,6 +56,29 @@ pub struct Cmds<Msg> {
     priv items: Vec<ui.Effect<Msg>> = []
     /// Set by the toolkit before each `update`; read it with `Cmds.now_ns`.
     now: u64 = 0u64
+    priv down_point: Option<(f32, f32)> = .None
+    priv down_time: u64 = 0u64
+    /// The control held down as this message was sent. A press that takes the focus from a field sends the
+    /// field's own message first: here it can tell which control was pressed. None once it is let go.
+    pressed_control: ui.Id = ui.Id.none()
+    /// Whether a key or a screen reader pressed the control that sent this message, and no pointer.
+    key_activation: bool = false
+}
+
+/// How long after a pointer went down `Cmds.tap_origin` still says where.
+priv const TAP_ORIGIN_NS: u64 = 850_000_000u64
+
+/// Where the pointer last went down, in points of the window, for motion that begins there. `.None` after a
+/// key, and for a message that comes later than a tap would send it.
+@budget(max_heap_allocs: 0)
+pub fn Cmds.tap_origin<Msg>(c: ui.Cmds<Msg>) -> Option<(f32, f32)> {
+    if c.now >= c.down_time && c.now - c.down_time < TAP_ORIGIN_NS { c.down_point } else { .None }
+}
+
+/// Internal to `pkg/ui`: a pointer went down at `at`, or a key did.
+fn Cmds.remember_down<Msg>(mut c: ui.Cmds<Msg>, at: Option<(f32, f32)>, now_ns: u64) {
+    c.down_point = at
+    c.down_time = now_ns
 }
 
 /// The time of the frame that this message leads to, on the clock `View.now_ns` gives `draw`:
@@ -159,7 +182,10 @@ pub fn Cmds.forget_drawn<Msg>(mut c: ui.Cmds<Msg>) {
 /// annotation, annotate `body` or bind `let _: () = ...`).
 @inline
 pub fn Cmds.scope<Msg, Child, R>(mut c: ui.Cmds<Msg>, wrap: |move Child| -> Msg, body: |mut ui.Cmds<Child>| -> R from { body }) -> R {
-    let child = ui.Cmds.new<Child>()
+    let child = ui.Cmds<Child> {
+        now: c.now, down_point: c.down_point, down_time: c.down_time
+        pressed_control: c.pressed_control, key_activation: c.key_activation
+    }
     let out = body(mut child)
     if !child.is_empty() {
         let base_len = c.items.len()

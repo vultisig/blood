@@ -1638,6 +1638,21 @@ static bool card_wait_other_frame(BloodAndroidRenderer *r, bool *waited, bool *f
     return true;
 }
 
+// Wipes what the text pass left in the buffers of frames that the GPU is done with, `but` one slot. While
+// the secret is shown it does not wait for that; once it is hidden it does, as no other frame may come.
+static void vk_wipe_text_slots(BloodAndroidRenderer *r, uint32_t but) {
+    if (r->text_pass == NULL || r->device_lost) return;
+    for (uint32_t i = 0u; i < BLOOD_VK_FRAMES; i++) {
+        if (i == but || !blood_vk_text_slot_secret(r->text_pass, i) || r->frames[i].in_flight == VK_NULL_HANDLE) continue;
+        uint64_t w0 = vk_now_ns();
+        VkResult rc = r->vk.WaitForFences(r->device, 1u, &r->frames[i].in_flight, VK_TRUE,
+            blood_vk_text_shows_secret(r->text_pass) ? 0u : UINT64_MAX);
+        vk_add_wait_ns(r, w0);
+        if (rc == VK_SUCCESS) blood_vk_text_wipe_slot(r->text_pass, i);
+        else if (rc != VK_TIMEOUT) vk_note_err(r, rc);
+    }
+}
+
 static uint64_t card_localize_and_hash(const BloodVkFrame *f, const VkDraws *draws,
     const BloodVkTextFramePrep *text, float s, VkExtent2D size,
     uint32_t first, uint32_t last, float x, float y) {
@@ -2560,6 +2575,8 @@ static uint64_t blood_vk_present(
         } else if (tprep.total_quads > 0u) {
             r->text_prepare_fails = 0u;
         }
+        vk_wipe_text_slots(r, r->frame_index);
+        if (r->device_lost) goto drop;
     }
 
     if (f->acquire_fence_pending) {
@@ -2688,6 +2705,12 @@ static void blood_vk_set_images(BloodAndroidRenderer *r, const AndroidImages *im
     r->images = images;
 }
 
+static void blood_vk_forget_texts(BloodAndroidRenderer *r) {
+    if (r == NULL) return;
+    blood_vk_text_forget(r->text_pass);
+    vk_wipe_text_slots(r, BLOOD_VK_FRAMES);
+}
+
 static BloodAndroidRenderer *blood_vk_create(ANativeWindow *w, uint32_t width, uint32_t height, float scale) {
     return blood_android_vulkan_create_view(w, width, height, scale, false, false);
 }
@@ -2703,6 +2726,7 @@ static const BloodAndroidRendererOps k_blood_android_vulkan_ops = {
     .on_activity_create = blood_vk_on_activity_create,
     .set_fonts = blood_vk_set_fonts,
     .set_images = blood_vk_set_images,
+    .forget_texts = blood_vk_forget_texts,
 };
 
 uint64_t blood_android_vulkan_take_wait_ns(BloodAndroidRenderer *r) {

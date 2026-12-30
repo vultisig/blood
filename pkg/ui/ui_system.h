@@ -58,7 +58,6 @@ static void sys_unlock(void) { pthread_mutex_unlock(&g_sys_mu); }
 #define UI_SYS_ALERT         15u // UiSysAlert; nothing: none. Without data too it answers whether the host can
 #define UI_SYS_FIELD_TEXT    32u // UTF-8: the focused field's text, for the input method; never a secure field's
 #define UI_SYS_FIELD_TEXT_MAX 4096u
-#define UI_SYS_FORGET_TEXTS  34u // no data: drop the words that the text caches hold
 #define UI_SYS_TEXT_AREA     35u // ui_text_area.h: what changed in the text of an editor of many lines, for a screen reader; never a secret one's
 #define UI_SYS_CARET_MOVED   33u // no data: caret or selection of the focused field moved, for a screen reader; never a secret field's
 

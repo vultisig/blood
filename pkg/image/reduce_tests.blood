@@ -1,0 +1,146 @@
+namespace image
+
+/// A picture that is no plain colour, with every alpha when `clear`.
+priv fn drawn(w: u32, h: u32, clear: bool) -> Image {
+    let p: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h { for x in 0..w { p.push((x * 7 + y * 3).to_u8()); p.push((y * 5 ^ x).to_u8()); p.push((x * y).to_u8()); p.push(if clear { (x * 11 + y * 13).to_u8() } else { 255 }) } }
+    Image { w, h, pixels: move p }
+}
+
+/// The mean of the area that each point covers, done the slow way from the whole picture.
+priv fn averaged(src: Image, ow: u32, oh: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (w, h, ow, oh) = (src.w.to_u64(), src.h.to_u64(), ow.to_u64(), oh.to_u64())
+    for oy in 0..oh { for ox in 0..ow {
+        let a: u64 = 0
+        let sums = [0u64; 3]
+        for y in oy * h / oh..((oy + 1) * h + oh - 1) / oh { for x in ox * w / ow..((ox + 1) * w + ow - 1) / ow {
+            let part = (std.num.min((x + 1) * ow, (ox + 1) * w) - std.num.max(x * ow, ox * w)) * (std.num.min((y + 1) * oh, (oy + 1) * h) - std.num.max(y * oh, oy * h))
+            let i = (y * w + x) * 4
+            let q = src.pixels[i + 3].to_u64() * part
+            a += q
+            for c in 0..3u64 { sums[c] += src.pixels[i + c].to_u64() * q }
+        } }
+        for c in 0..3u64 { out.push(if a == 0 { 0 } else { ((sums[c] + a / 2) / a).to_u8() }) }
+        out.push(((a + w * h / 2) / (w * h)).to_u8())
+    } }
+    out
+}
+
+priv fn png_small(bytes: [u8], w: u32, h: u32) -> Image fails { Error } {
+    let source = image_source(bytes, Caps.default())?
+    let .Png(frame) = move source.raster else { fail .Unsupported }
+    png_decode_frame_reduced(bytes, source.header, frame, w, h, Caps.default())?
+}
+priv fn bmp_small(bytes: [u8], w: u32, h: u32) -> Image fails { Error } { bmp_decode_reduced(bytes, inspect(bytes, Caps.default())?, w, h, Caps.default())? }
+priv fn gif_small(bytes: [u8], w: u32, h: u32) -> Image fails { Error } { gif_decode_reduced(bytes, inspect(bytes, Caps.default())?, w, h, Caps.default())? }
+priv fn small_of(format: Format, bytes: [u8], w: u32, h: u32) -> Image fails { Error } { match format { .Png => png_small(bytes, w, h)?, .Bmp => bmp_small(bytes, w, h)?, .Gif => gif_small(bytes, w, h)?, _ => fail .Unsupported } }
+
+test "a PNG and a BMP read by rows are the mean of what each point covers, at every edge and ratio" {
+    for clear in [false, true] {
+        for (w, h) in [(1u32, 1u32), (17, 1), (1, 35), (33, 34), (64, 48)] {
+            let src = drawn(w, h, clear)
+            let (png, bmp) = (png_encode(src)?, bmp_encode(src)?)
+            for (ow, oh) in [(1u32, 1u32), (w, h), ((w + 1) / 2, (h + 1) / 2), (std.num.max(1u32, w - 1), std.num.max(1u32, h - 1)), (std.num.max(1u32, w * 2 / 3), std.num.max(1u32, h / 5)), (1, h), (w, 1)] {
+                let want = averaged(src, ow, oh)
+                for small in [png_small(png, ow, oh)?, bmp_small(bmp, ow, oh)?] { assert small.w == ow && small.h == oh && small.pixels.view_of().eq(want.view_of()) }
+            }
+            assert try { let _ = png_small(png, w + 1, h)?; false } catch { _ => true }
+            assert try { let _ = png_small(png, w, 0)?; false } catch { _ => true }
+        }
+    }
+}
+
+test "every PNG, BMP and GIF of the fixtures, read by rows, is the mean of what decode makes of it" {
+    provide { std.sys.SystemFs } {
+        let (n, laced) = (0u64, 0u64)
+        for dir in ["pkg/image/fixtures/rows"] {
+            for e in std.sys.Fs.list(dir)? {
+                let bytes = std.sys.Fs.read("$dir/${e.name}")?
+                let whole = decode(bytes, Caps.default())?
+                let source = image_source(bytes, Caps.default())?
+                n += 1
+                if source.raster is .Png(frame) && frame.interlace == 1 {
+                    laced += 1
+                    let small = png_small(bytes, 1, 1)?
+                    assert small.w == (whole.w + 1) / 2 && small.h == (whole.h + 1) / 2
+                    // Every second point of every second row.
+                    for y in 0..small.h.to_u64() { for x in 0..small.w.to_u64() {
+                        let (i, j) = ((y * small.w.to_u64() + x) * 4, (y * 2 * whole.w.to_u64() + x * 2) * 4)
+                        assert small.pixels.slice(i, i + 4).eq(whole.pixels.slice(j, j + 4))
+                    } }
+                    continue
+                }
+                for (w, h) in [(whole.w, whole.h), (19u32, 15u32), (20, 9), (1, 1)] {
+                    let small = small_of(source.header.format, bytes, w, h)?
+                    // Runs are not read by rows.
+                    let want = if e.name == "runs.bmp" { whole.pixels.clone() } else { averaged(whole, w, h) }
+                    assert small.pixels.view_of().eq(want.view_of())
+                }
+                // One that is cut short is refused as decode refuses it.
+                for cut in [bytes.len() / 3, bytes.len() * 2 / 3] {
+                    let part = bytes.slice(0, cut)
+                    if try { let _ = decode(part, Caps.default())?; false } catch { _ => true } { assert try { let _ = small_of(source.header.format, part, 19, 15)?; false } catch { _ => true } }
+                }
+            }
+        }
+        assert n == 26 && laced == 6
+    }
+}
+
+test "a picture that decode takes comes out as decode gives it, whatever side is asked for" {
+    let src = drawn(300, 200, true)
+    for file in [png_encode(src)?, bmp_encode(src)?, jpeg_encode(src, 80)?, qoi_encode(src)?] {
+        let whole = decode(file, Caps.default())?
+        for side in [0u32, 1, 100, 4096] {
+            let same = decode_reduced(file, side)?
+            assert same.w == 300 && same.h == 200 && same.pixels.view_of().eq(whole.pixels.view_of())
+        }
+        assert try { let _ = decode_reduced(file, 10, 59_999)?; false } catch { Error.PixelLimit { w, h } => w == 300 && h == 200, _ => false }
+        assert try { let _ = decode_reduced(file[0..file.len() / 2], 10)?; false } catch { _ => true }
+    }
+}
+
+/// A grey PNG of nothing, of any size: rows of zeros pack a thousand to one.
+priv fn blank(w: u32, h: u32) -> Vec<u8> fails { Error } {
+    let one = png_encode(Image { w: 1, h: 1, pixels: [0u8, 0, 0, 255] })?
+    // Only its header is made anew: the rows are then too few, which is found after the size is.
+    std.bytes.store_u32_be_slice(mut one.view_of_mut(), 16, w)
+    std.bytes.store_u32_be_slice(mut one.view_of_mut(), 20, h)
+    let sum = std.hash.crc32(one.slice(12, 29))
+    std.bytes.store_u32_be_slice(mut one.view_of_mut(), 29, sum)
+    one
+}
+
+test "what says that it is beyond the limits is refused before a point is read" {
+    for (w, h) in [(20000u32, 20000u32), (16385, 16384), (0x7fff_ffff, 1), (0x7fff_ffff, 0x7fff_ffff)] {
+        assert try { let _ = decode_reduced(blank(w, h)?, 4096)?; false } catch { Error.PixelLimit { w: a, h: b } => a == w && b == h, _ => false }
+    }
+    // Within the limits, and a lie.
+    assert try { let _ = decode_reduced(blank(12000, 9000)?, 4096)?; false } catch { Error.Malformed => true, _ => false }
+}
+
+test "how large it comes out" {
+    assert divisor(8160, 6120, 4096) == 1 && divisor(8192, 6144, 4096) == 2 && divisor(12000, 9000, 4096) == 2 && divisor(16384, 16384, 4096) == 4
+    assert divisor(16384, 16384, 16384) == 2 && divisor(12000, 9000, 12000) == 2 && divisor(8191, 8191, 8192) == 1 && divisor(5, 5, 0) == 5
+    for (w, h, side, a, b) in [(12000u32, 9000u32, 4096u32, 4096u32, 3072u32), (8160, 6120, 4096, 4096, 3072), (300, 200, 4096, 300, 200), (9, 30000, 100, 1, 100), (5, 5, 0, 1, 1)] {
+        let (x, y) = fitted(w, h, side)
+        assert x == a && y == b
+    }
+    // Asked for the whole of it, it still fits.
+    let (w, h) = fitted(16384, 16384, 16384)
+    assert w == h && w > 8000 && w.to_u64() * h.to_u64() <= MAX_RASTER_PIXELS
+}
+
+test "a photo of 40 million points opens within the limits, and one of 64 million at half its size" {
+    // One colour, so that the test is quick; the pixels are compared above.
+    for (w, h, side, a, b) in [(8000u32, 5000u32, 4096u32, 8000u32, 5000u32), (9000, 7000, 4096, 4500, 3500)] {
+        let src = Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 200) }
+        let file = jpeg_encode_420(src, 70)?
+        assert try { let _ = decode(file, Caps.default())?; false } catch { Error.PixelLimit { w: x, h: y } => x == w && y == h, _ => false }
+        let small = decode_reduced(file, side)?
+        assert small.w == a && small.h == b && small.pixels.len() == a.to_u64() * b.to_u64() * 4
+        for i in [0u64, small.pixels.len() / 2, small.pixels.len() - 4] { assert small.pixels[i] >= 198 && small.pixels[i] <= 202 && small.pixels[i + 3] == 255 }
+        assert decode_reduced_secret(file, side)?.pixels.view_of().eq(small.pixels.view_of())
+    }
+}

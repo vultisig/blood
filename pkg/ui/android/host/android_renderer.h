@@ -79,6 +79,8 @@ typedef struct BloodAndroidRendererOps {
     // Borrowed until destroy. The activity retains uploads across window changes.
     void (*set_fonts)(BloodAndroidRenderer *r, struct BloodAndroidFonts *fonts);
     void (*set_images)(BloodAndroidRenderer *r, const struct AndroidImages *images);
+    // Optional. Drops the texts that the caches hold (`UI_SYS_FORGET_TEXTS`).
+    void (*forget_texts)(BloodAndroidRenderer *r);
 } BloodAndroidRendererOps;
 
 #ifndef BLOOD_ANDROID_EXPORT

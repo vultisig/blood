@@ -1468,6 +1468,29 @@ int main(void) {
     }
 }
 
+test "Linux windows that the processor draws ask for less motion, whatever the desktop said" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+void ui_gpu_resize(UiGpu *g, uint32_t w, uint32_t h, float s) { (void)g; (void)w; (void)h; (void)s; }
+int main(void) {
+    uint32_t bits = 99u;
+    // Nobody said anything, and a graphics card draws.
+    assert(!ui_system_platform_look(&bits) && bits == 0u);
+    linux_drawn_by_cpu();
+    assert(ui_system_platform_look(&bits) && bits == UI_LOOK_REDUCE_MOTION);
+    // The desktop turns dark, and light again: it stays still, and only what is new is told.
+    assert(blood_linux_set_look(UI_LOOK_DARK) == 1u && blood_linux_set_look(UI_LOOK_DARK) == 0u);
+    assert(ui_system_platform_look(&bits) && bits == (UI_LOOK_DARK | UI_LOOK_REDUCE_MOTION));
+    assert(blood_linux_set_look(0u) == 1u && ui_system_platform_look(&bits) && bits == UI_LOOK_REDUCE_MOTION);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
 test "Linux desktop openers reserve, recover and reap every child" {
     if std.os.target_os() != 0u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
@@ -1518,27 +1541,29 @@ int main(void) {
     assert(launched == 0);
     assert(!pthread_barrier_init(&mocked_start, NULL, 17));
     assert(!pthread_barrier_init(&mocked_release, NULL, 17));
-    // Hold all 16 calls in spawn until the 17th has been refused.
+    // Hold all 16 calls in spawn: a 17th starts beside them.
     pthread_t threads[16];
     for (int i = 0; i < 16; i++) assert(!pthread_create(&threads[i], NULL, launch_one, NULL));
     pthread_barrier_wait(&mocked_start);
-    assert(!launch() && launched == 16);
+    assert(launch() && launched == 17);
     pthread_barrier_wait(&mocked_release);
     for (int i = 0; i < 16; i++) assert(!pthread_join(threads[i], NULL));
-    assert(!launch() && launched == 16);
+    // Openers that run on, as a browser does that one of them started, never stand in the way of the next.
+    for (int i = 0; i < 40; i++) assert(launch());
+    assert(launched == 57 && g_openers_cap == 64);
     interrupt = 1;
-    assert(!launch() && launched == 16);
+    assert(launch() && launched == 58);
     interrupt = 0;
-    // ECHILD frees a slot. A failed spawn must give it back.
+    // ECHILD frees the slots. A failed spawn gives its own back.
     vanished = 1;
-    assert(launch() && launched == 17);
+    assert(launch() && launched == 59 && g_openers_cap == 64);
     vanished = 0;
     complete = 1;
     failures = 1;
     for (int i = 0; i < 24; i++) assert(!launch());
     assert(waited == 1);
     failures = 0;
-    assert(launch() && launched == 42);
+    assert(launch() && launched == 84 && g_openers_cap == 64);
     assert(waited == 1);
     // No more requests. The regular window poll reaps the last child.
     static LinuxShell off = { .kind = UI_SURFACE_HEADLESS, .mu = PTHREAD_MUTEX_INITIALIZER };
@@ -12017,6 +12042,8 @@ static bool last_light;
 UiGpu *ui_gpu_create(const UiSurface *, uint32_t, uint32_t, float) { return (UiGpu *)&dummy_gpu; }
 void ui_gpu_destroy(UiGpu *) {}
 void ui_gpu_enable_transparency(UiGpu *) {}
+bool ui_gpu_by_cpu(const UiGpu *) { return false; }
+void ui_text_forget_measured(void) {}
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
 void ui_gpu_retire_swapchain(UiGpu *) {}
 bool ui_gpu_save_png(UiGpu *, const char *) { return true; }

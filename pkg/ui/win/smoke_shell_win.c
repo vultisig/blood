@@ -1332,7 +1332,28 @@ static bool test_drops(void) {
     uint64_t h = blood_ui_open(200uLL, 160uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD);
     HWND w = FindWindowW(NULL, L"Blood Drops");
     if (!w || FAILED(OleInitialize(NULL))) { printf("smoke_shell_win[drops]: no window -> FAILED\n"); return false; }
+    // A window is hidden from the pointer until its first frame, and a drag over what lies beneath it would not end here.
+    QuadInst q0 = make_quad(0.0f, 0.0f, 200.0f, 160.0f, 20u, 120u, 220u);
+    (void)blood_ui_present_frame(h, &q0, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, 0uLL, 0uLL);
+    HostEvent first[16];
+    DWORD hidden = 1u;
+    for (int i = 0; i < 100 && hidden != 0u; i++) {
+        (void)blood_ui_poll(h, 20uLL, first, 16uLL);
+        if (FAILED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &hidden, sizeof(hidden)))) hidden = 0u;
+    }
     SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    // OLE's drag goes by the pointer and ends by input alone: a machine whose pointer cannot be put there would wait for ever.
+    POINT to = { 40, 30 }, is = { 0 };
+    ClientToScreen(w, &to);
+    bool put = SetCursorPos(to.x, to.y) != 0;
+    (void)GetCursorPos(&is);
+    HWND under = WindowFromPoint(to);
+    if (!put || is.x != to.x || is.y != to.y || under != w) {
+        printf("smoke_shell_win[drops]: put=%d pointer=(%ld,%ld) not (%ld,%ld) window=%d -> not run, no pointer here\n", put, is.x, is.y, to.x, to.y, under == w);
+        blood_ui_close(h);
+        OleUninitialize();
+        return true;
+    }
     uint8_t one = 1u, none = 0u, got[512];
     Dragged before = drag_onto(h, w, true, false, DROPEFFECT_COPY | DROPEFFECT_MOVE);
     bool shut = before.effect == 0u && before.over + before.drops == 0;                              // it has not said that it takes files
