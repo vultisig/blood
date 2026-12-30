@@ -194,7 +194,10 @@ pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> 
         live_until = prev_live_until
         resolved[sem_index] = id.bits
         append_id(mut bytes, id.bits)
-        append_u32(mut bytes, sem.role.basic().raw().to_u32())
+        // The reader knows a radio button and an image by themselves (12 and 13); of the roles
+        // from 64 on it knows the basic one.
+        let known = if sem.role == ui.engine.Role.RadioButton || sem.role == ui.engine.Role.Image { sem.role } else { sem.role.basic() }
+        append_u32(mut bytes, known.raw().to_u32())
         let wire_flags = sem.flags.to_u32() | (if eff_live { FLAG_LIVE_POLITE } else { 0u32 })
         if (sem.actions & ui.ACT_SHOW_MENU) != 0u16 && (sem.flags & ui.DISABLED) == 0u8 {
             wire_flags = wire_flags | FLAG_SHOW_MENU
