@@ -840,8 +840,9 @@ pub fn arm_driver_feature_attrs(flags: [str]) -> str {
 
 priv fn arm_cpu_crypto(cpu: str) -> ArmCrypto {
     // Bare -march=armv9-a and Armv9 Neoverse CPUs (n2/v2/n3/v3/v3ae) leave crypto/PMULL
-    // optional in Clang; only Armv8 Neoverse defaults, NVIDIA Grace, and Apple Silicon enable them by default.
-    if cpu.starts_with("apple-m") || cpu == "neoverse-e1" || cpu == "neoverse-n1"
+    // optional in Clang; only Armv8 Neoverse defaults, NVIDIA Grace, and Apple's processors enable them by
+    // default: every `apple-` name from `apple-a7` on, the watches' `apple-s4` among them (clang 18).
+    if cpu.starts_with("apple-") || cpu == "neoverse-e1" || cpu == "neoverse-n1"
         || cpu == "neoverse-v1" || cpu == "neoverse-512tvb" || cpu == "grace"
     { ArmCrypto.Enabled } else { ArmCrypto.Disabled }
 }
