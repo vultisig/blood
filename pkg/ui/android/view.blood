@@ -142,6 +142,11 @@ pub fn route_text_with<A, Msg: std.Clone + std.Storable>(
     draw: |A, mut ui.View<Msg>| -> () from { draw },
     on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
 ) {
+    // Into a secret field without a text of it on the way, as a window's `secret_from_commit`.
+    if ev.kind == ui.engine.EV_COMMIT && ui.engine.secret_from_bytes(w, text) {
+        w.input_with(mut app, .Commit { text: "" }, draw, on)
+        return
+    }
     if ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT {
         let said = ui.field_decode(text, text.len())
         if ev.ime_input(move said) is .Some(put) { w.input_with(mut app, put, draw, on) }

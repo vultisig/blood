@@ -2474,6 +2474,15 @@ fn wipe_input(move ev: Option<ui.Input>) {
 
 fn drop_stashed<Msg>(mut w: ui.Scene<Msg>) { wipe_input(std.mem.replace(mut w.input_stashed, .None)) }
 
+/// `s` in a block of its own. A text of up to 23 bytes lies in the value itself: it stays in the slot it was moved out of, in the
+/// scene for one, and `zeroize` of the moved one does not reach that. A single character is left as it is, so that typing takes no block.
+fn own_text(s: str) -> str {
+    if s.len <= 4u64 { return s.clone() }
+    let t = std.text.with_capacity(s.len + 1u64)
+    t.push(s)
+    t
+}
+
 priv fn clone_input(ev: ui.Input) -> ui.Input {
     match ev {
         ui.Input.Move { x, y } => ui.Input.Move { x, y }
@@ -2482,8 +2491,8 @@ priv fn clone_input(ev: ui.Input) -> ui.Input {
         ui.Input.Wheel { x, y, dy, dx, phase, momentum_phase, precise } => ui.Input.Wheel { x, y, dy, dx, phase, momentum_phase, precise }
         ui.Input.Pan { x, y, dy } => ui.Input.Pan { x, y, dy }
         ui.Input.Key { key, mods } => ui.Input.Key { key, mods }
-        ui.Input.Preedit { text, cursor_start, cursor_end } => ui.Input.Preedit { text: text.clone(), cursor_start, cursor_end }
-        ui.Input.Commit { text, composed } => ui.Input.Commit { text: text.clone(), composed }
+        ui.Input.Preedit { text, cursor_start, cursor_end } => ui.Input.Preedit { text: own_text(text), cursor_start, cursor_end }
+        ui.Input.Commit { text, composed } => ui.Input.Commit { text: own_text(text), composed }
         ui.Input.SelectText { start, end } => ui.Input.SelectText { start, end }
         ui.Input.Files { phase, x, y, paths, item, picture, pictures } => ui.Input.Files { phase, x, y, paths: paths.clone(), item: item.clone(), picture, pictures: pictures.clone() }
         ui.Input.Cancel => ui.Input.Cancel
@@ -3232,7 +3241,7 @@ fn route_input_after_prefix<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<
                 && member_wants_input(w.members, tgt.owner, ui.InputMask.of(.Text)) {
                 w.input_stashed = .Some(clone_input(ev))
                 let meta = d.input_meta
-                return start_probe(mut d, mut w, tgt.owner.key, .CommitText { key: tgt.owner.key }, make_focus_ev(.Text { text: text.clone() }, rect, meta.mods, meta.time_ns))
+                return start_probe(mut d, mut w, tgt.owner.key, .CommitText { key: tgt.owner.key }, make_focus_ev(.Text { text: own_text(text) }, rect, meta.mods, meta.time_ns))
             }
             let plan = ui.input_begin(mut w, ev, d.input_serial)
             return apply_input_plan(mut d, mut w, move plan)
@@ -4255,7 +4264,8 @@ fn begin_edit_field<Msg>(mut w: Scene<Msg>, id: ui.Id, change: ui.FieldChange) -
     w.hover_only_paint = false
     let .Some(route) = w.field_route(id) else { return false }
     if !(route.kind is .SingleLine) { return false }
-    begin_request(mut w, ui.engine.FieldRequest { route, change: change.clone() })
+    let ui.FieldChange { operation, selection, time_ns, basis, .. } = change
+    begin_request(mut w, ui.engine.FieldRequest { route, change: ui.FieldChange { operation, selection, text: ui.engine.own_text(change.text), time_ns, basis } })
     true
 }
 
