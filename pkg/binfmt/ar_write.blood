@@ -79,6 +79,47 @@ pub fn elf64_archive_symbols(bytes: [u8]) -> Option<Vec<str>> {
     .Some(out)
 }
 
+/// The same for an ELF32 relocatable object (32-bit ARM): its header is 52 bytes, a section header
+/// 40 and a symbol 16, with the name first and `st_info`, `st_shndx` at 12 and 14. More sections
+/// than `e_shnum` holds (the extended form) is not read.
+pub fn elf32_archive_symbols(bytes: [u8]) -> Option<Vec<str>> {
+    if bytes.len() < 52 || std.bytes.load_u32_le(bytes, 0) != ELF_MAGIC { return .None }
+    if bytes[4] != 1 || bytes[5] != ELF_DATA_2LSB || std.bytes.load_u16_le(bytes, 16) != ET_REL { return .None }
+    let shoff = std.bytes.load_u32_le(bytes, 32).to_u64()
+    let shent = std.bytes.load_u16_le(bytes, 46).to_u64()
+    let shnum = std.bytes.load_u16_le(bytes, 48).to_u64()
+    let out: Vec<str> = []
+    if shnum == 0 { return if shoff == 0 { .Some(out) } else { .None } }
+    if shent < 40 || shoff > bytes.len() || shnum > (bytes.len() - shoff) / shent { return .None }
+    for i in 0..shnum {
+        let sh = shoff + i * shent
+        if std.bytes.load_u32_le(bytes, sh + 4) != SHT_SYMTAB { continue }
+        let table = elf32_section(bytes, sh)?
+        let link = std.bytes.load_u32_le(bytes, sh + 24).to_u64()
+        if link >= shnum || table.len() % 16 != 0 { return .None }
+        let names = elf32_section(bytes, shoff + link * shent)?
+        for k in 0..table.len() / 16 {
+            let at = k * 16
+            let info = table[at + 12]
+            let kind = info & 15
+            let local = info >> 4 == 0
+            let undefined = std.bytes.load_u16_le(table, at + 14) == 0
+            if local || undefined || kind == STT_SECTION || kind == STT_FILE { continue }
+            out.push(exact_name(names, std.bytes.load_u32_le(table, at).to_u64())?)
+        }
+        return .Some(out)
+    }
+    .Some(out)
+}
+
+/// The bytes of the ELF32 section whose header is at `sh`, or `None` when they do not fit.
+priv fn elf32_section(bytes: [u8], sh: u64) -> Option<[u8]> {
+    let off = std.bytes.load_u32_le(bytes, sh + 16).to_u64()
+    let size = std.bytes.load_u32_le(bytes, sh + 20).to_u64()
+    if off > bytes.len() || size > bytes.len() - off { return .None }
+    .Some(bytes[off..off + size])
+}
+
 /// The external symbols an x64 or arm64 COFF object defines, in symbol-table order: common ones and
 /// weak aliases included; `None` when `bytes` is no such object (a `/bigobj` one is not read).
 pub fn coff_archive_symbols(bytes: [u8]) -> Option<Vec<str>> {
@@ -165,7 +206,7 @@ pub fn write_ar(members: Vec<ArInput>, format: ArFormat) -> Vec<u8> fails { ArWr
             long.push_bytes(if coff { "\0" } else { "/\n" })
         }
         let data = members[m].data.view_of()
-        let defined = (if coff { coff_archive_symbols(data) } else { elf64_archive_symbols(data) }) ?? fail .Object { name }
+        let defined = (if coff { coff_archive_symbols(data) } else { if data.len() > 4 && data[4] == 1 { elf32_archive_symbols(data) } else { elf64_archive_symbols(data) } }) ?? fail .Object { name }
         for symbol in defined {
             if coff {
                 if first.contains(symbol) { continue }

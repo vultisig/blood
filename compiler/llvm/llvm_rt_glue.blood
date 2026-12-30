@@ -529,6 +529,18 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
                         emit_ir1(mut out, fe, "  %pkp_~n = inttoptr i64 ~0 to ptr\n  call void @WakeByAddressAll(ptr %pkp_~n)\n", n, a)
                     }
                 }
+            } else if c.target is LlvmTarget.Armv7Android {
+                // 32-bit ARM: `SYS_futex` is 240 and every operand of `syscall()` is one word.
+                push_c_decls(mut fe.traps.sites, ["syscall"], c.target)
+                emit_ir1(mut out, fe, "  %pka_~n = trunc i64 ~0 to i32\n", n, a)
+                match park_op {
+                    ParkOp.Wait => {
+                        let er = expected ?? fail BodyGap { reason: "park wait missing expected" }
+                        emit_ir1(mut out, fe, "  %pkr_~n = call i32 (i32, ...) @syscall(i32 240, i32 %pka_~n, i32 128, i32 ~0, i32 0, i32 0, i32 0)\n", n, reg_ssa(fe, er))
+                    }
+                    ParkOp.WakeOne => emit_ir0(mut out, fe, "  %pkr_~n = call i32 (i32, ...) @syscall(i32 240, i32 %pka_~n, i32 129, i32 1, i32 0, i32 0, i32 0)\n", n)
+                    ParkOp.WakeAll => emit_ir0(mut out, fe, "  %pkr_~n = call i32 (i32, ...) @syscall(i32 240, i32 %pka_~n, i32 129, i32 2147483647, i32 0, i32 0, i32 0)\n", n)
+                }
             } else {
                 push_c_decls(mut fe.traps.sites, ["syscall"], c.target)
                 let nr = if c.target is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android { "98" } else { "202" }

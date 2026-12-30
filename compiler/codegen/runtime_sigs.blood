@@ -172,7 +172,7 @@ priv const C_RT_SIG_SPECS: [RtCSigSpec; 123] = [
     rt_c("strtod", RtCTy.Double, [RtCTy.Ptr, RtCTy.Ptr]),
     rt_c("strtoll", RtCTy.I64, [RtCTy.Ptr, RtCTy.Ptr, RtCTy.I32]),
     rt_c("strtoull", RtCTy.I64, [RtCTy.Ptr, RtCTy.Ptr, RtCTy.I32]),
-    rt_c("syscall", RtCTy.I64, [RtCTy.I64, RtCTy.VarArgs]),
+    rt_c("syscall", RtCTy.Size, [RtCTy.Size, RtCTy.VarArgs]),
     rt_c("sysconf", RtCTy.Size, [RtCTy.I32]),
     rt_c("tcgetattr", RtCTy.I32, [RtCTy.I32, RtCTy.Ptr]),
     rt_c("tcsetattr", RtCTy.I32, [RtCTy.I32, RtCTy.I32, RtCTy.Ptr]),

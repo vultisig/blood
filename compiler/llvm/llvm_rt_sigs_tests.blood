@@ -632,7 +632,7 @@ test "C_RT_SIGS single table derives unique symbols, exact ASCII first-byte mask
     assert all_b64.len() == 6068
     assert rt_decl_fingerprint(all_b64) == 1107110912
     assert all_b32.len() == 6068
-    assert rt_decl_fingerprint(all_b32) == 4152476506
+    assert rt_decl_fingerprint(all_b32) == 858046642
     for b in 0..256 { assert c_rt_first_byte_ok(b.to_u8()) == firsts[b] }
     for miss in [
         "", "!", "A", "WaitOnAddres", "WaitOnAddresse", "_NSGetEnviron0", "__error0",
@@ -977,6 +977,8 @@ test "C_RT_SIG_SPECS is unified, sorted, and resolves exact B32 differences with
         "dlopen", "dlsym", "madvise", "mmap", "mprotect", "munmap", "os_sync_wait_on_address",
         "os_sync_wake_by_address_all", "os_sync_wake_by_address_any", "pthread_attr_setstacksize", "sysconf",
     ] { want_b32.push(extra.clone()) }
+    // Since `android-armv7`: `long syscall(long, ...)` is one word a number and one word the answer.
+    want_b32.push("syscall")
     want_b32.sort()
     let diff_syms: Vec<str> = []
     for i in 0..C_RT_SIG_SPECS.len {

@@ -403,7 +403,7 @@ pub fn c_b32_narrow(symbol: str, n: u64) -> Option<CB32Narrow> {
     if symbol == "snprintf" && n >= 3 { return c_b32([0, 2], [], [1], [], .None) }
     // The system's memory and loader calls, for a 32-bit target that has them (Apple's `arm64_32`;
     // WebAssembly binds none of them). `off_t` stays 64 bits wide.
-    if symbol == "mmap" && n == 6 { return c_b32([0], [], [1], [], .Some(CB32Word.MapPtr)) }
+    if (symbol == "mmap" || symbol == "mmap64") && n == 6 { return c_b32([0], [], [1], [], .Some(CB32Word.MapPtr)) }
     if symbol == "munmap" && n == 2 { return c_b32([0], [], [1], [], .None) }
     if (symbol == "mprotect" || symbol == "madvise") && n == 3 { return c_b32([0], [], [1], [], .None) }
     // `RTLD_DEFAULT` is `(void *)-2`, which std writes as a 64-bit number: the handle is cut to its
@@ -424,6 +424,13 @@ pub fn c_b32_narrow(symbol: str, n: u64) -> Option<CB32Narrow> {
     if (symbol == "pthread_attr_setstacksize" || symbol == "pthread_attr_setguardsize") && n == 2 { return c_b32([], [], [1], [], .None) }
     if symbol == "sysctlbyname" && n == 5 { return c_b32([3], [], [4], [], .None) }
     if symbol == "sysctl" && n == 6 { return c_b32([2, 4], [], [5], [], .None) }
+    // `long syscall(long nr, ...)`: the number, every number or address after it and the answer
+    // are one word each. A 64-bit operand would take two registers and shift the ones behind it.
+    if symbol == "syscall" && n >= 1 {
+        let all: Vec<u64> = []
+        for i in 0..n { all.push(i) }
+        return c_b32([], all, [], [], .Some(CB32Word.Size))
+    }
     .None
 }
 

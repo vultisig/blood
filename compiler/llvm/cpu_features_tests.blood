@@ -636,11 +636,12 @@ test "a target fact is a constant of the target, and a CPU feature stays a quest
         (.Aarch64MacOs, TARGET_FACT_AARCH64),
         (.Aarch64Ios, TARGET_FACT_AARCH64 | TARGET_FACT_APPLE_APP), (.Aarch64IosSimulator, TARGET_FACT_AARCH64 | TARGET_FACT_APPLE_APP),
         (.Aarch64Watchos, TARGET_FACT_AARCH64 | TARGET_FACT_APPLE_APP), (.Aarch64WatchosSimulator, TARGET_FACT_AARCH64 | TARGET_FACT_APPLE_APP),
+        (.Arm64_32Watchos, TARGET_FACT_AARCH64 | TARGET_FACT_APPLE_APP), (.Armv7Android, TARGET_FACT_ARM32),
         (.Wasm32Unknown, 0u16), (.Wasm32Wasi, 0u16),
     ]
     for (on, facts) in rows {
         assert target_facts(on) == facts
-        for bit in [TARGET_FACT_X86_64, TARGET_FACT_AARCH64, TARGET_FACT_APPLE_APP] {
+        for bit in [TARGET_FACT_X86_64, TARGET_FACT_AARCH64, TARGET_FACT_ARM32, TARGET_FACT_APPLE_APP] {
             assert cf_fact(bit, on)? == .Some((facts & bit) != 0u16)
         }
         assert cf_fact(TARGET_FACT_AARCH64 | TARGET_FACT_APPLE_APP, on)? == .Some(facts == (TARGET_FACT_AARCH64 | TARGET_FACT_APPLE_APP))

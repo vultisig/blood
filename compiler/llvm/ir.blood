@@ -181,18 +181,24 @@ priv fn push_scrub_vregs(mut out: str, avx: bool, wide: bool, in_vector: bool, w
 /// Zeroes the upper halves of `v8` to `v15` on arm64: the callee hands back the lower halves alone.
 priv const SCRUB_ARM64_HIGH: str = "  call void asm sideeffect \"mov v8.d[1], xzr\\0Amov v9.d[1], xzr\\0Amov v10.d[1], xzr\\0Amov v11.d[1], xzr\\0Amov v12.d[1], xzr\\0Amov v13.d[1], xzr\\0Amov v14.d[1], xzr\\0Amov v15.d[1], xzr\", \"\"()\n"
 
+/// Zeroes every register AAPCS lets a call destroy on 32-bit ARM: `r0` to `r3`, `r12`, and the
+/// vector registers `q0` to `q3` and `q8` to `q15` (`d8` to `d15` are the caller's, whole). LLVM's
+/// `"zero-call-used-regs"` clears none of them there. The condition flags stay.
+priv const CLEAR_ARM32_CALL_USED: str = "  call void asm sideeffect \"mov r0, #0\\0Amov r1, #0\\0Amov r2, #0\\0Amov r3, #0\\0Amov r12, #0\\0Avmov.i32 q0, #0\\0Avmov.i32 q1, #0\\0Avmov.i32 q2, #0\\0Avmov.i32 q3, #0\\0Avmov.i32 q8, #0\\0Avmov.i32 q9, #0\\0Avmov.i32 q10, #0\\0Avmov.i32 q11, #0\\0Avmov.i32 q12, #0\\0Avmov.i32 q13, #0\\0Avmov.i32 q14, #0\\0Avmov.i32 q15, #0\", \"~{r0},~{r1},~{r2},~{r3},~{r12},~{q0},~{q1},~{q2},~{q3},~{q8},~{q9},~{q10},~{q11},~{q12},~{q13},~{q14},~{q15}\"()\n"
+
 /// The runtime's `@__blood_export_regs_clear`: what an embedded library's entry calls last before it
 /// returns to C. A register the entry's work left a secret in outlives every wipe of memory, and the
 /// next C function that saves its registers (a variadic one saves the vector arguments) writes it to
 /// the stack. So every register the ABI lets a call destroy is zeroed: `"zero-call-used-regs"` does what
 /// the build names, the rest as a `@scrub` wrapper does ([[push_scrub_vregs]]). It returns nothing, so no register
 /// is spared: the entry puts its result back in place afterwards. `noinline`, since a caller it was
-/// inlined into would not carry the attribute. Other targets than x86-64 and arm64 have none.
+/// inlined into would not carry the attribute. On 32-bit ARM the attribute does nothing and says
+/// nothing (LLVM 21), so the registers are named ([[CLEAR_ARM32_CALL_USED]]). Other targets have none.
 pub fn write_export_regs_clear(mut out: str, link: str, target: LlvmTarget) {
     let x64 = is_x86_64_target(target)
     if x64 { out.push(SCRUB_VREGS_GLOBAL); out.push(scrub_vregs_probe_ir()) }
     out.push("define "); out.push(link); out.push("void @__blood_export_regs_clear() noinline nounwind \"zero-call-used-regs\"=\""); out.push(if x64 { "all-gpr" } else { "all" }); out.push("\" #0 {\nentry:\n")
-    if x64 { out.push("  br label %scrub_done\nscrub_done:\n"); push_scrub_vregs(mut out, false, true, false, target_is_windows(target)) } else { out.push(SCRUB_ARM64_HIGH) }
+    if x64 { out.push("  br label %scrub_done\nscrub_done:\n"); push_scrub_vregs(mut out, false, true, false, target_is_windows(target)) } else if target_is_arm64(target) { out.push(SCRUB_ARM64_HIGH) } else if target is LlvmTarget.Armv7Android { out.push(CLEAR_ARM32_CALL_USED) }
     out.push("  ret void\n}\n\n")
 }
 

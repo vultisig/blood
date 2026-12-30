@@ -44,6 +44,18 @@ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
     if target_profile(t).os is TargetOsKind.Android && symbol == "__errno_location" {
         return Option.Some("__errno")
     }
+    // 32-bit Bionic keeps a 32-bit `off_t` under the plain names; the `64` names take the 64-bit
+    // offset std passes on every target.
+    if t is .Armv7Android {
+        return match symbol {
+            "mmap" => .Some("mmap64")
+            "lseek" => .Some("lseek64")
+            "pread" => .Some("pread64")
+            "pwrite" => .Some("pwrite64")
+            "ftruncate" => .Some("ftruncate64")
+            _ => .None
+        }
+    }
     if t is .X86_64MacOs {
         return match symbol {
             "stat" => .Some("stat$$INODE64")

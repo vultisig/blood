@@ -53,6 +53,52 @@ priv fn ar_elf(symbols: Vec<ArSym>) -> Vec<u8> {
     s
 }
 
+/// The same as an ELF32 ARM object: a 52-byte header, 16-byte symbols, 40-byte section headers.
+priv fn ar_elf32(symbols: Vec<ArSym>) -> Vec<u8> {
+    let names: Vec<u8> = []
+    names.push(0)
+    let table: Vec<u8> = []
+    push_zeros(mut table, 16)
+    for sym in symbols {
+        table.push_u32_le(names.len().to_u32())
+        push_zeros(mut table, 8)
+        table.push(sym.class)
+        table.push(2)
+        table.push_u16_le(sym.section)
+        push_text(mut names, sym.name)
+        names.push(0)
+    }
+    let s: Vec<u8> = []
+    push_text(mut s, "\x7fELF\x01\x01\x01")
+    push_zeros(mut s, 9)
+    s.push_u16_le(ET_REL)
+    s.push_u16_le(40) // EM_ARM
+    s.push_u32_le(1)
+    push_zeros(mut s, 8)
+    let table_at: u64 = 52
+    let names_at = table_at + table.len()
+    s.push_u32_le((names_at + names.len()).to_u32())
+    s.push_u32_le(0)
+    s.push_u16_le(52)
+    push_zeros(mut s, 4)
+    s.push_u16_le(40)
+    s.push_u16_le(3)
+    s.push_u16_le(2)
+    s.push_bytes(table.view_of())
+    s.push_bytes(names.view_of())
+    push_zeros(mut s, 40)
+    for (kind, at, size, link) in [(SHT_SYMTAB, table_at, table.len(), 2u32), (3u32, names_at, names.len(), 0u32)] {
+        s.push_u32_le(0)
+        s.push_u32_le(kind)
+        push_zeros(mut s, 8)
+        s.push_u32_le(at.to_u32())
+        s.push_u32_le(size.to_u32())
+        s.push_u32_le(link)
+        push_zeros(mut s, 12)
+    }
+    s
+}
+
 /// An x64 COFF object holding only a symbol table and its strings. A class-105 symbol gets the
 /// record that makes it an alias.
 priv fn ar_coff(symbols: Vec<ArSym>) -> Vec<u8> {
@@ -111,6 +157,19 @@ test "an ELF object lists its defined globals, weak and hidden ones included" {
     assert names == ["global", "weak", "common"]
     assert elf64_archive_symbols(b"BC\xc0\xde") is .None
     assert elf64_archive_symbols(object.view_of()[0..object.len() - 1]) is .None
+}
+
+test "an ELF32 object lists the same globals, and an archive takes it" {
+    let object = ar_elf32([
+        ArSym { name: "local", class: 0x02, section: 1 }, ArSym { name: "global", class: 0x12, section: 1 },
+        ArSym { name: "weak", class: 0x22, section: 1 }, ArSym { name: "needed", class: 0x10, section: 0 },
+        ArSym { name: "common", class: 0x11, section: 0xFFF2 },
+    ])
+    assert elf64_archive_symbols(object.view_of()) is .None
+    let names = elf32_archive_symbols(object.view_of()) ?? fail TestError.Bad
+    assert names == ["global", "weak", "common"]
+    assert elf32_archive_symbols(object.view_of()[0..object.len() - 1]) is .None
+    assert ar_refusal([ArInput { name: "a.o", data: object }], ArFormat.Gnu) is .None
 }
 
 test "a COFF object lists its external definitions and weak aliases" {

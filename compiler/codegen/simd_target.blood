@@ -1227,9 +1227,11 @@ priv const TARGET_FEATURE_AVX512_MASK: u16 =
 /// answers `false` to each, so std built by an older one falls back to asking the system.
 pub const TARGET_FACT_X86_64: u16 = 0x0100u16
 pub const TARGET_FACT_AARCH64: u16 = 0x0200u16
+/// ARMv7-A: 32-bit registers and pointers, and its own system call numbers and C records.
+pub const TARGET_FACT_ARM32: u16 = 0x0400u16
 /// An Apple target other than macOS: only the public functions of its SDK may be named there.
 pub const TARGET_FACT_APPLE_APP: u16 = 0x1000u16
-pub const TARGET_FACT_ALL_MASK: u16 = 0x1300u16
+pub const TARGET_FACT_ALL_MASK: u16 = 0x1700u16
 
 /// The `TARGET_FACT_*` bits that hold for `target`.
 pub fn target_facts(target: LlvmTarget) -> u16 {
@@ -1237,9 +1239,8 @@ pub fn target_facts(target: LlvmTarget) -> u16 {
     let cpu: u16 = match p.arch {
         TargetArch.X86_64 => TARGET_FACT_X86_64,
         TargetArch.Aarch64 => TARGET_FACT_AARCH64,
-        // 32-bit ARM has no fact of its own yet: std asks the system there, which is to be mended
-        // before anything runs (a 32-bit program on a 64-bit kernel is told `aarch64`).
-        TargetArch.Wasm32 | TargetArch.Arm32 => 0u16,
+        TargetArch.Arm32 => TARGET_FACT_ARM32,
+        TargetArch.Wasm32 => 0u16,
     }
     if p.is_apple_app() { cpu | TARGET_FACT_APPLE_APP } else { cpu }
 }
