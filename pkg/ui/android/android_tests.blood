@@ -3270,6 +3270,36 @@ test "what the keyboard sends goes into the secret field that has the focus, how
     }
 }
 
+priv enum PageMsg { Edit { change: ui.FieldChange }, Come, Twice }
+priv struct PageApp { text: ui.TextField = ui.TextField {}, there: bool = false }
+priv fn page_draw(s: PageApp, mut v: ui.View<PageMsg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        if s.there { v.text_field("name", "Name", s.text, ui.FieldSpec {}, |move c| PageMsg.Edit { change: move c }) } else { v.text("wait", "Working", ui.StyleId.none()) }
+    }
+}
+priv fn page_on(mut s: PageApp, move msg: PageMsg, mut c: ui.Cmds<PageMsg>) {
+    match move msg {
+        .Edit { .. } => ()
+        .Come => { s.there = true; c.focus(ui.key("root").child("name")) }
+        .Twice => c.send(.Come)
+    }
+}
+
+test "a message from outside puts the keys into a field of the page that it brings, drawn only after it" {
+    for twice in [false, true] {
+        provide { ui.WindowHost } {
+            let app = PageApp {}
+            let s = ui.android.Surface.new<PageMsg>(64u64, ui.tokens.Theme.Light)
+            ui.android.route_with(mut s.inner.window, mut app, ev(ui.engine.EV_RESIZE, 400 * 16, 300 * 16, 1u64), page_draw, { mut a, move m, move c => { let k = move c; page_on(mut a, move m, mut k); move k } })
+            s.frame_with(app, 0u64, page_draw)
+            s.inner.send_with(mut app, if twice { .Twice } else { .Come }, page_on)
+            s.frame_with(app, 0u64, page_draw)
+            assert s.inner.window.focused() == ui.key("root").child("name")
+            assert s.typing() == ui.android.TYPING_TEXT
+        }
+    }
+}
+
 test "View.within is what a screen is told, and the root keeps the surface when it is put back" {
     let app = DummyApp {}
     let w = ui.Scene.open<DummyMsg>(32, 240.0, 400.0)
