@@ -264,6 +264,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         if (id == HOST_VIEW_ID) {
             AccessibilityNodeInfo root = AccessibilityNodeInfo.obtain(host);
             host.onInitializeAccessibilityNodeInfo(root);
+            if (Build.VERSION.SDK_INT >= 34 && host.isAccessibilityDataSensitive()) root.setAccessibilityDataSensitive(true);
             for (int child : roots) root.addChild(host, child);
             return root;
         }
@@ -272,6 +273,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         if (n == null || (fieldLabel && (n.role != 8 || n.label.isEmpty()))) return null;
         AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain();
         info.setSource(host, id);
+        if (Build.VERSION.SDK_INT >= 34 && host.isAccessibilityDataSensitive()) info.setAccessibilityDataSensitive(true);
         if (fieldLabel) info.setParent(host, n.id);
         else if (n.parent == null) info.setParent(host);
         else info.setParent(host, n.parent.id);
@@ -394,6 +396,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         if (host.getParent() == null) return;
         AccessibilityEvent e = AccessibilityEvent.obtain(event);
         e.setSource(host, n.id);
+        if (Build.VERSION.SDK_INT >= 34 && host.isAccessibilityDataSensitive()) e.setAccessibilityDataSensitive(true);
         e.setPackageName(host.getContext().getPackageName());
         if (event == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             e.setContentChangeTypes(changeTypes);
