@@ -124,15 +124,13 @@ static int linux_openers(bool reserve) {
     return slot;
 }
 
-// Gives a link or a path to the desktop's own opener. No shell, and never an option: what does not begin
-// as a link of these kinds or a whole path is refused. 1 when the opener was started. Any thread.
-uint64_t blood_linux_open_with_desktop(const uint8_t *what, uint64_t len) {
-    if (!what || len == 0uLL || len >= 65536uLL || memchr(what, 0, (size_t)len)) return 0uLL;
+// Starts `name`, found by PATH, with the one word `what`. No shell. 1 when it was started.
+static uint64_t linux_start(char *name, const uint8_t *what, uint64_t len, bool ok) {
+    if (!ok) return 0uLL;
     char *arg = malloc((size_t)len + 1u);
     if (!arg) return 0uLL;
     memcpy(arg, what, (size_t)len);
     arg[len] = 0;
-    bool ok = arg[0] == '/' || strncasecmp(arg, "https://", 8u) == 0 || strncasecmp(arg, "http://", 7u) == 0 || strncasecmp(arg, "mailto:", 7u) == 0;
     posix_spawn_file_actions_t fa;
     posix_spawnattr_t at;
     pid_t pid = 0;
@@ -143,7 +141,6 @@ uint64_t blood_linux_open_with_desktop(const uint8_t *what, uint64_t len) {
             sigemptyset(&none);
             sigemptyset(&usual);
             sigaddset(&usual, SIGPIPE);
-            char name[] = "xdg-open";
             char *argv[] = { name, arg, NULL };
             // Its own session, so that it does not end with this program, and nothing of ours open but /dev/null.
             ok = posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDWR, 0) == 0
@@ -165,6 +162,26 @@ uint64_t blood_linux_open_with_desktop(const uint8_t *what, uint64_t len) {
         pthread_mutex_unlock(&g_opener_mu);
     }
     return ok ? 1uLL : 0uLL;
+}
+
+static bool linux_begins(const uint8_t *what, uint64_t len, const char *with) {
+    size_t n = strlen(with);
+    return len >= n && strncasecmp((const char *)what, with, n) == 0;
+}
+
+// Gives a link or a path to the desktop's own opener. Never an option: what does not begin as a link of
+// these kinds or a whole path is refused. 1 when the opener was started. Any thread.
+uint64_t blood_linux_open_with_desktop(const uint8_t *what, uint64_t len) {
+    if (!what || len == 0uLL || len >= 65536uLL || memchr(what, 0, (size_t)len)) return 0uLL;
+    char name[] = "xdg-open";
+    return linux_start(name, what, len, what[0] == '/' || linux_begins(what, len, "https://") || linux_begins(what, len, "http://") || linux_begins(what, len, "mailto:"));
+}
+
+// Gives one of Firefox's own pages (about:...), which no other program knows, to Firefox. As above.
+uint64_t blood_linux_open_in_firefox(const uint8_t *what, uint64_t len) {
+    if (!what || len == 0uLL || len >= 256uLL || memchr(what, 0, (size_t)len)) return 0uLL;
+    char name[] = "firefox";
+    return linux_start(name, what, len, linux_begins(what, len, "about:"));
 }
 
 // Shell.remember_frame("main") names the window to activate. Keep the

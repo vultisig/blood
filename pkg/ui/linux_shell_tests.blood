@@ -818,8 +818,9 @@ test "Linux desktop openers reserve, recover and reap every child" {
 static _Atomic int launched, waited, failures, complete, interrupt, vanished;
 static pthread_barrier_t mocked_start, mocked_release;
 static int mock_spawn(pid_t *pid, const char *file, const posix_spawn_file_actions_t *fa, const posix_spawnattr_t *at, char *const argv[], char *const env[]) {
-    assert(fa && at && env && !strcmp(file, "xdg-open") && !strcmp(argv[0], file));
-    assert(!strcmp(argv[1], "/synthetic/one file") && !argv[2]);
+    bool page = !strcmp(file, "firefox");
+    assert(fa && at && env && (page || !strcmp(file, "xdg-open")) && !strcmp(argv[0], file));
+    assert(!strcmp(argv[1], page ? "about:synthetic" : "/synthetic/one file") && !argv[2]);
     int n = atomic_fetch_add(&launched, 1);
     if (failures) return ENOENT;
     if (n < 16) { pthread_barrier_wait(&mocked_start); pthread_barrier_wait(&mocked_release); }
@@ -851,6 +852,9 @@ int main(void) {
     alarm(30);
     assert(!blood_linux_open_with_desktop((const uint8_t *)"-bad", 4));
     assert(!blood_linux_open_with_desktop((const uint8_t *)"file:/bad", 9));
+    assert(!blood_linux_open_with_desktop((const uint8_t *)"about:bad", 9));
+    assert(!blood_linux_open_in_firefox((const uint8_t *)"-bad", 4) && !blood_linux_open_in_firefox((const uint8_t *)"abou", 4));
+    assert(!blood_linux_open_in_firefox((const uint8_t *)"https://bad", 11) && !blood_linux_open_in_firefox((const uint8_t *)"about:a\0b", 9));
     assert(launched == 0);
     assert(!pthread_barrier_init(&mocked_start, NULL, 17));
     assert(!pthread_barrier_init(&mocked_release, NULL, 17));
@@ -877,6 +881,12 @@ int main(void) {
     assert(waited == 1);
     failures = 0;
     assert(launch() && launched == 84 && g_openers_cap == 64);
+    interrupt = 1;
+    assert(blood_linux_open_in_firefox((const uint8_t *)"about:synthetic", 15) == 1 && launched == 85);
+    interrupt = 0;
+    vanished = 1;
+    assert(launch() && launched == 86);
+    vanished = 0;
     assert(waited == 1);
     // No more requests. The regular window poll reaps the last child.
     static LinuxShell off = { .kind = UI_SURFACE_HEADLESS, .mu = PTHREAD_MUTEX_INITIALIZER };
