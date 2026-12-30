@@ -632,7 +632,7 @@ test "C_RT_SIGS single table derives unique symbols, exact ASCII first-byte mask
     assert all_b64.len() == 6068
     assert rt_decl_fingerprint(all_b64) == 1107110912
     assert all_b32.len() == 6068
-    assert rt_decl_fingerprint(all_b32) == 558589031
+    assert rt_decl_fingerprint(all_b32) == 4152476506
     for b in 0..256 { assert c_rt_first_byte_ok(b.to_u8()) == firsts[b] }
     for miss in [
         "", "!", "A", "WaitOnAddres", "WaitOnAddresse", "_NSGetEnviron0", "__error0",
@@ -972,6 +972,12 @@ test "C_RT_SIG_SPECS is unified, sorted, and resolves exact B32 differences with
         "calloc", "malloc", "memchr", "memcmp", "memcpy", "memmove", "memset",
         "posix_memalign", "read", "realloc", "snprintf", "strlen", "write",
     ]
+    // Since `arm64_32`: the system's memory, loader, wait and thread calls narrow too.
+    for extra in [
+        "dlopen", "dlsym", "madvise", "mmap", "mprotect", "munmap", "os_sync_wait_on_address",
+        "os_sync_wake_by_address_all", "os_sync_wake_by_address_any", "pthread_attr_setstacksize", "sysconf",
+    ] { want_b32.push(extra.clone()) }
+    want_b32.sort()
     let diff_syms: Vec<str> = []
     for i in 0..C_RT_SIG_SPECS.len {
         let spec = C_RT_SIG_SPECS[i]

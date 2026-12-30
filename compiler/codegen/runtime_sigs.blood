@@ -47,11 +47,12 @@ priv fn rt_c_attr(sym: str, ret: RtCTy, move params: Vec<RtCTy>, attrs: RtCAttrs
 
 /// Canonical runtime C prototypes (single source of truth for libc & Blood C runtime imports),
 /// kept strictly sorted in byte order by `sym` for O(log N) binary search.
-/// Only the 13 symbols whose declarations differ by width (`c_b32_narrow` minus `free`, which is
-/// `void(ptr)` on both widths) use `RtCTy.Size` / `RtCTy.AddrPtr` so B64 and
-/// B32 declarations stay byte-identical across all existing targets; other `i64` slots (e.g.
-/// `pread`, `mmap`, `sysconf`, `getauxval`) remain `RtCTy.I64` until a follow-up aligns them with
-/// `TargetProfile` / `c_b32_narrow`.
+/// Only the symbols whose declarations differ by width (`c_b32_narrow` minus `free`, which is
+/// `void(ptr)` on both widths) use `RtCTy.Size` / `RtCTy.AddrPtr`, so B64 declarations stay
+/// byte-identical: the 13 of the C memory and string calls, and since `arm64_32` the system's
+/// memory, loader, wait and thread calls (`mmap`, `munmap`, `mprotect`, `madvise`, `dlopen`,
+/// `dlsym`, `os_sync_*`, `pthread_attr_setstacksize`, `sysconf`). Other `i64` slots (e.g. `pread`,
+/// `getauxval`) remain `RtCTy.I64`: no 32-bit target binds them.
 /// A symbol `std.os.Libc` binds in two forms (a `str` and a `std.ffi.CStr` path) needs its row
 /// here: the forms lower to different `extern_declaration`s, and one shard cannot declare a symbol
 /// twice.
@@ -106,8 +107,8 @@ priv const C_RT_SIG_SPECS: [RtCSigSpec; 123] = [
     rt_c("clock_gettime", RtCTy.I32, [RtCTy.I32, RtCTy.Ptr]),
     rt_c("clock_gettime_nsec_np", RtCTy.I64, [RtCTy.I32]),
     rt_c("close", RtCTy.I32, [RtCTy.I32]),
-    rt_c("dlopen", RtCTy.I64, [RtCTy.PtrNoCapReadOnly, RtCTy.I32]),
-    rt_c("dlsym", RtCTy.I64, [RtCTy.I64, RtCTy.PtrNoCapReadOnly]),
+    rt_c("dlopen", RtCTy.AddrPtr, [RtCTy.PtrNoCapReadOnly, RtCTy.I32]),
+    rt_c("dlsym", RtCTy.AddrPtr, [RtCTy.Size, RtCTy.PtrNoCapReadOnly]),
     rt_c("dprintf", RtCTy.I32, [RtCTy.I32, RtCTy.PtrNoCapReadOnly, RtCTy.VarArgs]),
     rt_c("dup2", RtCTy.I32, [RtCTy.I32, RtCTy.I32]),
     rt_c("fclose", RtCTy.I32, [RtCTy.Ptr]),
@@ -126,7 +127,7 @@ priv const C_RT_SIG_SPECS: [RtCSigSpec; 123] = [
     rt_c("kill", RtCTy.I32, [RtCTy.I32, RtCTy.I32]),
     rt_c("kqueue", RtCTy.I32, []),
     rt_c_attr("longjmp", RtCTy.Void, [RtCTy.Ptr, RtCTy.I32], .NoReturn),
-    rt_c("madvise", RtCTy.I32, [RtCTy.I64, RtCTy.I64, RtCTy.I32]),
+    rt_c("madvise", RtCTy.I32, [RtCTy.AddrPtr, RtCTy.Size, RtCTy.I32]),
     rt_c("malloc", RtCTy.NoAliasPtr, [RtCTy.Size]),
     rt_c_attr("memchr", RtCTy.Ptr, [RtCTy.PtrReadOnly, RtCTy.I32, RtCTy.Size], .ReadOnly),
     rt_c_attr("memcmp", .I32, [.PtrNoCapReadOnly, .PtrNoCapReadOnly, .Size], .ReadOnly),
@@ -134,20 +135,20 @@ priv const C_RT_SIG_SPECS: [RtCSigSpec; 123] = [
     rt_c("memmove", RtCTy.Ptr, [RtCTy.Ptr, RtCTy.PtrNoCapReadOnly, RtCTy.Size]),
     rt_c("memset", RtCTy.Ptr, [RtCTy.Ptr, RtCTy.I32, RtCTy.Size]),
     rt_c("mkdir", RtCTy.I32, [RtCTy.PtrNoCapReadOnly, RtCTy.I32]),
-    rt_c("mmap", RtCTy.I64, [RtCTy.I64, RtCTy.I64, RtCTy.I32, RtCTy.I32, RtCTy.I32, RtCTy.I64]),
-    rt_c("mprotect", RtCTy.I32, [RtCTy.I64, RtCTy.I64, RtCTy.I32]),
-    rt_c("munmap", RtCTy.I32, [RtCTy.I64, RtCTy.I64]),
+    rt_c("mmap", RtCTy.AddrPtr, [RtCTy.AddrPtr, RtCTy.Size, RtCTy.I32, RtCTy.I32, RtCTy.I32, RtCTy.I64]),
+    rt_c("mprotect", RtCTy.I32, [RtCTy.AddrPtr, RtCTy.Size, RtCTy.I32]),
+    rt_c("munmap", RtCTy.I32, [RtCTy.AddrPtr, RtCTy.Size]),
     rt_c("open", RtCTy.I32, [RtCTy.PtrNoCapReadOnly, RtCTy.I32, RtCTy.VarArgs]),
-    rt_c("os_sync_wait_on_address", .I32, [.Ptr, .I64, .I64, .I32]),
-    rt_c("os_sync_wake_by_address_all", .I32, [.Ptr, .I64, .I32]),
-    rt_c("os_sync_wake_by_address_any", .I32, [.Ptr, .I64, .I32]),
+    rt_c("os_sync_wait_on_address", .I32, [.Ptr, .I64, .Size, .I32]),
+    rt_c("os_sync_wake_by_address_all", .I32, [.Ptr, .Size, .I32]),
+    rt_c("os_sync_wake_by_address_any", .I32, [.Ptr, .Size, .I32]),
     rt_c("pipe", RtCTy.I32, [RtCTy.Ptr]),
     rt_c("posix_memalign", RtCTy.I32, [RtCTy.Ptr, RtCTy.Size, RtCTy.Size]),
     rt_c("pread", RtCTy.I64, [RtCTy.I32, RtCTy.Ptr, RtCTy.I64, RtCTy.I64]),
     rt_c("printf", RtCTy.I32, [RtCTy.PtrNoCapReadOnly, RtCTy.VarArgs]),
     rt_c("pthread_attr_destroy", RtCTy.I32, [RtCTy.Ptr]),
     rt_c("pthread_attr_init", RtCTy.I32, [RtCTy.Ptr]),
-    rt_c("pthread_attr_setstacksize", RtCTy.I32, [RtCTy.Ptr, RtCTy.I64]),
+    rt_c("pthread_attr_setstacksize", RtCTy.I32, [RtCTy.Ptr, RtCTy.Size]),
     rt_c("pthread_create", RtCTy.I32, [RtCTy.Ptr, RtCTy.Ptr, RtCTy.Ptr, RtCTy.Ptr]),
     rt_c("pthread_detach", RtCTy.I32, [RtCTy.Ptr]),
     rt_c("pthread_join", RtCTy.I32, [RtCTy.Ptr, RtCTy.Ptr]),
@@ -172,7 +173,7 @@ priv const C_RT_SIG_SPECS: [RtCSigSpec; 123] = [
     rt_c("strtoll", RtCTy.I64, [RtCTy.Ptr, RtCTy.Ptr, RtCTy.I32]),
     rt_c("strtoull", RtCTy.I64, [RtCTy.Ptr, RtCTy.Ptr, RtCTy.I32]),
     rt_c("syscall", RtCTy.I64, [RtCTy.I64, RtCTy.VarArgs]),
-    rt_c("sysconf", RtCTy.I64, [RtCTy.I32]),
+    rt_c("sysconf", RtCTy.Size, [RtCTy.I32]),
     rt_c("tcgetattr", RtCTy.I32, [RtCTy.I32, RtCTy.Ptr]),
     rt_c("tcsetattr", RtCTy.I32, [RtCTy.I32, RtCTy.I32, RtCTy.Ptr]),
     rt_c("unlink", RtCTy.I32, [RtCTy.PtrNoCapReadOnly]),

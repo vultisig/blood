@@ -400,6 +400,29 @@ pub fn c_b32_narrow(symbol: str, n: u64) -> Option<CB32Narrow> {
     if symbol == "memset" && n == 3 { return c_b32([0], [1], [2], [], .Some(CB32Word.Ptr)) }
     if symbol == "strlen" && n == 1 { return c_b32([0], [], [], [], .Some(CB32Word.Size)) }
     if symbol == "snprintf" && n >= 3 { return c_b32([0, 2], [], [1], [], .None) }
+    // The system's memory and loader calls, for a 32-bit target that has them (Apple's `arm64_32`;
+    // WebAssembly binds none of them). `off_t` stays 64 bits wide.
+    if symbol == "mmap" && n == 6 { return c_b32([0], [], [1], [], .Some(CB32Word.Ptr)) }
+    if symbol == "munmap" && n == 2 { return c_b32([0], [], [1], [], .None) }
+    if (symbol == "mprotect" || symbol == "madvise") && n == 3 { return c_b32([0], [], [1], [], .None) }
+    // `RTLD_DEFAULT` is `(void *)-2`, which std writes as a 64-bit number: the handle is cut to its
+    // low word, never checked as an address.
+    if symbol == "dlsym" && n == 2 { return c_b32([], [0], [], [], .Some(CB32Word.Ptr)) }
+    if symbol == "dlopen" && n == 2 { return c_b32([], [], [], [], .Some(CB32Word.Ptr)) }
+    if symbol == "dlerror" && n == 0 { return c_b32([], [], [], [], .Some(CB32Word.Ptr)) }
+    // `pthread_key_t` is `unsigned long`.
+    if symbol == "pthread_setspecific" && n == 2 { return c_b32([], [0], [], [], .None) }
+    // Darwin's waits: the address is a pointer and the size a `size_t`; the value compared and the
+    // timeout stay 64 bits wide.
+    if symbol == "os_sync_wait_on_address" && n == 4 { return c_b32([0], [], [2], [], .None) }
+    if (symbol == "os_sync_wake_by_address_any" || symbol == "os_sync_wake_by_address_all") && n == 3 { return c_b32([0], [], [1], [], .None) }
+    if symbol == "os_sync_wait_on_address_with_timeout" && n == 6 { return c_b32([0], [], [2], [], .None) }
+    // Threads and the system's facts: `pthread_t` is a pointer, `long` and `size_t` are one word.
+    if symbol == "pthread_self" && n == 0 { return c_b32([], [], [], [], .Some(CB32Word.Ptr)) }
+    if symbol == "sysconf" && n == 1 { return c_b32([], [], [], [], .Some(CB32Word.Size)) }
+    if (symbol == "pthread_attr_setstacksize" || symbol == "pthread_attr_setguardsize") && n == 2 { return c_b32([], [], [1], [], .None) }
+    if symbol == "sysctlbyname" && n == 5 { return c_b32([3], [], [4], [], .None) }
+    if symbol == "sysctl" && n == 6 { return c_b32([2, 4], [], [5], [], .None) }
     .None
 }
 
