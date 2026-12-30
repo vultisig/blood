@@ -71,21 +71,21 @@ test "a library @export or @c_fn arms its own trap boundary under an outer one, 
         assert !w.contains("%dial") && w.contains("br label %guard_arm\nguard_arm:\n  call void @__blood_trap_guard_reset()\n") && w.contains("%sj = call i32 @_setjmp(ptr %jmp)")
         assert w.contains("%jp_in = load ptr, ptr %jp_ptr, align 8\n  store volatile ptr %jp_in, ptr %jp_save, align 8\n")
         assert w.contains("trap_exit:\n  %jp_tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_back = load volatile ptr, ptr %jp_save, align 8\n  store ptr %jp_back, ptr %jp_tp, align 8\n")
-        assert w.contains("%uw_save = alloca i64, align 8\n") && w.contains("store i64 %uwr_nv_t, ptr %uwr_p_t, align 8\n  ret i64 zeroinitializer")
+        assert w.contains("%uw_save = alloca i64, align 8\n") && w.contains("store i64 %uwr_nv_t, ptr %uwr_p_t, align 8\n  call void @__blood_export_regs_clear()\n  ret i64 zeroinitializer")
         assert w.contains("disarm:\n  store ptr %jp_in, ptr %jp_ptr, align 8\n  br label %leave") && !w.contains("store ptr null, ptr %jp_ptr")
         // Cleared on entry (a call after a refused one) and on the normal exit (a recovered inner refusal).
         assert std.text.count(w, "call void @__blood_trap_guard_reset()") == 2
     }
-    assert w_leaf_trap.contains("leave:\n  call void @__blood_trap_guard_reset()\n  ret i64 ")
-    assert w_outer.contains("leave:\n  call void @__blood_export_leave(ptr %xframe)\n  call void @__blood_trap_guard_reset()\n") && w_outer.contains("cs_rs_done_n:\n  ret i64 ")
+    assert w_leaf_trap.contains("leave:\n  call void @__blood_trap_guard_reset()\n  call void @__blood_export_regs_clear()\n  ret i64 ")
+    assert w_outer.contains("leave:\n  call void @__blood_export_leave(ptr %xframe)\n  call void @__blood_trap_guard_reset()\n") && w_outer.contains("cs_rs_done_n:\n  call void @__blood_export_regs_clear()\n  ret i64 ")
     // A provably trap-free pure leaf drops `_setjmp`, `@__blood_export_jmp`, and `TLS_MASK_DEPTH`,
     // keeping a single `@__blood_trap_guard_reset()` call so a prior trap record is still cleared.
     for mark in ["setjmp", "@__blood_export_jmp", "%jmp", "@__blood_rt_tls", "guard_arm", "trap_exit", "@__blood_arena_scratch_reset"] {
         assert !w_leaf.contains(mark)
     }
     assert std.text.count(w_leaf, "call void @__blood_trap_guard_reset()") == 1
-    assert w_leaf.contains("call void @__blood_trap_guard_reset()\n  ret i64 ")
-    assert e_leaf.traps.sites.len() == 1 && e_leaf.traps.sites[0].key == "@__blood_trap_guard_reset"
+    assert w_leaf.contains("call void @__blood_trap_guard_reset()\n  call void @__blood_export_regs_clear()\n  ret i64 ")
+    assert e_leaf.traps.sites.len() == 2 && e_leaf.traps.sites[0].key == "@__blood_export_regs_clear" && e_leaf.traps.sites[1].key == "@__blood_trap_guard_reset"
     // A `--dylib` or `--export-rt` entry borrows the host's firewall and arms nothing.
     for mode in [RtMode.Shared, RtMode.HostExport] {
         let memo_m = emit_memo(m)
@@ -109,6 +109,7 @@ test "a library @export or @c_fn arms its own trap boundary under an outer one, 
         write_thread_arena_attach(mut mod_ir, "internal ", target)
         write_thread_arena_dtor(mut mod_ir, "internal ", target, .None)
         write_trap_guard_reset(mut mod_ir, "internal ")
+        write_export_regs_clear(mut mod_ir, "internal ", target)
         write_arena_scratch_reset(mut mod_ir, "internal ", Option<UnitSym>.None)
         write_arena_foreign_exit(mut mod_ir, "internal ", 8, target)
         write_embed_api(mut mod_ir, target, .None)
@@ -148,7 +149,7 @@ test "a signal_safe @c_fn wrapper is a bare call in every RtMode, and C runs it 
     m.functions = [BirFunctionEntry { def: 0, function: safe.clone() }]
     let host = cdylib_host_posix_target()
     let target: LlvmTarget = if host is .Some((_, t)) { t } else { LlvmTarget.X86_64Linux }
-    let unsafe_marks = ["_setjmp", "@__blood_export_jmp", "@__blood_export_frame", "@__blood_export_enter", "@__blood_export_leave", "@__blood_trap_guard_reset", "threadlocal.address", "@__blood_tls_addr_", "@__blood_arena_restore", "%xframe"]
+    let unsafe_marks = ["_setjmp", "@__blood_export_jmp", "@__blood_export_frame", "@__blood_export_enter", "@__blood_export_leave", "@__blood_trap_guard_reset", "@__blood_export_regs_clear", "threadlocal.address", "@__blood_tls_addr_", "@__blood_arena_restore", "%xframe"]
     let safe_ir = ""
     for mode in [RtMode.Program, RtMode.Library, RtMode.HostExport, RtMode.Shared, RtMode.Resident] {
         let memo = emit_memo(m)
@@ -1116,7 +1117,7 @@ test "cdylib trap-free pure-leaf @export elides setjmp only when wrapper and tra
     for tgt in [LlvmTarget.X86_64Linux, LlvmTarget.Aarch64MacOs, LlvmTarget.X86_64Windows, LlvmTarget.Aarch64Windows] {
         let (ws, sites) = tf_emit_lib(m, f_safe, [], tgt, "tf_safe", StepCount.Off, false)?
         assert !ws.contains("setjmp") && !ws.contains("@__blood_export_jmp") && std.text.count(ws, "call void @__blood_trap_guard_reset()") == 1
-        assert sites.len() == 1 && sites[0].key == "@__blood_trap_guard_reset"
+        assert sites.len() == 2 && sites[0].key == "@__blood_export_regs_clear" && sites[1].key == "@__blood_trap_guard_reset"
     }
     let (w_hs, _) = tf_emit_lib(m, f_call_h, [UnitLeaf { sym: "@h_safe", function: h_safe.clone() }], LlvmTarget.X86_64Linux, "tf_call_h", StepCount.Off, false)?
     assert !w_hs.contains("setjmp") && std.text.count(w_hs, "call void @__blood_trap_guard_reset()") == 1

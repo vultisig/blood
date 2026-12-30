@@ -1,0 +1,85 @@
+/// `@__blood_export_regs_clear` ([[write_export_regs_clear]]): the registers an embedded library's entry
+/// hands back to C hold nothing the entry worked with.
+namespace compiler;
+
+/// A module of that one function.
+fn regs_clear_module(triple: str, target: LlvmTarget) -> str {
+    let ir: str = "target triple = \"$triple\"\n"
+    write_export_regs_clear(mut ir, "", target)
+    ir.push("attributes #0 = { nounwind \"frame-pointer\"=\"non-leaf\" }\n")
+    ir
+}
+
+/// Every register an arm64 function may destroy, by name in the machine code: `x0` to `x17`, `v0` to
+/// `v7` and `v16` to `v31` whole, the upper halves of `v8` to `v15`.
+test "the runtime zeroes each register an arm64 call may destroy" {
+    provide { std.os.Libc } {
+        let cc: str = ir_judge_any_cc()
+        std.r#test.assert_msg(cc.len() > 0u64, "no clang to judge emitted IR with")
+        let dir = std.os.temp_dir("/tmp", "blood-regs-arm64")?
+        defer { std.os.remove_all(dir) ?? () }
+        for row in [("aarch64-unknown-linux-gnu", LlvmTarget.Aarch64Linux), ("aarch64-unknown-linux-android31", LlvmTarget.Aarch64Android), ("aarch64-apple-darwin", LlvmTarget.Aarch64MacOs)] {
+            let (triple, target): (str, LlvmTarget) = row
+            shard_test_write("$dir/m.ll", regs_clear_module(triple, target))?
+            let asm = scrub_test_asm(cc, triple, dir)?
+            for r in 0u64..18u64 { std.r#test.assert_msg(asm.contains("mov\tx$r, #0"), "$triple leaves x$r:\n$asm") }
+            for r in 0u64..32u64 {
+                let want = if r >= 8 && r < 16 { "mov\tv$r.d[1], xzr" } else { "movi\tv$r.2d, #0" }
+                std.r#test.assert_msg(asm.contains(want) || asm.contains(std.text.replace(std.text.replace(want, "mov\tv$r.d", "mov.d\tv$r"), "movi\tv$r.2d", "movi.2d\tv$r")), "$triple leaves v$r:\n$asm")
+            }
+        }
+    }
+}
+
+/// The run, on x86-64 Linux: every register a call may destroy is filled, at the widest the CPU has
+/// (`zmm` and the masks, `ymm`, or `xmm`), the runtime's function is called, and each is stored
+/// and must be zero. Without the call each holds the pattern, or the test proves nothing.
+test "no register holds a secret after the runtime cleared them" {
+    provide { std.os.Libc } {
+        let cc: str = ir_judge_any_cc()
+        std.r#test.assert_msg(cc.len() > 0u64, "no clang to judge emitted IR with")
+        if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return }
+        let gprs = ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"]
+        // go(out, level, clear): `rbx` keeps `out`, `r12` the level.
+        let s: str = ".text\n.globl go\ngo:\n push %rbx\n push %r12\n push %r13\n mov %rdi,%rbx\n mov %rsi,%r12\n mov %rdx,%r13\n movabs $$0x5ec7e75ec7e75ec7,%rax\n"
+        s.push(" cmp $$2,%r12\n je 2f\n cmp $$1,%r12\n je 3f\n")
+        for r in 0u64..16u64 { s.push(" movq %rax,%xmm$r\n punpcklqdq %xmm$r,%xmm$r\n") }
+        s.push(" jmp 4f\n2:\n")
+        for r in 0u64..32u64 { s.push(" vpbroadcastq %rax,%zmm$r\n") }
+        for r in 0u64..8u64 { s.push(" kmovw %eax,%k$r\n") }
+        s.push(" jmp 4f\n3:\n vmovq %rax,%xmm0\n vpbroadcastq %xmm0,%ymm0\n")
+        for r in 1u64..16u64 { s.push(" vmovdqa %ymm0,%ymm$r\n") }
+        s.push("4:\n")
+        for i in 1..gprs.len() { s.push(" mov %rax,%${gprs[i]}\n") }
+        s.push(" test %r13,%r13\n jz 5f\n call __blood_export_regs_clear\n5:\n")
+        for i in 0..gprs.len() { s.push(" mov %${gprs[i]},${i * 8}(%rbx)\n") }
+        s.push(" cmp $$2,%r12\n je 6f\n cmp $$1,%r12\n je 7f\n")
+        for r in 0u64..16u64 { s.push(" movdqu %xmm$r,${128 + r * 64}(%rbx)\n") }
+        s.push(" jmp 8f\n6:\n")
+        for r in 0u64..32u64 { s.push(" vmovdqu64 %zmm$r,${128 + r * 64}(%rbx)\n") }
+        for r in 0u64..8u64 { s.push(" kmovw %k$r,${2176 + r * 2}(%rbx)\n") }
+        s.push(" vzeroupper\n jmp 8f\n7:\n")
+        for r in 0u64..16u64 { s.push(" vmovdqu %ymm$r,${128 + r * 64}(%rbx)\n") }
+        s.push(" vzeroupper\n8: pop %r13\n pop %r12\n pop %rbx\n ret\n.section .note.GNU-stack,\"\",@progbits\n")
+        let c_src: str = "#include <stdint.h>\n#include <string.h>\nvoid go(uint8_t *out, long level, long clear);\nstatic uint8_t r[4096];\n"
+        c_src.push("static int full(int o, int n) { int k = 0; for (int i = 0; i < n; i++) k += r[o + i] != 0; return k; }\n")
+        c_src.push("int main(void) {\n  int top = __builtin_cpu_supports(\"avx512f\") ? 2 : __builtin_cpu_supports(\"avx2\") ? 1 : 0;\n")
+        c_src.push("  for (int l = 0; l <= top; l++) {\n    int regs = l == 2 ? 32 : 16, wide = 16 << l;\n")
+        c_src.push("    memset(r, 0, sizeof r); go(r, l, 0);\n    if (full(0, 72) != 72 || (l == 2 && full(2176, 16) != 16)) return 12;\n    for (int v = 0; v < regs; v++) if (full(128 + 64 * v, wide) != wide) return 12;\n")
+        c_src.push("    memset(r, 0, sizeof r); go(r, l, 1);\n    if (full(0, 72)) return 14;\n    if (full(128, sizeof r - 128)) return 15 + l;\n  }\n  return 0;\n}\n")
+        let dir = std.os.temp_dir("/tmp", "blood-regs-x64")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/m.ll", regs_clear_module("x86_64-unknown-linux-gnu", LlvmTarget.X86_64Linux))?
+        shard_test_write("$dir/go.S", s)?
+        shard_test_write("$dir/d.c", c_src)?
+        for opt in ["-O0", "-O2"] {
+            let cmd = std.sys.command(cc)
+            for a in [opt.clone(), "-Wno-override-module", "$dir/m.ll", "$dir/go.S", "$dir/d.c", "-o", "$dir/run"] { std.sys.arg(mut cmd, a) }
+            let built = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+            std.r#test.assert_msg(built.status is std.sys.Exit.Code { code: 0 }, built.stderr)
+            let ran = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/run"))? }
+            let code: i64 = if ran.status is std.sys.Exit.Code { code: c } { c.to_i64() } else { -1i64 }
+            std.r#test.assert_msg(code == 0i64, "$opt: $code (12 = nothing to find without the call; 14 = a general register, 15 = xmm, 16 = ymm, 17 = zmm or a mask left)")
+        }
+    }
+}
