@@ -1389,6 +1389,59 @@ test "a narrowed mmap result keeps MAP_FAILED all ones in 64 bits" {
     }
 }
 
+/// `long syscall(long nr, ...)` on 32-bit ARM: the number and every 64-bit word behind the dots
+/// go as one 32-bit word each (a 64-bit one would take two registers and shift the rest), through
+/// the runtime's stand-in, and the answer widens back signed.
+test "android-armv7 passes syscall's numbers and addresses as words, also behind the dots" {
+    provide { std.os.Libc } {
+        let m = empty_module()
+        m.refs = [tcallee(0x8751u64)]
+        m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.I32), ty_scalar(BirScalar.I64)]
+        let sig = CSignature {
+            symbol: "syscall", kind: FfiKind.Plain,
+            params: [CParam.Int { scalar: BirScalar.I64 }, CParam.Int { scalar: BirScalar.U64 }, CParam.Int { scalar: BirScalar.I32 }, CParam.Int { scalar: BirScalar.U64 }],
+            ret: CRet.Int { scalar: BirScalar.I64 }, errno: false, variadic_from: Option.Some(1u8), callbacks: [],
+        }
+        let f = ir_probe_fn(
+            0,
+            [
+                BirParam { name: "n", slot: 0, ty: 1, convention: ParamConvention.Move },
+                BirParam { name: "k", slot: 1, ty: 2, convention: ParamConvention.Move },
+                BirParam { name: "o", slot: 2, ty: 3, convention: ParamConvention.Move },
+            ],
+            [
+                BirSlot { id: 0, name: "n", ty: 1, kind: BirSlotKind.ParamValue },
+                BirSlot { id: 1, name: "k", ty: 2, kind: BirSlotKind.ParamValue },
+                BirSlot { id: 2, name: "o", ty: 3, kind: BirSlotKind.ParamValue },
+            ],
+            3, [1, 2, 3, 3],
+            [
+                ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+                ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+                ir_probe_copy_load(2, BirPlace { root: 2, projections: [] }),
+                ir_probe_inst(BirOp.CCall {
+                    dst: 3, errno: Option.None, sig,
+                    args: [
+                        BirCallArg.ByValue { reg: 2, convention: ParamConvention.Read },
+                        BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read },
+                        BirCallArg.ByValue { reg: 1, convention: ParamConvention.Read },
+                        BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read },
+                    ],
+                }),
+            ],
+            3,
+        )
+        m.functions.push(BirFunctionEntry { def: 0, function: f })
+        let w = BirWire { target: "armv7-unknown-linux-androideabi31", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+        let u_ir = emit_fn_unit(ir_probe_unit(w, [])?)?
+        assert u_ir.contains("declare i32 @__blood_a32_syscall(i32, ...)")
+        assert u_ir.contains("call i32 (i32, ...) @__blood_a32_syscall(i32 %csz_a0_")
+        assert u_ir.contains("trunc i64 ") && u_ir.contains("i32 %csz_v1_") && u_ir.contains("i32 %csz_v3_")
+        assert !u_ir.contains("@__blood_a32_syscall(i64") && !u_ir.contains(", i64 %")
+        assert u_ir.contains("sext i32 %cszr_")
+    }
+}
+
 /// WASI libc's `read` and `write` take a 32-bit `size_t` and answer a 32-bit `ssize_t`. A unit
 /// that declares them 64-bit, or the runtime's own stderr helper that calls them that way, is a
 /// second signature for one import: clang lowers the disagreement to a `_bitcast_invalid` stub

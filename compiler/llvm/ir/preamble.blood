@@ -424,12 +424,17 @@ pub fn c_b32_narrow(symbol: str, n: u64) -> Option<CB32Narrow> {
     if (symbol == "pthread_attr_setstacksize" || symbol == "pthread_attr_setguardsize") && n == 2 { return c_b32([], [], [1], [], .None) }
     if symbol == "sysctlbyname" && n == 5 { return c_b32([3], [], [4], [], .None) }
     if symbol == "sysctl" && n == 6 { return c_b32([2, 4], [], [5], [], .None) }
+    // Bionic's and glibc's 32-bit forms: `unsigned long getauxval(unsigned long)`, a `size_t` and
+    // a pointer for `sched_getaffinity`, a `long` for `pthread_t`, and a path std holds as an address.
+    if symbol == "getauxval" && n == 1 { return c_b32([], [0], [], [], .Some(CB32Word.Size)) }
+    if symbol == "sched_getaffinity" && n == 3 { return c_b32([2], [], [1], [], .None) }
+    if symbol == "pthread_getcpuclockid" && n == 2 { return c_b32([], [0], [], [], .None) }
+    if symbol == "open" && n >= 2 { return c_b32([0], [], [], [], .None) }
     // `long syscall(long nr, ...)`: the number, every number or address after it and the answer
     // are one word each. A 64-bit operand would take two registers and shift the ones behind it.
-    if symbol == "syscall" && n >= 1 {
-        let all: Vec<u64> = []
-        for i in 0..n { all.push(i) }
-        return c_b32([], all, [], [], .Some(CB32Word.Size))
+    if (symbol == "syscall" || symbol == "__blood_a32_syscall") && n >= 1 {
+        // `n` counts the declared operands and the `...`; the kernel takes at most six after the number.
+        return c_b32([], [0, 1, 2, 3, 4, 5, 6], [], [], .Some(CB32Word.Size))
     }
     .None
 }

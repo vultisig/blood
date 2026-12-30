@@ -794,6 +794,17 @@ priv fn c_build_callee(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, mut 
             }
         }
     }
+    // The operands behind a `...` have no entry in `s.types`: a 64-bit one the table cuts to a word
+    // (`syscall`'s numbers and addresses) is cut here, or it would take two registers of C's.
+    if b32 is Option.Some(nw) && variadic {
+        for i in (s.types.len() - 1)..s.operands.len() {
+            if s.operands[i].starts_with("i64 ") && c_b32_arg(nw, i) is .Some(CB32Arg.Trunc) {
+                let raw: view str = s.operands[i][4..s.operands[i].len()]
+                emit_ir2(mut out, fe, "  %csz_v~1_~n = trunc i64 ~0 to i32\n", call_id, raw, ir_id("", i))
+                s.operands[i] = "i32 %csz_v${i}_$call_id"
+            }
+        }
+    }
     let ret_word: Option<CB32Word> = match b32 { Option.Some(nw) => c_b32_ret_word(nw, sig), Option.None => Option.None }
     let callee: str = "("
     push_join(mut callee, s.types)

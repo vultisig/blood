@@ -1214,14 +1214,31 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
     }
     let trap_interns_before = e.traps.trap_interns
     let st = export_marshal_params(emit_cx, mut e, sa, pw, mut t)?
-    let (c_ret, c_ret_raw): (str, str) = export_c_ret_sig(m, mut e.memo, target, plan.ret, sa, sret, mut st.c_params)?
+    let (c_ret_sig, c_ret_raw_sig): (str, str) = export_c_ret_sig(m, mut e.memo, target, plan.ret, sa, sret, mut st.c_params)?
+    // The system hands these entries one 32-bit word where std's signature says `u64`: each such
+    // parameter arrives as `i32` and is widened first; a 64-bit answer goes back as its low word.
+    let word_abi: bool = c_fn_system_word(target, syms.c_name)
+    if word_abi {
+        for j in 0..st.c_params.len() {
+            if st.c_params[j] == "i64 %p$j" {
+                st.c_params[j] = "i32 %pw$j"
+                st.body = "  %p$j = zext i32 %pw$j to i64\n${st.body}"
+            }
+        }
+    }
+    let word_ret: bool = word_abi && c_ret_raw_sig == "i64"
+    let c_ret: str = if word_ret { "i32" } else { c_ret_sig }
+    let c_ret_raw: str = if word_ret { "i32" } else { c_ret_raw_sig }
     if abi.caller_site {
         if strip_blame { let _ = intern_anon_fn(mut e.traps, target) }
         st.call_args.push("ptr nonnull $blame_sym"); st.call_args.push("i32 -1")
     }
     let call_mode: ExportCallMode = if eh is ExportEh.None { ExportCallMode.Call } else { ExportCallMode.InvokeEh }
     let ret_ssa = export_emit_call_and_ret(emit_cx, mut e, call_mode, mut t, mut st)?
-    let ret_inst: str = match ret_ssa { Option.Some(v) => "ret $c_ret_raw $v", Option.None => "ret void" }
+    let ret_inst: str = match ret_ssa {
+        Option.Some(v) => if word_ret { "%retw = trunc i64 $v to i32\n  ret i32 %retw" } else { "ret $c_ret_raw $v" },
+        Option.None => "ret void",
+    }
     // Bare runtime hooks stay unframed ([[bare_runtime_export_hook]]); a pool job body gets its
     // own boundary inside `@blood_rt_run_job` ([[write_cdylib_run_job]]).
     if bare_hook is Option.Some(hook) {

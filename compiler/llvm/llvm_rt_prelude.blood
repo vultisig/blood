@@ -20,6 +20,22 @@ pub const RT_IR_CALLED_HOOKS: [str; 4] = [
     RT_HOOK_PREEMPT_POLL,
 ]
 
+/// `@c_fn` hooks of `std/rt` and `std/sys` that the system's C calls with one machine word and
+/// reads one back (`pthread_create`'s start routine, a thread-local key's destructor). std
+/// writes that word as `u64`; on a 32-bit C convention that passes a 64-bit number in two
+/// registers (`CAbi.Aapcs32`) their C entry takes and answers `i32` ([[c_fn_system_word]]).
+pub const RT_SYSTEM_WORD_HOOKS: [str; 5] = [
+    "blood_rt_pool_entry", "blood_rt_thread_entry", "blood_rt_det_entry",
+    "blood_rt_lockdep_tls_dtor", "blood_sys_linux_sig_tls_dtor",
+]
+
+/// Whether `c_name`'s C entry on `target` takes its 64-bit words as 32-bit ones.
+pub fn c_fn_system_word(target: LlvmTarget, c_name: str) -> bool {
+    if !(c_abi(target) is CAbi.Aapcs32) { return false }
+    for h in RT_SYSTEM_WORD_HOOKS { if h == c_name { return true } }
+    false
+}
+
 /// The trap lines, private to the runtime: only its trap handlers print them.
 pub const TRAP_FMT: RtCstr = RtCstr { sym: "@.trap_fmt", text: "blood trap: %s in %.*s (expr %d)\n" }
 pub const TRAP_LOC_FMT: RtCstr = RtCstr { sym: "@.trap_loc_fmt", text: "blood trap: %s in %.*s at %s\n" }

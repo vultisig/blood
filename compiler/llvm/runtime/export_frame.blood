@@ -636,7 +636,7 @@ priv fn write_mutex_unwind(mut out: str, link: str, target: LlvmTarget) {
         // 32-bit ARM: `syscall()` takes words of 32 bits, and `SYS_futex` is 240 there. A 64-bit
         // number among its arguments would take two registers and move every one after it.
         LlvmTarget.Armv7Android => {
-            out.push("declare i32 @syscall(i32, ...) nounwind\n")
+            ensure_rt_decl(mut out, "@syscall", "declare i32 @syscall(i32, ...) nounwind")
             out.push("\ndefine internal void @__blood_futex_wake_all(i64 %a) cold noinline #0 {\nentry:\n  %a32 = trunc i64 %a to i32\n")
             out.push("  %r = call i32 (i32, ...) @syscall(i32 240, i32 %a32, i32 129, i32 2147483647, i32 0, i32 0, i32 0)\n  ret void\n}\n\n")
         }
