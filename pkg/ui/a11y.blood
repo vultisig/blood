@@ -1052,6 +1052,8 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         let is_combined = false
         let rows = Option<(f32, f32)>.None
         let said_role = Option<ui.engine.Role>.None
+        // A range alone makes a slider or a progress bar; what is said of the node goes before that.
+        let range_role = Option<ui.engine.Role>.None
         let said_name = Option<(u32, u32)>.None
         let help = (0u32, 0u32)
         let tag = (0u32, 0u32)
@@ -1103,7 +1105,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 } else if mk.extra == MARK_RANGE || mk.extra == MARK_RANGE_ADJ || mk.extra == MARK_SLIDER {
                     range = sound_range(std.f32.from_bits(mk.aux0), std.f32.from_bits(mk.aux1), std.f32.from_bits(mk.aux2))
                     if mk.extra != MARK_RANGE { actions |= ui.ACT_INCREMENT | ui.ACT_DECREMENT }
-                    if said_role is .None { said_role = .Some(if mk.extra == MARK_RANGE { .Progress } else { .Slider }) }
+                    range_role = .Some(if mk.extra == MARK_RANGE { .Progress } else { .Slider })
                 } else if mk.extra == MARK_ROLE {
                     said_role = declared_role(mk.aux0)
                 } else if mk.extra == MARK_SECURE {
@@ -1232,7 +1234,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         if origins.sp > 0u64 { origins.pop_to(i) }
         let role: Option<ui.engine.Role> = match role_of(k, seat, clickable) {
             .Some(v) => .Some(v),
-            .None => if is_image { .Some(ui.engine.Role.Image) } else if said_role is .Some(r) { .Some(r) } else if !(k is ui.engine.Kind.Scroll) && decl.has_routes && is_input_handler && (k is ui.engine.Kind.Spacer | ui.engine.Kind.Icon) { .Some(ui.engine.Role.Group) } else { .None }
+            .None => if is_image { .Some(ui.engine.Role.Image) } else if said_role is .Some(r) { .Some(r) } else if range_role is .Some(r) { .Some(r) } else if !(k is ui.engine.Kind.Scroll) && decl.has_routes && is_input_handler && (k is ui.engine.Kind.Spacer | ui.engine.Kind.Icon) { .Some(ui.engine.Role.Group) } else { .None }
         }
         // Inside a combined container only what can be acted on stays an element.
         let role: Option<ui.engine.Role> = if in_combined && !is_interactive && !(k is .Scroll | .List { .. }) { .None } else { role }
@@ -1258,7 +1260,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             let final_role: ui.engine.Role = if is_secure { .SecureField } else if field_label is .Some(_) { .TextField }
                 else if secret_label is .Some(_) { .Label }
                 else if said_role is .Some(r) { r } else if is_switch { .Switch } else if is_radio { .RadioButton }
-                else if is_image { .Image } else if is_dialog { .Dialog }
+                else if is_image { .Image } else if range_role is .Some(r) { r } else if is_dialog { .Dialog }
                 else if is_combined && !holds_control(decl, i) && value is .Group { .Label } else { value }
             let (hat, hlen) = put_text(mut a.curr, decl.bytes, help.0, help.1)
             let (tat, tlen) = put_text(mut a.curr, decl.bytes, tag.0, tag.1)
