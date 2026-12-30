@@ -1319,6 +1319,18 @@ static bool test_drops(void) {
         if (FAILED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &hidden, sizeof(hidden)))) hidden = 0u;
     }
     SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    // OLE's drag goes by the pointer and ends by input alone: a machine whose pointer cannot be put there would wait for ever.
+    POINT to = { 40, 30 }, is = { 0 };
+    ClientToScreen(w, &to);
+    bool put = SetCursorPos(to.x, to.y) != 0;
+    (void)GetCursorPos(&is);
+    HWND under = WindowFromPoint(to);
+    if (!put || is.x != to.x || is.y != to.y || under != w) {
+        printf("smoke_shell_win[drops]: put=%d pointer=(%ld,%ld) not (%ld,%ld) window=%d -> not run, no pointer here\n", put, is.x, is.y, to.x, to.y, under == w);
+        blood_ui_close(h);
+        OleUninitialize();
+        return true;
+    }
     uint8_t one = 1u, none = 0u, got[512];
     Dragged before = drag_onto(h, w, true, false, DROPEFFECT_COPY | DROPEFFECT_MOVE);
     bool shut = before.effect == 0u && before.over + before.drops == 0;                              // it has not said that it takes files
