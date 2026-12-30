@@ -239,6 +239,22 @@ priv fn std.rt.uts_arch_word(name: std.os.UtsName) -> u64 {
     else { 0 }
 }
 
+/// Whether a fact holds for the target: `TARGET_FACT_*` of `compiler/codegen/simd_target.blood`,
+/// written as a literal at the call so the compiler folds it before anything else, and `false`
+/// where the compiler does not know the fact.
+priv fn std.rt.target_has(mask: u16) -> bool = @intrinsic("cpu_has")
+
+/// The CPU this program was built for, as a constant: `1` for x86-64, `2` for AArch64. `0` is no
+/// answer (WebAssembly, the VM, or a compiler too old to know): ask the system then.
+///
+/// `uname(2)` names the kernel's CPU. That is another one than the program's where the system
+/// translates programs, as an x86-64 Android does with arm64 libraries.
+priv fn std.rt.target_cpu_word() -> u64 {
+    if std.rt.target_has(0x0100u16) { 1 }
+    else if std.rt.target_has(0x0200u16) { 2 }
+    else { 0 }
+}
+
 /// Queries the host CPU directly from the OS (`GetNativeSystemInfo` on Windows, `uname(2)` on
 /// POSIX) into a stack buffer without consulting `getenv("OS")`, returning `1` (x86_64),
 /// `2` (aarch64), or `0` (unknown/unavailable). Lives in `std.rt` so runtime callers stay
@@ -330,7 +346,13 @@ priv fn std.os.uname_arch_raw() -> Option<std.os.CpuArch> {
 /// on Windows, `getauxval(AT_PLATFORM)` with a `uname(2)` fallback on Linux, and `uname(2)` on
 /// other POSIX hosts. `None` means std has no `CpuArch` shape for this host; a caller that needs a
 /// release artifact refuses instead of falling back to x86_64.
+///
+/// Where the compiler states the CPU the program was built for, that is the answer, with no call:
+/// the records and system call numbers a program uses are its own CPU's, also where the system
+/// translates it (arm64 code on an x86-64 Android). `SYS_futex` does not come this way: it is
+/// resolved by [[std.rt.host_arch_word]] alone.
 pub fn std.os.host_arch_raw() -> Option<std.os.CpuArch> {
+    if cpu_arch_of_word(std.rt.target_cpu_word()) is .Some(arch) { return .Some(arch) }
     cpu_arch_of_word(std.rt.host_arch_word())
 }
 
@@ -358,6 +380,7 @@ pub fn std.os.host_arch() -> Option<std.os.CpuArch> needs { std.sys.Env } {
 /// absent or unrecognized, so every `stat` and `dirent` avoids repeating the probe. A failed or
 /// unrecognized probe (`None`) is not cached, so a transient failure never pins `X86_64` into TLS.
 pub fn std.os.host_cpu() -> std.os.CpuArch {
+    if cpu_arch_of_word(std.rt.target_cpu_word()) is .Some(arch) { return arch }
     if cpu_arch_of_word(std.rt.host_cpu_word()) is .Some(arch) { return arch }
     match std.os.host_arch_raw() {
         Option.Some(arch) => {

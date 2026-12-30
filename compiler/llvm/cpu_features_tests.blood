@@ -614,3 +614,38 @@ test "x86_cpu_features_probe_ir handles synthetic CPUID/XCR0 cases and caches on
         let _ = w32_run_out("$dir/run", [])?
     }
 }
+
+/// What `cpu_has(mask)` became in a body cut for `on`: its constant, or `None` when it still asks
+/// the running CPU.
+priv fn cf_fact(mask: u16, on: LlvmTarget) -> Option<bool> fails { BodyGap } {
+    let wire = cf_const_wire(0x51u64, mask.to_u64())
+    let f = wire.module.functions[0].function.clone()
+    let asks = needs_target_prune(f)
+    prune_target_blocks(mut f, wire.module.types, on, "test")?
+    match f.blocks[0].insts[1].op {
+        BirOp.Const { value: BirLiteral.Bool { value }, .. } => { assert asks; .Some(value) }
+        _ => { assert !asks; .None }
+    }
+}
+
+test "a target fact is a constant of the target, and a CPU feature stays a question" {
+    let rows: Vec<(LlvmTarget, u16)> = [
+        (.X86_64Linux, TARGET_FACT_X86_64), (.X86_64Windows, TARGET_FACT_X86_64), (.X86_64MacOs, TARGET_FACT_X86_64),
+        (.X86_64Android, TARGET_FACT_X86_64),
+        (.Aarch64Linux, TARGET_FACT_AARCH64), (.Aarch64Android, TARGET_FACT_AARCH64), (.Aarch64Windows, TARGET_FACT_AARCH64),
+        (.Aarch64MacOs, TARGET_FACT_AARCH64),
+        (.Aarch64Ios, TARGET_FACT_AARCH64 | TARGET_FACT_APPLE_APP), (.Aarch64IosSimulator, TARGET_FACT_AARCH64 | TARGET_FACT_APPLE_APP),
+        (.Aarch64Watchos, TARGET_FACT_AARCH64 | TARGET_FACT_APPLE_APP), (.Aarch64WatchosSimulator, TARGET_FACT_AARCH64 | TARGET_FACT_APPLE_APP),
+        (.Wasm32Unknown, 0u16), (.Wasm32Wasi, 0u16),
+    ]
+    for (on, facts) in rows {
+        assert target_facts(on) == facts
+        for bit in [TARGET_FACT_X86_64, TARGET_FACT_AARCH64, TARGET_FACT_APPLE_APP] {
+            assert cf_fact(bit, on)? == .Some((facts & bit) != 0u16)
+        }
+        assert cf_fact(TARGET_FACT_AARCH64 | TARGET_FACT_APPLE_APP, on)? == .Some(facts == (TARGET_FACT_AARCH64 | TARGET_FACT_APPLE_APP))
+        for mask in [0u16, TARGET_FEATURE_AVX512_V4, 0x2000u16, TARGET_FEATURE_AVX512_V4 | TARGET_FACT_X86_64] {
+            assert cf_fact(mask, on)? is .None
+        }
+    }
+}

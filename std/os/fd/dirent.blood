@@ -60,7 +60,7 @@ priv fn read_dents_raw_fd(raw_fd: i32, mut buf: [u8], mut seek: std.sys.DirSeek)
                     if std.os.linux() {
                         std.os.getdents64(raw_fd, mut buf)?
                     } else if std.os.target() is .MacOs {
-                        std.os.FdAtSys.getdirentries(raw_fd, mut buf, mut seek)?
+                        darwin_dents(raw_fd, mut buf, mut seek)?
                     } else {
                         fail std.os.Errno { code: std.os.ENOSYS }
                     }

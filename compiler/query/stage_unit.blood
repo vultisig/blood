@@ -367,7 +367,7 @@ priv fn prepare_unit(
                 flags = flags | UNIT_FLAG_PROCESS
             }
             if inst.op is .InterruptTake { .. } { flags = flags | UNIT_FLAG_PROCESS }
-            if inst.op is .TypeSize | .TargetOs | .TargetLinux {
+            if inst.op is .TypeSize | .TargetOs | .TargetLinux | .CpuHas {
                 flags = flags | UNIT_FLAG_TARGET_ABI
                 if inst.op is .TargetOs | .TargetLinux { has_target_os = true }
             }

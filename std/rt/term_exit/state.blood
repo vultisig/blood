@@ -364,6 +364,9 @@ priv fn te_uc_mask_for(target_os: u8, arch: u32) -> (u32, u32) {
 /// to `X86_64`.
 priv fn te_detect_posix_arch() -> (u32, i32) {
     if std.os.target_os() >= 2u8 { return (TE_ARCH_UNKNOWN, std.os.ENOSYS) }
+    let built_for: u64 = target_cpu_word()
+    if built_for == 1u64 { return (TE_ARCH_X86_64, 0i32) }
+    if built_for == 2u64 { return (TE_ARCH_AARCH64, 0i32) }
     let tos: u8 = std.os.target_os()
     let name: std.os.UtsName = std.os.UtsName { bytes: [0u8; 1536] }
     let rc: i32 = provide { std.os.UnameSys } { std.os.UnameSys.uname(mut name) }

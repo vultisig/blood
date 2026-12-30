@@ -1,0 +1,76 @@
+/// `getattrlistbulk` records rewritten to `struct dirent`, from synthetic buffers on every host.
+namespace std;
+
+priv fn bulk_u32(mut out: Vec<u8>, v: u32) {
+    for i in 0..4u32 { out.push(((v >> (8u32 * i)) & 255u32).to_u8()) }
+}
+
+/// One record as the kernel packs it: the head, the entry's error when `err` is some, the name
+/// reference, the type and file id unless there was an error, then the name and its NUL.
+priv fn bulk_record(name: str, objtype: u32, ino: u64, err: Option<u32>) -> Vec<u8> {
+    let failed = err is .Some
+    let fixed: u64 = if failed { 8u64 } else { 20u64 }
+    let start: u64 = 24u64 + (if failed { 4u64 } else { 0u64 }) + fixed
+    let len: u64 = (start + name.len + 1u64 + 3u64) & ~3u64
+    let out: Vec<u8> = []
+    bulk_u32(mut out, len.to_u32())
+    bulk_u32(mut out, 0x8000_0001u32 | (if failed { 0x2000_0000u32 } else { 0x0200_0008u32 }))
+    for _ in 0..4 { bulk_u32(mut out, 0u32) }
+    if err is .Some(code) { bulk_u32(mut out, code) }
+    bulk_u32(mut out, fixed.to_u32())
+    bulk_u32(mut out, (name.len + 1u64).to_u32())
+    if !failed {
+        bulk_u32(mut out, objtype)
+        bulk_u32(mut out, (ino & 0xffff_ffffu64).to_u32())
+        bulk_u32(mut out, (ino >> 32u64).to_u32())
+    }
+    for i in 0..name.len { out.push(name.byte(i)) }
+    while out.len() < len { out.push(0u8) }
+    out
+}
+
+/// The records of `buf[0..n]` as `name:type:ino:reclen` words.
+priv fn dents_text(buf: [u8], n: u64) -> str {
+    let words: Vec<str> = []
+    let at: u64 = 0u64
+    while at < n {
+        let rec = buf[at + 16u64].to_u64() | (buf[at + 17u64].to_u64() << 8)
+        let len = buf[at + 18u64].to_u64() | (buf[at + 19u64].to_u64() << 8)
+        assert rec % 4u64 == 0u64 && buf[at + 21u64 + len] == 0u8
+        let ino: u64 = 0u64
+        for i in 0..8u64 { ino = ino | (buf[at + i].to_u64() << (8u64 * i)) }
+        let name = std.bytes.to_str(buf[at + 21u64..at + 21u64 + len]) catch { _ => "?" }
+        words.push("$name:${buf[at + 20u64]}:$ino:$rec")
+        at += rec
+    }
+    std.text.join(words, " ")
+}
+
+test "bulk records become dirents in place, whatever their names, types and errors" {
+    let long: str = std.text.repeat("n", 765)
+    let all: Vec<u8> = []
+    for r in [
+        bulk_record("a", 1u32, 0x0000_0002_8000_0001u64, .None),
+        bulk_record("abc", 2u32, 7u64, .None),
+        bulk_record("broken", 0u32, 0u64, .Some(5u32)),
+        bulk_record("link", 5u32, 9u64, .None),
+        bulk_record(long, 7u32, 18446744073709551615u64, .None),
+        bulk_record("x", 99u32, 1u64, .None),
+    ] { for b in r { all.push(b) } }
+    let buf: [u8] = all.slice_mut(0u64, all.len())
+    let n = dents_from_bulk(mut buf, 6u64) ?? 0u64
+    assert dents_text(buf, n) == "a:8:10737418241:24 abc:4:7:28 broken:0:0:28 link:10:9:28 $long:1:18446744073709551615:788 x:0:1:24"
+}
+
+test "a bulk record that does not fit is refused, not read past" {
+    let good = bulk_record("name", 1u32, 1u64, .None)
+    for (at, v) in [(0u64, 0u8), (0u64, 255u8), (24u64, 0u8), (24u64, 200u8), (28u64, 0u8), (28u64, 90u8), (28u64, 4u8)] {
+        let bad = good.clone()
+        bad[at] = v
+        let buf: [u8] = bad.slice_mut(0u64, bad.len())
+        assert dents_from_bulk(mut buf, 1u64) is .None
+    }
+    let two = good.clone()
+    let short: [u8] = two.slice_mut(0u64, two.len())
+    assert dents_from_bulk(mut short, 2u64) is .None
+}

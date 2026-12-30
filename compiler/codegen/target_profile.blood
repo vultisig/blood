@@ -1,4 +1,4 @@
-/// Single source of truth for Blood's eighteen machine profiles.
+/// Single source of truth for Blood's nineteen machine profiles.
 ///
 /// `TargetSpec` closes Blood's twenty supported targets, and `TargetSpec.profile` projects every
 /// `TargetProfile` using pure `Copy` enum fields (zero `str` fields, zero heap allocation).
@@ -202,6 +202,7 @@ pub enum LlvmTarget {
     Aarch64Watchos,
     Aarch64WatchosSimulator,
     Aarch64Android,
+    X86_64Android,
 }
 
 /// The instruction set a target's emitted code runs on.
@@ -292,7 +293,7 @@ pub enum Endian {
 /// fieldless enum tags of those widths) in LLVM IR.
 ///
 /// Apple Darwin (every macOS and arm64 app row in `TARGET_PROFILES`), x86-64 System V
-/// (`X86_64Linux`), and WebAssembly (`Wasm32Unknown`, `Wasm32Wasi`) require `signext`/`zeroext`
+/// (`X86_64Linux`, `X86_64Android`), and WebAssembly (`Wasm32Unknown`, `Wasm32Wasi`) require `signext`/`zeroext`
 /// to 32 bits; standard AAPCS64 (`Aarch64Linux`, `Aarch64Android`, `Aarch64Windows`) and Win64
 /// (`X86_64Windows`) leave upper register bits unspecified (`None`). On WebAssembly,
 /// `compiler/llvm/runtime/libc.blood` keeps `signext`/`zeroext` on outgoing values and leaves
@@ -332,8 +333,8 @@ pub struct TargetProfile {
     endian: Endian,
 }
 
-/// All eighteen machine profiles in canonical order, projected from [[TargetSpec.profile]].
-pub const TARGET_PROFILES: [TargetProfile; 18] = [
+/// All nineteen machine profiles in canonical order, projected from [[TargetSpec.profile]].
+pub const TARGET_PROFILES: [TargetProfile; 19] = [
     target_profile(.Aarch64MacOs), target_profile(.X86_64MacOs),
     target_profile(.X86_64Linux), target_profile(.Aarch64Linux),
     target_profile(.X86_64Windows), target_profile(.Aarch64Windows),
@@ -343,6 +344,7 @@ pub const TARGET_PROFILES: [TargetProfile; 18] = [
     target_profile(.Aarch64TvosSimulator), target_profile(.Aarch64Xros),
     target_profile(.Aarch64XrosSimulator), target_profile(.Aarch64Watchos),
     target_profile(.Aarch64WatchosSimulator), target_profile(.Aarch64Android),
+    target_profile(.X86_64Android),
 ]
 
 /// The `TargetProfile` for `t`, projected via [[TargetSpec.profile]] with zero heap allocation.
@@ -372,6 +374,7 @@ priv fn target_names(t: LlvmTarget) -> (str, str) {
         LlvmTarget.Aarch64WatchosSimulator =>
             ("watchos-sim-arm64", "arm64-apple-watchos10.4-simulator"),
         LlvmTarget.Aarch64Android => ("android-arm64", "aarch64-unknown-linux-android28"),
+        LlvmTarget.X86_64Android => ("android-x64", "x86_64-unknown-linux-android28"),
     }
 }
 
@@ -560,19 +563,20 @@ pub enum DarwinTarget { MacOs(NativeArch), App(AppleApp) }
 pub enum WasmEnv { Freestanding, WasiP1 }
 
 /// Closed, valid-by-construction compilation target.
-/// Exact cardinality: 2 macOS + 9 Apple app + 4 Linux + 2 Windows + 1 Android + 2 Wasm32 = 20.
+/// Exact cardinality: 2 macOS + 9 Apple app + 4 Linux + 2 Windows + 2 Android + 2 Wasm32 = 21.
 @derive(std.Eq, std.Ord, std.Show, bind.Pack, Copy)
 pub enum TargetSpec {
     Darwin(DarwinTarget),
     Linux { arch: NativeArch, libc: LinuxLibc },
     Windows(NativeArch),
-    Android,
+    /// Bionic, API 28+: `arm64-v8a` devices, and `x86_64` emulators and Chromebooks.
+    Android(NativeArch),
     Wasm32(WasmEnv),
 }
 
 impl std.Hash for TargetSpec {
     fn hash(s: TargetSpec) -> u64 {
-        // Hash the flat (llvm_target, env) pair so all 20 targets stay distinct.
+        // Hash the flat (llvm_target, env) pair so all 21 targets stay distinct.
         std.Hash.hash((s.llvm_target(), s.env()))
     }
 }
@@ -609,7 +613,8 @@ pub fn TargetSpec.from_llvm(t: LlvmTarget) -> TargetSpec {
         .Aarch64XrosSimulator => TargetSpec.apple_app(.VisionOs(.Simulator)),
         .Aarch64Watchos => TargetSpec.apple_app(.WatchOs(.Device)),
         .Aarch64WatchosSimulator => TargetSpec.apple_app(.WatchOs(.Simulator)),
-        .Aarch64Android => .Android,
+        .Aarch64Android => .Android(.Aarch64),
+        .X86_64Android => .Android(.X86_64),
     }
 }
 
@@ -631,7 +636,8 @@ pub fn TargetSpec.llvm_target(s: TargetSpec) -> LlvmTarget {
         .Linux { arch: .Aarch64, .. } => .Aarch64Linux,
         .Windows(.X86_64) => .X86_64Windows,
         .Windows(.Aarch64) => .Aarch64Windows,
-        .Android => .Aarch64Android,
+        .Android(.Aarch64) => .Aarch64Android,
+        .Android(.X86_64) => .X86_64Android,
         .Wasm32(.Freestanding) => .Wasm32Unknown,
         .Wasm32(.WasiP1) => .Wasm32Wasi,
     }
@@ -640,11 +646,11 @@ pub fn TargetSpec.llvm_target(s: TargetSpec) -> LlvmTarget {
 /// The instruction set `s`'s emitted code runs on.
 pub fn TargetSpec.arch(s: TargetSpec) -> TargetArch {
     match s {
-        .Darwin(.MacOs(a)) | .Linux { arch: a, .. } | .Windows(a) => match a {
+        .Darwin(.MacOs(a)) | .Linux { arch: a, .. } | .Windows(a) | .Android(a) => match a {
             .Aarch64 => .Aarch64,
             .X86_64 => .X86_64,
         },
-        .Darwin(.App) | .Android => .Aarch64,
+        .Darwin(.App) => .Aarch64,
         .Wasm32 => .Wasm32,
     }
 }
@@ -694,7 +700,10 @@ pub fn TargetSpec.default_cpu_flag(s: TargetSpec) -> Option<str> {
             if apple_os_runs_on_mac(apple_app_os(app)) { .Some("-mcpu=apple-m1") } else { .None },
         .Linux { arch: .Aarch64, .. } => .Some("-march=armv8.2-a+dotprod+lse"),
         .Windows(.Aarch64) => .Some("-march=armv8-a+lse+crypto"),
-        .Android => .None,
+        .Android(.Aarch64) => .None,
+        // Every x86-64 Android device has SSE4.2 and POPCNT, and none is promised AVX (the
+        // emulator's host decides): the NDK's own floor.
+        .Android(.X86_64) => .Some("-march=x86-64-v2"),
         .Wasm32 => .Some("-msimd128"),
     }
 }
@@ -735,8 +744,10 @@ pub fn TargetSpec.profile(s: TargetSpec) -> TargetProfile {
             (.Windows, .Win64, .None, .ZeroExt, .CoffComdat, .Omitted),
         .Windows(.Aarch64) =>
             (.Windows, .Aapcs64, .None, .None, .CoffComdat, .Omitted),
-        .Android =>
+        .Android(.Aarch64) =>
             (.Android, .Aapcs64, .None, .None, .ElfComdat, .DotBloodBlame),
+        .Android(.X86_64) =>
+            (.Android, .SysV64, .SignZeroExt, .ZeroExt, .ElfComdat, .DotBloodBlame),
         .Wasm32(.Freestanding) =>
             (.Unknown, .Wasm32, .SignZeroExt, .ZeroExt, .WasmWeak, .Omitted),
         .Wasm32(.WasiP1) =>

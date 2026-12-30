@@ -972,7 +972,7 @@ pub fn simd_isa_for(target: LlvmTarget, cc_flags: [str]) -> SimdIsa {
     }
     match target {
         LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64Windows => simd_isa_arm(cc_flags, ArmBaseline.Generic)
-        LlvmTarget.X86_64Linux | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => simd_isa_x86(cc_flags)
+        LlvmTarget.X86_64Linux | LlvmTarget.X86_64Android | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => simd_isa_x86(cc_flags)
         LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => simd_isa_wasm(cc_flags)
         _ => SimdIsa.Generic,
     }
@@ -1047,7 +1047,7 @@ pub fn x86_attrs_have_avx(attrs: TargetCpuAttrs) -> bool { x86_eval_attrs(attrs)
 pub fn x86_attrs_have_avx512(attrs: TargetCpuAttrs) -> bool { x86_eval_attrs(attrs).avx512f }
 
 pub fn is_x86_64_target(target: LlvmTarget) -> bool {
-    target is LlvmTarget.X86_64Linux || target is LlvmTarget.X86_64MacOs || target is LlvmTarget.X86_64Windows
+    target_profile(target).arch is .X86_64
 }
 
 @derive(Copy)
@@ -1221,6 +1221,26 @@ priv const TARGET_FEATURE_AVX512_MASK: u16 =
     TARGET_FEATURE_AVX512_V4 | TARGET_FEATURE_AVX512_VNNI | TARGET_FEATURE_AVX512_VBMI2
         | TARGET_FEATURE_AVX512_BITALG | TARGET_FEATURE_AVX512_VBMI
 
+/// Facts about the target, asked with the same `cpu_has(mask)` and folded to a constant by
+/// `prune_target_blocks` when the mask is a literal at the call. A compiler that does not know them
+/// answers `false` to each, so std built by an older one falls back to asking the system.
+pub const TARGET_FACT_X86_64: u16 = 0x0100u16
+pub const TARGET_FACT_AARCH64: u16 = 0x0200u16
+/// An Apple target other than macOS: only the public functions of its SDK may be named there.
+pub const TARGET_FACT_APPLE_APP: u16 = 0x1000u16
+pub const TARGET_FACT_ALL_MASK: u16 = 0x1300u16
+
+/// The `TARGET_FACT_*` bits that hold for `target`.
+pub fn target_facts(target: LlvmTarget) -> u16 {
+    let p = target_profile(target)
+    let cpu: u16 = match p.arch {
+        TargetArch.X86_64 => TARGET_FACT_X86_64,
+        TargetArch.Aarch64 => TARGET_FACT_AARCH64,
+        TargetArch.Wasm32 => 0u16,
+    }
+    if p.is_apple_app() { cpu | TARGET_FACT_APPLE_APP } else { cpu }
+}
+
 pub struct TargetFeatureWord { bit: u16, name: str, llvm_features: str }
 
 /// `+evex512` stays on `avx512_v4` for LLVM 18-21 parity (512-bit EVEX lowering on `x86-64-v3`; accepted by LLVM 23).
@@ -1248,7 +1268,7 @@ pub const TARGET_FEATURE_WORDS: [TargetFeatureWord; 7] = [
 /// `LlvmTarget.X86_64MacOs` returns `0u16` until a Darwin capability probe exists, because XNU
 /// enables AVX-512 lazily and the XCR0 bits 5-7 probe would cache a false negative.
 pub fn x86_cpu_has_mask_allowed(target: LlvmTarget, attrs: TargetCpuAttrs, simd_isa: SimdIsa) -> u16 {
-    if !(target is LlvmTarget.X86_64Linux || target is LlvmTarget.X86_64Windows) { return 0u16 }
+    if !(target is LlvmTarget.X86_64Linux | LlvmTarget.X86_64Android | LlvmTarget.X86_64Windows) { return 0u16 }
     if !(simd_isa is SimdIsa.X86Avx2 || simd_isa is SimdIsa.X86Avx512Bw) { return 0u16 }
     let st = eval_x86_crypto_state(
         "znver4",
