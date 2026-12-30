@@ -24,6 +24,7 @@ priv const TAG_LOCALE: u32 = 15u32
 priv const TAG_EXPAND: u32 = 16u32
 priv const TAG_COLLAPSE: u32 = 17u32
 priv const TAG_DISMISS: u32 = 18u32
+priv const TAG_ROLE_WORD: u32 = 19u32
 priv const FLAG_LIVE_POLITE: u32 = 256u32
 priv const FLAG_SHOW_MENU: u32 = 512u32
 
@@ -144,6 +145,8 @@ pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> 
         let pane_len = 0u32
         let locale_at = 0u32
         let locale_len = 0u32
+        let word_at = 0u32
+        let word_len = 0u32
         let range_kind = 0u32
         let range_cur = 0u32
         let range_min = 0u32
@@ -175,6 +178,9 @@ pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> 
             } else if mk.extra == ui.engine.MARK_LOCALE && mk.value_len > 0u32 {
                 locale_at = mk.value_at
                 locale_len = mk.value_len
+            } else if mk.extra == ui.engine.MARK_ROLE_WORD && mk.value_len > 0u32 {
+                word_at = mk.value_at
+                word_len = mk.value_len
             }
             m += 1u64
         }
@@ -284,6 +290,7 @@ pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> 
         }
         push_tagged_span(mut bytes, TAG_PANE_TITLE, dbytes, pane_at, pane_len)
         push_tagged_span(mut bytes, TAG_LOCALE, dbytes, locale_at, locale_len)
+        push_tagged_span(mut bytes, TAG_ROLE_WORD, dbytes, word_at, word_len)
         bytes.push_u32_le(0u32)
     }
     bytes

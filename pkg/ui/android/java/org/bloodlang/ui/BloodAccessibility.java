@@ -61,6 +61,9 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
     private static final int TAG_EXPAND = 16;
     private static final int TAG_COLLAPSE = 17;
     private static final int TAG_DISMISS = 18;
+    private static final int TAG_ROLE_WORD = 19;
+    // Where AndroidX puts a role in words, which TalkBack says in place of the class's own.
+    private static final String ROLE_WORD = "AccessibilityNodeInfo.roleDescription";
     private static final class Node {
         long key;
         int id, role, flags;
@@ -70,7 +73,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         ArrayList<Integer> children = new ArrayList<>();
         Rect bounds;
         String label, value, hold, clickLabel, paneTitle, locale;
-        String expandLabel, collapseLabel, dismissLabel;
+        String expandLabel, collapseLabel, dismissLabel, roleWord;
         int rangeKind, traversal, traversalBefore;
         float rangeCur, rangeMin, rangeMax;
         long focusSeq;
@@ -206,6 +209,8 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
                     n.paneTitle = string(data);
                 } else if (action == 15) {
                     n.locale = string(data);
+                } else if (action == TAG_ROLE_WORD) {
+                    n.roleWord = string(data);
                 } else if (action == TAG_EXPAND || action == TAG_COLLAPSE || action == TAG_DISMISS) {
                     if (data.remaining() < 4) {
                         data.position(data.limit());
@@ -343,6 +348,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         }
         info.setPackageName(host.getContext().getPackageName());
         info.setClassName(fieldLabel ? "android.view.View" : className(n));
+        if (!fieldLabel && n.roleWord != null) info.getExtras().putCharSequence(ROLE_WORD, withLocale(n.roleWord, n.locale));
         if (!fieldLabel && n.paneTitle != null && Build.VERSION.SDK_INT >= 28) info.setPaneTitle(n.paneTitle);
         Rect relative = new Rect(n.bounds);
         if (fieldLabel) relative.offset(-n.bounds.left, -n.bounds.top);
