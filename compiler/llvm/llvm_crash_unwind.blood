@@ -43,7 +43,7 @@ priv fn posix_crash_target_layout(target: LlvmTarget) -> Option<CrashTargetLayou
         | LlvmTarget.Aarch64Xros
         | LlvmTarget.Aarch64XrosSimulator
         | LlvmTarget.Aarch64Watchos
-        | LlvmTarget.Aarch64WatchosSimulator | LlvmTarget.Arm64_32Watchos => .Some(CrashTargetLayout {
+        | LlvmTarget.Aarch64WatchosSimulator => .Some(CrashTargetLayout {
             sigbus: 10, sig_unblock: 2, sa_size: 16, sa_handler_off: 0, sa_flags_off: 12, sa_flags: DARWIN_SA_FLAGS,
             st_size_off: 8, st_flags_off: 16, si_addr_off: 24, mc_ptr_off: .Some(48),
             fp_off: 248, sp_off: 264, pc_off: 272, lr_off: .Some(256), ret_sub: 4, map_anon: 4096,
@@ -85,6 +85,10 @@ priv fn posix_crash_target_layout(target: LlvmTarget) -> Option<CrashTargetLayou
         | LlvmTarget.Aarch64Windows
         | LlvmTarget.Wasm32Unknown
         | LlvmTarget.Wasm32Wasi => .None
+        // `arm64_32`'s `sigaction`, `stack_t` and `ucontext_t` are not arm64's (pointers and `long`
+        // are 32 bits wide) and have not been measured: no crash trace there, as on WebAssembly,
+        // never one that reads a record by another target's offsets.
+        LlvmTarget.Arm64_32Watchos => .None
     }
 }
 
@@ -1288,7 +1292,7 @@ pub fn push_crash_unwind_runtime(mut out: str, link: str, target: LlvmTarget, li
         push_windows_crash_runtime(mut out, link, target, library, mode)
         return
     }
-    if target_is_wasm(target) {
+    if target_is_wasm(target) || posix_crash_target_layout(target) is .None {
         push_wasm_crash_stubs(mut out, link)
         return
     }

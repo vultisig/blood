@@ -67,7 +67,8 @@ test "posix_crash_target_layout covers all 20 targets exhaustively with valid PO
         let flat = crash_target_layout(t)
         let want_ret_sub: u64 = if target_is_arm64(t) { 4u64 } else { 1u64 }
         assert flat.ret_sub == want_ret_sub
-        if target_is_windows(t) || target_is_wasm(t) {
+        // `arm64_32` has no crash trace yet: its records are not arm64's and are not measured.
+        if target_is_windows(t) || target_is_wasm(t) || t is LlvmTarget.Arm64_32Watchos {
             assert posix_crash_target_layout(t) is .None
             assert flat.sa_size == 0u64 && flat.sigbus == 0
             non_posix_count += 1u64
@@ -85,7 +86,7 @@ test "posix_crash_target_layout covers all 20 targets exhaustively with valid PO
             posix_count += 1u64
         }
     }
-    assert posix_count == 16u64 && apple_count == 11u64 && non_posix_count == 4u64
+    assert posix_count == 15u64 && apple_count == 10u64 && non_posix_count == 5u64
 }
 
 test "unit_rt_ir emits async-signal-safe crash unwinder for Linux and macOS and omits ctors in library mode" {
