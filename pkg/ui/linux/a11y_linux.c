@@ -641,20 +641,23 @@ static bool answer(UiLinuxA11y *a, DBusMessage *m, Who w, const char *i, const c
         // 0: of the screen; 1: of the window; 2: of the parent.
         bool point = IS("Contains") || IS("GetAccessibleAtPoint");
         bool screen = u == 0u;
-        Box b = box_of(a, w.at, p, screen);
+        // Points and extents use the same visible parent, skipping layout
+        // nodes. hit() always works in window pixels.
+        Box parent = {0};
+        if (u == 2u && e) {
+            uint64_t up = up_of(a, w.at);
+            parent = box_of(a, up == WINDOW_ID ? NONE : place_of(a, up), p, false);
+        }
+        Box b = box_of(a, w.at, p, screen && !point);
         if (point) {
-            double x = (double)n[0] - (screen ? (double)p->x : 0.0), y = (double)n[1] - (screen ? (double)p->y : 0.0);
-            Box in_win = box_of(a, w.at, p, false);
-            bool inside = x >= in_win.x && y >= in_win.y && x < in_win.x + in_win.w && y < in_win.y + in_win.h;
+            double x = (double)n[0] + (screen ? -(double)p->x : parent.x);
+            double y = (double)n[1] + (screen ? -(double)p->y : parent.y);
+            bool inside = x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h;
             if (IS("Contains")) put_b(to, inside);
             else { uint64_t h = inside ? hit(a, w.id, x, y, p, 0u) : 0uLL; put_node(a, to, h ? h : inside ? w.id : 0uLL); }
             return true;
         }
-        if (u == 2u && e) {
-            uint64_t up = up_of(a, w.at);
-            Box o = box_of(a, up == WINDOW_ID ? NONE : place_of(a, up), p, false);
-            b.x -= o.x; b.y -= o.y;
-        }
+        b.x -= parent.x; b.y -= parent.y;
         if (IS("GetExtents")) {
             (void)dbus_message_iter_open_container(to, DBUS_TYPE_STRUCT, NULL, &l);
             put_i(&l, px(b.x)); put_i(&l, px(b.y)); put_i(&l, px(b.w)); put_i(&l, px(b.h));
