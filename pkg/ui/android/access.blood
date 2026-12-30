@@ -215,9 +215,11 @@ pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> 
         live_until = prev_live_until
         resolved[sem_index] = id.bits
         bytes.push_u64_le(id.bits)
-        // The reader knows a radio button and an image by themselves (12 and 13); of the roles
-        // from 64 on it knows the basic one.
-        let known = if sem.role == ui.engine.Role.RadioButton || sem.role == ui.engine.Role.Image { sem.role } else { sem.role.basic() }
+        // BloodAccessibility.java has a word of Android's for these; for the others the basic one.
+        let known = match sem.role {
+            .RadioButton | .Image | .CheckBox | .TabList | .PopUpButton => sem.role
+            _ => sem.role.basic()
+        }
         bytes.push_u32_le(known.raw().to_u32())
         let wire_flags = sem.flags.to_u32() | (if eff_live { FLAG_LIVE_POLITE } else { 0u32 })
         if (sem.actions & ui.ACT_SHOW_MENU) != 0u16 && (sem.flags & ui.DISABLED) == 0u8 {
