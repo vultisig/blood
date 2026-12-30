@@ -437,7 +437,13 @@ priv fn decode_frame_mode(data: [u8], header: image.Header, move frame: Frame, c
     if header.w != frame.meta.w || header.h != frame.meta.h || header.channels.to_u64() != frame.components.len() {
         fail image.Error.Malformed
     }
-    let _ = image.pixel_bytes(frame.meta.w, frame.meta.h, caps.max_pixels)?
+    if scale == 8 { let _ = image.pixel_bytes(frame.meta.w, frame.meta.h, caps.max_pixels)? }
+    else {
+        // What comes out is held, not the picture as it was.
+        let points = frame.meta.w.to_u64() * frame.meta.h.to_u64()
+        if points > caps.max_pixels || points > image.MAX_REDUCED_PIXELS { fail image.Error.PixelLimit { w: frame.meta.w, h: frame.meta.h } }
+        let _ = image.pixel_bytes(ceil_div(frame.meta.w * scale, 8), ceil_div(frame.meta.h * scale, 8), image.MAX_RASTER_PIXELS)?
+    }
     layout_components(frame.meta, mut frame.components)
     let scan_count: u64 = 0
     let scan_work: u64 = 0
