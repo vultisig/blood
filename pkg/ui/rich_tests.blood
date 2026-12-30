@@ -426,6 +426,8 @@ test "chords the editor does not know go to the app's own keys, and those it kno
 }
 
 /// Four keys in a row under the bar are enough: what else the machine does only adds to the others.
+/// Measures time, so nothing may run beside it: see `pkg/ui/test.sh`.
+@tag("timing")
 test "a key, its frame and what a screen reader is told take less than a millisecond in a note of 100,000 bytes" {
     provide { std.sys.Clock.Live } {
         let text = ""
