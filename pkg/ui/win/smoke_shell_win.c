@@ -1480,6 +1480,29 @@ static bool test_live_key_parity(void) {
         && (seq[2].kind == UI_EV_KEY_UP && seq[2].mods == UI_MOD_SHIFT && seq[2].a == '2' && seq[2].b == 0x03)
         && (seq[3].kind == UI_EV_KEY_UP && seq[3].mods == UI_MOD_SHIFT && seq[3].a == '3' && seq[3].b == 0x04);
 
+    // One translated message can contain multiple copies. A UTF-16 pair
+    // must repeat by scalar, while a Unicode probe must not insert text.
+    (void)SendMessageW(khw, WM_KEYDOWN, (WPARAM)'2', (LPARAM)(uintptr_t)((0x03u << 16) | 3u));
+    (void)SendMessageW(khw, WM_CHAR, (WPARAM)L'@', (LPARAM)(uintptr_t)((0x03u << 16) | 3u));
+    (void)SendMessageW(khw, WM_KEYUP, (WPARAM)'2', (LPARAM)(uintptr_t)(0xC0000001u | (0x03u << 16)));
+    bool probe_ok = SendMessageW(khw, WM_UNICHAR, UNICODE_NOCHAR, 2) == TRUE;
+    (void)SendMessageW(khw, WM_UNICHAR, 0x1F642u, (LPARAM)(uintptr_t)((1u << 30) | 2u));
+    (void)SendMessageW(khw, WM_CHAR, 0xD83Du, 2);
+    (void)SendMessageW(khw, WM_CHAR, 0xDE42u, 2);
+    (void)SendMessageW(khw, WM_CHAR, 0xE9u, (LPARAM)(uintptr_t)0xC0000003u);
+    n = blood_ui_poll(kh, 0uLL, evs, 32uLL);
+    sn = 0uLL;
+    for (uint64_t i = 0uLL; i < n && sn < 16uLL; i++) {
+        if (evs[i].kind == UI_INBOX_EV_TEXT) seq[sn++] = evs[i];
+    }
+    bool text_ok = probe_ok && sn == 8uLL;
+    for (uint64_t i = 0; i < sn; i++) {
+        bool repeated = i != 0 && i != 5 && i != 7;
+        text_ok = text_ok && seq[i].mods == (UI_MOD_SHIFT | (repeated ? UI_MOD_REPEAT : 0u))
+            && seq[i].b == (i < 3 ? '@' : i < 7 ? 0x1F642 : 0xE9)
+            && (i >= 3 || seq[i].a == '2');
+    }
+
     // 2. Initial F11 decision persists across auto-repeats and modifier changes:
     // - Shift+F11 -> release Shift -> repeat F11 does NOT toggle fullscreen and keeps UI_EV_KEY_UP.
     // - Bare F11 -> repeat -> press Shift -> repeat -> release F11 stays fullscreen and emits no key events.
@@ -1673,10 +1696,10 @@ static bool test_live_key_parity(void) {
     if (had_kbd) (void)SetKeyboardState(saved_kbd);
     (void)blood_ui_close(kh);
 
-    bool ok = rollover_ok && f11_shift_ok && apps_ok && alt_ok;
+    bool ok = rollover_ok && text_ok && f11_shift_ok && apps_ok && alt_ok;
     if (!ok) {
-        fprintf(stderr, "smoke_shell_win[key_parity]: rollover=%d f11_shift=%d apps=%d alt=%d (sn=%llu km=%d/%d/%d/%d close=%d)\n",
-                rollover_ok, f11_shift_ok, apps_ok, alt_ok, (unsigned long long)sn,
+        fprintf(stderr, "smoke_shell_win[key_parity]: rollover=%d text=%d f11_shift=%d apps=%d alt=%d (sn=%llu km=%d/%d/%d/%d close=%d)\n",
+                rollover_ok, text_ok, f11_shift_ok, apps_ok, alt_ok, (unsigned long long)sn,
                 km_after_alt_f, km_after_alt_shift_sp, km_after_win_alt_sp, km_after_bare_alt_sp, g_kp_sc_close_count);
     }
     return ok;

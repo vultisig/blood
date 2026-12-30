@@ -1406,7 +1406,8 @@ test "ui_win_repeat_mod classifies fresh, repeat, and KF_UP LPARAM bits" {
         let rm: str = win_c[rm_ix..rm_end].clone()
         assert rm.contains("((lparam_bits & ((1uLL << 30) | (1uLL << 31))) == (1uLL << 30)) ? UI_MOD_REPEAT : 0u")
         assert win_c.contains("return ui_win_repeat_mod((uint64_t)(uintptr_t)lp);")
-        assert std.text.count(win_c, ".mods = mods | win_repeat_mod(lp),") == 4u64
+        assert std.text.count(win_c, ".mods = mods | win_repeat_mod(lp),") == 3u64
+        assert std.text.count(win_c, "win_emit_text(s, scalar, mods, lp);") == 2u64
         let wo_ix = win_c.find("static inline bool ui_win_wrong_owner_thread(bool headless, uint32_t owner_tid, uint32_t cur_tid) {") ?? 0
         let wo_end = win_c.find("// 3. blood_ui_close") ?? 0
         assert wo_ix > 0 && wo_end > wo_ix

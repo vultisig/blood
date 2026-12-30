@@ -1107,6 +1107,27 @@ uint32_t ui_win_decode_wm_char(uint16_t *pending_high, uint32_t wparam) {
     return 0u;
 }
 
+// WM_CHAR and WM_UNICHAR carry a non-cumulative count in the low word.
+// Expand only completed scalars. A release (Alt+numpad) inserts once.
+static void win_emit_text(WinShell *s, uint32_t scalar, uint32_t mods, LPARAM lp) {
+    uint32_t count = (uint32_t)LOWORD(lp);
+    if (!count || (((uintptr_t)lp >> 31u) & 1u)) count = 1u;
+    if (count >= INBOX_CAP) count = INBOX_CAP - 1u;
+    HostEvent ev = {
+        .kind = EV_TEXT,
+        .mods = mods | win_repeat_mod(lp),
+        .a = win_take_char_base_key(s, lp),
+        .b = (int32_t)scalar,
+        .t_ns = mono_ns(),
+    };
+    AcquireSRWLockExclusive(&s->mu);
+    for (uint32_t i = 0u; i < count; i++) {
+        if (!push_locked(s, ev)) break;
+        ev.mods |= UI_MOD_REPEAT;
+    }
+    ReleaseSRWLockExclusive(&s->mu);
+}
+
 static void maybe_push_mods(WinShell *s, uint32_t cur_mods, uint64_t ts) {
     if (s->last_mods != cur_mods) {
         s->last_mods = cur_mods;
@@ -2622,13 +2643,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (altgr) mods &= ~(UI_MOD_CMD | UI_MOD_OPT);
             uint32_t scalar = ui_win_decode_wm_char(&s->pending_high_surrogate, (uint32_t)wp);
             if (scalar != 0u) {
-                (void)push_event_shell(s, (HostEvent){
-                    .kind = EV_TEXT,
-                    .mods = mods | win_repeat_mod(lp),
-                    .a = win_take_char_base_key(s, lp),
-                    .b = (int32_t)scalar,
-                    .t_ns = mono_ns(),
-                });
+                win_emit_text(s, scalar, mods, lp);
             } else if (s->pending_high_surrogate == 0u && s->pending_char_sc == win_lparam_scancode(lp)) {
                 win_clear_pending_char(s);
             }
@@ -2646,13 +2661,7 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (altgr) mods &= ~(UI_MOD_CMD | UI_MOD_OPT);
             uint32_t scalar = ui_win_decode_wm_char(&s->pending_high_surrogate, (uint32_t)wp);
             if (scalar != 0u) {
-                (void)push_event_shell(s, (HostEvent){
-                    .kind = EV_TEXT,
-                    .mods = mods | win_repeat_mod(lp),
-                    .a = win_take_char_base_key(s, lp),
-                    .b = (int32_t)scalar,
-                    .t_ns = mono_ns(),
-                });
+                win_emit_text(s, scalar, mods, lp);
             } else if (s->pending_high_surrogate == 0u && s->pending_char_sc == win_lparam_scancode(lp)) {
                 win_clear_pending_char(s);
             }
