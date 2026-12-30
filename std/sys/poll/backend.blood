@@ -1066,9 +1066,8 @@ priv fn poll_unscoped_mode(wake_cell: u64, timeout_ns: Option<u64>) -> PollMode 
 /// and a host trap that skips that `defer` unlinks it in trap unwind ([[std.rt.cancel_wait_unwind]]).
 /// The armed wait still re-checks its scope every [[CANCEL_POLL_BACKSTOP_NS]] as a defensive
 /// backstop; both native (`PoolTasks` or the off-pool blocking scheduler) and native `Tasks.Deterministic` fires
-/// detach the node and signal the wake channel immediately. A queue that cannot open a channel,
-/// or a wait inside an `@export` frame ([[std.rt.cancel_poll_trackable]]: its trap unwind would
-/// have to run the unlink), waits in [[CANCEL_POLL_SLICE_NS]] slices with nothing armed. Once the scope is cancelled, each wait is one kernel
+/// detach the node and signal the wake channel immediately. A queue that cannot open a channel
+/// waits in [[CANCEL_POLL_SLICE_NS]] slices with nothing armed. Once the scope is cancelled, each wait is one kernel
 /// wait of at most [[CANCEL_POLL_SLICE_NS]]: it still reports what is ready, and a loop that keeps
 /// waiting (draining a child's output, say) is throttled, never spun.
 /// While the pool has no confirmed-running rescue thread ([[std.rt.pool_host_wait_slice_ns]]
@@ -1091,7 +1090,7 @@ priv fn system_wait_rescued(
     if state == std.rt.CANCEL_SCOPE_CANCELLED {
         return system_wait_cancelled(mut p, mut out, timeout_ns)?
     }
-    let cell = if std.rt.cancel_poll_trackable() { poll_cancel_cell(mut p) } else { 0 }
+    let cell = poll_cancel_cell(mut p)
     if cell == 0 {
         let mode: PollMode = .Live { slice_ns: CANCEL_POLL_SLICE_NS }
         return system_wait_loop(mut p, mut out, timeout_ns, mode, poll_budget_now(timeout_ns))?

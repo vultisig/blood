@@ -2515,3 +2515,41 @@ test "darwin_wait_args sets KEVENT_FLAG_IMMEDIATE only for zero timeout" {
     assert unbounded.flags == 0
     assert unbounded.timeout is .None
 }
+
+priv fn poll_test_sleeps() -> u64 needs { std.os.Libc } {
+    let text = std.sys.telemetry_read_small("/proc/thread-self/status")
+    for line in text.split("\n") {
+        if line.starts_with("voluntary_ctxt_switches:") {
+            return std.num.parse_u64(line["voluntary_ctxt_switches:".len..line.len].trim()) ?? 0
+        }
+    }
+    0
+}
+
+/// As in an embedded library, where every job runs in an `@export` frame: a queue nobody signals
+/// sleeps through its wait, and a cancel still ends it at once.
+test "a system poll wait in a scope inside an export frame sleeps through, and ends at a cancel" {
+    if std.rt.fibers_active() || !std.os.linux() { return }
+    provide { std.sys.Poll.Live, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let out: Vec<std.sys.PollEvent> = []
+        let (woken, ended_ms): (u64, u64) = scope {
+            let tok = std.tasks.scope_token()
+            let killer = fork { let _ = tok.wait_timeout(500_000_000); tok.cancel() }
+            let depth: u64 = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH)
+            defer std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, depth)
+            std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 1)
+            let s0 = poll_test_sleeps()
+            let _ = try std.sys.Poll.wait(mut p, mut out, .Some(300_000_000))
+            let woken = poll_test_sleeps() - s0
+            let t0 = std.rt.monotonic_ns()
+            let _ = try std.sys.Poll.wait(mut p, mut out, .Some(5_000_000_000))
+            let ended_ms = (std.rt.monotonic_ns() - t0) / 1_000_000
+            let _ = std.tasks.Task.join(move killer)
+            (woken, ended_ms)
+        }
+        // In slices of 20 ms about 15.
+        std.r#test.assert_msg(woken < 6 && ended_ms < 900, "woken $woken times, ended after $ended_ms ms")
+    }
+}

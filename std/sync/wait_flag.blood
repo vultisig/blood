@@ -43,8 +43,8 @@ priv struct WaitFlagRoundBuf {
 }
 @inline priv fn wait_flag_round_addr(buf: WaitFlagRoundBuf) -> u64 = @intrinsic("atomic_addr");
 
-/// How long [[WaitFlag.wait_cancel]] parks inside an `@export` frame before it checks its scope
-/// again: a trap unwinding that frame skips the `defer` that would unlink a wait node.
+/// How long [[WaitFlag.wait_cancel]] parks, when it has no clock to set a deadline by, before it
+/// checks its scope again.
 priv const WAIT_FLAG_EXPORT_CANCEL_SLICE_NS: u64 = 20_000_000u64;
 
 /// Creates an unset `WaitFlag` (`is_set() == false`) using zero heap bytes and zero FDs.
@@ -146,7 +146,7 @@ pub fn WaitFlag.wait_cancel(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
             std.rt.park_point(atomic_addr_of(f.state), st, .None);
         }
     }
-    if std.rt.cancel_poll_trackable() { f.wait_armed(timeout_ns) } else { f.wait_sliced(timeout_ns) }
+    if std.rt.cancel_poll_trackable() { f.wait_armed(timeout_ns) } else { f.wait_linked(timeout_ns) }
 }
 
 /// Reads `f.wake` for the next park, then sets [[WAIT_FLAG_HAS_WAKE]] so [[WaitFlag.notify_all]]
@@ -220,7 +220,23 @@ priv fn WaitFlag.wait_armed(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
     }
 }
 
-/// [[WaitFlag.wait_cancel]] inside an `@export` frame: parks on `state` in short slices.
+/// [[WaitFlag.wait_cancel]] inside an `@export` frame: parks on `wake`, linked to the scope by a node
+/// that a trap unlinks ([[std.rt.park_cancel]]), where the arms of [[WaitFlag.wait_armed]] would stay
+/// behind. A cancel changes `wake`, so it also wakes the flag's other waiters here once, who park again.
+priv fn WaitFlag.wait_linked(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
+    let start: u64 = if timeout_ns is .Some { std.rt.monotonic_ns() } else { 0u64 };
+    loop (left: Option<u64> = timeout_ns) {
+        let seq: u32 = wait_flag_wake_seq(f);
+        if (f.state.load(Ordering.SeqCst) & WAIT_FLAG_SET) != 0u32 { break true }
+        if left is .Some(0u64) { break false }
+        if !std.rt.park_cancel(atomic_addr_of(f.wake), seq, left) { break f.is_set() }
+        // As in [[WaitFlag.wait_timeout]]: a timed park that left the word alone ran its time.
+        if left is .Some && f.wake.load(Ordering.Acquire) == seq { break f.is_set() }
+        continue(wait_flag_left(timeout_ns, start, 0u64))
+    }
+}
+
+/// [[WaitFlag.wait_cancel]] with no clock to set a deadline by: parks on `state` in short slices.
 priv fn WaitFlag.wait_sliced(f: WaitFlag, timeout_ns: Option<u64>) -> bool {
     let start: u64 = if timeout_ns is .Some { std.rt.monotonic_ns() } else { 0u64 };
     loop (left: Option<u64> = timeout_ns, spent: u64 = 0u64) {
