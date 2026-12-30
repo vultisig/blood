@@ -1,9 +1,9 @@
 #pragma once
 // Where the time goes from the process's start to its first frame. With BLOOD_UI_START=1 each step says on
 // stderr when it was done, in milliseconds since the kernel made the process: "start 38.21 a window".
-// Each step is said once, for the first window. Without the variable a step costs one comparison.
+// Not in a release (UI_RELEASE). Each step is said once, for the first window. Without the variable a step costs one comparison.
 #include <TargetConditionals.h>
-#if TARGET_OS_OSX
+#if TARGET_OS_OSX && !defined(UI_RELEASE)
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>

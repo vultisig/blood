@@ -932,7 +932,7 @@ static inline void ui_system_forget_host(uint64_t host) {
 // The frame recorder's file. Only the environment names it, so a program cannot be made to write
 // elsewhere through this key. The first report of the process replaces what the file held.
 static const char *sys_frame_file(void) {
-    const char *path = getenv("BLOOD_UI_FRAMES");
+    const char *path = UI_TEST_SWITCH("BLOOD_UI_FRAMES");
     return path && path[0] ? path : NULL;
 }
 

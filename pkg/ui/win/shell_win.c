@@ -2940,7 +2940,7 @@ static bool env_flag_set(const wchar_t *name) {
     return n > 0u && n < 16u && buf[0] != L'0' && buf[0] != L'\0';
 }
 
-static size_t next_win_token(const wchar_t **pp, wchar_t *out, size_t cap) {
+[[maybe_unused]] static size_t next_win_token(const wchar_t **pp, wchar_t *out, size_t cap) {
     const wchar_t *p = *pp;
     while (*p == L' ' || *p == L'\t') p++;
     size_t n = 0u;
@@ -2956,6 +2956,9 @@ static size_t next_win_token(const wchar_t **pp, wchar_t *out, size_t cap) {
 }
 
 static void parse_win_cmdline(WinShell *s) {
+#ifdef UI_RELEASE
+    (void)s; // A program that people get draws into no file.
+#else
     const wchar_t *cmd = GetCommandLineW();
     if (!cmd) return;
     // Lightweight token scan without shell32.lib (CommandLineToArgvW) so zero extra DLL imports.
@@ -2994,6 +2997,7 @@ static void parse_win_cmdline(WinShell *s) {
             }
         }
     }
+#endif
 }
 
 static void release_dcomp(WinShell *s) {
@@ -3927,9 +3931,13 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         if (s->headless_daemon) {
             s->max_frames = 0;
         } else if (!s->custom_headless) {
+            bool script = false;
+#ifndef UI_RELEASE
             wchar_t script_buf[4];
             DWORD script_n = GetEnvironmentVariableW(L"BLOOD_UI_HEADLESS_SCRIPT", script_buf, 4u);
-            if (script_n == 1u && script_buf[0] == L'1') {
+            script = script_n == 1u && script_buf[0] == L'1';
+#endif
+            if (script) {
                 s->max_frames = 0;
             } else {
                 s->custom_headless = true;

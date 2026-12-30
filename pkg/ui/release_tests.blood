@@ -1,0 +1,134 @@
+/// A program that people get reads none of the switches that write something out: `UI_RELEASE`, `release.sh`.
+namespace ui.release_tests
+
+priv const HOSTS: [str; 23] = [
+    "ui_system.h", "ui_secret.h", "ui_host_abi.h", "ui_ime.h", "ui_inbox.h", "ui_clips.h", "ui_shell_core.h",
+    "mac/shell_mac.m", "mac/metal_mac.m", "mac/a11y_mac.m", "mac/system_mac.inc", "mac/secret_mac.h", "mac/start_mac.h",
+    "linux/shell_linux.c", "linux/system_linux.inc", "linux/wayland_linux.c", "linux/x11_linux.c", "linux/wgpu_linux.c", "linux/text_linux.c",
+    "win/shell_win.c", "win/system_win.inc", "win/d3d12_win.c", "win/text_win.c",
+]
+/// Choices that write nothing out.
+priv const STAY: [str; 6] = ["CLIP_GUARD", "METAL_EARLY", "FORCE_WARP", "PREFER_WARP", "CLEARTYPE", "CLIPBOARD"]
+
+/// The names that `release.sh check` looks for.
+priv fn names(script: str) -> Vec<str> {
+    let at = (script.find("names='") ?? script.len) + 7u64
+    let out: Vec<str> = []
+    let one = ""
+    while at < script.len && script.byte(at) != 39u8 {
+        if script.byte(at) == ' ' { out.push(move one); one = "" } else { one.push_byte(script.byte(at)) }
+        at += 1u64
+    }
+    out.push(move one)
+    out
+}
+
+/// What is left of a C source with UI_RELEASE: no comment to the end of a line, no part that it takes out, no
+/// argument of UI_TEST_SWITCH. Every other condition is taken as met, both sides of it.
+priv fn released(source: str) -> str {
+    let out = ""
+    // For each condition that is open: 0 any other, 1 a part that stays, 2 one that goes.
+    let open: Vec<u8> = []
+    for line in source.split("\n") {
+        let t = line.trim()
+        if t.starts_with("#if") {
+            let gone = t == "#ifndef UI_RELEASE" || t.contains("!defined(UI_RELEASE)")
+            open.push(if gone { 2u8 } else if t == "#ifdef UI_RELEASE" { 1u8 } else { 0u8 })
+            continue
+        }
+        if t.starts_with("#else") && open.len() > 0u64 {
+            let l = open.len() - 1u64
+            open[l] = match open[l] { 2u8 => 1u8, 1u8 => 2u8, _ => 0u8 }
+            continue
+        }
+        if t.starts_with("#endif") { let _ = open.pop() catch { _ => 0u8 }; continue }
+        let gone = false
+        for o in open { if o == 2u8 { gone = true } }
+        if gone || t.starts_with("//") { continue }
+        let cut = line.find("// ") ?? line.len
+        let kept: str = line[0u64..cut]
+        let from = kept.find("UI_TEST_SWITCH(\"") ?? kept.len
+        if from < kept.len {
+            let to = kept.find("\")") ?? kept.len
+            out.push(kept[0u64..from]); out.push(kept[to..kept.len])
+        } else { out.push(kept) }
+        out.push("\n")
+    }
+    assert open.len() == 0u64
+    out
+}
+
+test "with UI_RELEASE no host has the name of a switch that writes out, and each of the others is a choice" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let list = names(std.sys.Fs.read_text("pkg/ui/release.sh")?)
+        assert list.len() == 8u64
+        let seen: u64 = 0
+        for h in HOSTS {
+            let source = std.sys.Fs.read_text("pkg/ui/${h}")?
+            let left = released(source)
+            for n in list {
+                if source.contains(n) { seen += 1u64 }
+                if left.contains(n) { assert "${h}: ${n}" == "" }
+            }
+            // A switch that somebody adds is one of these, or read by UI_TEST_SWITCH and in the list.
+            for piece in left.split("\"BLOOD_UI_") {
+                if left.starts_with(piece) { continue }
+                let known = false
+                for s in STAY { if piece.starts_with(s) { known = true } }
+                if !known && !piece.starts_with("DROP") { assert "${h}: BLOOD_UI_${piece[0u64..std.num.min(piece.len, 24u64)]}" == "" }
+            }
+            for part in source.split("UI_TEST_SWITCH(\"") {
+                if source.starts_with(part) { continue }
+                let name: str = part[0u64..(part.find("\"") ?? part.len)]
+                assert list.contains(name)
+            }
+        }
+        assert seen >= 11u64
+    }
+}
+
+priv fn code(argv: [str]) -> i32 needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0])
+    for a in argv[1..argv.len] { std.sys.arg(mut cmd, a) }
+    match std.sys.Process.run_status(cmd)?.status { .Code { code } => code.to_i32(), _ => -1i32 }
+}
+
+test "Linux: compiled for a release the host has none of the names and empties no file, and otherwise both; release.sh says so" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_release")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let c: str = td.join("p.c")?
+        std.sys.write_text(c, r##"#define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "pkg/ui/ui_system.h"
+int main(int argc, char **argv) {
+    static uint8_t frames[UI_SYS_FRAME_NUMBERS * 8u];
+    (void)argc;
+    // The name comes from outside: the program is searched for it.
+    setenv(argv[2], argv[1], 1);
+    return (int)blood_ui_system_set(0u, UI_SYS_FRAME_REPORT, frames, sizeof(frames)) + 10 * (int)blood_ui_system_get(0u, UI_SYS_FRAME_WANTED, NULL, 0u);
+}
+"##)?
+        for release in [false, true] {
+            let bin: str = td.join(if release { "out" } else { "test" })?
+            let file: str = td.join("frames.csv")?
+            std.sys.write_text(file, "mine")?
+            let argv: Vec<str> = ["clang", "-std=c23", "-w", "-O1", "-I.", "-Ipkg/ui", c.clone(), "-o", bin.clone(), "-pthread"]
+            if release { argv.push("-DUI_RELEASE") }
+            assert code(argv.view_of())? == 0i32
+            assert code([bin.clone(), file.clone(), "BLOOD_UI_FRAMES"])? == (if release { 0i32 } else { 11i32 })
+            assert (std.sys.Fs.read_text(file)? == "mine") == release
+            assert code(["sh", "pkg/ui/release.sh", "check", bin])? == (if release { 0i32 } else { 1i32 })
+        }
+        // The copy's package gets the define once, for each desktop.
+        let copy: str = td.join("package.blood")?
+        std.sys.write_text(copy, std.sys.Fs.read_text("pkg/ui/package.blood")?)?
+        for _ in 0u64..2u64 { assert code(["sh", "pkg/ui/release.sh", "set", td.join(".")?])? == 0i32 }
+        let p = std.sys.Fs.read_text(copy)?
+        assert p.split("\"-DUI_RELEASE\"").len() == 4u64
+        assert !std.sys.Fs.read_text("pkg/ui/package.blood")?.contains("UI_RELEASE")
+    }
+}

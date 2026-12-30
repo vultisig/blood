@@ -916,7 +916,7 @@ static uint64_t toggle_fullscreen(LinuxShell *s) {
     return 0;
 }
 
-static bool linux_cmdline_arg_complete(const char *buf, size_t n, size_t cap, const char *arg) {
+[[maybe_unused]] static bool linux_cmdline_arg_complete(const char *buf, size_t n, size_t cap, const char *arg) {
     if (n + 1u < cap) return true;
     if (!buf || !arg || arg < buf) return false;
     size_t off = (size_t)(arg - buf);
@@ -924,7 +924,7 @@ static bool linux_cmdline_arg_complete(const char *buf, size_t n, size_t cap, co
     return memchr(arg, '\0', n - off) != NULL;
 }
 
-static void parse_frames_arg(const char *arg, int *script_len, int *live_frame_limit) {
+[[maybe_unused]] static void parse_frames_arg(const char *arg, int *script_len, int *live_frame_limit) {
     if (!arg || !script_len || !live_frame_limit) return;
     char *endp = NULL;
     errno = 0;
@@ -950,6 +950,9 @@ static bool linux_live_drive_ticks(bool animating, int limit, bool quit_sent, bo
 }
 
 static void read_cmdline(LinuxShell *s) {
+#ifdef UI_RELEASE
+    (void)s; // A program that people get draws into no file.
+#else
     FILE *f = fopen("/proc/self/cmdline", "rb");
     if (!f) return;
     size_t cap = 4096u;
@@ -1012,6 +1015,7 @@ static void read_cmdline(LinuxShell *s) {
         }
     }
     free(buf);
+#endif
 }
 
 static void destroy_shell(LinuxShell *s, bool save_png);
@@ -1091,7 +1095,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         if (s->headless_daemon) {
             s->max_frames = 0;
         } else if (!s->custom_headless) {
-            const char *script_env = getenv("BLOOD_UI_HEADLESS_SCRIPT");
+            const char *script_env = UI_TEST_SWITCH("BLOOD_UI_HEADLESS_SCRIPT");
             if (script_env && strcmp(script_env, "1") == 0) {
                 s->max_frames = 0;
             } else {
