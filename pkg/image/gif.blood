@@ -378,8 +378,9 @@ priv fn gif_draw(
     let fill = colors[transparent_index] | (if r.canvas_alpha { 0 } else { 0xff000000 })
     if move std.mem.replace(mut r.area, .None) is .Some(small) {
         let area = move small
-        // An index beyond the palette shows what lies under it: here the fill.
-        for i in entries..256u32 { colors[i] = fill }
+        // An index beyond the palette shows what lies under it: the fill where the image leaves some of the canvas, and nothing where it covers it.
+        let under = if rect.w < w || rect.h < h { fill } else { 0 }
+        for i in entries..256u32 { colors[i] = under }
         gif_draw_area(mut area, r.indices.view_of(), rect, frame_w, frame_h, interlaced, colors, fill)?
         r.area = .Some(move area)
         return

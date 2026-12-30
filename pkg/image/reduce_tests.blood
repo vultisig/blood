@@ -71,7 +71,7 @@ test "every PNG, BMP and GIF of the fixtures, read by rows, is the mean of what 
                     } }
                     continue
                 }
-                for (w, h) in [(whole.w, whole.h), (19u32, 15u32), (20, 9), (1, 1)] {
+                for (w, h) in [(whole.w, whole.h), (19u32, 15u32), (std.num.min(whole.w, 20), 9), (1, 1)] {
                     let small = small_of(source.header.format, bytes, w, h)?
                     // Runs are not read by rows.
                     let want = if e.name == "runs.bmp" { whole.pixels.clone() } else { averaged(whole, w, h) }
@@ -84,7 +84,7 @@ test "every PNG, BMP and GIF of the fixtures, read by rows, is the mean of what 
                 }
             }
         }
-        assert n == 26 && laced == 6
+        assert n == 27 && laced == 6
     }
 }
 
