@@ -17,7 +17,19 @@ pub fn put_drawn_bytes(mut b: Vec<u8>, text: [u8]) {
     b.push_bytes(text)
 }
 
+/// The styles of now in a block of its own; the old one is zeroed as it goes. A `Style` has some thirty optional
+/// parts, and what lay on the stack where one was made stays in the bytes of a part that is not there: a user
+/// name, say. It goes along with each copy, and behind the rows of now lie those of longer frames.
+fn styles_anew(mut v: Vec<ui.Style>) { std.mem.wiping(|| again(mut v)) }
+@inline(never)
+priv fn again(mut v: Vec<ui.Style>) {
+    let new: Vec<ui.Style> = Vec.with_capacity<ui.Style>(v.cap())
+    std.buf.copy_from_slice(mut new.items, 0u64, v, 0u64, v.len())
+    v = move new
+}
+
 fn Shown.wipe_old_texts(mut s: Shown) {
+    styles_anew(mut s.style)
     std.crypto.wipe_spare(mut s.field_text)
     std.crypto.wipe_spare(mut s.fade_bytes)
 }
@@ -41,6 +53,7 @@ pub fn Scene.forget_drawn<Msg>(mut w: ui.Scene<Msg>) {
 
 fn View.wipe_texts<Msg>(mut v: ui.View<Msg>) {
     v.decl.clear()
+    ui.engine.styles_anew(mut v.decl.styles)
     std.crypto.Wipe.wipe_in_place(mut v.decl.bytes)
     v.reset_memo()
 }
@@ -49,12 +62,14 @@ fn View.wipe_texts<Msg>(mut v: ui.View<Msg>) {
 fn Scene.wipe_old_texts<Msg>(mut w: ui.Scene<Msg>) {
     w.slab.v.reset_memo()
     std.crypto.wipe_spare(mut w.slab.v.decl.bytes)
+    ui.engine.styles_anew(mut w.slab.v.decl.styles)
     w.draft.wipe_texts()
     match move w.probe_view {
         .Some(old) => { old.wipe_texts(); w.probe_view = .Some(move old) }
         .None => { w.probe_view = .None }
     }
     ui.engine.Shown.clear(mut w.slab.prev)
+    ui.engine.styles_anew(mut w.slab.prev.style)
     std.crypto.Wipe.wipe_in_place(mut w.slab.prev.field_text)
     std.crypto.Wipe.wipe_in_place(mut w.slab.prev.fade_bytes)
     w.prev_pose_gen = 0u64
