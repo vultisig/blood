@@ -271,6 +271,11 @@ static jsize utf8_to_utf16(const uint8_t *src, size_t len, jchar *dst) {
     return (jsize)out;
 }
 
+static void text_wipe(void *p, size_t n) {
+    volatile uint8_t *b = p;
+    while (n--) *b++ = 0u;
+}
+
 static jstring jni_new_string_utf8(
     JNIEnv *env, const uint8_t *src, size_t len, jsize *out_utf16_len) {
     if (out_utf16_len != NULL) *out_utf16_len = 0;
@@ -281,6 +286,7 @@ static jstring jni_new_string_utf8(
     jchar *buf = (heap != NULL) ? heap : stack;
     jsize n = utf8_to_utf16(src, len, buf);
     jstring s = (*env)->NewString(env, buf, n);
+    text_wipe(buf, (size_t)n * sizeof(jchar)); // Java's own copy is out of reach.
     free(heap);
     if (jni_clear_exc(env) || s == NULL) {
         jni_unref_local(env, s);
@@ -766,7 +772,15 @@ void blood_android_text_destroy(BloodAndroidText *t) {
 #endif
     }
     if (t->mu_init) { (void)pthread_mutex_destroy(&t->mu); t->mu_init = false; }
+    text_wipe(t->widths, sizeof(t->widths));
     free(t);
+}
+
+void blood_android_text_forget(BloodAndroidText *t) {
+    if (t == NULL) return;
+    pthread_mutex_lock(&t->mu);
+    text_wipe(t->widths, sizeof(t->widths));
+    pthread_mutex_unlock(&t->mu);
 }
 
 static jclass g_symbol_view;
@@ -1249,6 +1263,10 @@ cleanup:
 
 void blood_android_text_free_bitmap(BloodAndroidTextBitmap *bmp) {
     if (bmp == NULL) return;
+    // A line's picture reads as well as its text.
+    size_t n = (size_t)bmp->width * bmp->height;
+    if (bmp->alpha) text_wipe(bmp->alpha, n);
+    if (bmp->argb) text_wipe(bmp->argb, n * sizeof(*bmp->argb));
     free(bmp->alpha);
     free(bmp->argb);
     memset(bmp, 0, sizeof(*bmp));

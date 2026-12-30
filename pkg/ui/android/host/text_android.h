@@ -67,6 +67,9 @@ BloodAndroidText *blood_android_text_create_for_target(JavaVM *vm, bool encoded)
 // so global references can be deleted. Safe to call with `NULL`.
 BLOOD_ANDROID_EXPORT void blood_android_text_destroy(BloodAndroidText *t);
 
+// Overwrites the short texts whose widths are remembered.
+void blood_android_text_forget(BloodAndroidText *t);
+
 // Measure UTF-8 `text` (`text_len` bytes, `1..1048576`) at logical `size_pt` (quantized
 // to 1/16 pt) and `face` slot, optionally requesting a UTF-8 `family` name (<= 4096
 // bytes, no embedded NUL; falls back to the built-in slot if unavailable or if Android

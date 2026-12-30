@@ -2230,6 +2230,10 @@ static void blood_vk_set_images(BloodAndroidRenderer *r, const AndroidImages *im
     r->images = images;
 }
 
+static void blood_vk_forget_texts(BloodAndroidRenderer *r) {
+    if (r != NULL) blood_vk_text_forget(r->text_pass);
+}
+
 static BloodAndroidRenderer *blood_vk_create(ANativeWindow *w, uint32_t width, uint32_t height, float scale) {
     return blood_android_vulkan_create_view(w, width, height, scale, false, false);
 }
@@ -2245,6 +2249,7 @@ static const BloodAndroidRendererOps k_blood_android_vulkan_ops = {
     .on_activity_create = blood_vk_on_activity_create,
     .set_fonts = blood_vk_set_fonts,
     .set_images = blood_vk_set_images,
+    .forget_texts = blood_vk_forget_texts,
 };
 
 BLOOD_ANDROID_EXPORT const BloodAndroidRendererOps *blood_android_vulkan_renderer_ops(void) {

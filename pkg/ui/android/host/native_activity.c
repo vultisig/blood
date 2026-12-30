@@ -1310,8 +1310,15 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_system_get(uint64_t host, uint64_t what, 
     return 0uLL;
 }
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_system_set(uint64_t host, uint64_t what, const uint8_t *data, uint64_t len) {
-    (void)host; (void)what; (void)data; (void)len;
-    return 0uLL;
+    (void)data;
+    // The one thing of it that a phone does: the words of the frames before go at a lock.
+    if (what != UI_SYS_FORGET_TEXTS || len) return 0uLL;
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (!s) return 0uLL;
+    bool can = s->has_renderer && s->renderer != NULL && s->renderer_ops.forget_texts != NULL;
+    if (can) s->renderer_ops.forget_texts(s->renderer);
+    (void)blood_android_unpin(s);
+    return can ? 1uLL : 0uLL;
 }
 
 // No native caret map: pkg/ui/field_offsets.blood lays the line out over

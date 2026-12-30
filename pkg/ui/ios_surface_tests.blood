@@ -976,3 +976,20 @@ int main(void) {
         assert ran.stdout.contains("bvc_runtime_test: ok")
     }
 }
+
+test "after forget_drawn a phone's surface tells its host once, with the next frame" {
+    provide { ui.WindowHost } {
+        let app = NestedScrollApp {}
+        let surf = ui.ios.Surface.new<u64>(64u64, .Dark)
+        surf.window.prefer(.Instant)
+        surf.window.input_with(mut app, .Resize { width: 320.0, height: 300.0 }, nested_scroll_draw, nested_scroll_on)
+        surf.frame_with(app, 0u64, nested_scroll_draw)
+        assert !surf.shell.forgets
+        surf.window.forget_drawn()
+        surf.window.step_host_text_with(app, mut surf.shell, ui.engine.HostText { handle: 0u64, path_breaks: false }, nested_scroll_draw)
+        assert surf.shell.forgets
+        surf.window.pending = .Paint
+        surf.frame_with(app, 0u64, nested_scroll_draw)
+        assert !surf.shell.forgets
+    }
+}

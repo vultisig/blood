@@ -788,6 +788,12 @@ BLOOD_VK_INTERNAL float blood_vk_text_measure(
         / vt->measure_scale;
 }
 
+BLOOD_VK_INTERNAL void blood_vk_text_forget(BloodVkText *vt) {
+    if (vt == NULL) return;
+    blood_android_text_atlas_forget(vt->atlas);
+    blood_android_text_forget(vt->text);
+}
+
 BLOOD_VK_INTERNAL bool blood_vk_text_font_metrics(
     BloodVkText *vt, float size_pt, uint32_t face, float out[4]) {
     if (vt == NULL || vt->text == NULL) return false;

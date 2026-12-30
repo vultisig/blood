@@ -177,6 +177,9 @@ BLOOD_VK_INTERNAL bool blood_vk_text_font_metrics(
     uint32_t face,
     float out[4]);
 
+// Drops the texts that the caches hold, between two frames.
+BLOOD_VK_INTERNAL void blood_vk_text_forget(BloodVkText *vt);
+
 #ifdef __cplusplus
 }
 #endif

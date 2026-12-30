@@ -101,12 +101,18 @@ struct BloodAndroidTextAtlas {
     uint8_t *key_arena;
     uint32_t key_used;
     uint32_t key_cap;
+    bool secret; // the line of a secret is in it
 
     MetricsSlot metrics[BLOOD_ATLAS_METRICS_CAP];
 
     uint32_t *order;
     uint32_t order_cap;
 };
+
+static void wipe(void *p, size_t n) {
+    volatile uint8_t *b = p;
+    while (n--) *b++ = 0u;
+}
 
 static bool dim_valid(uint32_t dim) {
     return dim >= BLOOD_ANDROID_ATLAS_MIN_DIM
@@ -587,6 +593,8 @@ static BloodAndroidTextAtlas *create_atlas(uint32_t dim, float scale,
 void blood_android_text_atlas_destroy(BloodAndroidTextAtlas *a) {
     if (a == NULL) return;
     blood_android_text_atlas_destroy(a->color);
+    if (a->pixels) wipe(a->pixels, (size_t)a->dim * a->height * a->stride);
+    if (a->key_arena) wipe(a->key_arena, a->key_used);
     free(a->pixels);
     free(a->key_arena);
     free(a->order);
@@ -609,11 +617,28 @@ static void clear_plane(BloodAndroidTextAtlas *a) {
     a->dirty_bot = a->stride == 4u ? 0u : 1u;
     memset(a->entries, 0, sizeof(a->entries));
     a->entry_count = 0u;
+    // The keys are the texts themselves.
+    wipe(a->key_arena, a->key_used);
     a->key_used = 0u;
+    a->secret = false;
     // Keep a->metrics across capacity evictions: entries hold logical-dp font metrics
     // only, with no atlas coordinates or generation. Explicit clear and scale/encoding
     // changes invalidate it below.
     if (a->generation < UINT64_MAX) a->generation++;
+}
+
+// `clear_plane`, and the next upload writes over the texture too, as far as a line was in it.
+static void forget_plane(BloodAndroidTextAtlas *a) {
+    uint32_t used = a->shelf_y + a->shelf_h + 1u;
+    bool had = a->entry_count > 0u;
+    clear_plane(a);
+    if (had) a->dirty_bot = used > a->height ? a->height : used;
+}
+
+void blood_android_text_atlas_forget(BloodAndroidTextAtlas *a) {
+    if (!a) return;
+    forget_plane(a);
+    if (a->color) forget_plane(a->color);
 }
 
 void blood_android_text_atlas_clear(BloodAndroidTextAtlas *a) {
@@ -660,6 +685,13 @@ bool blood_android_text_atlas_shape(
     if (out_overlay_count != NULL) *out_overlay_count = 0u;
     if (a == NULL || out_base_count == NULL || out_overlay_count == NULL) return false;
     if (run_count > BLOOD_ANDROID_ATLAS_MAX_RUNS) return false;
+    // A whole line is one picture here, and its text the key. Those of a secret go with the first
+    // frame that shows none.
+    if (a->secret || (a->color && a->color->secret)) {
+        bool shown = false;
+        for (uint32_t i = 0u; runs != NULL && i < run_count && !shown; ++i) shown = (runs[i].align & 3u) == UI_RUN_SECRET;
+        if (!shown) blood_android_text_atlas_forget(a);
+    }
     if (run_count == 0u || out_cap == 0u) return true;
     if (runs == NULL || (text_len > 0u && text_bytes == NULL) || out == NULL
         || (clip_count > 0u && clips == NULL)) {
@@ -758,6 +790,7 @@ restart:
             continue;
         }
         if (st != LOOKUP_OK) continue;
+        if ((tr->align & 3u) == UI_RUN_SECRET) plane->secret = true;
 
         // Keep the atlas key and font metrics at the declared point size.
         float zoom = ui_run_scale(tr);
