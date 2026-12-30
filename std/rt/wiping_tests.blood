@@ -121,3 +121,18 @@ test "a block from before is freed inside, and one from inside after, whatever i
         assert text.len() >= 18u64
     }
 }
+
+test "under the guard no more than the request is wiped, also of a block the host gave in its place" {
+    if std.perf.steps() != 0u64 || std.os.target_os() == 3u8 { return }
+    // One block stands for two neighbours: 40 bytes that were asked for, and what comes after them.
+    let both = filled(120u64)
+    let at = place(both)
+    let flags = rt_sanitize_flags()
+    for (guard, wiped) in [(CACHE_GUARD_ON, 40u64), (0u64, 64u64)] {
+        for i in 0..120u64 { both[i] = FILL }
+        tls_set(TLS_FLAGS, flags | CACHE_WIPE_ON | guard)
+        wipe_freed(at, 40u64, class_of(40u64))
+        tls_set(TLS_FLAGS, flags)
+        for i in 0..120u64 { assert both[i] == (if i < wiped { 0u8 } else { FILL }) }
+    }
+}

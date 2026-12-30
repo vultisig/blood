@@ -1693,12 +1693,14 @@ pub fn rt_wipe_frees(on: bool) -> bool {
 
 /// Zeroes the block at `addr` before it is freed, where [[CACHE_WIPE_ON]] asks for it. A block of a
 /// cached class is wiped to the end of its class: one that came off a list has its last owner's
-/// bytes behind the request. The guarded vault's are exact.
+/// bytes behind the request. Under the guard every block is exact, those too that the host gave
+/// because the vault refused, so there it is the request and no more.
 @inline
 @overflow(wrap)
 priv fn wipe_freed(addr: u64, bytes: u64, k: u64) {
-    if (tls_get(TLS_FLAGS) & CACHE_WIPE_ON) == 0u64 { return () }
-    str_volatile_zero_span(addr, if k < BUF_CACHE_CLASSES && !rt_guard_holds(addr) { alloc_size(k) } else { bytes })
+    let flags: u64 = tls_get(TLS_FLAGS);
+    if (flags & CACHE_WIPE_ON) == 0u64 { return () }
+    str_volatile_zero_span(addr, if k < BUF_CACHE_CLASSES && (flags & CACHE_GUARD_ON) == 0u64 { alloc_size(k) } else { bytes })
 }
 
 /// Latch the slow, foreign-slab-safe free path for the whole process: resolves the sanitizer flags

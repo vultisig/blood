@@ -86,8 +86,10 @@ pub fn std.mem.take<T: std.Default + std.Storable + ?Discard>(mut place: T) -> T
 ///
 /// Not wiped: the stack and registers (`@scrub` is for those); a block that is still live when `f`
 /// ends, above all what `f` gives back, which is the caller's to wipe; memory of
-/// `provide { std.mem.Arena }`; the cells of a recursive enum; a block that another thread frees;
-/// anything on wasm32. After a trap that a library's `@export` turns into an error the thread goes
+/// `provide { std.mem.Arena }`; what does not lie in a buffer, a text or a `Box`, which is the value
+/// in a `std.sync.Shared`, the cells of a recursive enum and those of `std.tape` and of tasks (a
+/// `Vec` inside one is wiped, the value itself is not); a block that another thread frees; anything
+/// on wasm32. After a trap that a library's `@export` turns into an error the thread goes
 /// on wiping, which costs time and nothing else.
 ///
 /// Inside, every allocation and free goes straight to the host's allocator. Outside, no fast path
