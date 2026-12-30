@@ -304,6 +304,7 @@ extern void ui_metal_test_set_fail_glyph_stage(UiMetal *, bool);
 extern uint32_t ui_metal_test_glyph_stage_attempts(UiMetal *);
 extern void ui_metal_test_set_fail_color_atlas(UiMetal *, bool);
 extern uint32_t ui_metal_test_color_atlas_attempts(UiMetal *);
+extern bool ui_metal_test_color_atlas_clear(UiMetal *);
 extern void ui_metal_test_set_fail_raster_scratch(UiMetal *, bool);
 extern uint32_t ui_metal_test_raster_scratch_attempts(UiMetal *);
 extern void ui_metal_test_set_fail_color_raster_scratch(UiMetal *, bool);
@@ -3011,7 +3012,7 @@ static bool verify_large_glyphs(const char *png) {
     bool ca_r1 = ui_metal_render(
         m, NULL, 0, &emoji_runs[0], 1, emoji_text, 8, NULL, 0, NULL, 0, false, 0);
     ca_ok = ca_ok && ca_r1 && ui_metal_test_glyph_uploads(m) == 1u &&
-            ui_metal_test_cached_fallback_count(m) == 0u;
+            ui_metal_test_cached_fallback_count(m) == 0u && ui_metal_test_color_atlas_clear(m);
 
     // Color raster scratch is now sized for 24 pt U+1F600: failing growth for 10x 120 pt U+1F600
     // attempts once while 12 pt U+1F601 still reuses the existing scratch and uploads.

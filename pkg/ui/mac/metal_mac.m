@@ -2438,6 +2438,19 @@ void ui_metal_test_set_fail_color_atlas(UiMetal *m, bool fail) {
 uint32_t ui_metal_test_color_atlas_attempts(UiMetal *m) {
     return m ? m->test_color_atlas_attempts : 0u;
 }
+// Whether the last row of the colour atlas, which the first glyphs do not reach, is empty.
+bool ui_metal_test_color_atlas_clear(UiMetal *m) {
+    id<MTLTexture> tex = m ? m->color_atlas_tex : nil;
+    if (!tex) return false;
+    if (tex.storageMode != MTLStorageModeShared) return true;
+    uint8_t *row = malloc(tex.width * 4u);
+    if (!row) return false;
+    [tex getBytes:row bytesPerRow:tex.width * 4u fromRegion:MTLRegionMake2D(0, tex.height - 1u, tex.width, 1) mipmapLevel:0];
+    bool clear = true;
+    for (NSUInteger i = 0; i < tex.width * 4u; i++) clear = clear && row[i] == 0u;
+    free(row);
+    return clear;
+}
 void ui_metal_test_set_fail_raster_scratch(UiMetal *m, bool fail) {
     if (m) m->test_fail_raster_scratch = fail;
 }
@@ -2833,7 +2846,20 @@ static bool ensure_color_glyph_atlas(UiMetal *m) {
     id<MTLTexture> atlas =
 #endif
         new_atlas(m, true, atlas_by_cpu(m) ? COLOR_ATLAS_INIT_H : COLOR_ATLAS_SIZE);
-    if (!atlas) {
+#ifdef UI_METAL_TEST
+    // New shared memory is often zero by chance. Here it never is, so the test sees whether it is cleared.
+    if (atlas && atlas_by_cpu(m)) {
+        uint8_t *row = malloc(atlas.width * 4u);
+        if (row) {
+            memset(row, 0xA5, atlas.width * 4u);
+            for (NSUInteger y = 0; y < atlas.height; y++)
+                [atlas replaceRegion:MTLRegionMake2D(0, y, atlas.width, 1) mipmapLevel:0 withBytes:row bytesPerRow:atlas.width * 4u];
+            free(row);
+        }
+    }
+#endif
+    // Metal does not say what new memory holds, and no pass clears what the CPU writes.
+    if (!atlas || (atlas_by_cpu(m) && !fill_atlas(atlas, nil, 4u))) {
         m->color_atlas_fail_frame = m->glyph_frame_seq;
         return false;
     }
