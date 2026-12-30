@@ -26,6 +26,15 @@ static uint64_t linux_boot_ns(void) {
 static _Atomic uint64_t g_linux_last_input_ns;
 static _Atomic uint32_t g_linux_look; // UI_LOOK_* and, once it was told, LINUX_LOOK_KNOWN
 #define LINUX_LOOK_KNOWN 0x80000000u
+// The processor draws the windows, as Mesa's lavapipe does where there is no graphics card. What moves without end would then keep every
+// core busy, so the person is taken to want less motion, as GNOME does.
+static _Atomic bool g_linux_drawn_by_cpu;
+static uint32_t linux_look_bits(uint32_t look) {
+    return (look & ~LINUX_LOOK_KNOWN) | (atomic_load(&g_linux_drawn_by_cpu) ? UI_LOOK_REDUCE_MOTION : 0u);
+}
+static void linux_drawn_by_cpu(void) {
+    if (!atomic_exchange(&g_linux_drawn_by_cpu, true)) (void)ui_system_emit_appearance(linux_look_bits(atomic_load(&g_linux_look)));
+}
 
 static void linux_note_input(uint32_t kind) {
     switch (kind) {
@@ -48,8 +57,8 @@ static bool ui_system_platform_idle(uint32_t *ms_out) {
 
 static bool ui_system_platform_look(uint32_t *bits_out) {
     uint32_t look = atomic_load(&g_linux_look);
-    *bits_out = look & ~LINUX_LOOK_KNOWN;
-    return (look & LINUX_LOOK_KNOWN) != 0u;
+    *bits_out = linux_look_bits(look);
+    return (look & LINUX_LOOK_KNOWN) != 0u || atomic_load(&g_linux_drawn_by_cpu);
 }
 
 static uint64_t ui_system_platform_frame_times(uint64_t host, uint8_t *out, uint64_t cap) {
@@ -78,7 +87,9 @@ uint64_t blood_linux_set_symbols(const uint8_t *path, uint64_t len) {
 // Track only children we launched. Reserve before spawning so concurrent
 // calls cannot use the same slot, without holding the mutex across spawn.
 static pthread_mutex_t g_opener_mu = PTHREAD_MUTEX_INITIALIZER;
-static pid_t g_openers[16]; // 0 free, -1 reserved, positive PID to reap
+// An opener may run for as long as the browser that it started. So the list grows, and no link waits for another's end.
+static pid_t *g_openers; // 0 free, -1 reserved, positive PID to reap
+static int g_openers_cap;
 static _Atomic uint64_t g_opener_due;
 
 static int linux_openers(bool reserve) {
@@ -89,7 +100,7 @@ static int linux_openers(bool reserve) {
     pthread_mutex_lock(&g_opener_mu);
     int slot = -1;
     bool active = false;
-    for (int k = 0; k < 16; k++) {
+    for (int k = 0; k < g_openers_cap; k++) {
         pid_t pid = g_openers[k];
         if (pid > 0) {
             pid_t r = waitpid(pid, NULL, WNOHANG);
@@ -97,6 +108,15 @@ static int linux_openers(bool reserve) {
             else active = true; // EINTR leaves the child ours.
         }
         if (g_openers[k] == 0 && slot < 0) slot = k;
+    }
+    if (reserve && slot < 0) {
+        pid_t *more = realloc(g_openers, ((size_t)g_openers_cap + 16u) * sizeof *more);
+        if (more) {
+            memset(more + g_openers_cap, 0, 16u * sizeof *more);
+            g_openers = more;
+            slot = g_openers_cap;
+            g_openers_cap += 16;
+        }
     }
     if (reserve && slot >= 0) g_openers[slot] = -1;
     atomic_store(&g_opener_due, active ? mono_ns() + 250000000uLL : 0uLL);
@@ -188,7 +208,7 @@ uint64_t blood_linux_set_look(uint64_t bits) {
     if (bits > 15uLL) return 0uLL;
     uint32_t now = (uint32_t)bits | LINUX_LOOK_KNOWN;
     if (atomic_exchange(&g_linux_look, now) == now) return 0uLL;
-    (void)ui_system_emit_appearance((uint32_t)bits);
+    (void)ui_system_emit_appearance(linux_look_bits(now));
     return 1uLL;
 }
 
