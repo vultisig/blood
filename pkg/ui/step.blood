@@ -2477,7 +2477,7 @@ fn drop_stashed<Msg>(mut w: ui.Scene<Msg>) { wipe_input(std.mem.replace(mut w.in
 /// `s` in a block of its own. A text of up to 23 bytes lies in the value itself: it stays in the slot it was moved out of, in the
 /// scene for one, and `zeroize` of the moved one does not reach that. A single character is left as it is, so that typing takes no block.
 fn own_text(s: str) -> str {
-    if s.len <= 4u64 { return s.clone() }
+    if s.len <= 1u64 || std.text.decode_char(s, 0u64).len == s.len { return s.clone() }
     let t = std.text.with_capacity(s.len + 1u64)
     t.push(s)
     t
