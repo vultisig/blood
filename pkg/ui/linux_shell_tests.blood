@@ -1333,7 +1333,8 @@ priv fn run_wayland_probe(probe: str) -> bool needs { std.sys.Fs, std.sys.Env, s
     let cpath: str = td.join("wayland.c")?
     let bpath: str = td.join("wayland.bin")?
     // No probe links the GPU, so every one needs its limit; nor the text, whose symbols are asked for.
-    std.sys.write_text(cpath, "#define _GNU_SOURCE 1\n${probe}\nuint32_t ui_gpu_max_dim(const UiGpu *) { return UI_MAX_IMAGE_DIM; }\nbool ui_text_set_symbols(UiText *, const char *) { return false; }\nuint32_t ui_text_symbol(const UiText *, const uint8_t *, uint32_t, char[5]) { return 0u; }\n")?
+    let by_cpu = if probe.contains("bool ui_gpu_by_cpu(") { "" } else { "bool ui_gpu_by_cpu(const UiGpu *) { return false; }\n" }
+    std.sys.write_text(cpath, "#define _GNU_SOURCE 1\n${probe}\nuint32_t ui_gpu_max_dim(const UiGpu *) { return UI_MAX_IMAGE_DIM; }\nbool ui_text_set_symbols(UiText *, const char *) { return false; }\nuint32_t ui_text_symbol(const UiText *, const uint8_t *, uint32_t, char[5]) { return 0u; }\n${by_cpu}")?
     // Nor does one link the adapter for screen readers.
     let argv: Vec<str> = ["clang-23", "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-pthread", "-I.", "-DUI_LINUX_A11Y_ENABLED=0"]
     for f in cflags { argv.push(f.clone()) }
