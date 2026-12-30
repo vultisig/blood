@@ -182,6 +182,20 @@ priv fn Spin.bounds(s: ui.engine.Spin) -> ui.Rect {
     ui.Rect.new(x0, y0, x1 - x0, y1 - y0)
 }
 
+// LLVM 19's WebAssembly selector cannot promote a scalar half comparison.
+// Binary16 has one encoding per nonzero value. Ignore the sign of zero and
+// reject every NaN, including two copies of the same payload.
+@inline
+priv fn same_ink_bits(x: u16, y: u16) -> bool {
+    ((x | y) & 0x7fffu16) == 0u16 || (x == y && (x & 0x7fffu16) <= 0x7c00u16)
+}
+
+@inline
+priv fn same_ink_lane(x: f16, y: f16) -> bool {
+    if std.os.target() is .Wasm { return same_ink_bits(x.to_bits(), y.to_bits()) }
+    x == y
+}
+
 /// Whether two strokes have the same place, width and ink; of arcs, whose angles move, the same circle.
 @budget(max_heap_allocs: 0)
 priv fn same_stroke(a: ui.engine.StrokeInst, b: ui.engine.StrokeInst) -> bool {
@@ -192,7 +206,8 @@ priv fn same_stroke(a: ui.engine.StrokeInst, b: ui.engine.StrokeInst) -> bool {
     kind == std.simd.u32x4.to_array(b.meta)[3u64] & 0xFFu32
         && p[0u64] == q[0u64] && p[1u64] == q[1u64] && e[0u64] == f[0u64] && e[2u64] == f[2u64]
         && (kind == ui.engine.STROKE_ARC || (p[2u64] == q[2u64] && p[3u64] == q[3u64] && e[1u64] == f[1u64]))
-        && i[0u64] == j[0u64] && i[1u64] == j[1u64] && i[2u64] == j[2u64] && i[3u64] == j[3u64]
+        && same_ink_lane(i[0u64], j[0u64]) && same_ink_lane(i[1u64], j[1u64])
+        && same_ink_lane(i[2u64], j[2u64]) && same_ink_lane(i[3u64], j[3u64])
 }
 
 @budget(max_heap_allocs: 0)
