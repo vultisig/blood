@@ -16,7 +16,8 @@ record KeyEvent(int getKeyCode, int getAction, int getRepeatCount, boolean isShi
         KEYCODE_SPACE = 62, KEYCODE_ENTER = 66, KEYCODE_DEL = 67, KEYCODE_PAGE_UP = 92,
         KEYCODE_PAGE_DOWN = 93, KEYCODE_BUTTON_A = 96, KEYCODE_ESCAPE = 111,
         KEYCODE_MOVE_HOME = 122, KEYCODE_MOVE_END = 123, KEYCODE_NUMPAD_ENTER = 160,
-        KEYCODE_PASTE = 279;
+        KEYCODE_PASTE = 279, KEYCODE_F10 = 140, META_SHIFT_ON = 1;
+    boolean hasModifiers(int mask) { return mask == META_SHIFT_ON && isShiftPressed && (options & ~7) == 0; }
     KeyEvent(KeyEvent e) { this(e.getKeyCode, e.getAction, e.getRepeatCount, e.isShiftPressed); }
     boolean isCanceled() { return (options & 4) != 0; }
     boolean isCtrlPressed() { return (options & 8) != 0; }
@@ -61,6 +62,37 @@ cat >> "$d/Navigation.java" <<'JAVA'
         assert !dispatchKeyEvent(new KeyEvent(keyCode, 1, 0, false));
         assert sent == before + 3;
     }
+    void contextMenu() {
+        int f10 = KeyEvent.KEYCODE_F10, before = sent;
+        KeyEvent press = new KeyEvent(f10, 0, 0, true);
+        focused = false;
+        for (int mode : new int[] {1, 2}) {
+            typing = mode;
+            assert !dispatchKeyEvent(press);
+        }
+        typing = 0;
+        focused = true;
+        assert !dispatchKeyEvent(press);
+        focused = false;
+        composing = "abc";
+        assert !dispatchKeyEvent(press);
+        composing = "";
+        changingFocus = true;
+        assert !dispatchKeyEvent(press) && pendingKeys.isEmpty();
+        changingFocus = false;
+        for (int option : new int[] {2, 4, 8, 16, 32, 64})
+            assert !dispatchKeyEvent(new KeyEvent(f10, 0, 0, true, option));
+        assert !dispatchKeyEvent(new KeyEvent(f10, 0, 0, false));
+        assert !dispatchKeyEvent(new KeyEvent(f10, 2, 0, true));
+        assert sent == before;
+        assert dispatchKeyEvent(press);
+        assert kind == 7 && wire == 63245 && code == f10 && modifiers == 2;
+        assert dispatchKeyEvent(new KeyEvent(f10, 0, 1, true));
+        assert sent == before + 1;
+        assert dispatchKeyEvent(new KeyEvent(f10, 1, 0, true));
+        assert kind == 18 && wire == 63245 && code == f10 && modifiers == 2;
+        assert sent == before + 2;
+    }
     void forwardDelete() {
         int del = KeyEvent.KEYCODE_FORWARD_DEL, before = sent;
         KeyEvent press = new KeyEvent(del, 0, 0, false);
@@ -101,7 +133,8 @@ cat >> "$d/Navigation.java" <<'JAVA'
         v.typing = 1;
         v.check(KeyEvent.KEYCODE_DEL, 127);
         v.forwardDelete();
-        System.out.println("BloodView navigation, forward Delete, editor focus and system Home: ok");
+        v.contextMenu();
+        System.out.println("BloodView navigation, Shift+F10, forward Delete, editor focus and system Home: ok");
     }
 }
 JAVA

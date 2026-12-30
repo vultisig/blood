@@ -1000,6 +1000,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             return true;
         }
         if (changingFocus) {
+            // A context menu must never target the next focused control.
+            if (e.getKeyCode() == KeyEvent.KEYCODE_F10) return super.dispatchKeyEvent(e);
             pendingKeys.addLast(new KeyEvent(e));
             return true;
         }
@@ -1023,6 +1025,15 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             case KeyEvent.KEYCODE_PAGE_UP: key = 63276; break;
             case KeyEvent.KEYCODE_PAGE_DOWN: key = 63277; break;
             case KeyEvent.KEYCODE_DEL: key = 127; break;
+            case KeyEvent.KEYCODE_F10:
+                if (typing != 0 || editor.hasFocus() || !composing.isEmpty() || e.isCanceled()
+                        || !e.hasModifiers(KeyEvent.META_SHIFT_ON)
+                        || (e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0
+                        || (e.getAction() != KeyEvent.ACTION_DOWN && e.getAction() != KeyEvent.ACTION_UP))
+                    return super.dispatchKeyEvent(e);
+                if (e.getRepeatCount() != 0) return true;
+                key = 63245;
+                break;
             case KeyEvent.KEYCODE_FORWARD_DEL:
                 // Only a physical key in an ordinary text field. Leave composition,
                 // software-keyboard events and modified shortcuts to Android.
