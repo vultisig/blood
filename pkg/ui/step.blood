@@ -2044,7 +2044,8 @@ priv fn pop_next_send_at<Msg>(
 fn queue_and_next<Msg>(mut w: ui.Scene<Msg>, floor: u64, move sink: ui.Cmds<Msg>) -> Option<Msg> {
     drain_sink(mut sink, mut w.cmd_pending)
     w.cmd_buf = move sink
-    pop_next_send(mut w, floor)
+    // What the message brings is drawn only after it: a focus waits for that frame.
+    pop_next_send_at(mut w, floor, .BeforeDraw)
 }
 
 /// Internal to `pkg/ui`: a sink for a message from outside the tree, whose draft is stale from then on.
