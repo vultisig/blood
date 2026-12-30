@@ -47,6 +47,8 @@
 #define UI_UIA_ProviderDescriptionPropertyId    30107
 #define UI_UIA_PositionInSetPropertyId          30152
 #define UI_UIA_SizeOfSetPropertyId              30153
+#define UI_UIA_HeadingLevelPropertyId           30173
+#define UI_UIA_HeadingLevel1                    80051
 #define UI_UIA_EditControlTypeId                50004
 #define UI_UIA_ButtonControlTypeId              50000
 #define UI_UIA_CheckBoxControlTypeId            50002
@@ -985,6 +987,15 @@ static HRESULT STDMETHODCALLTYPE node_simple_get_prop(IRawElementProviderSimple 
                 case UI_UIA_ControlTypePropertyId:
                     pRetVal->vt = VT_I4;
                     pRetVal->lVal = role_to_uia_control_type(n->role);
+                    break;
+                case UI_UIA_HeadingLevelPropertyId:
+                    // UIA uses consecutive IDs for headings 1–9. None means
+                    // ordinary text, so an unranked heading starts at 1.
+                    if (n->role == UI_A11Y_ROLE_HEADING) {
+                        pRetVal->vt = VT_I4;
+                        pRetVal->lVal = UI_UIA_HeadingLevel1
+                            + (n->level >= 1u && n->level <= 9u ? (LONG)n->level - 1 : 0);
+                    }
                     break;
                 case UI_UIA_NamePropertyId:
                     if (e->label) {

@@ -550,6 +550,32 @@ static bool test_title_and_new_roles(bool *out_title_ok, bool *out_roles_ok) {
             ip->lpVtbl->Release(ip);
         }
     }
+    // A heading remains a Text control but exposes its rank to Narrator.
+    // A retained handle must lose that property when the role changes.
+    if (item) {
+        const uint32_t levels[] = {0u, 1u, 2u, 6u, 9u, UINT32_MAX};
+        const LONG expected[] = {80051, 80051, 80052, 80056, 80059, 80051};
+        VARIANT v;
+        VariantInit(&v);
+        nodes[1].role = UI_A11Y_ROLE_HEADING;
+        for (size_t i = 0; i < sizeof(levels) / sizeof(levels[0]); ++i) {
+            nodes[1].level = levels[i];
+            rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false)
+                      && SUCCEEDED(item->simple.lpVtbl->GetPropertyValue(&item->simple, 30173, &v))
+                      && v.vt == VT_I4 && v.lVal == expected[i];
+            (void)VariantClear(&v);
+            rok = rok && SUCCEEDED(item->simple.lpVtbl->GetPropertyValue(&item->simple, UI_UIA_ControlTypePropertyId, &v))
+                      && v.vt == VT_I4 && v.lVal == UI_UIA_TextControlTypeId;
+            (void)VariantClear(&v);
+        }
+        nodes[1].role = UI_A11Y_ROLE_LABEL;
+        nodes[1].level = 2u;
+        rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false)
+                  && SUCCEEDED(item->simple.lpVtbl->GetPropertyValue(&item->simple, 30173, &v))
+                  && v.vt == VT_EMPTY;
+        (void)VariantClear(&v);
+        nodes[1].level = 0u;
+    }
     // Reuse a live node handle after its role changes. A Help link
     // advertises Hyperlink and keeps the ordinary Press action.
     nodes[1].role = UI_A11Y_ROLE_LINK;
