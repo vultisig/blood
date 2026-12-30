@@ -3777,7 +3777,7 @@ test "Channel.recv_timeout: positive timeout on ready or closed VM channel spawn
     Channel.release(move ch)
 }
 
-test "Channel.recv_timeout: park_cancel_timed reports exact slice, export clamp, and cancel" {
+test "Channel.recv_timeout: park_cancel_timed parks for all it was given, in an export frame too, and reports a cancel" {
     if chan_fibers_on() || std.os.target_os() == 3 { return }
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         // Use a mismatched word (`1 != 0`) so `park_point` returns immediately without sleeping,
@@ -3788,7 +3788,7 @@ test "Channel.recv_timeout: park_cancel_timed reports exact slice, export clamp,
         assert park_cancel_timed(addr, 0, 0, std.u64.MAX) is .Some(0)
         scope {
             assert park_cancel_timed(addr, 0, 500_000_000, 0) is .Some(500_000_000)
-            let (clamped, smaller) = {
+            let (long, short) = {
                 let saved = std.rt.tls_get(TLS_EXPORT_DEPTH)
                 defer std.rt.tls_set(TLS_EXPORT_DEPTH, saved)
                 std.rt.tls_set(TLS_EXPORT_DEPTH, 1)
@@ -3797,8 +3797,8 @@ test "Channel.recv_timeout: park_cancel_timed reports exact slice, export clamp,
                     park_cancel_timed(addr, 0, 5_000_000, 0),
                 )
             }
-            assert clamped is .Some(20_000_000)
-            assert smaller is .Some(5_000_000)
+            assert long is .Some(500_000_000)
+            assert short is .Some(5_000_000)
             std.tasks.scope_token().cancel()
             assert park_cancel_timed(addr, 0, 500_000_000, 0) is .None
         }

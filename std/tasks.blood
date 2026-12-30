@@ -1414,8 +1414,9 @@ pub fn scope_watches(tok: CancelToken) -> bool {
     }
 }
 
-/// Whether a [[std.sys.Poll.Live]] wait may arm a wait node: not inside an `@export` frame, whose
-/// trap unwind would have to unlink it, so such a wait re-checks its scope in short slices instead.
+/// Whether a wait may arm what only a `defer` takes off again (a `WaitArm`, the thread's own socket
+/// wake channel): not inside an `@export` frame, where a trap skips the `defer`, so such a wait
+/// re-checks its scope in short slices instead. A [[CancelWaitNode]] is not of these: trap unwind unlinks it.
 pub fn std.rt.cancel_poll_trackable() -> bool { std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) == 0u64 }
 
 /// A wait node a native fire answers by signalling the [[std.sys.Poll.Live]] wake cell at `wake_cell`.
@@ -1426,9 +1427,6 @@ pub fn std.rt.cancel_poll_node(wake_cell: u64) -> CancelWaitNode { cancel_wait_n
 pub fn std.rt.cancel_poll_arm(node: CancelWaitNode) -> bool {
     cancel_wait_link(std.rt.exchange_scope(.None), node) != CANCEL_LINK_CANCELLED
 }
-
-/// How long [[std.rt.park_cancel]] parks at a time inside an `@export` frame (20 ms, like [[std.sys.Poll.Live]]).
-priv const PARK_CANCEL_SLICE_NS: u64 = 20_000_000u64
 
 /// Outcome of [[park_cancel_inner]], keeping the exact `Option<u64>` timeout passed to
 /// [[std.rt.park_point]] so an untimed park (`.None`) is distinct from `.Some(0)`.
@@ -1442,7 +1440,10 @@ priv enum ParkCancelOutcome {
 
 /// Shared body of [[std.rt.park_cancel]] and [[std.sync.park_cancel_timed]], forwarding
 /// `min_last_now` to [[std.rt.park_point]] so a backward clock step or catch-up jump cannot end an
-/// inner timed wait before the caller's watermark.
+/// inner timed wait before the caller's watermark. Inside an `@export` frame the park is whole too: the
+/// node is on this thread's trap-unwind chain ([[std.rt.cancel_wait_unwind]]), as in
+/// [[CancelToken.wait]], so a trap leaves none behind. Every job of an embedded library runs in such
+/// a frame, and parking in slices there woke each waiting thread fifty times a second for ever.
 priv fn park_cancel_inner(
     addr: u64,
     expect: u32,
@@ -1455,12 +1456,6 @@ priv fn park_cancel_inner(
         if state == std.rt.CANCEL_SCOPE_NONE {
             std.rt.park_point(addr, expect, timeout_ns, min_last_now)
             return .Parked(timeout_ns)
-        }
-        if !std.rt.cancel_poll_trackable() {
-            let left = timeout_ns ?? PARK_CANCEL_SLICE_NS
-            let slice = if left < PARK_CANCEL_SLICE_NS { left } else { PARK_CANCEL_SLICE_NS }
-            std.rt.park_point(addr, expect, .Some(slice), min_last_now)
-            return .Parked(.Some(slice))
         }
     }
     let node = std.rt.cancel_wait_futex_node(addr)
@@ -1479,9 +1474,7 @@ pub fn std.rt.park_cancel(addr: u64, expect: u32, timeout_ns: std.Option<u64>) -
 
 /// Timed [[std.rt.park_cancel]] for `std.sync` `WaitBudget` callers, forwarding `min_last_now` to
 /// [[std.rt.park_point]]. Returns `.None` without parking when the calling scope is already
-/// cancelled, or `.Some(actual_ns)` carrying the exact bound passed to [[std.rt.park_point]]
-/// (reflecting the [[PARK_CANCEL_SLICE_NS]] clamp inside an `@export` frame so callers never
-/// over-credit a sliced wait).
+/// cancelled, or `.Some(actual_ns)` carrying the exact bound passed to [[std.rt.park_point]].
 @inline
 priv fn std.sync.park_cancel_timed(
     addr: u64,

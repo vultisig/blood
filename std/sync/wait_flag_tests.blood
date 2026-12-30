@@ -503,11 +503,11 @@ test "WaitFlag.wait_cancel: cancelling the scope ends an unbounded wait in under
         assert took is .Some(ns) && ns < 100_000_000u64;
         assert bumped;
         assert !f.is_set();
-        // A trap would skip the unlink in an `@export` frame, so that wait re-checks every 20 ms.
+        // In an `@export` frame the wait is linked by a node a trap unlinks, and parks on `wake`.
         if !std.rt.fibers_active() {
-            let (sliced, sliced_bumped): (Option<u64>, bool) = wf_cancel_round(f, true, .None);
-            assert sliced is .Some(sliced_ns) && sliced_ns < 200_000_000u64;
-            assert !sliced_bumped;
+            let (linked, linked_bumped): (Option<u64>, bool) = wf_cancel_round(f, true, .None);
+            assert linked is .Some(linked_ns) && linked_ns < 100_000_000u64;
+            assert linked_bumped;
             assert !f.is_set();
         }
     }
@@ -697,4 +697,48 @@ test "WaitFlag: wait_timeout does not exit early when WAIT_FLAG_HAS_WAKE flips s
         assert took < 1_500_000_000u64;
     }
     WaitFlag.close(move g);
+}
+
+/// How often this thread has gone to sleep, on Linux.
+priv fn wf_sleeps() -> u64 needs { std.os.Libc } {
+    let text = std.sys.telemetry_read_small("/proc/thread-self/status")
+    for line in text.split("\n") {
+        if line.starts_with("voluntary_ctxt_switches:") {
+            return std.num.parse_u64(line["voluntary_ctxt_switches:".len..line.len].trim()) ?? 0u64
+        }
+    }
+    0u64
+}
+
+/// Every job of an embedded library runs in an `@export` frame. A thread that waits there in a scope
+/// sleeps until something comes: it is not woken again and again to look at its scope.
+test "a wait in a scope inside an export frame sleeps through" {
+    if std.rt.fibers_active() || !std.os.linux() { return }
+    let f = WaitFlag.new();
+    let ch = Channel.new<u64>(4u64);
+    let (flag, timed, chan, got): (u64, u64, u64, bool) = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc } {
+        scope {
+            let sender = fork {
+                wf_nap(900_000_000u64);
+                ch.try_send(7u64).is_ok()
+            };
+            let depth: u64 = std.rt.tls_get(TLS_EXPORT_DEPTH);
+            defer std.rt.tls_set(TLS_EXPORT_DEPTH, depth);
+            std.rt.tls_set(TLS_EXPORT_DEPTH, 1u64);
+            let s0: u64 = wf_sleeps();
+            let _ = f.wait_cancel(.Some(300_000_000u64));
+            let s1: u64 = wf_sleeps();
+            let _ = ch.recv_timeout(300_000_000u64);
+            let s2: u64 = wf_sleeps();
+            let item = try ch.recv();
+            let s3: u64 = wf_sleeps();
+            let sent: bool = std.tasks.Task.join(move sender) is .Ok(true);
+            (s1 - s0, s2 - s1, s3 - s2, sent && item is .Ok(7u64))
+        }
+    };
+    assert got;
+    // In slices of 20 ms each would be about 15.
+    std.r#test.assert_msg(flag < 6u64 && timed < 6u64 && chan < 6u64, "woken: flag $flag, timed channel $timed, channel $chan");
+    Channel.release(move ch);
+    WaitFlag.close(move f);
 }
