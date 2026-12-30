@@ -308,10 +308,13 @@ priv fn prog_dc_420_scan(seg: [u8], start: u64, nblk: u64, sx: u32, sy: u32, col
 
 /// Sequential scans finish each block in one pass. Transform it immediately;
 /// only progressive images need to retain coefficients between scans.
-priv fn decode_scan(
-    data: [u8], mut components: Vec<Component>, dc: [Huffman], ac: [Huffman],
+/// What a scan is walked by, once it and its components agree.
+priv struct ScanPlan { interleaved: bool, cols: u32, total: u64, scales: [u32; 4], quants: [[i32; 64]; 4] }
+
+priv fn scan_plan(
+    data: [u8], components: [Component], dc: [Huffman], ac: [Huffman],
     scan: Scan, segments: [Segment], meta: Metadata, options: image.JpegOptions, mut work: u64,
-) fails { image.Error } {
+) -> ScanPlan fails { image.Error } {
     if options.scale != 1 && options.scale != 2 && options.scale != 4 && options.scale != 8 { fail image.Error.Unsupported }
     if scan.components.len() == 0 || scan.components.len() > 4 { fail image.Error.Malformed }
     if scan.ss > scan.se || scan.se > 63 || scan.ah > 13 || scan.al > 13 { fail image.Error.Malformed }
@@ -389,6 +392,14 @@ priv fn decode_scan(
     let unit_band = units * (scan.se - scan.ss + 1u32).to_u64()
     if unit_band != 0 && total > std.u64.MAX / unit_band { fail image.Error.Malformed }
     work = advance_scan_work(work, unit_band * total, max_work)?
+    ScanPlan { interleaved, cols, total, scales, quants }
+}
+
+priv fn decode_scan(
+    data: [u8], mut components: Vec<Component>, dc: [Huffman], ac: [Huffman],
+    scan: Scan, segments: [Segment], meta: Metadata, options: image.JpegOptions, mut work: u64,
+) fails { image.Error } {
+    let ScanPlan { interleaved, cols, total, scales, quants } = scan_plan(data, components, dc, ac, scan, segments, meta, options, mut work)?
     if total == 0 { return }
     if !meta.progressive && meta.restart_interval == 0 && segments.len() == 1 && interleaved
         && components.len() == 3 && scan.components.len() == 3

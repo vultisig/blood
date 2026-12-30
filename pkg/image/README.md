@@ -120,6 +120,13 @@ that. Resize it to what you want. A photo of 108 million points and 32 MB takes 
 progressive one, whose coefficients have to be held. PNG, GIF and uncompressed BMP are read by rows, each point the mean of its area;
 a PNG's unpacked rows are held, up to `MAX_REDUCED_RAW`. WebP and the others keep the usual limit.
 
+## Open a JPEG that breaks off
+
+A download that was not finished, or a copy that was cut short: `decode` refuses it. `jpeg_decode_with(bytes, caps,
+JpegOptions { cut: true })` and the last argument of `decode_reduced` take it: what is there is decoded, and the rest is gray. The header
+and the first row of blocks have to be whole, and data that is wrong before its end is refused as ever. Leave it off for a camera's
+frames, where half a picture is worse than none.
+
 ## Mark a picture that is a secret
 
 `decode_secret`, `decode_reduced_secret`, `jpeg_decode_with_secret`, `png_encode_secret`, `jpeg_encode_secret` and `resize_secret`

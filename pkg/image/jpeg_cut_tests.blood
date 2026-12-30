@@ -1,0 +1,182 @@
+/// `JpegOptions.cut`: a JPEG whose data breaks off. On every twentieth of the files below what comes out is, point for point, what
+/// Pillow makes of it with libjpeg-turbo, but for the one group of blocks that the data ends in, which libjpeg makes up from
+/// bits that are not there, and for a progressive picture's unfinished parts, which it smooths (30 December 2026).
+namespace image
+
+priv const NAMES: [str; 9] = ["444", "baseline", "gray", "no-dht", "progressive", "restart", "cmyk-1", "ycck", "tiny"]
+
+priv fn cut_opened(d: [u8], scale: u32 = 8) -> Option<Image> {
+    try { .Some(jpeg_decode_with(d, Caps.default(), JpegOptions { scale, cut: true })?) } catch { _ => .None }
+}
+
+/// How far two pictures are apart, in all.
+priv fn far(p: Image, whole: Image) -> u64 {
+    let sum: u64 = 0
+    for i in 0..p.pixels.len() { sum += (p.pixels[i].to_i32() - whole.pixels[i].to_i32()).abs().to_u64() }
+    sum
+}
+
+priv fn plain_opened(d: [u8]) -> Option<Image> { try { .Some(decode(d, Caps.default())?) } catch { _ => .None } }
+
+/// The first point of a marker with this code behind `from`.
+priv fn marker_at(d: [u8], code: u8, from: u64 = 2) -> u64 {
+    let i = from
+    while i + 1 < d.len && !(d[i] == 0xff && d[i + 1] == code) { i += 1 }
+    i
+}
+
+test "a whole JPEG comes out the same with and without the option, at each size" {
+    provide { std.sys.SystemFs } {
+        for name in NAMES {
+            let d = std.sys.Fs.read("pkg/image/fixtures/jpeg/${name}.jpg")?
+            for scale in [8u32, 4, 2, 1] {
+                let a = jpeg_decode_with(d.view_of(), Caps.default(), JpegOptions { scale })?
+                let b = jpeg_decode_with(d.view_of(), Caps.default(), JpegOptions { scale, cut: true })?
+                assert a.w == b.w && a.h == b.h && a.pixels.view_of().eq(b.pixels.view_of())
+            }
+        }
+    }
+}
+
+test "of a baseline JPEG that breaks off the top is as it was, the rest gray, and more data is more picture" {
+    provide { std.sys.SystemFs } {
+        for name in ["444", "baseline", "gray", "no-dht", "restart"] {
+            let d = std.sys.Fs.read("pkg/image/fixtures/jpeg/${name}.jpg")?
+            let whole = decode(d.view_of(), Caps.default())?
+            let scan = marker_at(d.view_of(), 0xda)
+            let (opened, before): (u64, u64) = (0, 0)
+            for n in scan..d.len() - 2 {
+                if n % 13 != 0 && n + 20 < d.len() { continue }
+                assert plain_opened(d.view_of()[0..n]) is .None
+                let Option.Some(p) = cut_opened(d.view_of()[0..n]) else { assert opened == 0; continue }
+                opened += 1
+                assert p.w == whole.w && p.h == whole.h
+                let (same, other): (u64, u64) = (0, 0)
+                let run = true
+                for i in 0..p.w.to_u64() * p.h.to_u64() {
+                    let (a, b) = (std.bytes.load_u32_le(p.pixels.view_of(), i * 4), std.bytes.load_u32_le(whole.pixels.view_of(), i * 4))
+                    if a != b { run = false; if a != 0xff80_8080 { other += 1 } }
+                    if run { same += 1 }
+                }
+                // Colours are drawn out over the next row where they have half the points: along the edge they mix with the gray.
+                assert other <= 4 * (p.w.to_u64() + 18)
+                assert same >= before && same >= p.w.to_u64() * 7
+                before = same
+            }
+            assert opened > 100 && before > whole.w.to_u64() * (whole.h.to_u64() - 9)
+        }
+    }
+}
+
+test "a progressive JPEG gets finer with each part, and gray is what no part has come to" {
+    provide { std.sys.SystemFs } {
+        let d = std.sys.Fs.read("pkg/image/fixtures/jpeg/progressive.jpg")?
+        let whole = decode(d.view_of(), Caps.default())?
+        let last = std.u64.MAX
+        for part in 1..11u64 {
+            let p = cut_opened(d.view_of()[0..(d.len() - 2) * part / 10]) ?? { assert part < 2; continue }
+            let now = far(p, whole)
+            assert now <= last
+            last = now
+        }
+        assert last == 0
+        // Between two scans, in the head of one, and in the tables before it.
+        let second = marker_at(d.view_of(), 0xda, marker_at(d.view_of(), 0xda) + 2)
+        for n in second - 8..second + 12 { assert cut_opened(d.view_of()[0..n]) is .Some(_) }
+    }
+}
+
+test "without its first row of blocks, or wrong before it breaks off, a JPEG is refused as ever" {
+    provide { std.sys.SystemFs } {
+        for name in NAMES {
+            let d = std.sys.Fs.read("pkg/image/fixtures/jpeg/${name}.jpg")?
+            let scan = marker_at(d.view_of(), 0xda)
+            for n in 0..scan + 14 { assert cut_opened(d.view_of()[0..n]) is .None }
+        }
+        let base = std.sys.Fs.read("pkg/image/fixtures/jpeg/baseline.jpg")?
+        let half = base.view_of()[0..base.len() / 2].to_vec()
+        assert cut_opened(half.view_of()) is .Some(_)
+        // A marker in the midst of the data that does not belong there.
+        for code in [0xc0u8, 0xd3, 0xd8, 0x01, 0x05] {
+            let bad = half.clone()
+            let at = bad.len() - 40
+            bad[at] = 0xff; bad[at + 1] = code
+            assert cut_opened(bad.view_of()) is .None
+        }
+        // The file says that it is whole, and is not.
+        let ended = half.clone()
+        ended.push(0xff); ended.push(0xd9)
+        assert cut_opened(ended.view_of()) is .None
+        // A progressive one with a code that is none, in the very scan that the data ends in and well before that. All ones is none.
+        let prog = std.sys.Fs.read("pkg/image/fixtures/jpeg/progressive.jpg")?
+        let (sos, tried): (u64, u64) = (marker_at(prog.view_of(), 0xda), 0)
+        while sos + 1 < prog.len() {
+            let next = marker_at(prog.view_of(), 0xda, sos + 2)
+            let from = sos + 2 + be16(prog.view_of(), sos + 2).to_u64()
+            if prog[sos + 4] == 1 && from + 300 < next {
+                let bad = prog.view_of()[0..from + 200].to_vec()
+                assert cut_opened(bad.view_of()) is .Some(_)
+                for i in 0..20u64 { bad[from + 60 + i * 2] = 0xff; bad[from + 61 + i * 2] = 0 }
+                assert cut_opened(bad.view_of()) is .None
+                tried += 1
+            }
+            sos = next
+        }
+        assert tried > 1
+        // Large by its header alone.
+        let big = half.clone()
+        let sof = marker_at(big.view_of(), 0xc0)
+        big[sof + 5] = 0x10; big[sof + 7] = 0xff
+        big.truncate(scan_end(big.view_of()) + 60)
+        assert cut_opened(big.view_of()) is .None
+    }
+}
+
+priv fn scan_end(d: [u8]) -> u64 { let at = marker_at(d, 0xda); at + 2 + be16(d, at + 2).to_u64() }
+
+test "restarts: a file that breaks off between two of them, and one that lost one" {
+    provide { std.sys.SystemFs } {
+        let d = std.sys.Fs.read("pkg/image/fixtures/jpeg/restart.jpg")?
+        let from = scan_end(d.view_of())
+        let marks: Vec<u64> = []
+        for i in from..d.len() - 1 { if d[i] == 0xff && d[i + 1] >= 0xd0 && d[i + 1] <= 0xd7 { marks.push(i) } }
+        assert marks.len() > 3
+        let m = marks[marks.len() / 2]
+        for n in m - 2..m + 5 { assert cut_opened(d.view_of()[0..n]) is .Some(_) }
+        let bad = d.view_of()[0..m + 60].to_vec()
+        bad[marks[1] + 1] ^= 1
+        assert cut_opened(bad.view_of()) is .None
+        // Bytes that are missing before a restart are no end of the file.
+        let short = d.view_of()[0..marks[1] - 12].to_vec()
+        short.push_bytes(d.view_of()[marks[1]..m + 60])
+        assert cut_opened(short.view_of()) is .None
+    }
+}
+
+test "the reduced and the secret doors take one that breaks off only when they are told to" {
+    provide { std.sys.SystemFs } {
+        let d = std.sys.Fs.read("pkg/image/fixtures/jpeg/baseline.jpg")?
+        let half = d.view_of()[0..d.len() / 2]
+        let want = cut_opened(half) ?? { assert false; return }
+        assert (try decode_reduced(half, 100)) is .Err(.Malformed)
+        assert (try decode_reduced_secret(half, 100)) is .Err(.Malformed)
+        assert decode_reduced(half, 100, MAX_REDUCED_PIXELS, true)?.pixels.view_of().eq(want.pixels.view_of())
+        assert decode_reduced_secret(half, 100, MAX_REDUCED_PIXELS, true)?.pixels.view_of().eq(want.pixels.view_of())
+        assert jpeg_decode_with_secret(half, Caps.default(), JpegOptions { cut: true })?.pixels.view_of().eq(want.pixels.view_of())
+        for scale in [4u32, 2, 1] { assert cut_opened(half, scale) is .Some(_) }
+    }
+}
+
+test "every cut and every changed bit of a small file has a bounded outcome" {
+    provide { std.sys.SystemFs } {
+        for name in ["tiny", "ycck", "cmyk-1"] {
+            let d = std.sys.Fs.read("pkg/image/fixtures/jpeg/${name}.jpg")?
+            for n in 0..d.len() { let _ = cut_opened(d.view_of()[0..n]) }
+            for n in 0..d.len() {
+                let bad = d.view_of()[0..std.num.min(d.len(), n + 40 + n % 97)].to_vec()
+                bad[n] ^= 1u8 << (n % 8).to_u8()
+                let _ = cut_opened(bad.view_of())
+            }
+        }
+    }
+}

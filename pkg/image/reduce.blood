@@ -11,15 +11,22 @@ pub const MAX_REDUCED_RAW: u64 = 402_653_184
 /// these only as far as the longest side stays at least `side`. Those of one channel come out at `side` in any case. The caller resizes
 /// what is still larger than it wants.
 ///
+/// `cut`: a JPEG whose data breaks off is taken too, see `JpegOptions.cut`.
+///
 /// What comes out has at most [[MAX_RASTER_PIXELS]], even if that is less than was asked for. A BMP of runs is decoded whole, up to
 /// that size; the formats not named here keep the usual limit. Of a GIF it is the first image.
-pub fn decode_reduced(bytes: [u8], side: u32, max_pixels: u64 = MAX_REDUCED_PIXELS) -> Image fails { Error } {
+pub fn decode_reduced(bytes: [u8], side: u32, max_pixels: u64 = MAX_REDUCED_PIXELS, cut: bool = false) -> Image fails { Error } {
     let caps = Caps { max_pixels: std.num.min(max_pixels, MAX_REDUCED_PIXELS) }
     let source = image_source(bytes, caps)?
     let header = source.header
     let points = header.w.to_u64() * header.h.to_u64()
     if points > caps.max_pixels { fail .PixelLimit { w: header.w, h: header.h } }
-    if points <= DEFAULT_MAX_PIXELS { return decode_raster_verified(bytes, header, move source.raster, caps, .Fancy)? }
+    if points <= DEFAULT_MAX_PIXELS {
+        return match move source.raster {
+            .Jpeg(frame) => jpeg.decode_frame(bytes, header, move frame, caps, JpegOptions { cut })?,
+            other => decode_raster_verified(bytes, header, move other, caps, .Fancy)?,
+        }
+    }
     let whole = Caps { max_pixels: MAX_RASTER_PIXELS }
     let k = divisor(header.w, header.h, side)
     let (w, h) = fitted(header.w, header.h, side)
@@ -27,7 +34,7 @@ pub fn decode_reduced(bytes: [u8], side: u32, max_pixels: u64 = MAX_REDUCED_PIXE
     // Under twice what is wanted it is quicker to hold it whole; one of a byte to a point would take four times as much then.
     let hold = same || (k == 1 && header.channels > 1)
     match move source.raster {
-        .Jpeg(frame) => jpeg.decode_frame(bytes, header, move frame, caps, JpegOptions { scale: if k >= 8 { 1 } else if k >= 4 { 2 } else if k >= 2 { 4 } else { 8 } })?,
+        .Jpeg(frame) => jpeg.decode_frame(bytes, header, move frame, caps, JpegOptions { scale: if k >= 8 { 1 } else if k >= 4 { 2 } else if k >= 2 { 4 } else { 8 }, cut })?,
         .Png(frame) => if hold || (frame.interlace != 0 && k == 1) { png_decode_frame(bytes, header, frame, whole, .Libpng)? } else { png_decode_frame_reduced(bytes, header, frame, w, h, caps)? },
         .Bmp => if hold { bmp_decode(bytes, header, whole)? } else { bmp_decode_reduced(bytes, header, w, h, caps)? },
         .Gif => if same { gif_decode(bytes, header, whole)? } else { gif_decode_reduced(bytes, header, w, h, caps)? },

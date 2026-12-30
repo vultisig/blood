@@ -192,6 +192,20 @@ priv fn MarkerCursor.next_marker(mut cursor: MarkerCursor, data: [u8], caps: ima
     Marker { code, payload: at + 2, len: size - 2 }
 }
 
+/// Whether the data ends before the next marker does. What has come of it so far is in order.
+priv fn MarkerCursor.cut(cursor: MarkerCursor, data: [u8]) -> bool {
+    let at = cursor.at
+    if at < data.len && data[at] != 0xff { return false }
+    while at < data.len && data[at] == 0xff { at += 1 }
+    if at >= data.len { return true }
+    let code = data[at]
+    at += 1
+    if code <= 0x01 || (code >= 0xd0 && code <= 0xd9) { return false }
+    if data.len - at < 2 { return true }
+    let size = read16(data, at).to_u64()
+    size >= 2 && size > data.len - at
+}
+
 priv fn Tables.read_parameter(mut tables: Tables, data: [u8], marker: Marker, mut meta: Metadata) fails { image.Error } {
     let payload = marker.payload
     let end = payload + marker.len
@@ -346,9 +360,36 @@ priv fn layout_components(meta: Metadata, mut components: Vec<Component>) {
     }
 }
 
+/// The segments of a scan that the data ends in, the last one up to there; `.None` where a marker ends the scan, or something
+/// else is wrong with it.
+priv fn cut_segments(data: [u8], from: u64, meta: Metadata, total: u64) -> Option<Vec<Segment>> {
+    let interval = meta.restart_interval
+    let max_segments = if interval == 0 { 1u64 } else { ceil_div(total.to_u32(), interval).to_u64() }
+    let segments: Vec<Segment> = []
+    let (start, at) = (from, from)
+    while at < data.len {
+        if data[at] != 0xff { at += 1; continue }
+        let marker_at = at
+        while at < data.len && data[at] == 0xff { at += 1 }
+        if at >= data.len {
+            // The first half of a marker, or of a byte that is written as two.
+            at = marker_at
+            break
+        }
+        let marker = data[at]
+        at += 1
+        if marker == 0 { continue }
+        if interval == 0 || marker != 0xd0 + (segments.len() & 7).to_u8() || segments.len() >= max_segments || marker_at == start { return .None }
+        segments.push(Segment { start, end: marker_at })
+        start = at
+    }
+    if segments.len() < max_segments { segments.push(Segment { start, end: at }) }
+    .Some(move segments)
+}
+
 /// Check all padded MCU grids before allocating even the first one. A short,
 /// wide image can have far more edge padding than its visible pixels suggest.
-priv fn allocate_components(meta: Metadata, mut components: Vec<Component>, scale: u32) fails { image.Error } {
+priv fn allocate_components(meta: Metadata, mut components: Vec<Component>, scale: u32, fill: u8) fails { image.Error } {
     let bytes: u64 = 0
     for c in components {
         let size = component_scale(c, meta, scale).to_u64()
@@ -362,7 +403,7 @@ priv fn allocate_components(meta: Metadata, mut components: Vec<Component>, scal
             c.coeffs = Vec.filled<i16>(blocks * 64, 0)
         } else {
             let size = component_scale(c, meta, scale).to_u64()
-            c.plane = Vec.filled<u8>(blocks * size * size, 0)
+            c.plane = Vec.filled<u8>(blocks * size * size, fill)
         }
     }
 }
@@ -447,7 +488,10 @@ priv fn decode_frame_mode(data: [u8], header: image.Header, move frame: Frame, c
     layout_components(frame.meta, mut frame.components)
     let scan_count: u64 = 0
     let scan_work: u64 = 0
+    let all: u32 = (1u32 << header.channels.to_u32()) - 1
     loop {
+        // Cut off between two scans, or before the end is marked: the picture as it is by then.
+        if options.cut && scan_count > 0 && frame.cursor.cut(data) { frame.meta.scanned = all; break }
         let marker = frame.cursor.next_marker(data, caps)?
         if marker.code == 0xd9 { break }
         if marker.is_sof() { fail image.Error.Malformed }
@@ -461,9 +505,13 @@ priv fn decode_frame_mode(data: [u8], header: image.Header, move frame: Frame, c
         let total = if interleaved { ceil_div(frame.meta.w, frame.meta.max_h * 8).to_u64() * ceil_div(frame.meta.h, frame.meta.max_v * 8).to_u64() }
             else { component.actual_x.to_u64() * component.actual_y.to_u64() }
         let start = frame.cursor.at
-        let segments = scan_segments(data, mut frame.cursor.at, frame.meta, total)?
-        // Even a zero block costs at least one bit in the first DC scan.
-        if scan_count == 0 && (total + 7) / 8 > segments[segments.len() - 1].end - start { fail .Malformed }
+        let cut_at: Option<Vec<Segment>> = if options.cut { cut_segments(data, start, frame.meta, total) } else { .None }
+        let cut = cut_at.is_some()
+        let segments = if move cut_at is .Some(some) { move some } else { scan_segments(data, mut frame.cursor.at, frame.meta, total)? }
+        if segments.is_empty() { fail .Malformed }
+        // Even a zero block costs at least one bit in the first DC scan. One row of them has to be there of a scan that is cut off.
+        let least = if cut { if interleaved { ceil_div(frame.meta.w, frame.meta.max_h * 8) } else { component.actual_x }.to_u64() } else { total }
+        if scan_count == 0 && (least + 7) / 8 > segments[segments.len() - 1].end - start { fail .Malformed }
         scan_count += 1
         if !scan_count_allowed(scan_count) { fail image.Error.Malformed }
         for sc in scan.components { latch_table(mut frame.components[sc.index], frame.tables.quants, frame.tables.quant_present)? }
@@ -473,6 +521,14 @@ priv fn decode_frame_mode(data: [u8], header: image.Header, move frame: Frame, c
                 if !frame.tables.dc[i].built { build_prefix_opts(mut frame.tables.dc[i], false)? }
                 if !frame.tables.ac[i].built { build_prefix_opts(mut frame.tables.ac[i], true)? }
             }
+        }
+        if cut {
+            if scan_count == 1 { allocate_components(frame.meta, mut frame.components, scale, 128)? }
+            let whole = decode_cut_scan(data, mut frame.components, frame.tables.dc, frame.tables.ac, scan, segments, frame.meta, options, mut scan_work)?
+            if scan_count == 1 && whole < least { fail .Malformed }
+            // Components that no scan has come to are as gray as the rest.
+            frame.meta.scanned = all
+            break
         }
         if scan_count == 1 && !frame.meta.progressive && frame.meta.restart_interval == 0
             && segments.len() == 1 && scale == 8 && frame.components.len() == 3 && scan.components.len() == 3
@@ -551,9 +607,9 @@ priv fn decode_frame_mode(data: [u8], header: image.Header, move frame: Frame, c
                 }
             }
         }
-        if scan_count == 1 { allocate_components(frame.meta, mut frame.components, scale)? }
+        if scan_count == 1 { allocate_components(frame.meta, mut frame.components, scale, if options.cut { 128 } else { 0 })? }
         decode_scan(data, mut frame.components, frame.tables.dc, frame.tables.ac, scan, segments, frame.meta, options, mut scan_work)?
     }
-    if scan_count == 0 || frame.meta.scanned != (1u32 << header.channels.to_u32()) - 1 { fail image.Error.Malformed }
+    if scan_count == 0 || frame.meta.scanned != all { fail image.Error.Malformed }
     render_into_mode(mut frame.components, frame.meta, options, mode, mut out)?
 }

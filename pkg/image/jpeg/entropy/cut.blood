@@ -1,0 +1,86 @@
+/// A scan whose data ends before it does: a download that broke, a copy that was not finished.
+namespace image.jpeg
+
+/// A baseline block, as `baseline_block` reads it, that leaves in `bits` how far it came when it fails.
+@overflow(wrap)
+priv fn cut_block(data: [u8], mut bits: Bits, end: u64, mut coeffs: [i16; 256], dc: view Huffman, ac: view Huffman, pred: i32) -> i32 fails { image.Error } {
+    for i in 0..64u32 { coeffs[i] = 0 }
+    let entry = short_symbol(data, mut bits, end, dc, true)?
+    let diff = if (entry & HUFF_UNPACKED) == 0 { entry_packed(entry) } else { receive_extend(data, mut bits, end, entry_symbol(entry).to_u32())? }
+    let next = pred.wrapping_add(diff)
+    coeffs[0] = next.to_i16()
+    let k: u32 = 1
+    while k <= 63 {
+        let entry = short_symbol(data, mut bits, end, ac, true)?
+        let symbol = entry_symbol(entry).to_u32()
+        let (run, size) = (symbol >> 4, symbol & 15)
+        if size == 0 {
+            if run != 15 { break }
+            k += 16
+            continue
+        }
+        k += run
+        let value = if (entry & HUFF_UNPACKED) == 0 { entry_packed(entry) } else { receive_extend(data, mut bits, end, size)? }
+        coeffs[natural_order_wide(k)] = value.to_i16()
+        k += 1
+    }
+    next
+}
+
+/// Decodes the scan up to the first unit that is not whole, and says how many units are. What the data has of that one is left
+/// out of a baseline picture; in a progressive one it only makes a coarse block finer. `segments` are those that begin before the
+/// data ends, the last of them cut by it. Data that is wrong before its end is refused like any other.
+priv fn decode_cut_scan(
+    data: [u8], mut components: Vec<Component>, dc: [Huffman], ac: [Huffman],
+    scan: Scan, segments: [Segment], meta: Metadata, options: image.JpegOptions, mut work: u64,
+) -> u64 fails { image.Error } {
+    let plan = scan_plan(data, components, dc, ac, scan, segments, meta, options, mut work)?
+    let done: u64 = 0
+    let block = [0i16; 256]
+    for g in 0..segments.len() {
+        let end = segments[g].end
+        let last = g + 1 == segments.len()
+        let bits = Bits { at: segments[g].start, buffer: 0, count: 0 }
+        let preds = [0i32; 4]
+        let eobrun: u32 = 0
+        let left = plan.total - done
+        let count = if meta.restart_interval == 0 { left } else { std.num.min(left, meta.restart_interval.to_u64()) }
+        for _ in 0..count {
+            let (mx, my) = ((done % plan.cols.to_u64()).to_u32(), (done / plan.cols.to_u64()).to_u32())
+            let whole: Result<(), image.Error> = try {
+                for sc in scan.components {
+                    let i = sc.index
+                    let alloc_x = components[i].alloc_x.to_u64()
+                    let (nx, ny) = if plan.interleaved { (components[i].h, components[i].v) } else { (1u32, 1u32) }
+                    for n in 0..nx * ny {
+                        let (bx, by) = (mx * nx + n % nx, my * ny + n / nx)
+                        if !meta.progressive {
+                            preds[i] = cut_block(data, mut bits, end, mut block, dc[sc.dc], ac[sc.ac], preds[i])?
+                            let size = plan.scales[i]
+                            idct_block_q32(block, 0, plan.quants[i], size, options.conversion,
+                                mut components[i].plane, alloc_x * size.to_u64(), bx * size, by * size)
+                            continue
+                        }
+                        let base = (by.to_u64() * alloc_x + bx.to_u64()) * 64
+                        if scan.ss == 0 {
+                            if scan.ah == 0 { preds[i] = dc_first(data, mut bits, end, mut components[i].coeffs, base, dc[sc.dc], scan.al, preds[i])? }
+                            else { dc_refine(data, mut bits, end, mut components[i].coeffs, base, scan.al)? }
+                        } else if scan.ah == 0 {
+                            ac_first(data, mut bits, end, mut components[i].coeffs, base, ac[sc.ac], scan.ss, scan.se, scan.al, mut eobrun)?
+                        } else {
+                            ac_refine(data, mut bits, end, mut components[i].coeffs, base, ac[sc.ac], scan.ss, scan.se, scan.al, mut eobrun)?
+                        }
+                    }
+                }
+                .Ok(())
+            } catch { e => .Err(e) }
+            if whole is .Err(e) {
+                // The readers fail for want of bits with all of the data taken in and fewer than the longest code left.
+                if !last || bits.at != end || bits.count >= 16 { fail e }
+                return done
+            }
+            done += 1
+        }
+    }
+    done
+}
