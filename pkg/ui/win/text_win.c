@@ -227,13 +227,13 @@ static void wipe_scratch(UiText *t) {
     if (t->sh_cmap) SecureZeroMemory(t->sh_cmap, (size_t)t->sh_text_cap * sizeof(*t->sh_cmap));
     if (t->sh_gids) SecureZeroMemory(t->sh_gids, (size_t)t->sh_glyph_cap * sizeof(*t->sh_gids));
     if (t->sh_advs) SecureZeroMemory(t->sh_advs, (size_t)t->sh_glyph_cap * sizeof(*t->sh_advs));
-    SecureZeroMemory(t->shaped, sizeof(t->shaped));
+    if (t->shaped) SecureZeroMemory(t->shaped, (size_t)t->shaped_cap * sizeof(*t->shaped));
 }
 
 void ui_text_forget(UiText *t) {
     if (!t) return;
-    if (t->sc_text) SecureZeroMemory(t->sc_text, SHAPE_CACHE_TEXT_CAP);
-    if (t->sc_glyphs) SecureZeroMemory(t->sc_glyphs, SHAPE_CACHE_GLYPH_CAP * sizeof(*t->sc_glyphs));
+    if (t->sc_text) SecureZeroMemory(t->sc_text, t->sc_text_cap);
+    if (t->sc_glyphs) SecureZeroMemory(t->sc_glyphs, (size_t)t->sc_glyph_cap * sizeof(*t->sc_glyphs));
     clear_shape_cache(t);
     wipe_scratch(t);
 }
@@ -321,11 +321,19 @@ static uint32_t grow_cap_u32(uint32_t cur, uint32_t init, uint32_t need, uint32_
     return cap;
 }
 
+// As realloc, but what it leaves behind is wiped: these hold what was drawn.
+static void *regrow(void *old, size_t had, size_t want) {
+    void *buf = malloc(want);
+    if (!buf) return NULL;
+    if (old) { memcpy(buf, old, had); SecureZeroMemory(old, had); free(old); }
+    return buf;
+}
+
 static bool ensure_shaped_cap(UiText *t, uint32_t need) {
     if (!t || need > SHAPE_MAX) return false;
     if (need <= t->shaped_cap) return true;
     uint32_t cap = grow_cap_u32(t->shaped_cap, SHAPE_INIT_CAP, need, SHAPE_MAX);
-    ShapedGlyph *buf = realloc(t->shaped, (size_t)cap * sizeof(ShapedGlyph));
+    ShapedGlyph *buf = regrow(t->shaped, (size_t)t->shaped_cap * sizeof(ShapedGlyph), (size_t)cap * sizeof(ShapedGlyph));
     if (!buf) return false;
     t->shaped = buf;
     t->shaped_cap = cap;
@@ -336,14 +344,14 @@ static bool ensure_shape_cache_cap(UiText *t, uint32_t need_glyphs, uint32_t nee
     if (!t || need_glyphs > SHAPE_CACHE_GLYPH_CAP || need_text > SHAPE_CACHE_TEXT_CAP) return false;
     if (need_glyphs > t->sc_glyph_cap) {
         uint32_t cap = grow_cap_u32(t->sc_glyph_cap, SHAPE_CACHE_GLYPH_INIT, need_glyphs, SHAPE_CACHE_GLYPH_CAP);
-        ShapedGlyph *buf = realloc(t->sc_glyphs, (size_t)cap * sizeof(ShapedGlyph));
+        ShapedGlyph *buf = regrow(t->sc_glyphs, (size_t)t->sc_glyph_cap * sizeof(ShapedGlyph), (size_t)cap * sizeof(ShapedGlyph));
         if (!buf) return false;
         t->sc_glyphs = buf;
         t->sc_glyph_cap = cap;
     }
     if (need_text > t->sc_text_cap) {
         uint32_t cap = grow_cap_u32(t->sc_text_cap, SHAPE_CACHE_TEXT_INIT, need_text, SHAPE_CACHE_TEXT_CAP);
-        uint8_t *buf = realloc(t->sc_text, (size_t)cap);
+        uint8_t *buf = regrow(t->sc_text, t->sc_text_cap, cap);
         if (!buf) return false;
         t->sc_text = buf;
         t->sc_text_cap = cap;
