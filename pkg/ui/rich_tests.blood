@@ -522,3 +522,25 @@ test "a long text goes to the host in several messages, and one that lost the th
     r.s.t.tell(|mut s: RichBook| { s.told = false; let _ = s.tell_host(7u64, mut next) })
     assert next.len() > 500_000u64
 }
+
+test "iOS offers Paste on selected rich text and dismisses it after replacement" {
+    provide { ui.WindowHost } {
+        let app = RichApp { t: ui.RichText.new("here", rich_test_looks) }
+        defer app.t.close()
+        let surf = ui.ios.Surface.new<RichMsg>(256u64, .Light)
+        surf.window.prefer(.Instant)
+        surf.window.input_with(mut app, .Resize { width: 340.0, height: 200.0 }, rich_draw, rich_on)
+        surf.frame_with(app, 0u64, rich_draw)
+        surf.window.input_with(mut app, .Focus { id: rich_id() }, rich_draw, rich_on)
+        surf.frame_with(app, 0u64, rich_draw)
+        assert (surf.requests(surf.typing(), false) & ui.ios.REQ_RICH_SELECTION) == 0u32
+        surf.window.input_with(mut app, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, rich_draw, rich_on)
+        surf.frame_with(app, 0u64, rich_draw)
+        assert (surf.requests(surf.typing(), false) & ui.ios.REQ_RICH_SELECTION) != 0u32
+        let ev = ui.engine.HostEvent { kind: ui.ios.EV_PASTE, mods: 0, a: 0, b: 0, t_ns: 10 }
+        ui.ios.route_text_with(mut surf.window, mut app, ev, std.bytes.of_str("there"), rich_draw, rich_on)
+        surf.frame_with(app, 0u64, rich_draw)
+        assert (surf.requests(surf.typing(), false) & ui.ios.REQ_RICH_SELECTION) == 0u32
+        assert app.t.with_text(|x| x == "there") == .Some(true)
+    }
+}
