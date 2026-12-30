@@ -530,11 +530,13 @@ test "rt_futex: Linux AT_PLATFORM resolves SYS_futex without uname and fails clo
         assert aux == uname_word
     }
 
-    // Cold TLS: host_cpu() routes through the shared probe and caches the recognized word.
+    // Cold TLS: host_cpu() answers with the CPU the program was built for, a constant of the
+    // target, and leaves the word to the probe that finds `SYS_futex`.
     std.rt.set_host_cpu_word(0)
     let cpu = std.os.host_cpu()
     assert std.os.host_arch_raw() == .Some(cpu)
-    assert std.rt.host_cpu_word() == aux
+    assert std.rt.host_cpu_word() == 0
+    assert (if cpu is std.os.CpuArch.Aarch64 { 2u64 } else { 1u64 }) == aux
 
     // Unrecognized cached TLS words are rejected and replaced by the shared probe.
     std.rt.set_host_cpu_word(99)
