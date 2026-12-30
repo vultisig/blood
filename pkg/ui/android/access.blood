@@ -184,7 +184,7 @@ pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> 
             && range_kind == 0u32
             && pane_len == 0u32
             && click_len == 0u32
-            && !(eff_live && sem.value_len > 0u32)
+            && !((eff_live || sem.role is .Label) && sem.value_len > 0u32)
             && !(sem.role is .ScrollView)
             && !(sem.role is .List)
             && !(sem.role.basic() is .TextField)
@@ -213,11 +213,15 @@ pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> 
         append_u32(mut bytes, std.f32.to_bits(r.y))
         append_u32(mut bytes, std.f32.to_bits(r.w))
         append_u32(mut bytes, std.f32.to_bits(r.h))
-        append_u32(mut bytes, sem.label_len)
+        // A text that a drawing says by its value alone (`View.describe`) is what a text's name is here.
+        let by_value = sem.role is .Label && sem.label_len == 0u32
+        let (label_at, label_len) = if by_value { (sem.value_at, sem.value_len) } else { (sem.label_at, sem.label_len) }
+        append_u32(mut bytes, label_len)
         let names = tree.name_bytes()
-        for j in 0u64..sem.label_len.to_u64() { bytes.push(names[sem.label_at.to_u64() + j]) }
-        append_u32(mut bytes, sem.value_len)
-        for j in 0u64..sem.value_len.to_u64() { bytes.push(names[sem.value_at.to_u64() + j]) }
+        for j in 0u64..label_len.to_u64() { bytes.push(names[label_at.to_u64() + j]) }
+        let value_len = if by_value { 0u32 } else { sem.value_len }
+        append_u32(mut bytes, value_len)
+        for j in 0u64..value_len.to_u64() { bytes.push(names[sem.value_at.to_u64() + j]) }
         for action in actions {
             if action.id != id || action.label.len == 0u64 { continue }
             append_u32(mut bytes, if action.long_click { LONG_CLICK } else { CUSTOM })
