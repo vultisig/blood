@@ -120,7 +120,7 @@ test "write_envelope is exactly the BirWireEnvelope pack behind the BIR header" 
     // v33 removed BirSlotOwn.CellDrop (envelope layout unchanged at 258 bytes).
     // BLAKE3 of the golden 258-byte envelope, so a field added, dropped, or reordered can never pass silently.
     assert bytes.len() == 258u64
-    let want_hex = "b1aea8092813a0121d3ea1e428daa997cd8b6ed9d8acc1aa62ed02d9a939d621"
+    let want_hex = "60276687d7d3b214084dddd3e3eb001010e338a4449e47c9ae3b4770c9160b32"
     assert std.enc.hex_32(std.hash.blake3(bytes.view_of())) == want_hex
     // The envelope, packed on its own, is exactly what sits behind the header: one definition.
     let fn_defs: Vec<u32> = Vec.with_capacity(w.module.functions.len())

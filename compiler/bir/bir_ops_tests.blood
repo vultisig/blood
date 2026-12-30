@@ -363,7 +363,7 @@ test "LayoutQuery.FieldOffset preserves Size/Align wire bytes, round-trips, and 
 }
 
 test "BirBinOp CompressBits, ExpandBits, and Crc32cRawU64 append after Clmul without shifting wire tags" {
-    assert WIRE_VERSION == 33
+    assert WIRE_VERSION == 34
     let cases: Vec<(BirBinOp, u8)> = [
         (.IntAddChecked, 0u8),
         (.Clmul, 36u8),
@@ -385,7 +385,7 @@ test "BirBinOp CompressBits, ExpandBits, and Crc32cRawU64 append after Clmul wit
 }
 
 test "LaneOpKind FromBitmask appends after Compress without shifting wire tags" {
-    assert WIRE_VERSION == 33
+    assert WIRE_VERSION == 34
     assert !LaneOpKind.stores_place(.FromBitmask)
     assert !LaneOpKind.stores_place(.Bitcast)
     let cases: Vec<(LaneOpKind, u8)> = [
