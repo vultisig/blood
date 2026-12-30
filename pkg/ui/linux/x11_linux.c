@@ -1500,11 +1500,16 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     s->x11_max_kc = setup->max_keycode;
     x11_init_xkb_ext(s);
     s->xkb_rules_names = intern(s->xcb, "_XKB_RULES_NAMES");
-    if (!s->no_key && s->xkb_rules_names != XCB_ATOM_NONE) {
-        // Per-client mask: `setxkbmap` writes `_XKB_RULES_NAMES` after map notification fires.
-        uint32_t root_mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
-        xcb_change_window_attributes(s->xcb, s->xroot, XCB_CW_EVENT_MASK, &root_mask);
+    // Per-client mask: `setxkbmap` writes `_XKB_RULES_NAMES` after map notification fires, a panel `_NET_WORKAREA`.
+    uint32_t root_mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+    xcb_change_window_attributes(s->xcb, s->xroot, XCB_CW_EVENT_MASK, &root_mask);
+#if UI_LINUX_HAS_XRANDR
+    const xcb_query_extension_reply_t *rr = xcb_get_extension_data(s->xcb, &xcb_randr_id);
+    if (rr && rr->present) {
+        s->x11_randr_event = rr->first_event;
+        xcb_randr_select_input(s->xcb, s->xroot, XCB_RANDR_NOTIFY_MASK_SCREEN_CHANGE | XCB_RANDR_NOTIFY_MASK_CRTC_CHANGE | XCB_RANDR_NOTIFY_MASK_OUTPUT_CHANGE);
     }
+#endif
     if (s->xkb_ctx) x11_load_xkb_keymap(s, true);
     if (!s->no_key && s->x11_min_kc >= 8u && s->x11_max_kc >= s->x11_min_kc) {
         x11_keymap_refresh(s, s->x11_min_kc, (uint8_t)(s->x11_max_kc - s->x11_min_kc + 1u), false);
@@ -1627,8 +1632,13 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             } else {
                 (void)x11_drop_message(s, cm);
             }
+        } else if (s->x11_randr_event != 0u && (type == s->x11_randr_event || type == s->x11_randr_event + 1u)) {
+            s->x11_display_until_ns = 0uLL;
+        } else if (type == XCB_REPARENT_NOTIFY) {
+            s->x11_display_until_ns = 0uLL;
         } else if (type == XCB_CONFIGURE_NOTIFY) {
             const xcb_configure_notify_event_t *cn = (const xcb_configure_notify_event_t *)ev;
+            s->x11_display_until_ns = 0uLL;
             uint32_t nw = 0u, nh = 0u;
             // Keep WM_NORMAL_HINTS PMinSize advisory: ConfigureNotify carries the real X11 drawable
             // size, so clamping up would diverge the wgpu swapchain on tiling WMs or small displays.
@@ -1745,6 +1755,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             }
         } else if (type == XCB_PROPERTY_NOTIFY) {
             const xcb_property_notify_event_t *pn = (const xcb_property_notify_event_t *)ev;
+            if (pn->window == s->xroot && pn->atom == s->net_workarea) s->x11_display_until_ns = 0uLL;
             if (cs && cs->reading && cs->read_incr && pn->window == s->xwin && pn->atom == cs->atom_prop && pn->state == XCB_PROPERTY_NEW_VALUE) {
                 x11_clip_read_prop(s, cs, cs->atom_prop);
             } else if (!s->no_key && s->xkb_ctx && s->xkb_rules_names != XCB_ATOM_NONE
@@ -2281,6 +2292,11 @@ UI_LINUX_INTERNAL uint64_t x11_set_cursor(LinuxShell *s, uint32_t kind) {
 
 UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDisplayMetrics *out) {
     if (!s->xcb || xcb_connection_has_error(s->xcb) || s->xscr_w == 0 || s->xscr_h == 0) return 0u;
+    uint64_t now = mono_ns();
+    if (!at_pointer && now < s->x11_display_until_ns && s->x11_display_scale == s->scale) {
+        *out = s->x11_display;
+        return 1u;
+    }
     int32_t px = 0;
     int32_t py = 0;
     if (at_pointer) {
@@ -2374,6 +2390,11 @@ UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDi
     out->safe_insets = (blood_f32x4){ 0.0f, 0.0f, 0.0f, 0.0f };
     out->scale = sc;
     out->flags = UI_DISPLAY_TOP_LEFT_ORIGIN | (primary ? UI_DISPLAY_IS_PRIMARY : 0u);
+    if (!at_pointer) {
+        s->x11_display = *out;
+        s->x11_display_scale = s->scale;
+        s->x11_display_until_ns = now + 60000000000uLL;
+    }
     return 1u;
 }
 

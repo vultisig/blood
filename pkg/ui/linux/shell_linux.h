@@ -235,6 +235,13 @@ typedef struct LinuxShell {
     xcb_window_t      xroot;
     bool              x11_positioned;
     uint16_t          xscr_w, xscr_h;
+    // The window's display as it was last asked for, until an event says that it may be another: an app looks
+    // at every turn, and each question to the server is a round trip. A window manager may move a window and not say so, so it is
+    // asked anew after a minute too.
+    UiDisplayMetrics  x11_display;
+    uint64_t          x11_display_until_ns;
+    float             x11_display_scale;
+    uint8_t           x11_randr_event;
     xcb_atom_t        wm_protocols, wm_delete, net_state, net_full, net_above, net_workarea;
     uint32_t          x11_last_rel_time;
     uint8_t           x11_last_rel_detail;
