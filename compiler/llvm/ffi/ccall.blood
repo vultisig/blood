@@ -860,13 +860,20 @@ priv fn c_emit_call_inst(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ct
                 let w: str = if meta.ret_bool { "%cbraw_$call_id" } else { "%cszr_$call_id" }
                 match word {
                     CB32Word.Size => emit_ir2(mut out, fe, "  ~0 = call i32 ~1\n", call_id, w, callee)
-                    CB32Word.Ptr => emit_ir2(mut out, fe, "  %cszp_~n = call ptr ~1\n  ~0 = ptrtoint ptr %cszp_~n to i32\n", call_id, w, callee)
+                    CB32Word.Ptr | CB32Word.MapPtr => emit_ir2(mut out, fe, "  %cszp_~n = call ptr ~1\n  ~0 = ptrtoint ptr %cszp_~n to i32\n", call_id, w, callee)
                 }
                 if meta.ret_bool {
                     emit_ir2(mut out, fe, "  ~1 = icmp ne i32 ~0, 0\n", call_id, w, res)
                 } else {
                     let widen: str = if word is CB32Word.Size && is_signed_int(scalar) { "sext" } else { "zext" }
-                    emit_ir3(mut out, fe, "  ~2 = ~0 i32 ~1 to i64\n", call_id, widen, w, res)
+                    if word is CB32Word.MapPtr {
+                        // `mmap` answers all ones for a failure: that one word stays the 64-bit
+                        // `MAP_FAILED` the caller compares with; every other address is `zext`
+                        // (a 32-bit process maps above 2 GiB, so not `sext`).
+                        emit_ir2(mut out, fe, "  %cszm_~n = icmp eq i32 ~0, -1\n  %cszz_~n = zext i32 ~0 to i64\n  ~1 = select i1 %cszm_~n, i64 -1, i64 %cszz_~n\n", call_id, w, res)
+                    } else {
+                        emit_ir3(mut out, fe, "  ~2 = ~0 i32 ~1 to i64\n", call_id, widen, w, res)
+                    }
                 }
             } else if meta.ret_bool {
                 emit_ir4(mut out, fe, "  %cbraw_~n = call ~0~1 ~2\n  ~3 = icmp ne ~1 %cbraw_~n, 0\n", call_id, attr, llvm_scalar(scalar), callee, res)

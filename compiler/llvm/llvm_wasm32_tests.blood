@@ -1334,6 +1334,61 @@ test "wasm32 narrowed signed i64 results sign-extend and their errno check types
     }
 }
 
+/// `mmap` answers `MAP_FAILED`, all ones, for a failure. Narrowed to a 32-bit pointer, that word
+/// must stay the 64-bit all ones the caller compares with; any other address is zero-extended.
+test "a narrowed mmap result keeps MAP_FAILED all ones in 64 bits" {
+    provide { std.os.Libc } {
+        let m = empty_module()
+        m.refs = [tcallee(0x8741u64)]
+        m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_scalar(BirScalar.I32), ty_scalar(BirScalar.I64)]
+        let sig = CSignature {
+            symbol: "mmap", kind: FfiKind.Plain,
+            params: [
+                CParam.Int { scalar: BirScalar.U64 }, CParam.Int { scalar: BirScalar.U64 }, CParam.Int { scalar: BirScalar.I32 },
+                CParam.Int { scalar: BirScalar.I32 }, CParam.Int { scalar: BirScalar.I32 }, CParam.Int { scalar: BirScalar.I64 },
+            ],
+            ret: CRet.Int { scalar: BirScalar.U64 }, errno: false, variadic_from: Option.None, callbacks: [],
+        }
+        let f = ir_probe_fn(
+            0,
+            [
+                BirParam { name: "n", slot: 0, ty: 1, convention: ParamConvention.Move },
+                BirParam { name: "k", slot: 1, ty: 2, convention: ParamConvention.Move },
+                BirParam { name: "o", slot: 2, ty: 3, convention: ParamConvention.Move },
+            ],
+            [
+                BirSlot { id: 0, name: "n", ty: 1, kind: BirSlotKind.ParamValue },
+                BirSlot { id: 1, name: "k", ty: 2, kind: BirSlotKind.ParamValue },
+                BirSlot { id: 2, name: "o", ty: 3, kind: BirSlotKind.ParamValue },
+            ],
+            1, [1, 2, 3, 1],
+            [
+                ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+                ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+                ir_probe_copy_load(2, BirPlace { root: 2, projections: [] }),
+                ir_probe_inst(BirOp.CCall {
+                    dst: 3, errno: Option.None, sig,
+                    args: [
+                        BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read },
+                        BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read },
+                        BirCallArg.ByValue { reg: 1, convention: ParamConvention.Read },
+                        BirCallArg.ByValue { reg: 1, convention: ParamConvention.Read },
+                        BirCallArg.ByValue { reg: 1, convention: ParamConvention.Read },
+                        BirCallArg.ByValue { reg: 2, convention: ParamConvention.Read },
+                    ],
+                }),
+            ],
+            3,
+        )
+        m.functions.push(BirFunctionEntry { def: 0, function: f })
+        let w = BirWire { target: "arm64_32-apple-watchos10.4", entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+        let u_ir = emit_fn_unit(ir_probe_unit(w, [])?)?
+        assert u_ir.contains("ptrtoint ptr %cszp_")
+        assert u_ir.contains("icmp eq i32 %cszr_0, -1") && u_ir.contains("select i1 %cszm_0, i64 -1, i64 %cszz_0")
+        assert !u_ir.contains("sext i32 %cszr_")
+    }
+}
+
 /// WASI libc's `read` and `write` take a 32-bit `size_t` and answer a 32-bit `ssize_t`. A unit
 /// that declares them 64-bit, or the runtime's own stderr helper that calls them that way, is a
 /// second signature for one import: clang lowers the disagreement to a `_bitcast_invalid` stub

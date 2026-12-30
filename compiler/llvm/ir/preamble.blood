@@ -371,9 +371,10 @@ priv fn c_sig_slot_compatible(a: str, b: str) -> bool {
 /// disagreement is LLVM's `_bitcast_invalid` stub, an `unreachable`, or an indirect call.
 pub struct CB32Narrow { ptrs: Vec<u64>, trunc: Vec<u64>, size: Vec<u64>, saturate: Vec<u64>, ret: Option<CB32Word> }
 
-/// The C word a narrowed 64-bit result comes back as on a 32-bit target.
+/// The C word a narrowed 64-bit result comes back as on a 32-bit target. `MapPtr` is `mmap`'s: an
+/// address whose all-ones failure answer (`MAP_FAILED`) stays all-ones in 64 bits.
 @derive(Copy)
-pub enum CB32Word { Size, Ptr }
+pub enum CB32Word { Size, Ptr, MapPtr }
 
 /// How one raw `i64` operand meets the 32-bit C ABI.
 @derive(Copy)
@@ -402,7 +403,7 @@ pub fn c_b32_narrow(symbol: str, n: u64) -> Option<CB32Narrow> {
     if symbol == "snprintf" && n >= 3 { return c_b32([0, 2], [], [1], [], .None) }
     // The system's memory and loader calls, for a 32-bit target that has them (Apple's `arm64_32`;
     // WebAssembly binds none of them). `off_t` stays 64 bits wide.
-    if symbol == "mmap" && n == 6 { return c_b32([0], [], [1], [], .Some(CB32Word.Ptr)) }
+    if symbol == "mmap" && n == 6 { return c_b32([0], [], [1], [], .Some(CB32Word.MapPtr)) }
     if symbol == "munmap" && n == 2 { return c_b32([0], [], [1], [], .None) }
     if (symbol == "mprotect" || symbol == "madvise") && n == 3 { return c_b32([0], [], [1], [], .None) }
     // `RTLD_DEFAULT` is `(void *)-2`, which std writes as a 64-bit number: the handle is cut to its
@@ -487,7 +488,7 @@ priv fn c_b32_abi(move ext: RtCSig, sig: CSignature, pw: PtrWidth) -> RtCSig {
     let ret: str = if c_b32_ret_word(nw, sig) is .Some(word) && ext_ret[r_lo..r_hi] == "i64" {
         let r: str = ""
         r.push(ext_ret[0..r_lo])
-        r.push(if word is CB32Word.Ptr { "ptr" } else { "i32" })
+        r.push(if word is CB32Word.Size { "i32" } else { "ptr" })
         r.push(ext_ret[r_hi..ext_ret.len()])
         r
     } else { ext_ret }
