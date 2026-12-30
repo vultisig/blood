@@ -3,13 +3,18 @@
 #include <android/native_window_jni.h>
 #include "vulkan_android.h"
 
-// A trap invalidates the app. Preserve its diagnostic in Android's crash record.
+#include <unistd.h>
+
 #include "text_android.h"
 
+// A trap invalidates the app, and the process ends. Its kind alone is said: the text has values of
+// the program in it, such as the index that was out of bounds. Not by abort(): Android then writes
+// a crash record with the registers and the memory they point at.
 static void view_check_trap(void) {
-    if (!blood_last_trap_code()) return;
-    const char *message = blood_last_trap_msg();
-    __android_log_assert(NULL, BLOOD_ANDROID_LOG_TAG, "%s", message ? message : "Blood trap");
+    int32_t kind = blood_last_trap_code();
+    if (!kind) return;
+    __android_log_print(ANDROID_LOG_FATAL, BLOOD_ANDROID_LOG_TAG, "Blood trap %d", (int)kind);
+    _exit(101);
 }
 
 static _Thread_local jobject g_view_open_context = NULL;

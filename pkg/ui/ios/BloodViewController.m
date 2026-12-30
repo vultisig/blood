@@ -266,7 +266,7 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     if (!_handle) {
         NSData *data = [NSData dataWithContentsOfURL:_snapshotURL];
         _handle = blood_ios_open(data.bytes, data.length);
-        if (!_handle) { NSLog(@"Cannot open Blood snapshot: %s", blood_last_trap_msg()); return; }
+        if (!_handle) { NSLog(@"Cannot open Blood snapshot: trap %d", (int)blood_last_trap_code()); return; }
     }
     if (!_renderer) {
         _renderer = ui_metal_create((__bridge void *)self.layer, size.width, size.height, scale, false);
@@ -358,7 +358,7 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
                                         UIAccessibilityIsReduceMotionEnabled(), text.bytes, text.length);
     if ([active objectForKey:key] == self) [active removeObjectForKey:key];
     _inFlight = NO;
-    if (blood_last_trap_code()) { NSLog(@"Blood frame failed: %s", blood_last_trap_msg()); _link.paused = YES; return NO; }
+    if (blood_last_trap_code()) { NSLog(@"Blood frame failed: trap %d", (int)blood_last_trap_code()); _link.paused = YES; return NO; }
     _link.paused = !_retry && !(requests & WantsFrame);
     if (kind == Down && _finger) _controlDrag = (requests & Dragging) != 0;
     else if (!_finger) _controlDrag = NO;
