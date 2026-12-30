@@ -1170,7 +1170,7 @@ priv fn cc_prereq_hint_for(
     match failure {
         CcFailure.Spawn { target } => {
             if target is .Some(t) && t.is_android() {
-                return .Some("hint: `$cc_prog` was not found while building for Android (`${t.triple()}`). Install the Android NDK (API 28+) and set `ANDROID_NDK_HOME` or `ANDROID_HOME`, or point `BLOOD_CC` at the NDK `clang`.")
+                return .Some("hint: `$cc_prog` was not found while building for Android (`${t.triple()}`). Install the Android NDK (API 31+) and set `ANDROID_NDK_HOME` or `ANDROID_HOME`, or point `BLOOD_CC` at the NDK `clang`.")
             }
             if ascii_lower(cc_prog).contains("wasm-ld") {
                 return match os {
@@ -1197,13 +1197,13 @@ priv fn cc_prereq_hint_for(
         CcFailure.Exit { stderr, clang_major, lld_major, target, resolved_cc, cc_is_apple } => {
             if target is .Some(t) && t.is_android() {
                 if clang_major is .Some(major) && major < MIN_CLANG_MAJOR {
-                    return .Some("hint: found Clang $major (`$cc_prog`), but Blood requires Clang $MIN_CLANG_MAJOR+. Install a current Android NDK (API 28+) and set `ANDROID_NDK_HOME` or `ANDROID_HOME`, or set `BLOOD_CC=/path/to/ndk/clang`.")
+                    return .Some("hint: found Clang $major (`$cc_prog`), but Blood requires Clang $MIN_CLANG_MAJOR+. Install a current Android NDK (API 31+) and set `ANDROID_NDK_HOME` or `ANDROID_HOME`, or set `BLOOD_CC=/path/to/ndk/clang`.")
                 }
                 if stderr_is_old_clang_ir(stderr) {
-                    return .Some("hint: `$cc_prog` rejected modern LLVM IR while building for Android (`${t.triple()}`), which requires Clang $MIN_CLANG_MAJOR+. Install a current Android NDK (API 28+) and set `ANDROID_NDK_HOME` or `ANDROID_HOME`, or set `BLOOD_CC=/path/to/ndk/clang`.")
+                    return .Some("hint: `$cc_prog` rejected modern LLVM IR while building for Android (`${t.triple()}`), which requires Clang $MIN_CLANG_MAJOR+. Install a current Android NDK (API 31+) and set `ANDROID_NDK_HOME` or `ANDROID_HOME`, or set `BLOOD_CC=/path/to/ndk/clang`.")
                 }
                 if stderr_is_missing_android_ndk(stderr) {
-                    return .Some("hint: building for Android (`${t.triple()}`) requires the Android NDK (API 28+ Clang and `ld.lld`). Install the Android NDK and set `ANDROID_NDK_HOME` or `ANDROID_HOME`, or point `BLOOD_CC` at the NDK `clang`.")
+                    return .Some("hint: building for Android (`${t.triple()}`) requires the Android NDK (API 31+ Clang and `ld.lld`). Install the Android NDK and set `ANDROID_NDK_HOME` or `ANDROID_HOME`, or point `BLOOD_CC` at the NDK `clang`.")
                 }
                 if !link_prog_is_wasm_ld(cc_prog) && stderr_is_pgo_profile_mismatch(stderr) {
                     return .Some(pgo_profile_mismatch_hint(cc_prog, resolved_cc, clang_major, cc_is_apple, os))

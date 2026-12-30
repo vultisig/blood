@@ -150,7 +150,7 @@ test "unit_rt_ir emits async-signal-safe crash unwinder for Linux and macOS and 
     let ma_handler = extract_ir_fn(ma_ir, "define hidden void @__blood_crash_handler(")
     assert ma_handler.contains("call i32 @sigprocmask(i32 2, ptr %sigset, ptr null)") && !ma_handler.contains("ret void")
 
-    let an_ir = unit_rt_ir(RtInput { target: "aarch64-unknown-linux-android28", arena_capacity_bytes: 65536, unchecked_bounds: false })?
+    let an_ir = unit_rt_ir(RtInput { target: "aarch64-unknown-linux-android31", arena_capacity_bytes: 65536, unchecked_bounds: false })?
     let an_init = extract_ir_fn(an_ir, "define hidden void @__blood_rt_init()")
     assert an_init.contains("%sa = alloca [32 x i8], align 8")
     assert an_init.contains("%sa_fn = getelementptr inbounds i8, ptr %sa, i64 8\n  store ptr @__blood_crash_handler, ptr %sa_fn, align 8")
@@ -1749,7 +1749,7 @@ test "POSIX executable runtime reserves closed stdio descriptors before startup 
     let posix: Vec<(str, str, str)> = [
         ("x86_64-unknown-linux-gnu", "__errno_location", "@getauxval(i64 23)"),
         ("aarch64-unknown-linux-gnu", "__errno_location", "@getauxval(i64 23)"),
-        ("aarch64-unknown-linux-android28", "__errno", "@getauxval(i64 23)"),
+        ("aarch64-unknown-linux-android31", "__errno", "@getauxval(i64 23)"),
         ("aarch64-apple-darwin", "__error", "@issetugid()"),
         ("x86_64-apple-darwin", "__error", "@issetugid()"),
     ]
@@ -1873,7 +1873,7 @@ test "POSIX startup opens /dev/null on closed stdio fds while library mode leave
             mode: .Library,
         })?
         let an_ir = unit_rt_ir(RtInput {
-            target: "aarch64-unknown-linux-android28",
+            target: "aarch64-unknown-linux-android31",
             arena_capacity_bytes: 65536,
             unchecked_bounds: false,
         })?
@@ -2082,7 +2082,7 @@ cd "$$1"
 cc="$$2"
 "$$cc" -Wno-override-module -O2 -c rt_prog.ll -o rt_prog.o
 "$$cc" -Wno-override-module -O2 -c rt_lib.ll -o rt_lib.o
-"$$cc" -Wno-override-module -O2 -target aarch64-unknown-linux-android28 -c rt_an.ll -o rt_an.o
+"$$cc" -Wno-override-module -O2 -target aarch64-unknown-linux-android31 -c rt_an.ll -o rt_an.o
 "$$cc" -O2 rt_prog.o probe.c -o probe_bin
 "$$cc" -O2 rt_lib.o lib_host.c -o lib_bin
 sym="@__blood_reserve_stdio_fds"
