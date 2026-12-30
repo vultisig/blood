@@ -2,13 +2,15 @@
 /// room that iOS takes. The Objective-C itself is compiled on macOS alone.
 namespace ui.ios_typing_tests
 
-priv struct Desk { store: ui.Secrets, name: ui.TextField, pw: ui.SecretText, pasted: bool = false }
+priv struct Desk { store: ui.Secrets, name: ui.TextField, pw: ui.SecretText, pasted: bool = false, takes: bool = false }
 priv enum Said { Name { change: ui.FieldChange }, Pw { change: ui.FieldChange } }
 
 priv fn draw(s: Desk, mut v: ui.View<Said>) {
     v.col("form", ui.Box.fill()) { mut v =>
         v.text_field("name", "Name", s.name, ui.FieldSpec { h: .Fixed(30.0) }, |move c| Said.Name { change: move c })
         v.secret_field("pw", "Password", s.pw, false, ui.FieldSpec { h: .Fixed(30.0) }, |move c| Said.Pw { change: move c })
+        // An app that keeps every text it is offered.
+        if s.takes { v.on_input(|move e| if e.kind is .Text { .. } { ui.Reply<Said>.Take } else { ui.Reply<Said>.Pass }) }
     }
 }
 
@@ -45,6 +47,17 @@ priv fn Rig.focus(mut r: Rig, key: str) needs { ui.WindowHost } {
 priv fn Rig.type(mut r: Rig, text: str) needs { ui.WindowHost } { r.send(ui.engine.EV_COMMIT, 0u32, 0, 0, std.bytes.of_str(text)) }
 priv fn Rig.name(r: Rig) -> str { r.s.name.value.clone() }
 priv fn Rig.secret(r: Rig, want: str) -> bool { r.s.pw.with_bytes(|b: [u8]| -> bool { std.bytes.eq(b, want) }) ?? false }
+
+test "the app itself is not offered a secret that comes in one piece" {
+    provide { ui.WindowHost } {
+        let r = rig()
+        r.s.takes = true
+        r.at.window.invalidate()
+        r.focus("pw")
+        r.type("filled")
+        assert r.secret("filled")
+    }
+}
 
 test "text from the keyboard goes to the field that has the focus, a secret's too" {
     provide { ui.WindowHost } {

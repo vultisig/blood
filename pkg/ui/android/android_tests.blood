@@ -3260,9 +3260,13 @@ test "Android keyboard focus state layer fades 45 ms in and 150 ms out, snapping
 }
 
 priv enum TypedMsg { Pw { change: ui.FieldChange }, Clock }
-priv struct TypedApp { secrets: ui.Secrets, pw: ui.SecretText, clocks: u64 = 0u64 }
+priv struct TypedApp { secrets: ui.Secrets, pw: ui.SecretText, clocks: u64 = 0u64, takes: bool = false }
 priv fn typed_draw(s: TypedApp, mut v: ui.View<TypedMsg>) {
-    v.col("root", ui.Box {}) { mut v => v.secret_field("pw", "Password", s.pw, false, ui.FieldSpec {}, |move c| TypedMsg.Pw { change: move c }) }
+    v.col("root", ui.Box {}) { mut v =>
+        v.secret_field("pw", "Password", s.pw, false, ui.FieldSpec {}, |move c| TypedMsg.Pw { change: move c })
+        // An app that keeps every text it is offered.
+        if s.takes { v.on_input(|move e| if e.kind is .Text { .. } { ui.Reply<TypedMsg>.Take } else { ui.Reply<TypedMsg>.Pass }) }
+    }
 }
 priv fn typed_on(mut s: TypedApp, move msg: TypedMsg, move cmds: ui.Cmds<TypedMsg>) -> ui.Cmds<TypedMsg> {
     match move msg { .Pw { change } => { let _ = s.pw.apply_change(change) }, .Clock => s.clocks += 1u64 }
@@ -3293,6 +3297,12 @@ test "what the keyboard sends goes into the secret field that has the focus, how
         assert app.clocks == 1u64
         ui.android.route_text_with(mut s.inner.window, mut app, ev(ui.engine.EV_COMMIT, 0, 0, 3u64), std.bytes.of_str("9"), typed_draw, typed_on)
         assert typed_is(app, "ab é9")
+        // A secret in one piece is not offered to the app first.
+        app.takes = true
+        s.inner.window.invalidate()
+        s.frame_with(app, 0u64, typed_draw)
+        ui.android.route_text_with(mut s.inner.window, mut app, ev(ui.engine.EV_COMMIT, 0, 0, 4u64), std.bytes.of_str("filled"), typed_draw, typed_on)
+        assert typed_is(app, "ab é9filled")
     }
 }
 
