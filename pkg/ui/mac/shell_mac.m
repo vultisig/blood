@@ -3032,6 +3032,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     const char *png_path = NULL;
     int script_len = 240;
     int max_frames = 0;
+#ifndef UI_RELEASE
     // Inspect process CLI flags via _NSGetArgc/_NSGetArgv (supports --headless-render on headless
     // macOS without waking displays).
     int argc = *_NSGetArgc();
@@ -3050,6 +3051,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             max_frames = n < 1 ? 1 : (n > 100000 ? 100000 : n);
         }
     }
+#endif
     if (!headless) {
         @autoreleasepool {
             // AppKit forbids windows while LSBackgroundOnly stays Prohibited; reject before
@@ -3094,7 +3096,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     if (s->headless_daemon) {
         s->max_frames = 0;
     } else if (s->headless && !s->custom_headless) {
-        const char *script_env = getenv("BLOOD_UI_HEADLESS_SCRIPT");
+        const char *script_env = UI_TEST_SWITCH("BLOOD_UI_HEADLESS_SCRIPT");
         if (script_env && strcmp(script_env, "1") == 0) {
             s->max_frames = 0;
         } else {

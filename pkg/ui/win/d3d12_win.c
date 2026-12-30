@@ -547,6 +547,8 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
     // ID3D12Device is live triggers device removal in D3D12 SDK Layers).
     if (!g_debug_layer_init) {
         g_debug_layer_init = true;
+        // Its messages go to stderr: not in a release.
+#ifndef UI_RELEASE
         if (env_is_one("BLOOD_UI_D3D12_DEBUG")) {
             ID3D12Debug *dbg = NULL;
             if (SUCCEEDED(D3D12GetDebugInterface(&IID_ID3D12Debug, (void **)&dbg)) && dbg) {
@@ -555,6 +557,7 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
                 g_debug_layer_on = true;
             }
         }
+#endif
     }
     UINT dxgi_flags = g_debug_layer_on ? DXGI_CREATE_FACTORY_DEBUG : 0u;
     if (env_is_one("BLOOD_UI_FORCE_WARP")) prefer_warp = true;

@@ -2,6 +2,7 @@
 // Everything here runs on the main thread.
 #pragma once
 #include "../ui_secret.h"
+#include "../ui_host_abi.h"
 #include <mach-o/dyld.h>
 
 // --- Secure keyboard input ---------------------------------------------------------------------
@@ -148,7 +149,7 @@ static void mac_secure_wipe_stack(void) {
 
 // A pasteboard of its own instead of the user's, for tests: BLOOD_UI_TEST_PASTEBOARD=<name>.
 static NSPasteboard *mac_secret_pasteboard(void) {
-    const char *name = getenv("BLOOD_UI_TEST_PASTEBOARD");
+    const char *name = UI_TEST_SWITCH("BLOOD_UI_TEST_PASTEBOARD");
     return name && *name ? [NSPasteboard pasteboardWithName:@(name)] : NSPasteboard.generalPasteboard;
 }
 

@@ -167,6 +167,17 @@
 // UiImeCursor.active while a secret field has the focus (ui.IME_SECURE in pkg/ui/host/abi.blood):
 // no input method, and secure keyboard input where the system has it and the window is key.
 #define UI_IME_SECURE 2u
+// UI_RELEASE is defined for the program that people get, and for no other (`release.sh`). It takes out what a
+// host reads from outside that can write something out or put a test's part in the place of the real one:
+// these variables, by their names too, and the command line's `--headless-render`, `--headless-daemon` and
+// `--frames`. What is only a choice (BLOOD_UI_CLIP_GUARD, _METAL_EARLY, _FORCE_WARP, _PREFER_WARP,
+// _CLEARTYPE) stays. A new switch for a test or a measurement is read by UI_TEST_SWITCH.
+#ifdef UI_RELEASE
+#define UI_TEST_SWITCH(name) ((const char *)0)
+#else
+#define UI_TEST_SWITCH(name) getenv(name)
+#endif
+
 // Bits 0..1 of TextRun.align for a run of a secret (ui.engine.RUN_SECRET): left, and nothing of its
 // text goes into a cache. UI_FACE_SECRET says the same in the `face` of blood_ui_field_offsets.
 #define UI_RUN_SECRET 3u
