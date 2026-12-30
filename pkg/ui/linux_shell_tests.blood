@@ -3222,7 +3222,7 @@ static int32_t named_key_code(xkb_keysym_t sym) { return sym == XKB_KEY_Return ?
 static uint64_t mono_ns(void) { return 1uLL; }
 static int g_fs_toggles = 0;
 static uint64_t toggle_fullscreen(LinuxShell *s) { (void)s; g_fs_toggles++; return 0u; }
-static xkb_keysym_t ctrl_letter(LinuxShell *, uint32_t, xkb_keysym_t sym, bool) { return sym; }
+static xkb_keysym_t ctrl_shortcut(LinuxShell *, uint32_t, xkb_keysym_t sym, bool) { return sym; }
 static bool compose_key(LinuxShell *, xkb_keysym_t, uint32_t, bool, uint64_t) { return false; }
 static HostEvent g_events[8];
 static int g_event_count = 0;
@@ -4753,6 +4753,38 @@ static void focus(bool on) {
 static void sequences(void) {
     focus(true);
     s.x11_has_xkb = x11;
+    // Ctrl+Shift+7/8 name the digits, even on layouts where typing
+    // Shift+7/8 produces punctuation. Keep ordinary text unchanged.
+    for (unsigned i = 0; i < 3; i++) {
+        layouts = (const char *[]){"us", "de", "fr"}[i];
+        load(NULL);
+        hold(1u);
+        press(8); typed((int[]){'&', '/', '7'}[i]);
+        press(9); typed((int[]){'*', '(', '8'}[i]);
+        hold(5u);
+        press(8);
+        assert(s.inbox[s.head].mods == (MOD_PRIMARY | MOD_SHIFT));
+        sent(EV_KEY, '7'); none();
+        key(8, true);
+        assert(s.inbox[s.head].mods == (MOD_PRIMARY | MOD_SHIFT | MOD_REPEAT));
+        sent(EV_KEY, '7'); none();
+        press(9); sent(EV_KEY, '8'); none();
+    }
+    layouts = "us";
+    load("");
+    hold(133u); press(8); sent(EV_KEY, '&'); none(); // AltGr
+    hold(13u); press(8); sent(EV_KEY, '&'); none(); // Alt
+    hold(5u); press(12); sent(EV_KEY, '_'); none(); // punctuation
+    press(71); sent(EV_KEY, 0xF729); none(); // keypad Home
+    hold(0u); press(MENU); none();
+    hold(5u); press(8); sent(EV_KEY, '&'); none();
+    key(8, true); sent(EV_KEY, '&'); none();
+#if UI_LINUX_HAS_TEXT_INPUT
+    s.ime_preedit_len = 1u;
+    press(9); sent(EV_KEY, '*'); none();
+    s.ime_preedit_len = 0u;
+    key(9, true); sent(EV_KEY, '*'); none();
+#endif
     // Respect the currently resolved keysym first. A configured alternate
     // Latin group supplies Ctrl shortcuts while Russian text is active.
     for (unsigned first = 0; first < 2; first++) {

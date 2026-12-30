@@ -679,21 +679,28 @@ static void find_ctrl_letter(struct xkb_keymap *map, xkb_keycode_t key, void *da
         && xkb_keysym_to_lower(syms[0]) == match->letter) match->found = true;
 }
 
-// Match a Ctrl shortcut in another configured group when the active
-// letter has no ASCII form. Keep the active layout for ordinary text,
-// AltGr and ambiguous mappings. Never turn a letter into a shell quit.
-static xkb_keysym_t ctrl_letter(LinuxShell *s, uint32_t key, xkb_keysym_t sym, bool repeat) {
-    xkb_keysym_t initial = s->ctrl_repeat;
-    s->ctrl_repeat = XKB_KEY_NoSymbol;
-    if (repeat && !initial) return sym;
-    if (!s->xkb_map || sym < 128u) return sym;
-    uint32_t mods = xkb_mods(s->xkb_st);
-    if ((mods & ~MOD_SHIFT) != MOD_PRIMARY || xkb_keysym_to_lower(sym) == xkb_keysym_to_upper(sym)) return sym;
-    if (xkb_state_mod_name_is_active(s->xkb_st, "Mod5", XKB_STATE_MODS_EFFECTIVE) > 0) return sym; // AltGr
-    xkb_layout_index_t n = xkb_keymap_num_layouts_for_key(s->xkb_map, key);
-    if (n < 2u) return sym;
+// Bind Ctrl+Shift to the unshifted digit in the active group, as on
+// Windows. Ordinary Shift text, keypad, dead keys and AltGr stay literal.
+static xkb_keysym_t ctrl_digit(LinuxShell *s, uint32_t key, xkb_keysym_t sym) {
+    if (sym < XKB_KEY_exclam || sym > XKB_KEY_asciitilde
+        || (sym >= XKB_KEY_0 && sym <= XKB_KEY_9)
+        || xkb_keysym_to_lower(sym) != xkb_keysym_to_upper(sym)) return XKB_KEY_NoSymbol;
     xkb_layout_index_t here = xkb_state_key_get_layout(s->xkb_st, key);
-    if (here >= n || xkb_state_key_get_level(s->xkb_st, key, here) > 1u) return sym;
+    if (here == XKB_LAYOUT_INVALID || xkb_state_key_get_level(s->xkb_st, key, here) != 1u) return XKB_KEY_NoSymbol;
+    const xkb_keysym_t *syms = NULL;
+    if (xkb_keymap_key_get_syms_by_level(s->xkb_map, key, here, 0u, &syms) != 1 || !syms
+        || syms[0] < XKB_KEY_0 || syms[0] > XKB_KEY_9) return XKB_KEY_NoSymbol;
+    return syms[0];
+}
+
+// Match a Ctrl shortcut in another configured group when the active
+// letter has no ASCII form. Never turn a letter into a shell quit.
+static xkb_keysym_t ctrl_letter(LinuxShell *s, uint32_t key, xkb_keysym_t sym) {
+    if (sym < 128u || xkb_keysym_to_lower(sym) == xkb_keysym_to_upper(sym)) return XKB_KEY_NoSymbol;
+    xkb_layout_index_t n = xkb_keymap_num_layouts_for_key(s->xkb_map, key);
+    if (n < 2u) return XKB_KEY_NoSymbol;
+    xkb_layout_index_t here = xkb_state_key_get_layout(s->xkb_st, key);
+    if (here >= n || xkb_state_key_get_level(s->xkb_st, key, here) > 1u) return XKB_KEY_NoSymbol;
     xkb_keysym_t candidate = XKB_KEY_NoSymbol;
     for (xkb_layout_index_t i = 0; i < n; i++) {
         if (i == here) continue;
@@ -701,14 +708,26 @@ static xkb_keysym_t ctrl_letter(LinuxShell *s, uint32_t key, xkb_keysym_t sym, b
         if (xkb_keymap_key_get_syms_by_level(s->xkb_map, key, i, 0u, &syms) != 1 || !syms) continue;
         xkb_keysym_t lower = xkb_keysym_to_lower(syms[0]);
         if (lower < XKB_KEY_a || lower > XKB_KEY_z) continue;
-        if (lower == XKB_KEY_q || (candidate && candidate != lower)) return sym;
+        if (lower == XKB_KEY_q || (candidate && candidate != lower)) return XKB_KEY_NoSymbol;
         candidate = lower;
     }
-    if (!candidate || (repeat && candidate != initial)) return sym;
-    if (s->compose && xkb_compose_state_get_status(s->compose) == XKB_COMPOSE_COMPOSING) return sym;
+    if (!candidate) return XKB_KEY_NoSymbol;
     CtrlLetter match = { .state = s->xkb_st, .letter = candidate };
     xkb_keymap_key_for_each(s->xkb_map, find_ctrl_letter, &match);
-    if (match.found) return sym;
+    return match.found ? XKB_KEY_NoSymbol : candidate;
+}
+
+static xkb_keysym_t ctrl_shortcut(LinuxShell *s, uint32_t key, xkb_keysym_t sym, bool repeat) {
+    xkb_keysym_t initial = s->ctrl_repeat;
+    s->ctrl_repeat = XKB_KEY_NoSymbol;
+    if (!s->xkb_map || (repeat && !initial)) return sym;
+    uint32_t mods = xkb_mods(s->xkb_st);
+    if ((mods & ~MOD_SHIFT) != MOD_PRIMARY) return sym;
+    if (xkb_state_mod_name_is_active(s->xkb_st, "Mod5", XKB_STATE_MODS_EFFECTIVE) > 0) return sym; // AltGr
+    xkb_keysym_t candidate = (mods & MOD_SHIFT) ? ctrl_digit(s, key, sym) : XKB_KEY_NoSymbol;
+    if (!candidate) candidate = ctrl_letter(s, key, sym);
+    if (!candidate || (repeat && candidate != initial)) return sym;
+    if (s->compose && xkb_compose_state_get_status(s->compose) == XKB_COMPOSE_COMPOSING) return sym;
 #if UI_LINUX_HAS_TEXT_INPUT
     pthread_mutex_lock(&s->mu);
     bool composing = s->ime_preedit_len != 0u || s->ti_pending_preedit;
@@ -777,7 +796,7 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
 UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
     if (!s->xkb_st) return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
-    key_down_sym_repeat(s, ctrl_letter(s, key, sym, is_repeat), xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
+    key_down_sym_repeat(s, ctrl_shortcut(s, key, sym, is_repeat), xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
 }
 
 UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {
