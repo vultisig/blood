@@ -81,7 +81,11 @@ pub fn sn_origin(bytes: [u8; 16]) -> blood.NominalOrigin { blood.NominalOrigin.f
 
 priv fn sn_args_ix(d: blood.Def, deps: blood.Sigs, args: Vec<std.meta.Ty>, mut types: blood.Types, mut ix: TypeInterner) -> Vec<blood.TyId> fails { blood.Unsupported } {
     let out: Vec<blood.TyId> = []
-    for arg in args { out.push(blood.check.resolve_type_with(d, deps, arg, mut types, mut ix)?) }
+    for arg in args {
+        let id = blood.check.resolve_type_with(d, deps, arg, mut types, mut ix)?
+        sig_ty_forbid_closure(deps, ix, types, id)?
+        out.push(id)
+    }
     out
 }
 
@@ -98,7 +102,9 @@ priv fn sn_generic_default_with_ix(
         Option.Some(value) => {
             if !allow_defaults { fail sig_gap(blood.Construct.Malformed) }
             saw_default = true
-            Option<blood.TyId>.Some(blood.check.resolve_type_with(d, deps, value, mut types, mut ix)?)
+            let id = blood.check.resolve_type_with(d, deps, value, mut types, mut ix)?
+            sig_ty_forbid_closure(deps, ix, types, id)?
+            Option<blood.TyId>.Some(id)
         }
         Option.None => {
             if saw_default { fail sig_gap(blood.Construct.Malformed) }
@@ -421,7 +427,7 @@ priv fn sn_node_with_wants(d: blood.Def, deps: blood.Sigs, mut types: blood.Type
         }
         blood.DefKind.Service { origin, ops, shareable, defaults } => {
             let foreign: bool = def_service_foreign(ops)
-            let projected = sn_ops_ix(d, deps, ops, foreign, false, mut types, mut ix, mut values, mut wants)?
+            let projected = sn_ops_ix(d, deps, ops, foreign, mut types, mut ix, mut values, mut wants)?
             if foreign { sn_extern_binders(projected, types)? }
             let ordinals: Vec<u32> = match defaults {
                 .Some(methods) => [m.op for m in methods.bodies]
@@ -461,7 +467,7 @@ priv fn sn_node_with_wants(d: blood.Def, deps: blood.Sigs, mut types: blood.Type
                 .Some(methods) => [m.op for m in methods.bodies]
                 .None => []
             }
-            blood.SigNode.Trait { origin: sn_origin(origin), ops: sn_ops_ix(d, deps, ops, false, true, mut types, mut ix, mut values, mut wants)?, defaults: ordinals }
+            blood.SigNode.Trait { origin: sn_origin(origin), ops: sn_ops_ix(d, deps, ops, false, mut types, mut ix, mut values, mut wants)?, defaults: ordinals }
         }
         blood.DefKind.Impl { type_params, target, args, self_type, ops, derive_site } => {
             sn_generics_ix(d, deps, type_params, mut types, mut ix, mut generics)?
@@ -490,6 +496,9 @@ priv fn sn_node_with_wants(d: blood.Def, deps: blood.Sigs, mut types: blood.Type
                 }
                 .Some(.Int { signed: true, bits }) => {
                     law_clauses(d, deps, rule, .Signed { bits })
+                }
+                .Some(.Float { bits }) => {
+                    law_clauses(d, deps, rule, .Float { bits })
                 }
                 _ => law_clauses(d, deps, rule, .Opaque)
             }

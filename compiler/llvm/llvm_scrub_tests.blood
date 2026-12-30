@@ -106,15 +106,14 @@ test "a @scrub function is refused where its wrapper cannot exist" {
         params: [], return_type: 0u32, slots: [], reg_types: [], blocks: [],
         uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
     }
-    assert try { frame_scrub(f, LlvmTarget.Aarch64MacOs, TargetCpuAttrs {}, false, IrLinkage.Internal)? } catch { BodyGap { .. } => FrameScrub.Off } is FrameScrub.WipeArm64
-    assert try { frame_scrub(f, LlvmTarget.X86_64Linux, TargetCpuAttrs {}, false, IrLinkage.Hidden)? } catch { BodyGap { .. } => FrameScrub.Off } is FrameScrub.WipeX64 { .. }
+    assert try { frame_scrub(f, LlvmTarget.Aarch64MacOs, TargetCpuAttrs {}, IrLinkage.Internal)? } catch { BodyGap { .. } => FrameScrub.Off } is FrameScrub.WipeArm64
+    assert try { frame_scrub(f, LlvmTarget.X86_64Linux, TargetCpuAttrs {}, IrLinkage.Hidden)? } catch { BodyGap { .. } => FrameScrub.Off } is FrameScrub.WipeX64 { .. }
     for target in [LlvmTarget.Wasm32Unknown, LlvmTarget.Wasm32Wasi] {
-        assert try { let _ = frame_scrub(f, target, TargetCpuAttrs {}, false, IrLinkage.Internal)?; false } catch { BodyGap { reason } => reason.contains("@scrub is not available on this target") }
+        assert try { let _ = frame_scrub(f, target, TargetCpuAttrs {}, IrLinkage.Internal)?; false } catch { BodyGap { reason } => reason.contains("@scrub is not available on this target") }
     }
-    assert try { let _ = frame_scrub(f, LlvmTarget.Aarch64MacOs, TargetCpuAttrs {}, true, IrLinkage.Internal)?; false } catch { BodyGap { reason } => reason.contains("continuation") }
-    assert try { let _ = frame_scrub(f, LlvmTarget.Aarch64MacOs, TargetCpuAttrs {}, false, IrLinkage.AvailableExternally)?; false } catch { BodyGap { reason } => reason.contains("inlining") }
+    assert try { let _ = frame_scrub(f, LlvmTarget.Aarch64MacOs, TargetCpuAttrs {}, IrLinkage.AvailableExternally)?; false } catch { BodyGap { reason } => reason.contains("inlining") }
     let plain = BirFunction { scrub: false, ..f.clone() }
-    assert try { frame_scrub(plain, LlvmTarget.Wasm32Unknown, TargetCpuAttrs {}, true, IrLinkage.AvailableExternally)? } catch { BodyGap { .. } => FrameScrub.WipeArm64 } is FrameScrub.Off
+    assert try { frame_scrub(plain, LlvmTarget.Wasm32Unknown, TargetCpuAttrs {}, IrLinkage.AvailableExternally)? } catch { BodyGap { .. } => FrameScrub.WipeArm64 } is FrameScrub.Off
 }
 
 /// The outside judge: clang accepts the module, and in the machine code it writes for the wrapper

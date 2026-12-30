@@ -218,7 +218,7 @@ test "a refined alias meets every span it is built over, and a span covering the
 }
 
 priv fn nominal_struct_def_plain(def: u32, move fields: Vec<compiler.BirField>, move ranges: Vec<Option<compiler.WrappingRange>>, repr: blood.StructRepr) -> compiler.BirStructDef fails { blood.Unsupported } {
-    nominal_struct_def_origin(def, blood.NominalOrigin { a: 0, b: 0 }, move fields, move ranges, repr, 0, NominalStructFlags { linear: false, interior_mut: false })?
+    nominal_struct_def_origin(def, blood.NominalOrigin { a: 0, b: 0 }, move fields, move ranges, repr, 0, NominalStructFlags { linear: false, interior_mut: false }, [])?
 }
 
 test "nominal_struct_def_origin rejects mismatched ranges on @repr(C) and @repr(transparent) with BadNominal" {
@@ -243,7 +243,7 @@ test "nominal_struct_def_origin rejects mismatched ranges on @repr(C) and @repr(
     let pub_ctx = compiler.BirField { name: "ffi_ctx", ty: 0, private: false }
     let plain_flags = NominalStructFlags { linear: false, interior_mut: false, copy: true }
     let std_ctx = nominal_struct_def_origin(
-        1, blood.STD_FFI_CTX_ORIGIN, [priv_ctx.clone()], [r], .Transparent, 0, plain_flags,
+        1, blood.STD_FFI_CTX_ORIGIN, [priv_ctx.clone()], [r], .Transparent, 0, plain_flags, [],
     )?
     assert std_ctx.field_ranges.len() == 1
     assert std_ctx.field_ranges[0] is .Some(sr)
@@ -251,22 +251,226 @@ test "nominal_struct_def_origin rejects mismatched ranges on @repr(C) and @repr(
         && sr.end == compiler.STD_FFI_CTX_FIELD_RANGE.end
     let user_ctx = nominal_struct_def_origin(
         2, blood.NominalOrigin { a: 77, b: 1 }, [priv_ctx.clone()], [r], .Transparent, 0,
-        plain_flags,
+        plain_flags, [],
     )?
     assert user_ctx.field_ranges.len() == 1 && user_ctx.field_ranges[0] is .None
     let bad_pub = nominal_struct_def_origin(
-        3, blood.STD_FFI_CTX_ORIGIN, [pub_ctx], [r], .Transparent, 0, plain_flags,
+        3, blood.STD_FFI_CTX_ORIGIN, [pub_ctx], [r], .Transparent, 0, plain_flags, [],
     )?
     assert bad_pub.field_ranges[0] is .None
     let bad_align = nominal_struct_def_origin(
-        4, blood.STD_FFI_CTX_ORIGIN, [priv_ctx.clone()], [r], .Transparent, 16, plain_flags,
+        4, blood.STD_FFI_CTX_ORIGIN, [priv_ctx.clone()], [r], .Transparent, 16, plain_flags, [],
     )?
     assert bad_align.field_ranges[0] is .None
     let bad_mut = nominal_struct_def_origin(
         5, blood.STD_FFI_CTX_ORIGIN, [priv_ctx], [r], .Transparent, 0,
-        NominalStructFlags { linear: false, interior_mut: true, copy: false },
+        NominalStructFlags { linear: false, interior_mut: true, copy: false }, [],
     )?
     assert bad_mut.field_ranges[0] is .None
+}
+
+test "nominal_struct_def_origin stamps STD_NON_EMPTY_VEC_FIELD_RANGE only on exact std.NonEmptyVec shape" {
+    let types: Vec<compiler.BirTypeNode> = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Buf { elem: 0 },
+    ]
+    let items = compiler.BirField { name: "items", ty: 1, align: 0, private: true }
+    let none_r: Vec<Option<compiler.WrappingRange>> = [.None]
+    let ok_flags = NominalStructFlags { linear: false, interior_mut: false, copy: false }
+    let nev = nominal_struct_def_origin(
+        10, blood.STD_NON_EMPTY_VEC_ORIGIN, [items.clone()], none_r.clone(), .Default, 0, ok_flags, types,
+    )?
+    assert nev.field_ranges.len() == 1
+    assert nev.field_ranges[0] is .Some(nr)
+        && nr.start == compiler.STD_NON_EMPTY_VEC_FIELD_RANGE.start
+        && nr.end == compiler.STD_NON_EMPTY_VEC_FIELD_RANGE.end
+    assert compiler.is_std_non_empty_vec_struct(nev, types)
+    assert !compiler.is_std_box_struct(nev.fields, nev.field_ranges, types)
+
+    // Marker ranges are disjoint under exact-endpoint predicates despite interval overlap.
+    let box_like = compiler.BirStructDef {
+        def: 11, fields: [items.clone()], field_ranges: [.Some(compiler.STD_BOX_FIELD_RANGE)],
+    }
+    assert compiler.is_std_box_struct(box_like.fields, box_like.field_ranges, types)
+    assert !compiler.is_std_non_empty_vec_struct(box_like, types)
+    let ctx_like = compiler.BirStructDef {
+        def: 12, fields: [items.clone()], field_ranges: [.Some(compiler.STD_FFI_CTX_FIELD_RANGE)],
+    }
+    assert !compiler.is_std_non_empty_vec_struct(ctx_like, types)
+
+    // Reject wrong origin, pub field, wrong name, field align, struct align, repr, flags, non-Buf.
+    let wrong_origin = nominal_struct_def_origin(
+        13, blood.NominalOrigin { a: 9, b: 9 }, [items.clone()], none_r.clone(), .Default, 0, ok_flags, types,
+    )?
+    assert wrong_origin.field_ranges[0] is .None
+    let pub_items = nominal_struct_def_origin(
+        14, blood.STD_NON_EMPTY_VEC_ORIGIN, [compiler.BirField { name: "items", ty: 1, private: false }], none_r.clone(), .Default, 0, ok_flags, types,
+    )?
+    assert pub_items.field_ranges[0] is .None
+    let wrong_name = nominal_struct_def_origin(
+        15, blood.STD_NON_EMPTY_VEC_ORIGIN, [compiler.BirField { name: "slot", ty: 1, private: true }], none_r.clone(), .Default, 0, ok_flags, types,
+    )?
+    assert wrong_name.field_ranges[0] is .None
+    let bad_falign = nominal_struct_def_origin(
+        16, blood.STD_NON_EMPTY_VEC_ORIGIN, [compiler.BirField { name: "items", ty: 1, align: 16, private: true }], none_r.clone(), .Default, 0, ok_flags, types,
+    )?
+    assert bad_falign.field_ranges[0] is .None
+    let bad_salign = nominal_struct_def_origin(
+        17, blood.STD_NON_EMPTY_VEC_ORIGIN, [items.clone()], none_r.clone(), .Default, 16, ok_flags, types,
+    )?
+    assert bad_salign.field_ranges[0] is .None
+    let bad_repr = nominal_struct_def_origin(
+        18, blood.STD_NON_EMPTY_VEC_ORIGIN, [items.clone()], none_r.clone(), .Transparent, 0, ok_flags, types,
+    )?
+    assert bad_repr.field_ranges[0] is .None
+    let bad_copy = nominal_struct_def_origin(
+        19, blood.STD_NON_EMPTY_VEC_ORIGIN, [items.clone()], none_r.clone(), .Default, 0,
+        NominalStructFlags { linear: false, interior_mut: false, copy: true }, types,
+    )?
+    assert bad_copy.field_ranges[0] is .None
+    let bad_lin = nominal_struct_def_origin(
+        20, blood.STD_NON_EMPTY_VEC_ORIGIN, [items.clone()], none_r.clone(), .Default, 0,
+        NominalStructFlags { linear: true, interior_mut: false, copy: false }, types,
+    )?
+    assert bad_lin.field_ranges[0] is .None
+    let bad_im = nominal_struct_def_origin(
+        21, blood.STD_NON_EMPTY_VEC_ORIGIN, [items.clone()], none_r.clone(), .Default, 0,
+        NominalStructFlags { linear: false, interior_mut: true, copy: false }, types,
+    )?
+    assert bad_im.field_ranges[0] is .None
+    let scalar_field = nominal_struct_def_origin(
+        22, blood.STD_NON_EMPTY_VEC_ORIGIN, [compiler.BirField { name: "items", ty: 0, private: true }], none_r, .Default, 0, ok_flags, types,
+    )?
+    assert scalar_field.field_ranges[0] is .None
+}
+
+test "nominal_struct_def_origin stamps STD_BOX_FIELD_RANGE only on exact std.Box shape" {
+    let types: Vec<compiler.BirTypeNode> = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Buf { elem: 0 },
+    ]
+    let bo = blood.STD_BOX_ORIGIN
+    let other = blood.NominalOrigin { a: 9, b: 9 }
+    let slot = compiler.BirField { name: "slot", ty: 1, align: 0, private: true }
+    let ok_f = NominalStructFlags { linear: false, interior_mut: false, copy: false }
+    let bx = nominal_struct_def_origin(30, bo, [slot.clone()], [.None], .Default, 4, ok_f, types)?
+    assert bx.align == 0 && bx.field_ranges.len() == 1
+    assert bx.field_ranges[0] is .Some(br)
+        && br.start == compiler.STD_BOX_FIELD_RANGE.start
+        && br.end == compiler.STD_BOX_FIELD_RANGE.end
+    assert compiler.is_std_box_struct(bx.fields, bx.field_ranges, types)
+    assert !compiler.is_std_non_empty_vec_struct(bx, types)
+
+    // Every rejected single-field shape keeps its declared align and leaves field_ranges[0] None.
+    let copy_f = NominalStructFlags { linear: false, interior_mut: false, copy: true }
+    let lin_f = NominalStructFlags { linear: true, interior_mut: false, copy: false }
+    let im_f = NominalStructFlags { linear: false, interior_mut: true, copy: false }
+    let pub_slot = compiler.BirField { name: "slot", ty: 1, private: false }
+    let named = compiler.BirField { name: "items", ty: 1, private: true }
+    let al_slot = compiler.BirField { name: "slot", ty: 1, align: 8, private: true }
+    let u64_slot = compiler.BirField { name: "slot", ty: 0, private: true }
+    let oob_slot = compiler.BirField { name: "slot", ty: 99, private: true }
+    let bad: Vec<(
+        blood.NominalOrigin, compiler.BirField, blood.StructRepr, u32, NominalStructFlags,
+    )> = [
+        (other, slot.clone(), .Default, 4, ok_f),
+        (bo, slot.clone(), .Default, 0, ok_f),
+        (bo, slot.clone(), .Default, 8, ok_f),
+        (bo, pub_slot, .Default, 4, ok_f),
+        (bo, named, .Default, 4, ok_f),
+        (bo, al_slot, .Default, 4, ok_f),
+        (bo, u64_slot, .Default, 4, ok_f),
+        (bo, oob_slot, .Default, 4, ok_f),
+        (bo, slot.clone(), .Transparent, 4, ok_f),
+        (bo, slot.clone(), .C { nopad: false }, 4, ok_f),
+        (bo, slot.clone(), .Union, 4, ok_f),
+        (bo, slot.clone(), .Default, 4, copy_f),
+        (bo, slot.clone(), .Default, 4, lin_f),
+        (bo, slot.clone(), .Default, 4, im_f),
+    ]
+    for i in 0..bad.len() {
+        let (orig, fld, repr, al, fl) = bad[i].clone()
+        let got = nominal_struct_def_origin(
+            (31 + i).to_u32(), orig, [fld], [.None], repr, al, fl, types,
+        )?
+        assert got.align == al && got.field_ranges.len() == 1 && got.field_ranges[0] is .None
+        assert !compiler.is_std_box_struct(got.fields, got.field_ranges, types)
+    }
+
+    // Empty type table, pre-existing field range, and wrong arity also fail closed.
+    let no_tys = nominal_struct_def_origin(60, bo, [slot.clone()], [.None], .Default, 4, ok_f, [])?
+    assert no_tys.align == 4 && no_tys.field_ranges[0] is .None
+    let keep = compiler.WrappingRange { start: 1, end: 5 }
+    let ranged = nominal_struct_def_origin(
+        61, bo, [slot.clone()], [.Some(keep)], .Default, 4, ok_f, types,
+    )?
+    assert ranged.align == 4
+        && ranged.field_ranges[0] is .Some(kr) && kr.start == 1 && kr.end == 5
+    let zero_f = nominal_struct_def_origin(62, bo, [], [], .Default, 4, ok_f, types)?
+    assert zero_f.align == 4 && zero_f.field_ranges.is_empty()
+    let two_f = nominal_struct_def_origin(
+        63, bo, [slot.clone(), slot], [.None, .None], .Default, 4, ok_f, types,
+    )?
+    assert two_f.align == 4 && two_f.field_ranges[0] is .None && two_f.field_ranges[1] is .None
+
+    // Closure stamp and rt_nominal_box_bits agree that only the exact Box shape needs BoxAlloc.
+    let buf_bit = rt_need_bit(.BufGlue)
+    let box_bit = rt_need_bit(.BoxAlloc)
+    let t0: blood.TyId = blood.Ordinal.of(0)
+    let t1: blood.TyId = blood.Ordinal.of(1)
+    let sig_tys = blood.Types {
+        nodes: [blood.TyNode.Int { signed: false, bits: 64 }, blood.TyNode.Buf { elem: t0 }],
+    }
+    let ok_sf = blood.SigField { name: "slot", ty: t1, has_default: false, private: true }
+    let pub_sf = blood.SigField { name: "slot", ty: t1, has_default: false, private: false }
+    let name_sf = blood.SigField { name: "items", ty: t1, has_default: false, private: true }
+    let al_sf = blood.SigField {
+        name: "slot", ty: t1, has_default: false, align: 8, private: true,
+    }
+    let u64_sf = blood.SigField { name: "slot", ty: t0, has_default: false, private: true }
+    let sig_cases: Vec<(blood.SigNode, LinearPolicy, u64, u32)> = [
+        (.Struct { origin: bo, ownership: .Affine, align: 4, fields: [ok_sf.clone()] },
+            .Reject, buf_bit | box_bit, 0),
+        (.Struct { origin: other, ownership: .Affine, align: 4, fields: [ok_sf.clone()] },
+            .Reject, buf_bit, 4),
+        (.Struct { origin: bo, ownership: .Affine, align: 0, fields: [ok_sf.clone()] },
+            .Reject, buf_bit, 0),
+        (.Struct { origin: bo, ownership: .Affine, align: 8, fields: [ok_sf.clone()] },
+            .Reject, buf_bit, 8),
+        (.Struct { origin: bo, ownership: .Affine, align: 4, fields: [pub_sf] },
+            .Reject, buf_bit, 4),
+        (.Struct { origin: bo, ownership: .Affine, align: 4, fields: [name_sf] },
+            .Reject, buf_bit, 4),
+        (.Struct { origin: bo, ownership: .Affine, align: 4, fields: [al_sf] },
+            .Reject, buf_bit, 4),
+        (.Struct { origin: bo, ownership: .Affine, align: 4, fields: [u64_sf] },
+            .Reject, 0, 4),
+        (.Struct {
+            origin: bo, ownership: .Affine, repr: .Transparent, align: 4, fields: [ok_sf.clone()],
+        }, .Reject, buf_bit, 4),
+        (.Struct {
+            origin: bo, ownership: .Affine, repr: .C { nopad: false }, align: 4,
+            fields: [ok_sf.clone()],
+        }, .Reject, buf_bit, 4),
+        (.Struct {
+            origin: bo, ownership: .Affine, interior_mut: true, align: 4, fields: [ok_sf.clone()],
+        }, .Reject, buf_bit, 4),
+        (.Struct { origin: bo, ownership: .Copy, align: 4, fields: [ok_sf.clone()] },
+            .Reject, buf_bit, 4),
+        (.Struct { origin: bo, ownership: .Linear, align: 4, fields: [ok_sf] },
+            .AllowWithProof, buf_bit, 4),
+    ]
+    for (node, pol, want_bits, want_align) in sig_cases {
+        let sig = blood.Sig {
+            hash: blood.check.sig_digest([], sig_tys, node, [], [], []),
+            generics: [], types: sig_tys.clone(), node: node.clone(),
+        }
+        let env = nominal_env(sig)
+        let _ = assert_nominal_stamp_ok(env, 1, pol, want_bits, 1)?
+        let nom = nominal_layout_from_sig(1, env, pol)?
+        assert nom is NominalLayout.Struct { align } && align == want_align
+        assert rt_nominal_box_bits(nom) == (want_bits & box_bit)
+    }
 }
 
 priv fn refined_option_layout(env: blood.Sigs, row: u64, tag: str) -> compiler.EnumLayout fails { blood.Unsupported, LinkStop } {

@@ -141,12 +141,14 @@ priv fn flow_unique_job(g: blood.cfg.Cfg, d: BodyDomains, m: ModeResult, oracle:
                 let base = flow_root(d, blood.cfg.Root.Temp { temp: src }) ?? return .None
                 at = flow_extend(d, base, d.tree.paths[ix].steps) ?? return .None
             }
-            blood.cfg.Op.Make { parts, shape } => {
-                if d.tree.paths[ix].steps.len() == 0 {
-                    if oi >= loans.task_rewrap_src.len() { return .None }
-                    at = loans.task_rewrap_src[oi] ?? return .None
-                    continue
+            blood.cfg.Op.Intrinsic { row: .ForkSeal, .. } => {
+                if d.tree.paths[ix].steps.len() != 0 || oi >= loans.task_rewrap_src.len() {
+                    return .None
                 }
+                at = loans.task_rewrap_src[oi] ?? return .None
+            }
+            blood.cfg.Op.Make { parts, shape } => {
+                if d.tree.paths[ix].steps.len() == 0 { return .None }
                 let field = match d.tree.paths[ix].steps[0] {
                     blood.PathStep.Field { index } if shape is (blood.cfg.Shape.Struct | blood.cfg.Shape.Tuple) => index
                     blood.PathStep.VariantField { variant, index } if shape is blood.cfg.Shape.Enum { variant: tag } && variant == tag => index
@@ -211,6 +213,23 @@ priv fn flow_task_joined(d: BodyDomains, loans: LoanTable, mut cur: StateCursor,
         if off == std.u32.MAX { continue }
         for lid in loans.op_loans[blood.Ordinal.index(made)] { own_clear(mut cur.origins.words, off.to_u64(), blood.Ordinal.index(lid)) }
     }
+}
+
+/// Clears borrows deposited on a definite, non-parameter, unaliased local `ScopeFrame` once
+/// `Tasks.scope_exit` returns (joining every task forked into that frame). Only clears when
+/// `flow_resolve_frame_paths` yields `[path]` alone, so may-aliases, handles, parameters, and
+/// cut or indexed slots stay conservative and the transfer stays monotone as `cur` grows.
+priv fn flow_scope_exited(g: blood.cfg.Cfg, d: BodyDomains, oracle: CalleeOracle, loans: LoanTable, mut cur: StateCursor, oi: u64, args: Vec<blood.cfg.Arg>) {
+    if oi >= oracle.op_exits_scope.len() || !oracle.op_exits_scope[oi] || args.len() == 0 { return }
+    let path = flow_frame_path(g, d, args[0]) ?? return
+    let pi = blood.Ordinal.index(path)
+    let p = d.tree.paths[pi]
+    let blood.cfg.Root.Local { local } = p.root else { return }
+    if blood.Ordinal.index(local) < g.header.param_count.to_u64() { return }
+    if p.has_element || p.has_deref || !path_is_scope_frame(d, path) || flow_path_is_cut(d, path) { return }
+    let targets = flow_resolve_frame_paths(g, d, loans, cur.origins, cur.discover, mut cur.parent_reads, path)
+    if targets.len() != 1 || targets[0] != path { return }
+    if d.path_view_slot[pi] is Option.Some(slot) { flow_slot_clear(mut cur.origins, slot) }
 }
 
 priv fn flow_replay_block(g: blood.cfg.Cfg, domains: BodyDomains, mode: ModeResult, flow: FlowResult, oracle: CalleeOracle, block: blood.cfg.BlockId, mut cur: StateCursor) {
@@ -603,38 +622,31 @@ priv fn flow_escape_source(
 
 
 
-/// Matches `conc_fork`'s `AtomicIntoInner(raw_l) -> raw_in_l -> TaskInner { raw_in_l.0, .. } -> Task<T, E>`
-/// re-wrap so the rebuilt `Task<T, E>` inherits `raw_l`'s `ScopeFrame` and captured `Mut` loans.
-priv fn flow_task_rewrap_src(g: blood.cfg.Cfg, d: BodyDomains, defs: Vec<Option<blood.cfg.OpId>>, oi: u64) -> Option<OwnPathId> {
-    let blood.cfg.Op.Make { dst, shape: blood.cfg.Shape.Struct, parts } = g.ops.rows[oi] else { return Option.None }
-    if parts.len() != 1 || !d.type_own[blood.Ordinal.index(g.temp_ty(dst))].is_task { return Option.None }
-    let inner_op = defs[blood.Ordinal.index(parts[0])] ?? return Option.None
-    let blood.cfg.Op.Make { shape: blood.cfg.Shape.Struct, parts: inner_parts, .. } = g.ops.rows[blood.Ordinal.index(inner_op)] else { return Option.None }
-    if inner_parts.len() == 0 { return Option.None }
-    let sid_op = defs[blood.Ordinal.index(inner_parts[0])] ?? return Option.None
-    let blood.cfg.Op.Read { site, .. } = g.ops.rows[blood.Ordinal.index(sid_op)] else { return Option.None }
-    let blood.cfg.Root.Local { local: raw_in_l } = g.place_view(g.use_site(site).place).root else { return Option.None }
-    for row in g.ops.rows {
-        let unwrap_temp: Option<blood.cfg.TempId> = match row {
-            blood.cfg.Op.Fill { dst: fdst, src } => {
-                let fp = g.place_view(fdst)
-                if fp.steps.len() == 0 && fp.root is blood.cfg.Root.Local { local } && local == raw_in_l { Option.Some(src) } else { Option.None }
-            }
-            blood.cfg.Op.Bind { local, site: bsite } if local == raw_in_l => match g.ops.rows[blood.Ordinal.index(g.use_site(bsite).op)] {
-                blood.cfg.Op.Read { dst: rdst, .. } => Option.Some(rdst)
-                _ => Option.None
-            }
-            _ => Option.None
-        }
-        let Option.Some(ut) = unwrap_temp else { continue }
-        let Option.Some(uop) = defs[blood.Ordinal.index(ut)] else { continue }
-        if g.ops.rows[blood.Ordinal.index(uop)] is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.AtomicIntoInner, args, .. } && args.len() > 0 {
-            if d.type_own[blood.Ordinal.index(sg_arg_ty(g, args[0]))].is_task {
-                return flow_frame_path(g, d, args[0])
-            }
-        }
+/// Returns the raw `Task` source path of `conc_fork`'s `ForkSeal(raw_task, ticket)` so the sealed
+/// `Task<T, E>` inherits `raw_task`'s `ScopeFrame` and captured `Mut` loans.
+priv fn flow_task_rewrap_src(g: blood.cfg.Cfg, d: BodyDomains, oi: u64) -> Option<OwnPathId> {
+    let blood.cfg.Op.Intrinsic { dst, row: .ForkSeal, args, .. } = g.ops.rows[oi] else {
+        return Option.None
+    }
+    if args.len() > 0 && d.type_own[blood.Ordinal.index(g.temp_ty(dst))].is_task
+        && d.type_own[blood.Ordinal.index(sg_arg_ty(g, args[0]))].is_task
+    {
+        return flow_frame_path(g, d, args[0])
     }
     Option.None
+}
+
+/// The source place of `temp`'s first defining `Op.Read`, if any (reusing `d.temp_read` when
+/// populated and scanning `g.ops` for synthetic domains without it).
+priv fn flow_temp_read_place(g: blood.cfg.Cfg, d: BodyDomains, temp: blood.cfg.TempId) -> Option<OwnPathId> {
+    let ti = blood.Ordinal.index(temp)
+    let read: Option<blood.cfg.UseId> = if ti < d.temp_read.len() { d.temp_read[ti] } else {
+        for op in g.ops.rows { if op is blood.cfg.Op.Read { dst, site } && dst == temp { break Option.Some(site) } } else { Option.None }
+    }
+    match read {
+        .Some(site) => .Some(flow_path(g, d, g.use_site(site).place))
+        .None => .None
+    }
 }
 
 priv fn flow_canonical_path(g: blood.cfg.Cfg, d: BodyDomains, path: OwnPathId) -> OwnPathId {
@@ -642,13 +654,9 @@ priv fn flow_canonical_path(g: blood.cfg.Cfg, d: BodyDomains, path: OwnPathId) -
     for depth in 0..g.temps.rows.len() {
         let ix = blood.Ordinal.index(at)
         let blood.cfg.Root.Temp { temp } = d.tree.paths[ix].root else { break }
-        let ti = blood.Ordinal.index(temp)
-        let read: Option<blood.cfg.UseId> = if ti < d.temp_read.len() { d.temp_read[ti] } else {
-            for op in g.ops.rows { if op is blood.cfg.Op.Read { dst, site } && dst == temp { break Option.Some(site) } } else { Option.None }
-        }
-        let parent: Option<OwnPathId> = match read {
-            Option.Some(site) => flow_extend(d, flow_path(g, d, g.use_site(site).place), d.tree.paths[ix].steps)
-            Option.None => Option.None
+        let parent: Option<OwnPathId> = match flow_temp_read_place(g, d, temp) {
+            .Some(src) => flow_extend(d, src, d.tree.paths[ix].steps)
+            .None => .None
         }
         let next = parent ?? break
         if at == next { break }

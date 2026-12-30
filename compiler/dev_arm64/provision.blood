@@ -118,14 +118,15 @@ priv fn runtime_digest(path: str) -> str needs { std.sys.Fs } fails { blood.dev.
 }
 
 priv fn is_private_dir_mode_uid(mode: u32, uid: u32, want_uid: u32) -> bool {
-    mode == blood.dev.PRIVATE_DIR_MODE && uid == want_uid
+    mode == blood.host.PRIVATE_DIR_MODE && uid == want_uid
 }
 
 /// Whether `mode`/`uid` is a same-UID directory with owner `rwx`, no special bits (`0o7000`),
 /// and at most extra group/other read/exec bits (`0o055`), never group/other write bits (`0o022`),
 /// as created by legacy `make_dir_all`.
 priv fn is_tightenable_dir_mode_uid(mode: u32, uid: u32, want_uid: u32) -> bool {
-    (mode & 0xffff_ffc0u32) == blood.dev.PRIVATE_DIR_MODE && (mode & 0x12u32) == 0u32 && uid == want_uid
+    (mode & 0xffff_ffc0u32) == blood.host.PRIVATE_DIR_MODE && (mode & 0x12u32) == 0u32
+        && uid == want_uid
 }
 
 priv fn checked_provider_uid() -> u32 fails { blood.dev.BackendFault } {
@@ -148,7 +149,8 @@ priv fn verify_or_tighten_private_dir_fd(dir: std.os.DirFd) needs { std.os.Libc 
     if !is_tightenable_dir_mode_uid(mode, uid, want_uid) {
         fail io_fault("expected private 0700 provider directory")
     }
-    std.os.fchmod(dir.raw_fd(), blood.dev.PRIVATE_DIR_CREATE_MODE) ?? fail io_fault("expected private 0700 provider directory")
+    std.os.fchmod(dir.raw_fd(), blood.host.PRIVATE_DIR_CREATE_MODE)
+        ?? fail io_fault("expected private 0700 provider directory")
     verify_private_dir_fd(dir)?
 }
 
@@ -175,7 +177,7 @@ priv struct VerifiedParentDir {
 
 /// Walk the canonical absolute directory `parent` from `/` one `O_NOFOLLOW` segment at a time,
 /// rejecting relative, root, trailing-slash, NUL, empty, `.` and `..` paths. Every directory
-/// strictly above `parent` must satisfy `blood.drive_core.is_safe_cache_ancestor`, and `parent`
+/// strictly above `parent` must satisfy `blood.host.is_safe_cache_ancestor`, and `parent`
 /// itself must be an exact `0700` directory owned by `want_uid`. Returns the open parent
 /// descriptor and its `fstat`.
 priv fn open_canonical_parent_verified(parent: str, want_uid: u32) -> VerifiedParentDir needs { std.os.Libc } fails { blood.dev.BackendFault } {
@@ -192,7 +194,7 @@ priv fn open_canonical_parent_verified(parent: str, want_uid: u32) -> VerifiedPa
             fail io_fault("stat ancestor failed")
         },
     }
-    if !blood.drive_core.is_safe_cache_ancestor(root_st, want_uid) {
+    if !blood.host.is_safe_cache_ancestor(root_st, want_uid) {
         std.os.DirFd.close_quiet(move cur)
         fail io_fault("insecure provider ancestor /")
     }
@@ -226,7 +228,7 @@ priv fn open_canonical_parent_verified(parent: str, want_uid: u32) -> VerifiedPa
                 std.os.DirFd.close_quiet(move cur)
                 fail io_fault("expected private 0700 provider parent")
             }
-        } else if !blood.drive_core.is_safe_cache_ancestor(st, want_uid) {
+        } else if !blood.host.is_safe_cache_ancestor(st, want_uid) {
             std.os.DirFd.close_quiet(move next)
             std.os.DirFd.close_quiet(move cur)
             fail io_fault("insecure provider ancestor $seg")
@@ -261,7 +263,7 @@ priv fn cache_root(cache: str) -> str needs { std.os.Libc, std.sys.Fs } fails { 
     if parent.len > 0u64 {
         std.sys.Fs.make_dir_all(parent) ?? fail io_fault("create provider cache $cache")
     }
-    try { std.os.mkdir(leaf, blood.dev.PRIVATE_DIR_CREATE_MODE)? } catch {
+    try { std.os.mkdir(leaf, blood.host.PRIVATE_DIR_CREATE_MODE)? } catch {
         std.os.Errno { code } => if code != std.os.EEXIST { fail io_fault("create provider cache $cache") }
     }
     let dir: std.os.DirFd = std.os.DirFd.open_dir_nofollow(leaf) ?? fail io_fault("open private 0700 provider directory")
@@ -472,7 +474,9 @@ priv fn provider_still_pinned(pinned: PinnedProviderDylib) -> bool needs { std.o
     let lib_now: std.os.Fd = open_regular_at(dir_now, DEV_DYLIB) ?? return false
     defer std.os.close_quiet(move lib_now)
     let lib_now_stat = lib_now.fstat() ?? return false
-    if !blood.dev.is_private_regular_mode_uid(std.sys.stat_mode(lib_now_stat), std.sys.stat_uid(lib_now_stat), want_uid)
+    if !blood.host.is_private_regular_mode_uid(
+        std.sys.stat_mode(lib_now_stat), std.sys.stat_uid(lib_now_stat), want_uid,
+    )
         || !provider_same_file_meta(lib_now_stat, pinned.lib_stat) {
         return false
     }
@@ -482,7 +486,7 @@ priv fn provider_still_pinned(pinned: PinnedProviderDylib) -> bool needs { std.o
 /// Pin a provider directory for `dlopen`: `root` is opened without following a final symlink,
 /// canonicalized and matched by exact file metadata to the `0700` directory opened through its
 /// verified canonical parent, every ancestor above `parent` passes
-/// `blood.drive_core.is_safe_cache_ancestor`, `parent` itself is an exact `0700` directory owned
+/// `blood.host.is_safe_cache_ancestor`, `parent` itself is an exact `0700` directory owned
 /// by the current effective UID, `receipt` names the canonical basename with a 64-byte digest
 /// matching lowercase hex `std.enc.hex_32(blake3)`, and `DEV_DYLIB` is a regular
 /// non-group/world-writable file opened with `O_NOFOLLOW | O_NONBLOCK` whose pre/post-hash
@@ -624,7 +628,9 @@ priv fn write_provider(
     std.sys.Fs.write_atomic(allow, raw.view_of()) ?? fail io_fault("write runtime export list")
     args.push("-Xlinker"); args.push("-exported_symbols_list"); args.push("-Xlinker"); args.push(allow.clone())
     let objs_name = std.bytes.of_str(PROVIDER_OBJECTS_LEAF)
-    try { root_dir.mkdir_at_bytes(objs_name.view_of(), blood.dev.PRIVATE_DIR_CREATE_MODE)? } catch {
+    try {
+        root_dir.mkdir_at_bytes(objs_name.view_of(), blood.host.PRIVATE_DIR_CREATE_MODE)?
+    } catch {
         std.os.Errno { code } => if code != std.os.EEXIST { fail io_fault("create provider object cache") }
     }
     let objs_dir: std.os.DirFd = open_or_tighten_private_dir_at(root_dir, PROVIDER_OBJECTS_LEAF)?

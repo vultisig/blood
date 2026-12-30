@@ -1,5 +1,38 @@
 namespace blood.drive;
 
+priv fn checkout_runtime_end(body: [u8]) -> Option<u64> {
+    let .Ok(cursor) = try bind.reader_with_limit(body, blood.codec.DERIVED_FRAME_MAX)
+        else { return .None }
+    let result = try {
+        let _: Vec<blood.query.RuntimeRoot> = bind.Pack.unpack(body, mut cursor)?
+        if cursor.at > body.len() { fail std.Malformed { at: cursor.at } }
+        cursor.at
+    }
+    match result { .Ok(at) => .Some(at), .Err(_) => .None }
+}
+
+priv fn catalog_frame_from_parts(runtime: [u8], decls: [u8]) -> (blood_core.ContentDigest, Vec<u8>) {
+    let (decls_digest, table) = catalog_decls_hash(decls, true)
+    let hdr = CatalogFrameHeader {
+        runtime_len: runtime.len(),
+        decls_len: decls.len(),
+        runtime_digest: blood_core.digest(CATALOG_RUNTIME_DOMAIN, runtime),
+        decls_digest,
+    }
+    let out_buf = catalog_header_encode(hdr, CATALOG_HEADER_LEN + runtime.len() + decls.len() + table.len())
+    let key = blood_core.digest(CATALOG_DOMAIN, out_buf.view_of()[0u64..CATALOG_HEADER_LEN])
+    let out = out_buf.into_vec()
+    out.push_bytes(runtime)
+    out.push_bytes(decls)
+    out.push_bytes(table.view_of())
+    (key, move out)
+}
+
+priv fn catalog_frame_from_body(body: [u8]) -> Option<(blood_core.ContentDigest, Vec<u8>)> {
+    let split = checkout_runtime_end(body) ?? return .None
+    .Some(catalog_frame_from_parts(body[0u64..split], body[split..body.len()]))
+}
+
 priv fn st_def(pkg: str, label: str) -> blood_core.DefName {
     blood_core.DefName { pkg: pkg.clone(), ns: pkg.clone(), label: label.clone() }
 }
@@ -212,6 +245,23 @@ test "qv2_checkout_observed and checkout_state enforce digest, exact length, ord
                 assert qv2_checkout_observed("/cache", dig) is .None
                 assert checkout_state("/cache", .Accepted, dig, req, true) is .None
             }
+
+            // Empty-body envelope verifies via the empty-span path and rejects a trailing byte.
+            let empty_dig = blood_core.digest(SITES_DOMAIN, b"")
+            let empty_frame: Vec<u8> = []
+            bind.Pack.pack(empty_dig, mut empty_frame.items)
+            bind.Pack.pack(0u64, mut empty_frame.items)
+            std.sys.Fs.write_atomic("/cache/sites", empty_frame.view_of())?
+            let .Some((eraw, estart)) = sites_read_verified(sites_file_in("/cache", .Accepted))
+                else { assert false; return }
+            assert estart == eraw.len() && eraw.len() == empty_frame.len()
+            let trail_dig = blood_core.digest(SITES_DOMAIN, [0u8])
+            let trail_frame: Vec<u8> = []
+            bind.Pack.pack(trail_dig, mut trail_frame.items)
+            bind.Pack.pack(0u64, mut trail_frame.items)
+            trail_frame.push(0u8)
+            std.sys.Fs.write_atomic("/cache/sites", trail_frame.view_of())?
+            assert sites_read_verified(sites_file_in("/cache", .Accepted)) is .None
 
             // Reader budget parity between sites_unpack_state and derived bind.Pack.unpack<CheckoutState>
             // across both Traps (empty) and Lines (non-empty).

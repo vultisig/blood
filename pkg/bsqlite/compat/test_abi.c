@@ -358,20 +358,6 @@ int main(int argc, char **argv) {
 #include "blood_sqlite.h"
 #include "bsqlite_ext.h"
 
-extern int32_t bsqlite_trusted_schema(uint64_t db, int32_t val, uint32_t force_expire, uint32_t *out);
-extern int32_t bsqlite_prepare_next_quiet(uint64_t db, const uint8_t *sql_ptr, size_t sql_len,
-                                          uint32_t expire, uint64_t *stmt, uint64_t *tail,
-                                          uint32_t *is_empty);
-extern int32_t bsqlite_drain_rows(uint64_t stmt, uint32_t ncol, uint32_t max_rows, uint32_t advance,
-                                  uint8_t *tags_ptr, size_t tags_len,
-                                  uint64_t *vals_ptr, size_t vals_len,
-                                  uint8_t *bytes_ptr, size_t bytes_len,
-                                  uint32_t *out_rows, uint32_t *out_bytes, int32_t *out_status);
-extern int32_t bsqlite_bind_and_step(uint64_t stmt, uint32_t flags,
-                                     const uint8_t *binds_ptr, size_t binds_len,
-                                     uint32_t *out_applied);
-extern int32_t bsqlite_format_real(uint64_t bits, uint8_t *out_ptr, size_t out_len, uint64_t *needed);
-extern int32_t bsqlite_parse_real(const uint8_t *bytes_ptr, size_t bytes_len, double *out);
 void *bs_test_calloc(size_t nmemb, size_t size);
 
 #include <sqlite3.h>
@@ -649,6 +635,7 @@ int32_t bsqlite_total_changes(uint64_t d, int64_t *v) { (void)d; *v = 0; return 
 int32_t bsqlite_last_insert_rowid(uint64_t d, int64_t *v) { (void)d; *v = 0; return BSQLITE_OK; }
 int32_t bsqlite_set_clock_ns(uint64_t d, int64_t w, int32_t z) { (void)d; (void)w; (void)z; return BSQLITE_OK; }
 int32_t bsqlite_set_real_clock(uint64_t d, uint32_t e) { (void)d; (void)e; return g_mock_real_clock_rc; }
+int32_t bsqlite_set_random_seed(uint64_t d, const uint8_t *p, size_t n) { (void)d; (void)p; return n == 32 ? BSQLITE_OK : BSQLITE_MISUSE; }
 int32_t bsqlite_bind_parameter_name(uint64_t s, uint32_t i, uint8_t *o, size_t n, uint64_t *need) { (void)s; (void)i; (void)o; (void)n; *need = 0; return BSQLITE_OK; }
 int32_t bsqlite_bind_parameter_index(uint64_t s, const uint8_t *p, size_t n, uint32_t *idx) { (void)s; (void)p; (void)n; *idx = 0; return BSQLITE_OK; }
 int32_t bsqlite_export_db(uint64_t d, uint8_t *o, size_t n, uint64_t *need) { (void)d; (void)o; (void)n; *need = 0; return BSQLITE_OK; }

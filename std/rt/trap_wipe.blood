@@ -29,14 +29,14 @@
 /// no native trap path.
 namespace std.rt;
 
-/// `std.rt.RtTls` word 47: the address of this thread's list anchor, a [[TRAP_WIPE_NODE_BYTES]]
+/// `std.rt.RtTls` word 48: the address of this thread's list anchor, a [[TRAP_WIPE_NODE_BYTES]]
 /// host heap block linked to itself when the list is empty, or `0` before the thread first links
 /// a region. The anchor is never freed: nodes other threads still hold may point at it.
-pub const TLS_TRAP_WIPE_ANCHOR: u64 = 376u64;
-/// `std.rt.RtTls` word 48: non-zero once this thread linked a region inside an `@export` frame,
+pub const TLS_TRAP_WIPE_ANCHOR: u64 = 384u64;
+/// `std.rt.RtTls` word 49: non-zero once this thread linked a region inside an `@export` frame,
 /// until the outermost frame's leave retagged what was left. `@__blood_export_leave` reads it so
 /// a call that links nothing pays one load and no lock.
-pub const TLS_TRAP_WIPE_OPEN: u64 = 384u64;
+pub const TLS_TRAP_WIPE_OPEN: u64 = 392u64;
 
 /// The node protocol this file and the emitted walk share, stated once: five words
 /// `{ next, prev, addr, len, depth }`. `next` is the next older node (or the anchor) and is `0`
@@ -211,4 +211,10 @@ pub fn trap_wipe_linked() -> u64 {
     }
     trap_wipe_unlock()
     count
+}
+
+/// [[trap_wipe_node_new]] over `bytes`. `0` under the VM.
+pub fn trap_wipe_node_for_bytes(bytes: [u8]) -> u64 {
+    if std.perf.steps() != 0u64 { return 0u64 }
+    trap_wipe_node_new(trap_wipe_slice_ptr(bytes), bytes.len())
 }

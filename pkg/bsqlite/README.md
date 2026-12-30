@@ -15,7 +15,7 @@ blood build bsqlitecli.main -o /tmp/bsqlite
 
 ## Library API
 
-Dependency: `Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }`. `Database` owns one validated snapshot and catalog with typed `?`/`?NNN` binding (1–32,766; values are bound, never interpolated):
+Dependency: `Dep { name: "bsqlite", caps: [.Clock, .Fs, .Random, .Stdio] }`. `Database` owns one validated snapshot and catalog with typed `?`/`?NNN` binding (1–32,766; values are bound, never interpolated):
 
 ```blood
 let db: bsqlite.Database = bsqlite.Database.open("/path/to/app.db")?
@@ -35,9 +35,20 @@ db.set_clock_wall_ns(std.sys.Clock.wall().ns)
 - `execute_script` and `execute_script_in` always use the stopped clock.
 - From C, `bsqlite_set_real_clock(db, 1)` turns on the current time, in UTC. `bsqlite_set_clock_ns` sets a fixed time and time-zone offset. Use that one in Wasm, where the clock otherwise stays stopped.
 
+**Seed the connection before calling `random()` or `randomblob()`.** A freshly opened `Database` starts unseeded, and `random()` / `randomblob()` fail with `Error.UnseededRandom` until you supply a 32-byte seed for its per-connection ChaCha20 stream (`std.crypto.chacha20_block`, wiped on close):
+
+```blood
+db.seed_random()?              // draws 32 bytes from std.sys.Random
+db.set_random_seed(seed_32)?   // or pass an explicit [u8; 32] (e.g. tests or Wasm)
+```
+
+- [`sql.sqlite`](../sql/sqlite/README.md), `execute_script_stdio` and the command-line tool seed each connection from `std.sys.Random` for you.
+- `execute_script` and `execute_script_in` stay unseeded and fail with `Error.UnseededRandom` on `random()` / `randomblob()`.
+- From C, native `bsqlite_open`, `bsqlite_open_image` and `bsqlite_open_v2` seed each connection from `std.sys.Random.Live` automatically. On freestanding `wasm32`, those calls stay import-free and leave the connection unseeded until the host calls `bsqlite_set_random_seed(db, seed, 32)`.
+
 `Database.open` stays a reader. Writers use `open_rw(path)` or `open_writer(path, scratch)`; existing files must pass writer admission. `exec` discards output, returns the final `Outcome`, stops at first error, and does not roll back at end of input (close does). `write_tsv_params` writes bound queries. After a failed publish, close and reopen; never assume the commit is absent. Typed SQL: [pkg/sql](../sql/README.md), [pkg/sql/sqlite](../sql/sqlite/README.md); script helpers: `execute_script`, `execute_script_in`, `execute_script_stdio`.
 
-`prepare` takes one statement (DML/DDL on a reader fails `Transaction`); handle **both** the try result and `bsqlite.Statement.finish(move st, mut db)` (consumes the linear statement even on `Failed(e)`; `WrongOwner(st)` returns it for the right database; if the parent closed first, consume orphans with `Statement.release_closed(move st)`). Many idle statements can coexist; while one yields rows, interleaved/re-entrant calls on the same database return `Busy`. A poisoned pager requires finishing all statements and closing without retry. For `RETURNING` writes, a yielded row is **not** a commit acknowledgment: `Done`, early `reset`, or `finish` completes the write once (and runs autocommit deferred FK checks) — always check its error.
+`prepare` takes one statement (DML/DDL on a reader fails `Transaction`, except no-op `IF [NOT] EXISTS` DDL); handle **both** the try result and `bsqlite.Statement.finish(move st, mut db)` (consumes the linear statement even on `Failed(e)`; `WrongOwner(st)` returns it for the right database; if the parent closed first, consume orphans with `Statement.release_closed(move st)`). Many idle statements can coexist; while one yields rows, interleaved/re-entrant calls on the same database return `Busy`. A poisoned pager requires finishing all statements and closing without retry. For `RETURNING` writes, a yielded row is **not** a commit acknowledgment: `Done`, early `reset`, or `finish` completes the write once (and runs autocommit deferred FK checks) — always check its error.
 
 Controls: `BEGIN/COMMIT/ROLLBACK`, `SAVEPOINT/RELEASE/ROLLBACK TO` (up to 64 savepoints). Default `open*` constructors currently retain an all-zero hash key; call `*_with_key(..., key: std.crypto.SipKey)` with a key from `std.sys.Random` when querying untrusted data (HashDoS protection). `open_rw_trusted` / `open_writer_trusted` skip full B-tree/freelist admission and trust secondary indexes: caller-vouched local files only. `PRAGMA integrity_check` checks live B-trees and secondary indexes, not full freelist or page ownership (`prove_free`); use `Database.open_writer` when full verification is required.
 
@@ -70,4 +81,4 @@ ABI version 1 exports `bsqlite_*` — **not** the SQLite C ABI — from the nest
 
 ## Interop and related packages
 
-Run `sh pkg/bsqlite/oracle/acid.sh BSQLITE SQLITE3` with `blood` on `PATH`; see the [ACID test guide](oracle/bench_acid_README.md). [compat/](compat/README.md) is a C11 `libsqlite3` shim; [pkg/sql/sqlite](../sql/sqlite/README.md) is the typed SQL layer.
+Run `sh tools/bsqlite-trust/oracle/acid.sh BSQLITE SQLITE3` with `blood` on `PATH`; see the [ACID test guide](../../tools/bsqlite-trust/oracle/bench_acid_README.md). [compat/](compat/README.md) is a C11 `libsqlite3` shim; [pkg/sql/sqlite](../sql/sqlite/README.md) is the typed SQL layer.
