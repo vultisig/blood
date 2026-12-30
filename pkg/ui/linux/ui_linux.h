@@ -264,6 +264,8 @@ uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx);
 UiGpu   *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
 // The most pixels a side this GPU makes an image or a window; UI_MAX_IMAGE_DIM before there is one.
 uint32_t ui_gpu_max_dim(const UiGpu *g);
+// Whether the processor does this GPU's work: a software driver, and no graphics card.
+bool     ui_gpu_by_cpu(const UiGpu *g);
 // Called once after the native backend chooses an alpha-capable window, before first present.
 void     ui_gpu_enable_transparency(UiGpu *g);
 // Sets the opaque background clear theme (false = dark, true = light), matching macOS content_bg.

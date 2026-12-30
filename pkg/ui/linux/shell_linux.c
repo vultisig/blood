@@ -966,6 +966,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         const char *x = getenv("DISPLAY");
         ok = (wl && wl[0] && open_wayland(s)) || (x && x[0] && open_x11(s));
         if (!ok) fprintf(stderr, "ui linux: no Wayland (WAYLAND_DISPLAY) or X11 (DISPLAY) display to open a window on\n");
+        else if (ui_gpu_by_cpu(s->gpu)) linux_drawn_by_cpu();
     }
     if (!ok) {
         destroy_shell(s, false);

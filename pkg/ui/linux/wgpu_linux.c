@@ -901,6 +901,14 @@ void ui_gpu_set_theme(UiGpu *g, bool light) {
 uint32_t ui_gpu_max_dim(const UiGpu *g) {
     return g ? g->max_dim : UI_MAX_IMAGE_DIM;
 }
+bool ui_gpu_by_cpu(const UiGpu *g) {
+    if (!g || !g->adapter) return false;
+    WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+    if (wgpuAdapterGetInfo(g->adapter, &info) != WGPUStatus_Success) return false;
+    bool cpu = info.adapterType == WGPUAdapterType_CPU;
+    wgpuAdapterInfoFreeMembers(info);
+    return cpu;
+}
 
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
     if (!g) return;
@@ -2028,6 +2036,7 @@ uint32_t ui_gpu_max_dim(const UiGpu *g) {
     (void)g;
     return UI_MAX_IMAGE_DIM;
 }
+bool ui_gpu_by_cpu(const UiGpu *g) { (void)g; return false; }
 
 void ui_gpu_enable_transparency(UiGpu *g) { (void)g; }
 
