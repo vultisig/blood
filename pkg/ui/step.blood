@@ -1654,10 +1654,10 @@ fn Scene.note_measure_stale<Msg>(mut w: ui.Scene<Msg>) {
 @derive(Copy, Eq)
 priv enum FocusTiming { AfterDraw, BeforeDraw }
 
-// Arrow, Home and End focus menu commands explicitly. Like Tab,
+// Arrow, Home and End focus menu commands and context buttons. Like Tab,
 // reveal the target before resolving focus on the next paint.
-priv fn reveal_menu_item<Msg>(mut w: ui.Scene<Msg>, key: ui.Id) -> bool {
-    if !ui.engine.is_menu_item(w.slab.v.decl, key) || ui.engine.focus_occluded(w.slab.v.decl, w.slab.shown, key) { return false }
+priv fn reveal_command<Msg>(mut w: ui.Scene<Msg>, key: ui.Id) -> bool {
+    if !ui.engine.reveal_on_focus(w.slab.v.decl, key) || ui.engine.focus_occluded(w.slab.v.decl, w.slab.shown, key) { return false }
     reveal_node(mut w, key)
 }
 
@@ -1673,7 +1673,7 @@ priv fn apply_focus_effect<Msg>(mut w: ui.Scene<Msg>, key: ui.Id, timing: FocusT
         let moved = focus_button(mut w.eph, key)
         w.eph.focus_owner = .Some(pick.target.owner)
         let field_moved = ui.engine.place_field_focus(mut w, key)
-        let scrolled = reveal_menu_item(mut w, key)
+        let scrolled = reveal_command(mut w, key)
         return moved || field_moved || scrolled
     }
     let moved = focus_button(mut w.eph, ui.Id.none())
@@ -1681,7 +1681,7 @@ priv fn apply_focus_effect<Msg>(mut w: ui.Scene<Msg>, key: ui.Id, timing: FocusT
         && r.target.window == w.routing.window
         && (r.target.action == ui.engine.Action.Press.to_u32()
             || r.target.action == ui.engine.Action.Field.to_u32()) {
-        let _ = reveal_menu_item(mut w, key)
+        let _ = reveal_command(mut w, key)
         w.pending_focus = .Some(r.target)
         return true
     }
