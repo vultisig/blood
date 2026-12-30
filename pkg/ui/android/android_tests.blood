@@ -2455,6 +2455,32 @@ priv fn sheet_draw(_s: DummyApp, mut v: ui.View<DummyMsg>) {
     }
 }
 
+priv fn counted_draw(_s: DummyApp, mut v: ui.View<DummyMsg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        v.stack("ring", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 } }) { _v => () }
+        v.describe(0, "20 seconds left")
+        v.describe_role(.Label)
+    }
+}
+
+test "Android reader is told a text that only a drawing's value says" {
+    let s = ui.android.Surface.new<DummyMsg>(32u64, .Dark)
+    let app = DummyApp {}
+    let shell = ui.FakeShell {}
+    assert s.reader_enabled(ev(ui.android.EV_ACCESS, 1, 0, 11u64))
+    ui.android.route_with(mut s.inner.window, mut app, gesture_ev(ui.engine.EV_RESIZE, 300.0, 300.0, 12u64), counted_draw, dummy_app_on)
+    let _ = s.inner.window.step_with(app, mut shell, ui.OutlineText {}, counted_draw)
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let gone: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = s.inner.window.a11y.pack_full(mut nodes, mut gone, mut bytes)
+    assert std.text.from_utf8_lossy(bytes).contains("20 seconds left")
+    let tree = s.project_reader([])
+    assert std.text.from_utf8_lossy(tree).contains("20 seconds left")
+    let records = decode_reader_nodes(tree.view_of())
+    assert records.len() == 1 && records[0].id == ui.key("root").child("ring").bits
+}
+
 test "Android reader exposes only the sheet and skips the UIKit projection" {
     let s = ui.android.Surface.new<DummyMsg>(32u64, .Dark)
     let app = DummyApp {}

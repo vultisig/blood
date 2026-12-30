@@ -211,7 +211,7 @@ pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> 
             && range_kind == 0u32
             && pane_len == 0u32
             && click_len == 0u32
-            && !(eff_live && sem.value_len > 0u32)
+            && !((eff_live || sem.role is .Label) && sem.value_len > 0u32)
             && !(sem.role is .ScrollView)
             && !(sem.role is .List)
             && !(sem.role.basic() is .TextField)
@@ -251,8 +251,10 @@ pub fn Surface.project_reader<Msg>(s: Surface<Msg>, actions: [ReaderAction]) -> 
         bytes.push_u32_le(std.f32.to_bits(r.w))
         bytes.push_u32_le(std.f32.to_bits(r.h))
         let names = tree.name_bytes()
-        push_span(mut bytes, names, sem.label_at, sem.label_len)
-        push_span(mut bytes, names, sem.value_at, sem.value_len)
+        // A text that a drawing says by its value alone (`View.describe`) is what a text's name is here.
+        let by_value = sem.role is .Label && sem.label_len == 0u32
+        push_span(mut bytes, names, if by_value { sem.value_at } else { sem.label_at }, if by_value { sem.value_len } else { sem.label_len })
+        push_span(mut bytes, names, sem.value_at, if by_value { 0u32 } else { sem.value_len })
         for action in actions {
             if action.id != id || action.label.len == 0u64 { continue }
             let tag = match action.kind {
