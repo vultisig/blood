@@ -80,6 +80,24 @@ pub fn std.mem.take<T: std.Default + std.Storable + ?Discard>(mut place: T) -> T
     std.mem.replace<T>(mut place, std.Default.default())
 }
 
+/// Runs `f`, and zeroes every heap block this thread frees meanwhile before the block can be used
+/// again: what `f` drops, and what a buffer leaves behind as it grows. For code that works on a
+/// secret in buffers of its own, such as a codec. Nests, and ends when `f` fails.
+///
+/// Not wiped: the stack and registers (`@scrub` is for those); a block that is still live when `f`
+/// ends, above all what `f` gives back, which is the caller's to wipe; memory of
+/// `provide { std.mem.Arena }`; the cells of a recursive enum; a block that another thread frees;
+/// anything on wasm32. After a trap that a library's `@export` turns into an error the thread goes
+/// on wiping, which costs time and nothing else.
+///
+/// Inside, every allocation and free goes straight to the host's allocator. Outside, no fast path
+/// tests anything it did not test before.
+pub fn std.mem.wiping<T>(f: || -> T fails E) -> T fails E {
+    let was = std.rt.rt_wipe_frees(true)
+    defer { let _ = std.rt.rt_wipe_frees(was) }
+    f()?
+}
+
 /// Best-effort return of free heap pages back to the OS (`malloc_trim(0)` on Linux glibc,
 /// `malloc_zone_pressure_relief` on macOS, `HeapCompact` on Windows; no-op returning `false` on
 /// musl, WASM, and the BIR VM). Returns `true` when the host allocator reported releasing or

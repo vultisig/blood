@@ -1,0 +1,123 @@
+/// `std.mem.wiping`: what is freed while it runs is zero in the moment after. These tests read
+/// freed memory on purpose, right after the free and before anything is allocated; blocks of these
+/// sizes stay mapped. A sanitizer fills or unmaps them itself, so there the reading tests skip.
+namespace std.rt;
+
+priv const FILL: u8 = 0x5Au8;
+
+priv fn unread() -> bool { std.perf.steps() != 0u64 || std.os.target_os() == 3u8 || (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0u64 }
+/// How many bytes of the fill still lie in the `bytes` at `addr`, past the words an allocator writes there.
+priv fn left_behind(addr: u64, bytes: u64) -> u64 {
+    let (i, n): (u64, u64) = (32u64, 0u64)
+    while i < bytes { if rt_load_u8(addr, i) == FILL { n += 1u64 }; i += 1u64 }
+    n
+}
+priv fn filled(n: u64) -> std.Vec<u8> { std.Vec.filled(n, FILL) }
+priv fn place(v: std.Vec<u8>) -> u64 { rt_slice_ptr(v.view_of()) }
+/// Each makes and frees one block, and says where it lay.
+priv fn dropped(n: u64) -> u64 { let v = filled(n); place(v) }
+priv fn dropped_text(n: u64) -> u64 { let t = "Z".repeat(n); let (at, _, _): (u64, u64, u64) = rt_str_parts(t); at }
+/// The first place of a buffer that grew out of it.
+priv fn outgrown(n: u64) -> u64 {
+    let v = filled(n)
+    let was = place(v)
+    v.reserve(n * 3u64)
+    while v.len() < n * 3u64 { v.push(FILL) }
+    was
+}
+priv struct Refused {}
+priv fn refuses(n: u64) -> u64 fails { Refused } { if place(filled(n)) != 0u64 { fail Refused {} }; 0u64 }
+
+test "what is dropped inside is zero, block after block, and what a buffer leaves as it grows" {
+    if unread() { return }
+    let (bad, looked): (u64, u64) = std.mem.wiping(|| {
+        let (bad, looked): (u64, u64) = (0u64, 0u64)
+        // Many in one closure: the first slow call must not latch the fast paths back on.
+        for round in 0..200u64 {
+            for n in [40u64, 100u64, 500u64, 1000u64, 3000u64, 4096u64, 5000u64, 20000u64] {
+                bad += left_behind(dropped(n + round % 7u64), n)
+                bad += left_behind(outgrown(n + round % 5u64), n)
+                looked += 2u64
+            }
+        }
+        (bad, looked)
+    })
+    assert looked == 3200u64
+    assert bad == 0u64
+}
+
+test "texts and 16-byte boxes go the same way" {
+    if unread() { return }
+    // From before, so that they lie in a slab: the host's own allocator may write over all 16 bytes.
+    let boxes: std.Vec<u64> = []
+    for _ in 0..100u64 {
+        let b = box_alloc_16(0u64)
+        rt_store_u64(b, 0u64, 0x5A5A_5A5A_5A5A_5A5Au64)
+        rt_store_u64(b, 8u64, 0x5A5A_5A5A_5A5A_5A5Au64)
+        boxes.push(b)
+    }
+    let left: u64 = std.mem.wiping(|| {
+        let left = 0u64
+        for n in [40u64, 50u64, 100u64, 1000u64, 5000u64] {
+            let at = dropped_text(n)
+            for i in 32..n { if rt_load_u8(at, i) == 'Z' { left += 1u64 } }
+        }
+        // The first word is the slab's link by now.
+        for b in boxes { box_free_16(b); if rt_load_u64(b, 8u64) == 0x5A5A_5A5A_5A5A_5A5Au64 { left += 1u64 } }
+        left
+    })
+    assert left == 0u64
+}
+
+test "outside, before and after, nothing is wiped, and a live block is left alone" {
+    if unread() { return }
+    assert left_behind(dropped(1000u64), 1000u64) > 900u64
+    let live = filled(1000u64)
+    let made: std.Vec<u8> = std.mem.wiping(|| { let _ = dropped(1000u64); filled(3000u64) })
+    for x in live { assert x == FILL }
+    assert made.len() == 3000u64
+    for x in made { assert x == FILL }
+    assert left_behind(dropped(1000u64), 1000u64) > 900u64
+    assert left_behind(dropped(20000u64), 20000u64) > 19000u64
+}
+
+test "the old state comes back: after a failure, after the inner of two, and after a trap that is caught" {
+    if std.perf.steps() != 0u64 || std.os.target_os() == 3u8 { return }
+    let flags = rt_sanitize_flags()
+    assert try { let _ = std.mem.wiping(|| refuses(1000u64)?)?; false } catch { Refused {} => true }
+    assert tls_get(TLS_FLAGS) == flags
+    let on: bool = std.mem.wiping(|| {
+        let _ = std.mem.wiping(|| dropped(100u64))
+        (tls_get(TLS_FLAGS) & CACHE_WIPE_ON) != 0u64
+    })
+    assert on
+    assert tls_get(TLS_FLAGS) == flags
+    // As a trap leaves it: the closure's `defer` has not run.
+    let trap = rt_try_run(rt_job_parts_fn({ =>
+        let _ = rt_wipe_frees(true)
+        tls_set(TLS_JOB_TRAP_CODE, TRAP_STEP_BUDGET_EXCEEDED.to_u64())
+    }))
+    assert trap == TRAP_STEP_BUDGET_EXCEEDED
+    assert tls_get(TLS_FLAGS) == flags
+    // And one inside a closure leaves that one on.
+    let still: bool = std.mem.wiping(|| {
+        let _ = rt_try_run(rt_job_parts_fn({ =>
+            let _ = rt_wipe_frees(false)
+            tls_set(TLS_JOB_TRAP_CODE, TRAP_STEP_BUDGET_EXCEEDED.to_u64())
+        }))
+        (tls_get(TLS_FLAGS) & CACHE_WIPE_ON) != 0u64
+    })
+    assert still
+    assert tls_get(TLS_FLAGS) == flags
+}
+
+test "a block from before is freed inside, and one from inside after, whatever its class" {
+    for n in [8u64, 16u64, 40u64, 56u64, 57u64, 200u64, 3000u64, 4096u64, 4097u64, 70000u64] {
+        let before = filled(n)
+        let kept: std.Vec<u8> = std.mem.wiping(|| { before = []; filled(n) })
+        assert kept.len() == n && kept[n - 1u64] == FILL
+        kept.push(1u8)
+        let text: str = std.mem.wiping(|| "${kept.len()} ".repeat(9u64))
+        assert text.len() >= 18u64
+    }
+}
