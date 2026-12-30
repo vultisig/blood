@@ -1123,6 +1123,15 @@ fn secret_from_commit<Msg>(w: ui.Scene<Msg>, host: u64, ev: ui.engine.HostEvent)
     true
 }
 
+/// The same for a host that brings the text with its event: a phone's keyboard, a paste or a password manager there.
+pub fn secret_from_bytes<Msg>(w: ui.Scene<Msg>, text: [u8]) -> bool {
+    let .Some(f) = focused_single_field(w) else { return false }
+    let .Some(t) = f.secret else { return false }
+    if f.held || text.is_empty() || !std.bytes.is_valid_utf8(text) { return false }
+    let _ = t.offer(text, f.row_h > 0.0)
+    true
+}
+
 /// Reads the oldest committed text straight into `t`'s inlet.
 fn secret_read_commit(t: ui.SecretText, host: u64, lines: bool = false) needs { SecretReadHost } {
     let buf = secret_passage(0u64)

@@ -1160,8 +1160,8 @@ priv fn wipe_input_kind(mut k: ui.InputKind) {
 
 priv fn clone_input_kind(k: ui.InputKind) -> ui.InputKind {
     match k {
-        .Text { text } => .Text { text: text.clone() }
-        .Composing { text, caret } => .Composing { text: text.clone(), caret }
+        .Text { text } => .Text { text: ui.engine.own_text(text) }
+        .Composing { text, caret } => .Composing { text: ui.engine.own_text(text), caret }
         .FilesDropped { paths } => .FilesDropped { paths: paths.clone() }
         .PicturesDropped { pictures } => .PicturesDropped { pictures: pictures.clone() }
         .ItemOver { item } => .ItemOver { item: item.clone() }
