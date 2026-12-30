@@ -263,6 +263,7 @@ pub fn NativeGap.text(g: NativeGap, on: LlvmTarget) -> str {
         .X86_64 => "x64"
         .Aarch64 => "arm64"
         .Wasm32 => "wasm32"
+        .Arm32 => "arm32"
     }
     match g {
         .Layout(ty) => "$prefix: type $ty has no native layout"

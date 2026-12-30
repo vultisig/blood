@@ -11,7 +11,7 @@ pub fn body_reg_ty(c: FnCtx, r: u32) -> u32 { c.f.reg_types[r.to_u64()] }
 /// is cold or counted and skips leaf mirroring.
 priv fn emit_frame_address(mut e: Emit, mut fe: FnEmitter, target: LlvmTarget, dst_ssa: str) {
     match target_profile(target).arch {
-        .X86_64 | .Aarch64 => {
+        .X86_64 | .Aarch64 | .Arm32 => {
             let n = fresh_tmp(mut fe)
             let fa_ir = "  %fa_~n = call ptr @llvm.frameaddress.p0(i32 0)\n"
             fe.traps.sites.push(decl_row("@llvm.frameaddress.p0", DECL_FRAMEADDRESS.clone()))
@@ -256,7 +256,7 @@ pub fn push_scalar_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op
                         fe.traps.sites.push(decl_row("@llvm.aarch64.isb", "declare void @llvm.aarch64.isb(i32) nounwind"))
                         inst_push(mut e.out, fe, "  call void @llvm.aarch64.isb(i32 15)")
                     }
-                    .Wasm32 => ()
+                    .Wasm32 | .Arm32 => ()
                 }
                 let t = llvm_ty(m, mut e.memo, ty)
                 emit_ir3(mut e.out, fe, "  ~0 = select i1 true, ~1 ~2, ~1 ~2\n", 0, d, t, s)

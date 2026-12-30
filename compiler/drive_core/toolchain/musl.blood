@@ -270,7 +270,8 @@ priv fn target_elf_machine(t: Target) -> Option<u16> {
     match t.arch() {
         .X86_64 => .Some(binfmt.EM_X86_64)
         .Aarch64 => .Some(binfmt.EM_AARCH64)
-        .Wasm32 => .None
+        // 32-bit ARM writes ELF32, which this check does not read.
+        .Wasm32 | .Arm32 => .None
     }
 }
 

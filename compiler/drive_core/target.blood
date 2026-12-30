@@ -58,6 +58,8 @@ pub const WASM32_WASI: Target = Target { spec: compiler.TargetSpec.wasm32(.WasiP
 pub const ANDROID_ARM64: Target = Target { spec: .Android(.Aarch64) }
 /// Intel Android (emulators, Chromebooks), API 31+ (Bionic libc).
 pub const ANDROID_X64: Target = Target { spec: .Android(.X86_64) }
+/// 32-bit ARM Android (`armeabi-v7a`), API 31+ (Bionic libc).
+pub const ANDROID_ARMV7: Target = Target { spec: .Android(.Armv7) }
 
 /// Why `Target.parse` rejected its text: it names no target Blood builds for.
 @derive(std.Eq, std.Show)

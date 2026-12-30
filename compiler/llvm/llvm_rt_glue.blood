@@ -677,6 +677,8 @@ priv fn volatile_width_ok(arch: TargetArch, w: AtomWidth) -> bool {
         .U8 | .U16 | .U32 => true
         .U64 => match arch {
             .Aarch64 | .X86_64 | .Wasm32 => true
+            // Two 32-bit stores on 32-bit ARM, never one access.
+            .Arm32 => false
         }
     }
 }

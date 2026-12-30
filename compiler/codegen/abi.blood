@@ -8,6 +8,8 @@ pub enum CAbi {
     Aapcs64,
     /// AAPCS64 with 32-bit pointers, `long` and `size_t`: Apple's `arm64_32`.
     Aapcs64Ilp32,
+    /// The 32-bit ARM procedure call standard, as Android's `armeabi-v7a` uses it (soft-float rule).
+    Aapcs32,
     SysV64,
     Win64,
     Wasm32,
@@ -20,13 +22,14 @@ pub fn c_abi(t: LlvmTarget) -> CAbi {
 }
 
 /// The pointer width a C ABI lays its records out at: 4 bytes on Wasm32, 8 bytes on 64-bit targets.
-pub fn c_abi_ptr(a: CAbi) -> PtrWidth { if a is CAbi.Wasm32 | CAbi.Aapcs64Ilp32 { PtrWidth.B32 } else { PtrWidth.B64 } }
+pub fn c_abi_ptr(a: CAbi) -> PtrWidth { if a is CAbi.Wasm32 | CAbi.Aapcs64Ilp32 | CAbi.Aapcs32 { PtrWidth.B32 } else { PtrWidth.B64 } }
 
 /// The ABI's name, for a refusal that says which convention was asked for.
 pub fn c_abi_name(a: CAbi) -> str {
     match a {
         CAbi.Aapcs64 => "Aapcs64"
         CAbi.Aapcs64Ilp32 => "Aapcs64Ilp32"
+        CAbi.Aapcs32 => "Aapcs32"
         CAbi.SysV64 => "SysV64"
         CAbi.Win64 => "Win64"
         CAbi.Wasm32 => "Wasm32"

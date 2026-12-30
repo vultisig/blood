@@ -412,6 +412,7 @@ pub fn target_setjmp_abi(t: LlvmTarget) -> TargetSetjmpAbi {
         | LlvmTarget.X86_64Linux
         | LlvmTarget.Aarch64Android
         | LlvmTarget.X86_64Android
+        | LlvmTarget.Armv7Android
         | LlvmTarget.Aarch64MacOs
         | LlvmTarget.X86_64MacOs
         | LlvmTarget.Aarch64Ios

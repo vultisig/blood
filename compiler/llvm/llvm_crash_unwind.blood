@@ -89,6 +89,8 @@ priv fn posix_crash_target_layout(target: LlvmTarget) -> Option<CrashTargetLayou
         // are 32 bits wide) and have not been measured: no crash trace there, as on WebAssembly,
         // never one that reads a record by another target's offsets.
         LlvmTarget.Arm64_32Watchos => .None
+        // 32-bit ARM: no crash trace yet either; its records are to be measured with the NDK.
+        LlvmTarget.Armv7Android => .None
     }
 }
 
@@ -109,7 +111,7 @@ pub fn crash_target_layout(target: LlvmTarget) -> CrashTargetLayout {
         .Some(layout) => layout
         .None => {
             let ret_sub: u64 = match target_profile(target).arch {
-                TargetArch.Aarch64 => 4
+                TargetArch.Aarch64 | TargetArch.Arm32 => 4
                 TargetArch.X86_64 | TargetArch.Wasm32 => 1
             }
             CrashTargetLayout {

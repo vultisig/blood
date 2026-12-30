@@ -30,6 +30,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 | `watchos-arm64_32` | `arm64_32-apple-watchos10.4` | `staticlib`, `ir` | **Begun, never run.** ILP32 watches (Series 4 to 8, SE, first Ultra); CPU `apple-s4`. A C record by value is refused |
 | `android-arm64` | `aarch64-unknown-linux-android31` | `exe`, `cdylib`, `staticlib`, `dylib`, `ir` | Cross-compile (Android NDK API 31+) |
 | `android-x64` | `x86_64-unknown-linux-android31` | `exe`, `cdylib`, `staticlib`, `dylib`, `ir` | Cross-compile (Android NDK API 31+; SSE4.2 and POPCNT, no AVX) |
+| `android-armv7` | `armv7-unknown-linux-androideabi31` | `ir` | **Begun, does not run yet.** 32-bit ARM (`armeabi-v7a`). Its code compiles and links with the NDK; std's calls to the system are not ARM's yet |
 
 ## Other accepted spellings
 

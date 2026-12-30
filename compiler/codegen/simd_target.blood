@@ -1237,7 +1237,9 @@ pub fn target_facts(target: LlvmTarget) -> u16 {
     let cpu: u16 = match p.arch {
         TargetArch.X86_64 => TARGET_FACT_X86_64,
         TargetArch.Aarch64 => TARGET_FACT_AARCH64,
-        TargetArch.Wasm32 => 0u16,
+        // 32-bit ARM has no fact of its own yet: std asks the system there, which is to be mended
+        // before anything runs (a 32-bit program on a 64-bit kernel is told `aarch64`).
+        TargetArch.Wasm32 | TargetArch.Arm32 => 0u16,
     }
     if p.is_apple_app() { cpu | TARGET_FACT_APPLE_APP } else { cpu }
 }

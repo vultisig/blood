@@ -56,8 +56,8 @@ priv fn crash_layouts_eq(a: CrashTargetLayout, b: CrashTargetLayout) -> bool {
         && a.map_anon == b.map_anon && a.ss_disable == b.ss_disable
 }
 
-test "posix_crash_target_layout covers all 20 targets exhaustively with valid POSIX bounds" {
-    assert TARGET_PROFILES.len == 20u64
+test "posix_crash_target_layout covers all 21 targets exhaustively with valid POSIX bounds" {
+    assert TARGET_PROFILES.len == 21u64
     let apple_ref = crash_target_layout(LlvmTarget.Aarch64MacOs)
     let posix_count: u64 = 0u64
     let apple_count: u64 = 0u64
@@ -65,10 +65,10 @@ test "posix_crash_target_layout covers all 20 targets exhaustively with valid PO
     for i in 0..TARGET_PROFILES.len {
         let t = TARGET_PROFILES[i].target
         let flat = crash_target_layout(t)
-        let want_ret_sub: u64 = if target_is_arm64(t) { 4u64 } else { 1u64 }
+        let want_ret_sub: u64 = if target_is_arm64(t) || t is LlvmTarget.Armv7Android { 4u64 } else { 1u64 }
         assert flat.ret_sub == want_ret_sub
         // `arm64_32` has no crash trace yet: its records are not arm64's and are not measured.
-        if target_is_windows(t) || target_is_wasm(t) || t is LlvmTarget.Arm64_32Watchos {
+        if target_is_windows(t) || target_is_wasm(t) || t is LlvmTarget.Arm64_32Watchos | LlvmTarget.Armv7Android {
             assert posix_crash_target_layout(t) is .None
             assert flat.sa_size == 0u64 && flat.sigbus == 0
             non_posix_count += 1u64
@@ -86,7 +86,7 @@ test "posix_crash_target_layout covers all 20 targets exhaustively with valid PO
             posix_count += 1u64
         }
     }
-    assert posix_count == 15u64 && apple_count == 10u64 && non_posix_count == 5u64
+    assert posix_count == 15u64 && apple_count == 10u64 && non_posix_count == 6u64
 }
 
 test "unit_rt_ir emits async-signal-safe crash unwinder for Linux and macOS and omits ctors in library mode" {

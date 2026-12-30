@@ -54,7 +54,8 @@ priv fn entry_test_done_open_flags(target: LlvmTarget) -> Option<i32> {
             .Some(std.os.O_WRONLY | DARWIN_O_CREAT | DARWIN_O_EXCL | DARWIN_O_CLOEXEC | std.os.o_nofollow_for(false, .X86_64))
         .X86_64Linux | .X86_64Android =>
             .Some(std.os.O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_CLOEXEC | std.os.o_nofollow_for(true, .X86_64))
-        .Aarch64Linux | .Aarch64Android =>
+        // `O_NOFOLLOW` is ARM's own number on both of its widths.
+        .Aarch64Linux | .Aarch64Android | .Armv7Android =>
             .Some(std.os.O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_CLOEXEC | std.os.o_nofollow_for(true, .Aarch64))
         .X86_64Windows | .Aarch64Windows | .Wasm32Unknown | .Wasm32Wasi => .None
     }

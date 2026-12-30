@@ -206,6 +206,8 @@ pub enum LlvmTarget {
     /// watchOS on the ILP32 watches (Series 4 to 8, SE, first Ultra): A64 instructions, 32-bit
     /// pointers, `long` and `size_t`.
     Arm64_32Watchos,
+    /// Android on 32-bit ARM (`armeabi-v7a`): watches that run a 32-bit Wear OS.
+    Armv7Android,
 }
 
 /// The instruction set a target's emitted code runs on.
@@ -214,6 +216,8 @@ pub enum TargetArch {
     Aarch64,
     X86_64,
     Wasm32,
+    /// ARMv7-A, 32-bit registers and pointers.
+    Arm32,
 }
 
 /// The canonical LLVM architecture token (`aarch64`, `x86_64`, `wasm32`).
@@ -222,6 +226,7 @@ pub fn TargetArch.llvm_name(a: TargetArch) -> str {
         TargetArch.Aarch64 => "aarch64",
         TargetArch.X86_64 => "x86_64",
         TargetArch.Wasm32 => "wasm32",
+        TargetArch.Arm32 => "armv7",
     }
 }
 
@@ -337,7 +342,7 @@ pub struct TargetProfile {
 }
 
 /// All twenty machine profiles in canonical order, projected from [[TargetSpec.profile]].
-pub const TARGET_PROFILES: [TargetProfile; 20] = [
+pub const TARGET_PROFILES: [TargetProfile; 21] = [
     target_profile(.Aarch64MacOs), target_profile(.X86_64MacOs),
     target_profile(.X86_64Linux), target_profile(.Aarch64Linux),
     target_profile(.X86_64Windows), target_profile(.Aarch64Windows),
@@ -348,6 +353,7 @@ pub const TARGET_PROFILES: [TargetProfile; 20] = [
     target_profile(.Aarch64XrosSimulator), target_profile(.Aarch64Watchos),
     target_profile(.Aarch64WatchosSimulator), target_profile(.Aarch64Android),
     target_profile(.X86_64Android), target_profile(.Arm64_32Watchos),
+    target_profile(.Armv7Android),
 ]
 
 /// The `TargetProfile` for `t`, projected via [[TargetSpec.profile]] with zero heap allocation.
@@ -379,6 +385,7 @@ priv fn target_names(t: LlvmTarget) -> (str, str) {
         LlvmTarget.Aarch64Android => ("android-arm64", "aarch64-unknown-linux-android31"),
         LlvmTarget.X86_64Android => ("android-x64", "x86_64-unknown-linux-android31"),
         LlvmTarget.Arm64_32Watchos => ("watchos-arm64_32", "arm64_32-apple-watchos10.4"),
+        LlvmTarget.Armv7Android => ("android-armv7", "armv7-unknown-linux-androideabi31"),
     }
 }
 
@@ -540,6 +547,10 @@ pub enum ParsedEnv { Darwin, Gnu, Msvc, Wasm, Musl, Android }
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
 pub enum NativeArch { Aarch64, X86_64 }
 
+/// The processors Android is built for here: the two 64-bit ones, and 32-bit ARM.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
+pub enum AndroidArch { Aarch64, X86_64, Armv7 }
+
 /// Linux C library ABI.
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
 pub enum LinuxLibc { Gnu, Musl }
@@ -576,7 +587,7 @@ pub enum TargetSpec {
     Linux { arch: NativeArch, libc: LinuxLibc },
     Windows(NativeArch),
     /// Bionic, API 31+: `arm64-v8a` devices, and `x86_64` emulators and Chromebooks.
-    Android(NativeArch),
+    Android(AndroidArch),
     Wasm32(WasmEnv),
 }
 
@@ -622,6 +633,7 @@ pub fn TargetSpec.from_llvm(t: LlvmTarget) -> TargetSpec {
         .Aarch64Android => .Android(.Aarch64),
         .X86_64Android => .Android(.X86_64),
         .Arm64_32Watchos => TargetSpec.apple_app(.WatchOs32),
+        .Armv7Android => .Android(.Armv7),
     }
 }
 
@@ -646,6 +658,7 @@ pub fn TargetSpec.llvm_target(s: TargetSpec) -> LlvmTarget {
         .Windows(.Aarch64) => .Aarch64Windows,
         .Android(.Aarch64) => .Aarch64Android,
         .Android(.X86_64) => .X86_64Android,
+        .Android(.Armv7) => .Armv7Android,
         .Wasm32(.Freestanding) => .Wasm32Unknown,
         .Wasm32(.WasiP1) => .Wasm32Wasi,
     }
@@ -654,10 +667,13 @@ pub fn TargetSpec.llvm_target(s: TargetSpec) -> LlvmTarget {
 /// The instruction set `s`'s emitted code runs on.
 pub fn TargetSpec.arch(s: TargetSpec) -> TargetArch {
     match s {
-        .Darwin(.MacOs(a)) | .Linux { arch: a, .. } | .Windows(a) | .Android(a) => match a {
+        .Darwin(.MacOs(a)) | .Linux { arch: a, .. } | .Windows(a) => match a {
             .Aarch64 => .Aarch64,
             .X86_64 => .X86_64,
         },
+        .Android(.Aarch64) => .Aarch64,
+        .Android(.X86_64) => .X86_64,
+        .Android(.Armv7) => .Arm32,
         .Darwin(.App) => .Aarch64,
         .Wasm32 => .Wasm32,
     }
@@ -714,6 +730,8 @@ pub fn TargetSpec.default_cpu_flag(s: TargetSpec) -> Option<str> {
         // Every x86-64 Android device has SSE4.2 and POPCNT, and none is promised AVX (the
         // emulator's host decides): the NDK's own floor.
         .Android(.X86_64) => .Some("-march=x86-64-v2"),
+        // The NDK's own floor for `armeabi-v7a`: ARMv7-A, NEON, the soft-float calling rule.
+        .Android(.Armv7) => .None,
         .Wasm32 => .Some("-msimd128"),
     }
 }
@@ -738,7 +756,7 @@ priv fn apple_app_os(app: AppleApp) -> TargetOsKind {
 pub fn TargetSpec.profile(s: TargetSpec) -> TargetProfile {
     let arch = s.arch()
     let ptr_width: PtrWidth = if s is .Darwin(.App(.WatchOs32)) { .B32 } else {
-        match arch { .Aarch64 | .X86_64 => .B64, .Wasm32 => .B32 }
+        match arch { .Aarch64 | .X86_64 => .B64, .Wasm32 | .Arm32 => .B32 }
     }
     let (os, c_abi, c_narrow_int_ext, c_bool_ext, weak_strategy, blame_section): (
         TargetOsKind, CAbi, CNarrowIntExt, CBoolExt, WeakStrategy, BlameSection,
@@ -763,6 +781,8 @@ pub fn TargetSpec.profile(s: TargetSpec) -> TargetProfile {
             (.Android, .Aapcs64, .None, .None, .ElfComdat, .DotBloodBlame),
         .Android(.X86_64) =>
             (.Android, .SysV64, .SignZeroExt, .ZeroExt, .ElfComdat, .DotBloodBlame),
+        .Android(.Armv7) =>
+            (.Android, .Aapcs32, .SignZeroExt, .ZeroExt, .ElfComdat, .DotBloodBlame),
         .Wasm32(.Freestanding) =>
             (.Unknown, .Wasm32, .SignZeroExt, .ZeroExt, .WasmWeak, .Omitted),
         .Wasm32(.WasiP1) =>
@@ -825,6 +845,8 @@ priv fn triple_arch_named(part: str) -> Option<TargetArch> {
         .Some(TargetArch.X86_64)
     } else if part == "wasm32" {
         .Some(TargetArch.Wasm32)
+    } else if part == "armv7" || part == "armv7a" {
+        .Some(TargetArch.Arm32)
     } else {
         .None
     }
@@ -893,9 +915,11 @@ priv const ANDROID_MIN_API: u32 = 31u32
 /// API level fitting in `u32` and meeting [[ANDROID_MIN_API]] (no dotted suffixes).
 priv fn triple_is_android_env(part: str) -> bool {
     if !part.starts_with("android") { return false }
-    if part.len == 7u64 { return true }
+    // 32-bit ARM spells its environment `androideabi`; the API level follows either spelling.
+    let from: u64 = if part.starts_with("androideabi") { 11u64 } else { 7u64 }
+    if part.len == from { return true }
     let api: u32 = 0u32
-    for i in 7u64..part.len {
+    for i in from..part.len {
         let c: u8 = part.byte(i)
         if c < '0' || c > '9' { return false }
         let digit: u32 = c.to_u32() - 48u32
