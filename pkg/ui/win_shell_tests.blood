@@ -571,7 +571,7 @@ test "the native Windows Win32/DirectComposition/IMM32/UIA shell passes live off
             "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
             "pkg/ui/win/uia_win.c", "pkg/ui/win/smoke_shell_win.c",
             "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
-            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
+            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32", "-ladvapi32", "-lshell32", "-luuid",
             "-o", exe.clone(),
         ]
         let built = run_cmd(argv)?
@@ -934,7 +934,7 @@ int main(void) {
             "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
             "pkg/ui/win/uia_win.c", cpath,
             "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
-            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
+            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32", "-ladvapi32", "-lshell32", "-luuid",
             "-o", exe.clone(),
         ]
         let built = run_cmd(argv)?
@@ -1406,7 +1406,8 @@ test "ui_win_repeat_mod classifies fresh, repeat, and KF_UP LPARAM bits" {
         let rm: str = win_c[rm_ix..rm_end].clone()
         assert rm.contains("((lparam_bits & ((1uLL << 30) | (1uLL << 31))) == (1uLL << 30)) ? UI_MOD_REPEAT : 0u")
         assert win_c.contains("return ui_win_repeat_mod((uint64_t)(uintptr_t)lp);")
-        assert std.text.count(win_c, ".mods = mods | win_repeat_mod(lp),") == 4u64
+        assert std.text.count(win_c, ".mods = mods | win_repeat_mod(lp),") == 3u64
+        assert std.text.count(win_c, "win_emit_text(s, scalar, mods, lp);") == 2u64
         let wo_ix = win_c.find("static inline bool ui_win_wrong_owner_thread(bool headless, uint32_t owner_tid, uint32_t cur_tid) {") ?? 0
         let wo_end = win_c.find("// 3. blood_ui_close") ?? 0
         assert wo_ix > 0 && wo_end > wo_ix
@@ -1693,7 +1694,7 @@ int main(void) {
             "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
             "pkg/ui/win/uia_win.c", cpath,
             "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
-            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
+            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32", "-ladvapi32", "-lshell32", "-luuid",
             "-o", exe.clone(),
         ]
         let built = run_cmd(argv)?
@@ -1826,7 +1827,7 @@ int main(void) {
             "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
             "pkg/ui/win/uia_win.c", cpath,
             "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
-            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
+            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32", "-ladvapi32", "-lshell32", "-luuid",
             "-o", exe.clone(),
         ]
         let built = run_cmd(argv)?

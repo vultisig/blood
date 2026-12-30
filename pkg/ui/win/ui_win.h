@@ -25,6 +25,8 @@ extern "C" {
 #define UI_FACE_MONO_BOLD        11u
 #define UI_FACE_MONO_ITALIC      12u
 #define UI_FACE_MONO_BOLD_ITALIC 13u
+// The app's own symbols: `symbols.otf` beside the program, its glyphs named as the symbols are.
+#define UI_FACE_SYMBOLS      14u
 #define UI_FACE_USER         16u
 #define UI_FACE_SLOTS        256u
 static inline uint32_t ui_win_sanitize_caller_face(uint32_t face) {
@@ -127,6 +129,12 @@ void           ui_text_begin_frame(UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 bool           ui_text_has_icon_face(const UiText *t);
 bool           ui_text_has_icon_glyph(const UiText *t, uint32_t codepoint);
+// Empties and wipes what the text caches and buffers hold.
+void           ui_text_forget(UiText *t);
+// Where the caret goes in a line at each of `bytes`, rising, as it is drawn, in points; nothing of the line is kept. 0: no answer (it runs from the right).
+uint64_t       ui_text_secret_offsets(UiText *t, const uint8_t *text, uint64_t len, float size_pt, uint32_t face, const uint64_t *bytes, uint64_t count, float *out, uint64_t cap);
+// The code of the symbol of that name in the app's own font (UI_FACE_SYMBOLS); 0: it has none.
+uint32_t       ui_text_symbol_code(const UiText *t, const uint8_t *name, uint32_t len);
 // Returns DWRITE_FONT_STYLE (0 normal, 1 oblique, 2 italic) for a registered slot, or UINT32_MAX if unset.
 uint32_t       ui_text_face_style(const UiText *t, uint32_t face);
 uint32_t       ui_text_shape(
@@ -233,6 +241,8 @@ bool     ui_gpu_upload_external_pixels(
     uint32_t w, uint32_t h, uint32_t row_bytes, uint32_t order
 );
 bool     ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot);
+// Its width and height; false: the slot is empty.
+bool     ui_gpu_external_size(UiGpu *g, uint32_t slot, uint32_t *w, uint32_t *h);
 UiText  *ui_gpu_text(UiGpu *g);
 // Pixel size query & readback: dst == NULL || dst_cap == 0 returns ((px_w << 32) | px_h)
 // (even on a live windowed surface before the first render); otherwise copies tight BGRA8 rows

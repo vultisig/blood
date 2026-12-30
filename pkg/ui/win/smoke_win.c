@@ -1869,6 +1869,30 @@ static bool test_text_opsz_offsets_and_growth(void) {
     ui_text_set_scale(t, 1.5f);
     ui_text_begin_frame(t);
 
+    // Each line gets its own origin, for both a newline and a consumed
+    // wrapping space. Raster bearings can shift by a pixel at subpixel phases.
+    bool wrap_align_ok = true;
+    static const uint8_t paragraphs[][7] = { "WWWW\nW", "WWWW W" };
+    float wide = ui_text_measure(t, 1.5f, paragraphs[0], 4u, 14.0f, 0u, NULL, 0u);
+    float narrow = ui_text_measure(t, 1.5f, paragraphs[0], 1u, 14.0f, 0u, NULL, 0u);
+    for (uint32_t pi = 0; pi < 2u; pi++) {
+        float width = pi == 0u ? 160.0f : wide + narrow * 0.5f;
+        float left[5] = {0};
+        for (uint8_t al = 0; al <= 2u; al++) {
+            TextRun tr = make_run(7.0f, 4.0f, width, 80.0f, 0u, 6u, 14u, 0u);
+            tr.align = al;
+            GlyphInst glyphs[8]; ClipRect clips[4]; uint32_t count = 0;
+            uint32_t n = ui_text_shape(t, &tr, 1u, paragraphs[pi], 6u, false, glyphs, 0u, 8u, clips, &count, 4u, 0u);
+            if (n != 5u || glyphs[4].pos[1] <= glyphs[0].pos[1]) { wrap_align_ok = false; continue; }
+            for (uint32_t i = 0; i < n; i++) {
+                if (!al) left[i] = glyphs[i].pos[0];
+                float shift = (width - (i == 4u ? narrow : wide)) * 1.5f * (0.5f * al);
+                if (fabsf(glyphs[i].pos[0] - left[i] - shift) > 2.0f) wrap_align_ok = false;
+            }
+        }
+    }
+    printf("smoke_win[wrapped_alignment]: %s\n", wrap_align_ok ? "ok" : "FAILED");
+
     // 2. ui_text_field_offsets: ASCII, UTF-8, CJK, surrogate pair, combining mark, ligature, errors, RTL.
     bool fo_ok = true;
     struct { const char *s; uint64_t stops[12]; uint64_t n; bool strict; } cases[] = {
@@ -2004,7 +2028,7 @@ static bool test_text_opsz_offsets_and_growth(void) {
     leak_ok = leak_ok && GetProcessHandleCount(GetCurrentProcess(), &h_after) && h_after <= h_before;
     long h_delta = (long)h_after - (long)h_before;
 
-    bool ok = opsz_ok && wght_ok && metrics_ok && cache_parity_ok && fo_ok && grow_ok && leak_ok;
+    bool ok = opsz_ok && wght_ok && metrics_ok && cache_parity_ok && wrap_align_ok && fo_ok && grow_ok && leak_ok;
     printf("smoke_win[text_opsz_offsets_grow]: var=%d opsz=%d wght=%d metrics=%d parity=%d fo=%d grow=%d handles_delta=%ld -> %s\n",
            has_var, opsz_ok, wght_ok, metrics_ok, cache_parity_ok, fo_ok, grow_ok, h_delta,
            ok ? "ok" : "FAILED");

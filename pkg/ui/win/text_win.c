@@ -137,6 +137,8 @@ typedef struct ScriptRun {
     DWRITE_SCRIPT_ANALYSIS sa;
 } ScriptRun;
 
+static void init_symbols(UiText *t);
+
 struct UiText {
     IDWriteFactory3       *factory;
     IDWriteFontCollection *sys_col;
@@ -145,6 +147,8 @@ struct UiText {
     float                  scale;
     FaceSlot               slots[UI_FACE_SLOTS];
     uint32_t               slot_rev[UI_FACE_SLOTS];
+    uint8_t               *symbols;   // UI_FACE_SYMBOLS: for each glyph from the second on, its name's length and its name
+    uint32_t               symbols_len;
     FaceCacheEntry         face_cache[FACE_ID_CAP];
     uint32_t               face_cache_n;
     uint16_t               next_face_id;
@@ -187,6 +191,7 @@ struct UiText {
     uint32_t               sc_text_used;
     uint64_t               shape_cache_hits;
     uint64_t               shape_cache_misses;
+    bool                   secret; // what is shaped now is a secret: never looked for in the cache, never put there
 };
 
 static DWRITE_FONT_WEIGHT map_weight(uint32_t w) {
@@ -216,6 +221,23 @@ static void clear_shape_cache(UiText *t) {
     t->sc_text_used = 0u;
 }
 
+// What shaping one text leaves in the buffers that every text shares. DirectWrite's own are not in reach.
+static void wipe_scratch(UiText *t) {
+    if (t->u16_buf) SecureZeroMemory(t->u16_buf, (size_t)t->u16_cap * sizeof(*t->u16_buf));
+    if (t->sh_cmap) SecureZeroMemory(t->sh_cmap, (size_t)t->sh_text_cap * sizeof(*t->sh_cmap));
+    if (t->sh_gids) SecureZeroMemory(t->sh_gids, (size_t)t->sh_glyph_cap * sizeof(*t->sh_gids));
+    if (t->sh_advs) SecureZeroMemory(t->sh_advs, (size_t)t->sh_glyph_cap * sizeof(*t->sh_advs));
+    SecureZeroMemory(t->shaped, sizeof(t->shaped));
+}
+
+void ui_text_forget(UiText *t) {
+    if (!t) return;
+    if (t->sc_text) SecureZeroMemory(t->sc_text, SHAPE_CACHE_TEXT_CAP);
+    if (t->sc_glyphs) SecureZeroMemory(t->sc_glyphs, SHAPE_CACHE_GLYPH_CAP * sizeof(*t->sc_glyphs));
+    clear_shape_cache(t);
+    wipe_scratch(t);
+}
+
 static bool ensure_u16_scratch(UiText *t, uint32_t need) {
     if (!t || need == 0u) return false;
     if (need <= t->u16_cap) return true;
@@ -226,6 +248,7 @@ static bool ensure_u16_scratch(UiText *t, uint32_t need) {
     }
     WCHAR *buf = malloc((size_t)cap * sizeof(WCHAR));
     if (!buf) return false;
+    if (t->u16_buf) SecureZeroMemory(t->u16_buf, (size_t)t->u16_cap * sizeof(WCHAR));
     free(t->u16_buf);
     t->u16_buf = buf;
     t->u16_cap = cap;
@@ -1002,6 +1025,7 @@ UiText *ui_text_create(float scale) {
     init_slot(t, UI_FACE_MONO_ITALIC, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STYLE_ITALIC);
     init_slot(t, UI_FACE_MONO_BOLD_ITALIC, L"Cascadia Mono", L"Consolas", DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_ITALIC);
     init_default_slot(t, UI_FACE_ICON, L"Segoe Fluent Icons", L"Segoe MDL2 Assets", DWRITE_FONT_WEIGHT_REGULAR);
+    init_symbols(t);
 
     if (!t->slots[0].set) {
         // Ultimate fallback: first family in system font collection.
@@ -1045,6 +1069,7 @@ void ui_text_destroy(UiText *t) {
     DW_RELEASE(t->analyzer);
     DW_RELEASE(t->sys_col);
     DW_RELEASE(t->factory);
+    free(t->symbols);
     free(t->sc_text);
     free(t->sc_glyphs);
     free(t->sc_entries);
@@ -1103,6 +1128,68 @@ static bool spec_is_file_path(const uint8_t *spec, uint64_t len) {
         }
     }
     return false;
+}
+
+static uint16_t be16(const uint8_t *p) { return (uint16_t)((uint32_t)p[0] << 8 | p[1]); }
+
+// The names out of the font's table `post`, version 2.0: the glyphs' name numbers, then the names themselves, each with its length.
+static bool read_symbol_names(UiText *t, const uint8_t *post, uint32_t n) {
+    if (n < 34u || be16(post) != 2u || be16(post + 2) != 0u) return false;
+    uint32_t glyphs = be16(post + 32), at = 34u + 2u * glyphs, count = 0u;
+    if (glyphs < 2u || at >= n) return false;
+    uint32_t *start = calloc(glyphs, sizeof(*start));
+    uint8_t *out = malloc(n);
+    uint32_t used = 0u;
+    bool ok = start && out;
+    for (uint32_t i = at; ok && i < n && count < glyphs; i += 1u + post[i]) start[count++] = i;
+    for (uint32_t g = 1u; ok && g < glyphs; g++) {
+        uint32_t name = be16(post + 34u + 2u * g);   // 0 to 257 are the Macintosh's own names, which no symbol has
+        uint32_t from = name >= 258u && name - 258u < count ? start[name - 258u] : 0u;
+        uint32_t len = from && from + 1u + post[from] <= n ? post[from] : 0u;
+        if (used + 1u + len > n) { ok = false; break; }
+        out[used++] = (uint8_t)len;
+        memcpy(out + used, post + from + 1u, len);
+        used += len;
+    }
+    free(start);
+    if (!ok) { free(out); return false; }
+    t->symbols = out;
+    t->symbols_len = used;
+    return true;
+}
+
+static void init_symbols(UiText *t) {
+    WCHAR path[PATH_CAP];
+    DWORD n = GetModuleFileNameW(NULL, path, PATH_CAP);
+    if (n == 0u || n >= PATH_CAP) return;
+    while (n > 0u && path[n - 1u] != L'\\') n--;
+    static const WCHAR leaf[] = L"symbols.otf";
+    if (n + sizeof(leaf) / sizeof(leaf[0]) > PATH_CAP) return;
+    memcpy(path + n, leaf, sizeof(leaf));
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
+    FaceSlot found;
+    memset(&found, 0, sizeof(found));
+    if (!resolve_font_file(t, path, DWRITE_FONT_WEIGHT_REGULAR, &found)) return;
+    const void *post = NULL;
+    void *ctx = NULL;
+    UINT32 size = 0u;
+    BOOL there = FALSE;
+    bool named = false;
+    if (SUCCEEDED(found.face->lpVtbl->TryGetFontTable(found.face, 0x74736F70u /* post */, &post, &size, &ctx, &there)) && there && post) {
+        named = read_symbol_names(t, post, size);
+        found.face->lpVtbl->ReleaseFontTable(found.face, ctx);
+    }
+    if (named) t->slots[UI_FACE_SYMBOLS] = found;
+    else drop_slot(&found);
+}
+
+uint32_t ui_text_symbol_code(const UiText *t, const uint8_t *name, uint32_t len) {
+    if (!t || !t->slots[UI_FACE_SYMBOLS].set || len == 0u || len > 255u) return 0u;
+    uint32_t code = 0xE000u;
+    for (uint32_t i = 0u; i < t->symbols_len; i += 1u + t->symbols[i], code++) {
+        if (t->symbols[i] == len && memcmp(t->symbols + i + 1u, name, len) == 0) return code;
+    }
+    return 0u;
 }
 
 bool ui_text_has_icon_face(const UiText *t) {
@@ -1680,7 +1767,7 @@ static uint32_t shape_cached_opsz(
     uint32_t home = shape_cache_home(face_slot, rev, em_q4, bucket, h);
 
     uint32_t empty_ix = SHAPE_CACHE_SLOTS;
-    for (uint32_t probe = 0u; probe < SHAPE_CACHE_PROBES; probe++) {
+    for (uint32_t probe = 0u; probe < SHAPE_CACHE_PROBES && !t->secret; probe++) {
         uint32_t ix = (home + probe) & (SHAPE_CACHE_SLOTS - 1u);
         const ShapeCacheEntry *e = &t->sc_entries[ix];
         if (!e->used) {
@@ -1716,7 +1803,7 @@ static uint32_t shape_cached_opsz(
     *out_width_px = tw;
     *out_glyphs = t->shaped;
 
-    if (all_interned && complete && n <= SHAPE_CACHE_GLYPH_CAP && utf8_len <= SHAPE_CACHE_TEXT_CAP) {
+    if (!t->secret && all_interned && complete && n <= SHAPE_CACHE_GLYPH_CAP && utf8_len <= SHAPE_CACHE_TEXT_CAP) {
         if (empty_ix == SHAPE_CACHE_SLOTS
             || n > SHAPE_CACHE_GLYPH_CAP - t->sc_glyph_used
             || utf8_len > SHAPE_CACHE_TEXT_CAP - t->sc_text_used) {
@@ -1829,6 +1916,13 @@ static void face_metrics_px(const DWRITE_FONT_METRICS *fm, float em_px, float *a
     *line_px = fmaxf(*ascent_px + *descent_px + (gap > 0.0f ? gap : 0.0f), *ascent_px + *descent_px);
 }
 
+static float line_origin(float box_x, float box_w, float width, uint8_t align) {
+    uint8_t al = align & 0x03u;
+    if (al == 1u && width < box_w) return box_x + (box_w - width) * 0.5f;
+    if (al == 2u && width < box_w) return box_x + (box_w - width);
+    return box_x;
+}
+
 static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf8, uint32_t utf8_len, float em_px, const TextRun *tr) {
     FaceSlot *slot = &t->slots[fslot];
     float sc = t->scale;
@@ -1859,10 +1953,7 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
         while (keep < n && w + glyphs[keep].adv <= box_w - ell_adv) w += glyphs[keep++].adv;
         tw = w + ell_adv;
     }
-    float ox = box_x;
-    uint8_t al = tr->align & 0x03u;
-    if (al == 1u && tw < box_w) ox += (box_w - tw) * 0.5f;
-    else if (al == 2u && tw < box_w) ox += box_w - tw;
+    float ox = line_origin(box_x, box_w, tw, tr->align);
     float asc = 0.0f, desc = 0.0f, line = 0.0f;
     face_metrics_px(&slot->metrics, em_px, &asc, &desc, &line);
     float base = tr->rect[1] * sc + (tr->rect[3] * sc + asc - desc) * 0.5f;
@@ -1899,23 +1990,25 @@ static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *
         uint32_t start = 0u;
         do {
             if (base + desc > bottom + 0.5f) return;
-            float w = 0.0f;
+            // Preserve the advance just before each candidate break. The
+            // consumed space and any glyphs rolled back must not shift this line.
+            float w = 0.0f, before_break = 0.0f;
             uint32_t i = start, brk = UINT32_MAX;
             while (i < n) {
                 float a = glyphs[i].adv;
                 bool space = (glyphs[i].u16_cluster & UI_CLUSTER_SPACE) != 0u;
                 if (w + a > box_w && i > start) {
                     // HostText.wrap consumes the first space if none in this run fit.
-                    if (space && brk != i - 1u) brk = i;
+                    if (space && brk != i - 1u) { brk = i; before_break = w; }
                     break;
                 }
-                if (space) brk = i;
+                if (space) { brk = i; before_break = w; }
                 w += a;
                 i++;
             }
             uint32_t end = i, next = i;
-            if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1u; }
-            emit_range(t, em, glyphs, start, end, box_x, base);
+            if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1u; w = before_break; }
+            emit_range(t, em, glyphs, start, end, line_origin(box_x, box_w, w, tr->align), base);
             base += pitch;
             start = next;
         } while (start < n);
@@ -2069,11 +2162,14 @@ static uint32_t text_shape_impl(
         float em_px = size_pt * t->scale;
 
         const uint8_t *utf8 = text_bytes + tr->byte_off;
-        if ((tr->align & UI_RUN_TRIM_CAP) == 0u && tr->rect[3] > size_pt * 2.2f) {
+        // A secret has one line.
+        t->secret = (tr->align & 0x03u) == UI_RUN_SECRET;
+        if (!t->secret && (tr->align & UI_RUN_TRIM_CAP) == 0u && tr->rect[3] > size_pt * 2.2f) {
             emit_wrapped(t, &em, fslot, utf8, tr->byte_len, em_px, tr);
         } else {
             emit_line(t, &em, fslot, utf8, tr->byte_len, em_px, tr);
         }
+        if (t->secret) { wipe_scratch(t); t->secret = false; }
     }
     return em.n - start;
 }
@@ -2381,6 +2477,47 @@ uint64_t ui_text_field_offsets(
         out[i] = x_pt;
     }
     return count;
+}
+
+// Hebrew, Arabic and what else runs from the right: the shaper above draws from the left alone.
+static bool runs_from_right(const WCHAR *w, uint32_t n) {
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t c = w[i];
+        if ((c >= 0x0590u && c <= 0x08FFu) || (c >= 0xFB1Du && c <= 0xFDFFu) || (c >= 0xFE70u && c <= 0xFEFEu) || (c >= 0xD802u && c <= 0xD803u) || (c >= 0xD83Au && c <= 0xD83Bu)) return true;
+    }
+    return false;
+}
+
+uint64_t ui_text_secret_offsets(UiText *t, const uint8_t *text, uint64_t len, float size_pt, uint32_t face, const uint64_t *bytes, uint64_t count, float *out, uint64_t cap) {
+    if (!t || !text || len == 0u || len > 0x100000u || !bytes || !out || count == 0u || count > cap || !isfinite(size_pt) || size_pt <= 0.0f) return 0u;
+    uint32_t slot = ui_win_sanitize_caller_face(face);
+    if (!t->slots[slot].set) slot = 0u;
+    if (!t->slots[slot].set || !ensure_u16_scratch(t, (uint32_t)len + 1u)) return 0u;
+    float em_px = (size_pt < 6.0f ? 6.0f : size_pt) * t->scale, width = 0.0f;
+    uint32_t wlen = 0u;
+    uint64_t done = 0u;
+    if (utf8_to_utf16_buf(text, len, t->u16_buf, t->u16_cap, &wlen) && wlen > 0u && !runs_from_right(t->u16_buf, wlen)) {
+        uint32_t bucket = slot_opsz_bucket(&t->slots[slot], size_pt);
+        IDWriteFontFace *primary_face = slot_face_for_bucket(&t->slots[slot], bucket);
+        bool complete = false;
+        uint32_t n = shape_utf16(
+            t, &t->slots[slot], primary_face, t->u16_buf, wlen, em_px, false, &width, NULL, &complete
+        );
+        uint64_t at = 0u;    // of the UTF-8
+        uint32_t unit = 0u;  // the same place in UTF-16
+        for (; complete && done < count; done++) {
+            if (bytes[done] < at || bytes[done] > len) { done = 0u; break; }
+            for (; at < bytes[done]; at++) {
+                uint8_t b = text[at];
+                if ((b & 0xC0u) != 0x80u) unit += b >= 0xF0u ? 2u : 1u;
+            }
+            float x = 0.0f;
+            for (uint32_t g = 0u; g < n; g++) if ((t->shaped[g].u16_cluster & ~UI_CLUSTER_FLAGS) < unit) x += t->shaped[g].adv;
+            out[done] = x / t->scale;
+        }
+    }
+    wipe_scratch(t);
+    return done == count ? done : 0u;
 }
 
 bool ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]) {

@@ -11,6 +11,8 @@ static uint32_t   g_struct_calls = 0u;
 static uint32_t   g_prop_calls = 0u;
 static uint32_t   g_name_calls = 0u;
 static uint32_t   g_val_calls = 0u;
+static uint32_t   g_radio_changes = 0u;
+static bool       g_radio_selected = false;
 static uint32_t   g_toggle_calls = 0u;
 static uint32_t   g_focus_calls = 0u;
 static uint32_t   g_seen_toggle[256];
@@ -49,6 +51,10 @@ static HRESULT WINAPI mock_raise_prop(
     }
     UiWinUiaNode *node = (prov && prov->lpVtbl == &g_node_simple_vtbl) ? (UiWinUiaNode *)prov : NULL;
     if (node && node->node_id >= 1uLL && node->node_id <= 255uLL) {
+        if (prop_id == UI_UIA_SelectionItemIsSelectedPropertyId && new_v.vt == VT_BOOL) {
+            g_radio_changes++;
+            g_radio_selected = new_v.boolVal == VARIANT_TRUE;
+        }
         if (prop_id == UI_UIA_ToggleStatePropertyId && new_v.vt == VT_I4) {
             g_toggle_calls++;
             g_seen_toggle[node->node_id]++;
@@ -444,6 +450,50 @@ static bool test_title_and_new_roles(bool *out_title_ok, bool *out_roles_ok) {
         }
         rok = rok && rb->simple.lpVtbl->QueryInterface(&rb->simple, &UIA_IID_Toggle, (void **)&tp) == E_NOINTERFACE && tp == NULL;
 
+        IUnknown *pattern = NULL;
+        ISelectionItemProvider *radio = NULL;
+        rok = rok && SUCCEEDED(rb->simple.lpVtbl->GetPatternProvider(&rb->simple, UI_UIA_SelectionItemPatternId, &pattern)) && pattern;
+        if (pattern) {
+            rok = rok && SUCCEEDED(pattern->lpVtbl->QueryInterface(pattern, &UIA_IID_SelectionItem, (void **)&radio)) && radio;
+            pattern->lpVtbl->Release(pattern);
+        }
+        pattern = NULL;
+        rok = rok && SUCCEEDED(im->simple.lpVtbl->GetPatternProvider(&im->simple, UI_UIA_SelectionItemPatternId, &pattern)) && !pattern;
+        if (radio) {
+            BOOL on = FALSE;
+            IRawElementProviderSimple *group = &rb->simple;
+            rok = rok && SUCCEEDED(radio->lpVtbl->get_IsSelected(radio, &on)) && on
+                      && SUCCEEDED(radio->lpVtbl->get_SelectionContainer(radio, &group)) && !group
+                      && SUCCEEDED(radio->lpVtbl->Select(radio)) && g_act_calls == 1u
+                      && SUCCEEDED(radio->lpVtbl->AddToSelection(radio))
+                      && radio->lpVtbl->RemoveFromSelection(radio) == UIA_E_INVALIDOPERATION;
+            uint32_t changes = g_radio_changes;
+            nodes[0].flags = UI_A11Y_FLAG_SELECTABLE | UI_A11Y_FLAG_SELECTED;
+            rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false)
+                      && g_radio_changes == changes
+                      && SUCCEEDED(rb->simple.lpVtbl->GetPropertyValue(&rb->simple, UI_UIA_SelectionItemIsSelectedPropertyId, &v))
+                      && v.vt == VT_BOOL && v.boolVal == VARIANT_TRUE;
+            (void)VariantClear(&v);
+            nodes[0].flags = UI_A11Y_FLAG_SELECTABLE;
+            rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false)
+                      && g_radio_changes == changes + 1u && !g_radio_selected
+                      && SUCCEEDED(radio->lpVtbl->get_IsSelected(radio, &on)) && !on
+                      && radio->lpVtbl->AddToSelection(radio) == UIA_E_INVALIDOPERATION
+                      && SUCCEEDED(radio->lpVtbl->Select(radio))
+                      && g_act_calls == 2u && g_act_last == UI_A11Y_ACT_PRESS && g_act_node == 10uLL;
+            nodes[0].flags |= UI_A11Y_FLAG_DISABLED | UI_A11Y_FLAG_SELECTED;
+            rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false)
+                      && g_radio_changes == changes + 2u && g_radio_selected
+                      && radio->lpVtbl->Select(radio) == UIA_E_ELEMENTNOTENABLED;
+            nodes[0].role = UI_A11Y_ROLE_BUTTON;
+            nodes[0].flags = 0u;
+            rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false)
+                      && radio->lpVtbl->Select(radio) == UIA_E_NOTSUPPORTED
+                      && radio->lpVtbl->get_SelectionContainer(radio, &group) == UIA_E_NOTSUPPORTED
+                      && !group && g_act_calls == 2u;
+            radio->lpVtbl->Release(radio);
+        }
+
         rok = rok && SUCCEEDED(im->simple.lpVtbl->GetPropertyValue(&im->simple, UI_UIA_ControlTypePropertyId, &v))
                   && v.vt == VT_I4 && v.lVal == UI_UIA_ImageControlTypeId;
         (void)VariantClear(&v);
@@ -458,6 +508,130 @@ static bool test_title_and_new_roles(bool *out_title_ok, bool *out_roles_ok) {
     }
     if (rb) (void)node_release_impl(rb);
     if (im) (void)node_release_impl(im);
+
+    // A menu is a container. Its item keeps Invoke, which must recheck
+    // both enabled state and role even when a client holds the interface.
+    nodes[0].role = UI_A11Y_ROLE_MENU;
+    nodes[0].flags = 0u;
+    nodes[1].role = UI_A11Y_ROLE_MENU_ITEM;
+    rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false);
+    UiWinUiaNode *menu = uia_node_create(ta, 10uLL);
+    UiWinUiaNode *item = uia_node_create(ta, 11uLL);
+    rok = rok && menu && item;
+    if (menu && item) {
+        VARIANT v;
+        VariantInit(&v);
+        rok = rok && SUCCEEDED(menu->simple.lpVtbl->GetPropertyValue(&menu->simple, UI_UIA_ControlTypePropertyId, &v))
+                  && v.vt == VT_I4 && v.lVal == 50009;
+        (void)VariantClear(&v);
+        rok = rok && SUCCEEDED(item->simple.lpVtbl->GetPropertyValue(&item->simple, UI_UIA_ControlTypePropertyId, &v))
+                  && v.vt == VT_I4 && v.lVal == 50011;
+        (void)VariantClear(&v);
+        rok = rok && SUCCEEDED(item->simple.lpVtbl->GetPropertyValue(&item->simple, UI_UIA_IsKeyboardFocusablePropertyId, &v))
+                  && v.vt == VT_BOOL && v.boolVal == VARIANT_TRUE;
+        (void)VariantClear(&v);
+        IInvokeProvider *ip = NULL;
+        rok = rok && menu->simple.lpVtbl->QueryInterface(&menu->simple, &UIA_IID_Invoke, (void **)&ip) == E_NOINTERFACE && ip == NULL;
+        rok = rok && SUCCEEDED(item->simple.lpVtbl->QueryInterface(&item->simple, &UIA_IID_Invoke, (void **)&ip)) && ip;
+        if (ip) {
+            g_act_calls = 0u;
+            rok = rok && SUCCEEDED(ip->lpVtbl->Invoke(ip))
+                      && g_act_calls == 1u && g_act_last == UI_A11Y_ACT_PRESS && g_act_node == 11uLL;
+            nodes[1].flags = UI_A11Y_FLAG_DISABLED;
+            rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false);
+            rok = rok && SUCCEEDED(item->simple.lpVtbl->GetPropertyValue(&item->simple, UI_UIA_IsKeyboardFocusablePropertyId, &v))
+                      && v.vt == VT_BOOL && v.boolVal == VARIANT_FALSE;
+            (void)VariantClear(&v);
+            rok = rok && ip->lpVtbl->Invoke(ip) == UIA_E_ELEMENTNOTENABLED && g_act_calls == 1u;
+            nodes[1].flags = 0u;
+            nodes[1].role = UI_A11Y_ROLE_MENU;
+            rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false);
+            rok = rok && ip->lpVtbl->Invoke(ip) == UIA_E_NOTSUPPORTED && g_act_calls == 1u;
+            ip->lpVtbl->Release(ip);
+        }
+    }
+    // A heading remains a Text control but exposes its rank to Narrator.
+    // A retained handle must lose that property when the role changes.
+    if (item) {
+        const uint32_t levels[] = {0u, 1u, 2u, 6u, 9u, UINT32_MAX};
+        const LONG expected[] = {80051, 80051, 80052, 80056, 80059, 80051};
+        VARIANT v;
+        VariantInit(&v);
+        nodes[1].role = UI_A11Y_ROLE_HEADING;
+        for (size_t i = 0; i < sizeof(levels) / sizeof(levels[0]); ++i) {
+            nodes[1].level = levels[i];
+            rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false)
+                      && SUCCEEDED(item->simple.lpVtbl->GetPropertyValue(&item->simple, 30173, &v))
+                      && v.vt == VT_I4 && v.lVal == expected[i];
+            (void)VariantClear(&v);
+            rok = rok && SUCCEEDED(item->simple.lpVtbl->GetPropertyValue(&item->simple, UI_UIA_ControlTypePropertyId, &v))
+                      && v.vt == VT_I4 && v.lVal == UI_UIA_TextControlTypeId;
+            (void)VariantClear(&v);
+        }
+        nodes[1].role = UI_A11Y_ROLE_LABEL;
+        nodes[1].level = 2u;
+        rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false)
+                  && SUCCEEDED(item->simple.lpVtbl->GetPropertyValue(&item->simple, 30173, &v))
+                  && v.vt == VT_EMPTY;
+        (void)VariantClear(&v);
+        nodes[1].level = 0u;
+    }
+    // Reuse a live node handle after its role changes. A Help link
+    // advertises Hyperlink and keeps the ordinary Press action.
+    nodes[1].role = UI_A11Y_ROLE_LINK;
+    rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false);
+    if (item) {
+        VARIANT v;
+        VariantInit(&v);
+        rok = rok && SUCCEEDED(item->simple.lpVtbl->GetPropertyValue(&item->simple, UI_UIA_ControlTypePropertyId, &v))
+                  && v.vt == VT_I4 && v.lVal == 50005;
+        (void)VariantClear(&v);
+        rok = rok && SUCCEEDED(item->simple.lpVtbl->GetPropertyValue(&item->simple, UI_UIA_IsKeyboardFocusablePropertyId, &v))
+                  && v.vt == VT_BOOL && v.boolVal == VARIANT_TRUE;
+        (void)VariantClear(&v);
+        IInvokeProvider *ip = NULL;
+        rok = rok && SUCCEEDED(item->simple.lpVtbl->QueryInterface(&item->simple, &UIA_IID_Invoke, (void **)&ip)) && ip;
+        if (ip) {
+            g_act_calls = 0u;
+            rok = rok && SUCCEEDED(ip->lpVtbl->Invoke(ip)) && g_act_calls == 1u
+                      && g_act_last == UI_A11Y_ACT_PRESS && g_act_node == 11uLL;
+            nodes[1].flags = UI_A11Y_FLAG_DISABLED;
+            rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false)
+                      && ip->lpVtbl->Invoke(ip) == UIA_E_ELEMENTNOTENABLED && g_act_calls == 1u;
+            nodes[1].flags = 0u;
+            ip->lpVtbl->Release(ip);
+        }
+    }
+    // The accessible row button advertises menu availability independently
+    // of its ordinary press. A retained Simple2 cannot bypass state changes.
+    nodes[1].role = UI_A11Y_ROLE_BUTTON;
+    nodes[1].actions = UI_A11Y_CAN_SHOW_MENU;
+    rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false);
+    IRawElementProviderSimple2 *row = NULL;
+    rok = rok && SUCCEEDED(item->simple.lpVtbl->QueryInterface(&item->simple, &UIA_IID_Simple2, (void **)&row)) && row;
+    if (row) {
+        IRawElementProviderSimple *base = NULL;
+        rok = rok && SUCCEEDED(row->lpVtbl->QueryInterface(row, &UIA_IID_IUnknown, (void **)&base)) && base == &item->simple;
+        if (base) base->lpVtbl->Release(base);
+        VARIANT v;
+        VariantInit(&v);
+        rok = rok && SUCCEEDED(row->lpVtbl->GetPropertyValue(row, UI_UIA_ControlTypePropertyId, &v))
+                  && v.vt == VT_I4 && v.lVal == UI_UIA_ButtonControlTypeId;
+        (void)VariantClear(&v);
+        g_act_calls = 0u;
+        rok = rok && row->lpVtbl->ShowContextMenu(row) == S_OK && g_act_calls == 1u
+                  && g_act_last == UI_A11Y_ACT_SHOW_MENU && g_act_node == 11uLL;
+        nodes[1].flags = UI_A11Y_FLAG_DISABLED;
+        rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false);
+        rok = rok && row->lpVtbl->ShowContextMenu(row) == UIA_E_ELEMENTNOTENABLED;
+        nodes[1].flags = 0u;
+        nodes[1].actions = 0u;
+        rok = rok && ui_win_a11y_update(ta, nodes, 2uLL, NULL, 0uLL, pool, sizeof(pool) - 1u, 0uLL, false);
+        rok = rok && row->lpVtbl->ShowContextMenu(row) == UIA_E_NOTSUPPORTED && g_act_calls == 1u;
+        row->lpVtbl->Release(row);
+    }
+    if (menu) (void)node_release_impl(menu);
+    if (item) (void)node_release_impl(item);
 
     ui_win_a11y_set_hwnd(ta, NULL);
     ui_win_a11y_destroy(ta);
@@ -572,11 +746,11 @@ int main(void) {
     UiUiaPropBuf pb;
     uia_prop_buf_init(&pb);
     bool sc = false;
-    uia_record_prop_change(&pb, &sc, 42uLL, true, false, false);
+    uia_record_prop_change(&pb, &sc, 42uLL, true, false, false, false);
     pb.oom = true;
-    uia_record_prop_change(&pb, &sc, 42uLL, false, true, false);
-    uia_record_prop_change(&pb, &sc, 99uLL, true, false, false);
-    bool ok_oom = pb.len == 1u && pb.items[0].name && pb.items[0].value && !pb.items[0].toggle;
+    uia_record_prop_change(&pb, &sc, 42uLL, false, true, false, true);
+    uia_record_prop_change(&pb, &sc, 99uLL, true, false, false, false);
+    bool ok_oom = pb.len == 1u && pb.items[0].name && pb.items[0].value && !pb.items[0].toggle && pb.items[0].selection;
     uia_prop_buf_free(&pb);
 
     bool ok_val = false, ok_tog = false;

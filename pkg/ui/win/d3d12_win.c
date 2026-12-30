@@ -3809,6 +3809,13 @@ bool ui_gpu_upload_external_pixels(
     return true;
 }
 
+bool ui_gpu_external_size(UiGpu *g, uint32_t slot, uint32_t *w, uint32_t *h) {
+    if (!g || slot == 0u || slot > UI_MAX_EXTERNAL || !g->externals[slot - 1u].tex) return false;
+    *w = g->externals[slot - 1u].w;
+    *h = g->externals[slot - 1u].h;
+    return true;
+}
+
 bool ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot) {
     if (!g || slot == 0u || slot > UI_MAX_EXTERNAL) return false;
     (void)wait_gpu_idle(g);
