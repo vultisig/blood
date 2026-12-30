@@ -3563,6 +3563,7 @@ static VkImageView g_views[1];
 static VkSemaphore g_sems[1];
 static VkFence g_img_fences[1];
 static VkQuadGpu g_vb_storage[2][9];
+static uint8_t g_pixels[65536];
 static uint32_t draw_first[8], draw_vertices[8];
 static bool saw_icon, saw_named_icon;
 static TextRun g_last_runs[4];
@@ -3931,8 +3932,9 @@ static void init_renderer(struct BloodAndroidRenderer *r) {
         f->vb = FAKE_HANDLE(VkBuffer, 30u + i);
         f->vb_mapped = g_vb_storage[i];
         f->vb_capacity = 8u;
-        f->pixel_capacity = sizeof(VkQuadGpu);
     }
+    memset(g_pixels, 0, sizeof(g_pixels));
+    r->pixels = (BloodVkPixels){ .mapped = g_pixels, .capacity = sizeof(g_pixels) };
     r->vk.WaitForFences = stub_WaitForFences;
     r->vk.ResetFences = stub_ResetFences;
     r->vk.AcquireNextImageKHR = stub_AcquireNextImageKHR;
@@ -5317,13 +5319,101 @@ static int run_renderer_tests(void) {
     return 0;
 }
 
+// What the images' memory is asked for: how much, how often, and whether it can be had.
+static VkDeviceSize g_made_bytes;
+static int g_made, g_unmade;
+static bool g_no_memory;
+static VKAPI_ATTR VkResult VKAPI_CALL px_CreateBuffer(VkDevice d, const VkBufferCreateInfo *i, const VkAllocationCallbacks *a, VkBuffer *b) {
+    (void)d; (void)a;
+    g_made_bytes = i->size;
+    *b = FAKE_HANDLE(VkBuffer, 40u);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL px_DestroyBuffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { (void)d; (void)b; (void)a; }
+static VKAPI_ATTR void VKAPI_CALL px_Requirements(VkDevice d, VkBuffer b, VkMemoryRequirements *r) {
+    (void)d; (void)b;
+    *r = (VkMemoryRequirements){ .size = g_made_bytes, .alignment = 16, .memoryTypeBits = 1 };
+}
+static VKAPI_ATTR VkResult VKAPI_CALL px_Allocate(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a, VkDeviceMemory *m) {
+    (void)d; (void)a;
+    if (g_no_memory) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    g_made++;
+    *m = (VkDeviceMemory)(uintptr_t)calloc(1, i->allocationSize);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL px_Free(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    // Whoever lets go of it has wiped it.
+    const uint8_t *b = (const uint8_t *)(uintptr_t)m;
+    for (size_t i = 0; i < 4096; i++) if (b[i]) abort();
+    g_unmade++;
+    free((void *)(uintptr_t)m);
+}
+static VKAPI_ATTR VkResult VKAPI_CALL px_Bind(VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize o) { (void)d; (void)b; (void)m; (void)o; return VK_SUCCESS; }
+static VKAPI_ATTR VkResult VKAPI_CALL px_Map(VkDevice d, VkDeviceMemory m, VkDeviceSize o, VkDeviceSize s, VkMemoryMapFlags f, void **p) {
+    (void)d; (void)o; (void)s; (void)f;
+    *p = (void *)(uintptr_t)m;
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL px_Unmap(VkDevice d, VkDeviceMemory m) { (void)d; (void)m; }
+static int g_sets;
+static VKAPI_ATTR void VKAPI_CALL px_Sets(VkDevice d, uint32_t n, const VkWriteDescriptorSet *w, uint32_t c, const VkCopyDescriptorSet *k) {
+    (void)d; (void)n; (void)c; (void)k;
+    if (w->pBufferInfo->range != g_made_bytes) abort();
+    g_sets++;
+}
+
+static int run_image_tests(void) {
+    BloodAndroidRenderer r;
+    init_renderer(&r);
+    r.pixels = (BloodVkPixels){0};
+    r.mem_props = (VkPhysicalDeviceMemoryProperties){ .memoryTypeCount = 1,
+        .memoryTypes = {{ .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT }} };
+    r.vk.CreateBuffer = px_CreateBuffer; r.vk.DestroyBuffer = px_DestroyBuffer;
+    r.vk.GetBufferMemoryRequirements = px_Requirements;
+    r.vk.AllocateMemory = px_Allocate; r.vk.FreeMemory = px_Free; r.vk.BindBufferMemory = px_Bind;
+    r.vk.MapMemory = px_Map; r.vk.UnmapMemory = px_Unmap; r.vk.UpdateDescriptorSets = px_Sets;
+    // The shader's descriptor names a buffer before there is an image, and without a table of them.
+    CHECK(vk_upload_images(&r) && g_made == 1 && g_sets == 1);
+    AndroidImages store = {0};
+    blood_vk_set_images(&r, &store);
+    const uint32_t side = 2048, len = side * side * 4;
+    uint8_t *photo = malloc(len);
+    CHECK(photo);
+    // The photo that is looked at and the two beside it: more than the 16 MiB that all images had before.
+    for (uint32_t i = 0; i < 3; i++) {
+        memset(photo, (int)i + 1, len);
+        CHECK(android_image_put(&store, 0, photo, len, side, side) == i + 1);
+    }
+    int waits = g_wait_fences_calls;
+    CHECK(vk_upload_images(&r));
+    // One buffer for every frame, written once all of them are over.
+    CHECK(g_made == 2 && g_unmade == 1 && r.pixels.capacity == 64u << 20 && g_wait_fences_calls == waits + (int)BLOOD_VK_FRAMES);
+    for (uint32_t i = 0; i < 3; i++) CHECK(r.pixels.offsets[i] == i * side * side && r.pixels.mapped[(size_t)i * len] == i + 1 && r.pixels.mapped[(size_t)(i + 1) * len - 1] == i + 1);
+    CHECK(vk_upload_images(&r) && g_made == 2 && g_wait_fences_calls == waits + (int)BLOOD_VK_FRAMES);
+    // What is let go of is not left behind, neither in place nor in a smaller buffer's predecessor.
+    CHECK(android_image_release(&store, 3) && vk_upload_images(&r) && g_made == 2);
+    CHECK(r.pixels.mapped[2u * len] == 0 && r.pixels.mapped[3u * len - 1] == 0 && r.pixels.mapped[2u * len - 1] == 2);
+    CHECK(android_image_release(&store, 1) && android_image_release(&store, 2));
+    // No memory: the frame is not drawn, and the next one tries again.
+    g_no_memory = true;
+    CHECK(!vk_upload_images(&r));
+    g_no_memory = false;
+    CHECK(vk_upload_images(&r) && g_made == 3 && g_unmade == 2 && r.pixels.capacity == 65536 && !store.bytes);
+    vk_destroy_pixels(&r);
+    CHECK(g_unmade == 3);
+    free(photo);
+    printf("vulkan_android_test[images]: ok\n");
+    return 0;
+}
+
 static int run_scene_tests(void) {
     AndroidImages store = {0};
     uint8_t rgba[4] = { 250, 140, 20, 255 };
     CHECK(!android_image_put(&store, 0, rgba, 3, 1, 1));
     CHECK(!android_image_put(&store, 0, rgba, 4, UINT64_MAX, 1));
     CHECK(android_image_put(&store, 0, rgba, 4, 1, 1) == 1);
-    CHECK(!android_image_put(&store, 1, rgba, 4096 * 4096 * 4, 4096, 4096));
+    CHECK(!android_image_put(&store, 1, rgba, 4097 * 4096 * 4, 4097, 4096));
     rgba[0] = 4;
     CHECK(store.slots[0].rgba[0] == 250);
     QuadInst q = make_valid_quad();
@@ -5363,16 +5453,15 @@ static int run_scene_tests(void) {
         CHECK(g_cmd_draw_calls == 5 && saw_icon);
         CHECK(draw_first[0] == 0 && draw_first[1] == 1 && draw_first[2] == 3);
         CHECK(draw_first[3] == 4 && draw_first[4] == 2 && draw_vertices[1] == 3 && draw_vertices[4] == 3);
-        CHECK(*(uint8_t *)g_vb_storage[0] == (pass ? 4 : 250));
-        VkQuadGpu *g = g_vb_storage[0] + 1;
+        CHECK(g_pixels[0] == (pass ? 4 : 250));
+        VkQuadGpu *g = g_vb_storage[0];
         CHECK(g[0].meta[0] == 0);
         CHECK(g[1].meta[0] == VK_TRI && g[1].radii[1] == 20 && g[1].shadow[3] == 1);
         CHECK(g[3].meta[0] == VK_IMAGE && g[3].radii[0] == 0.25f && g[3].fill[3] == 1);
         CHECK(g[3].clip_radii[3] == 6 && g[4].clip_radii[1] == 4);
         CHECK(g[4].meta[0] == VK_STROKE && g[4].shadow[0] == 120 && g[4].shadow[1] == 2);
         CHECK(android_image_put(&store, 1, rgba, 4, 1, 1) == 1);
-        vk_upload_images(&r.frames[0], &store);
-        CHECK(*(uint8_t *)g_vb_storage[0] == 4);
+        CHECK(vk_upload_images(&r) && g_pixels[0] == 4);
         // Second frame with the same icon/text load reuses the scratch buffers in place.
         TextRun *prev_runs = r.text_run_scratch;
         uint8_t *prev_bytes = r.text_byte_scratch;
@@ -5420,6 +5509,7 @@ int main(void) {
     if (test_multi_card()) return 1;
     if (test_card_pixel_snap()) return 1;
     if (run_renderer_tests()) return 1;
+    if (run_image_tests()) return 1;
     return run_scene_tests();
 }
 
