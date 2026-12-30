@@ -1496,6 +1496,8 @@ priv fn rt_try_run(parts: (u64, u64, u64)) -> u8 {
         } else {
             tls_clear_reent_flags(PROF_TLS_ACTIVE)
         }
+        // A trap skips the `defer` of [[std.mem.wiping]]: what was on before the run is on after it.
+        let _ = rt_wipe_frees((entry_flags & CACHE_WIPE_ON) != 0)
     }
     tls_set(TLS_PENDING_BOX, prev_pb)
     tls_set(TLS_PENDING_DROP, prev_pd)
