@@ -675,18 +675,14 @@ priv fn png_decode_frame(data: [u8], header: Header, frame: PngFrame, caps: Caps
     Image { w: header.w, h: header.h, pixels: move pixels }
 }
 
-priv fn png_decode_frame_into(data: [u8], header: Header, frame: PngFrame, caps: Caps, conversion: PngConversion, mut out: Vec<u8>) fails { Error } {
-    if header.w == 0 || header.h == 0 || header.w > 0x7fff_ffff || header.h > 0x7fff_ffff { fail Error.Malformed }
-    let rgba_bytes = pixel_bytes(header.w, header.h, caps.max_pixels)?
+/// What a frame's rows are made of, once its header, palette and transparency agree; and how many colours the palette has.
+priv fn png_layout(data: [u8], header: Header, frame: PngFrame, conversion: PngConversion) -> (PngLayout, Option<u32>) fails { Error } {
     let depth = frame.depth.to_u32()
     let color = frame.color
-    let interlace = frame.interlace
-    if interlace > 1 { fail Error.Malformed }
+    if frame.interlace > 1 { fail Error.Malformed }
     if header.channels != png_color_channels(color, frame.depth)? { fail .Malformed }
     let channels = header.channels.to_u32()
     let sample_mask = (1u32 << depth) - 1
-    let expected = png_raw_size(header.w, header.h, channels, depth, interlace)?
-    if expected > PNG_MAX_RAW_BYTES { fail .PixelLimit { w: header.w, h: header.h } }
     let palette_count: Option<u32> = .None
     if frame.palette is .Some(palette) {
         if !png_chunk_has_tag(palette, data, b"PLTE") { fail .Malformed }
@@ -706,7 +702,30 @@ priv fn png_decode_frame_into(data: [u8], header: Header, frame: PngFrame, caps:
             transparent_rgb = .Some([be16(data, at) & sample_mask, be16(data, at + 2) & sample_mask, be16(data, at + 4) & sample_mask])
         }
     }
+    (PngLayout { depth, color, channels, conversion, transparent_gray, transparent_rgb }, palette_count)
+}
 
+priv fn png_colors(data: [u8], frame: PngFrame, palette_count: Option<u32>) -> [u32; 256] {
+    // PNG 3 §13.1: indices outside PLTE display as opaque black, even with tRNS.
+    let colors = [rgba_word(0, 0, 0, 255); 256]
+    if frame.color == 3 && frame.palette is .Some(palette) && palette_count is .Some(entries) {
+        for i in 0..entries.to_u64() {
+            let at = palette.payload + i * 3
+            let alpha = if frame.transparency is .Some(key) && i < key.len { data[key.payload + i] } else { 255 }
+            colors[i] = rgba_word(data[at], data[at + 1], data[at + 2], alpha)
+        }
+    }
+    colors
+}
+
+priv fn png_decode_frame_into(data: [u8], header: Header, frame: PngFrame, caps: Caps, conversion: PngConversion, mut out: Vec<u8>) fails { Error } {
+    if header.w == 0 || header.h == 0 || header.w > 0x7fff_ffff || header.h > 0x7fff_ffff { fail Error.Malformed }
+    let rgba_bytes = pixel_bytes(header.w, header.h, caps.max_pixels)?
+    let interlace = frame.interlace
+    let (layout, palette_count) = png_layout(data, header, frame, conversion)?
+    let PngLayout { depth, color, channels, transparent_rgb, .. } = layout
+    let expected = png_raw_size(header.w, header.h, channels, depth, interlace)?
+    if expected > PNG_MAX_RAW_BYTES { fail .PixelLimit { w: header.w, h: header.h } }
     let first = frame.idat
     let idat_spill: Vec<u8> = []
     let spilled = png_collect_idat(data, first, frame.chunks, caps.max_chunks, mut idat_spill)?
@@ -733,16 +752,7 @@ priv fn png_decode_frame_into(data: [u8], header: Header, frame: PngFrame, caps:
         return
     }
     let inflated = png.inflate_rows(zbytes, expected, caps.max_chunks)?
-    // PNG 3 §13.1: indices outside PLTE display as opaque black, even with tRNS.
-    let colors = [rgba_word(0, 0, 0, 255); 256]
-    if color == 3 && frame.palette is .Some(palette) && palette_count is .Some(entries) {
-        for i in 0..entries.to_u64() {
-            let at = palette.payload + i * 3
-            let alpha = if frame.transparency is .Some(key) && i < key.len { data[key.payload + i] } else { 255 }
-            colors[i] = rgba_word(data[at], data[at + 1], data[at + 2], alpha)
-        }
-    }
-    let layout = PngLayout { depth, color, channels, conversion, transparent_gray, transparent_rgb }
+    let colors = png_colors(data, frame, palette_count)
     let raw_len = inflated.len()
     let raw_slice = inflated.view_of_mut()
     let raw_at: u64 = 0

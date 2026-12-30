@@ -44,6 +44,8 @@ pub struct GifReader {
     priv done: bool,
     priv compressed: Vec<u8>,
     priv indices: Vec<u8>,
+    /// With it the canvas is not kept, and the first image alone is read (decode_reduced).
+    priv area: Option<Smaller>,
 }
 
 /// The composed canvas after the last [[gif_next]], all zeros before the first. The next frame is
@@ -356,7 +358,7 @@ priv fn gif_draw(
     entries: u32,
     transparent: i32,
     disposal: GifDisposal,
-) {
+) fails { Error } {
     let interlaced = packed & 0x40 != 0
     let w = r.frame.w
     let h = r.frame.h
@@ -374,6 +376,14 @@ priv fn gif_draw(
     // A later frame can still mask pixels on an RGB canvas, but clearing
     // them restores its palette RGB with an opaque alpha byte.
     let fill = colors[transparent_index] | (if r.canvas_alpha { 0 } else { 0xff000000 })
+    if move std.mem.replace(mut r.area, .None) is .Some(small) {
+        let area = move small
+        // An index beyond the palette shows what lies under it: here the fill.
+        for i in entries..256u32 { colors[i] = fill }
+        gif_draw_area(mut area, r.indices.view_of(), rect, frame_w, frame_h, interlaced, colors, fill)?
+        r.area = .Some(move area)
+        return
+    }
     let filled_bg = first && (rect.w < w || rect.h < h) && fill != 0
     // An offset first image leaves the initial palette index visible. Preserve
     // even an invisible RGB triplet when the transparent entry isn't black.
@@ -496,7 +506,7 @@ pub fn gif_next(data: [u8], mut r: GifReader) -> Option<GifFrame> fails { Error 
         r.at += 9
         if frame_w == 0 || frame_h == 0 { fail Error.Malformed }
         let frame_pixels = frame_w.to_u64() * frame_h.to_u64()
-        if frame_pixels > r.caps.max_pixels || frame_pixels > MAX_RASTER_PIXELS {
+        if frame_pixels > r.caps.max_pixels || frame_pixels > (if r.area.is_some() { MAX_REDUCED_PIXELS } else { MAX_RASTER_PIXELS }) {
             fail Error.PixelLimit { w: frame_w, h: frame_h }
         }
         let local_entries = if packed & 0x80 != 0 { 1u32 << ((packed & 7) + 1) } else { 0 }
@@ -554,7 +564,7 @@ pub fn gif_next(data: [u8], mut r: GifReader) -> Option<GifFrame> fails { Error 
         // As in Pillow, disposal 0 inherits the last explicit mode.
         if disposal != .Unspecified { r.disposal = disposal }
         let mode = r.disposal
-        gif_draw(mut r, left, top, frame_w, frame_h, packed, local, entries, transparent, mode)
+        gif_draw(mut r, left, top, frame_w, frame_h, packed, local, entries, transparent, mode)?
         r.frames += 1
         r.blocks = blocks
         return .Some(GifFrame { delay_ms, disposal })
@@ -568,12 +578,14 @@ pub fn gif_next(data: [u8], mut r: GifReader) -> Option<GifFrame> fails { Error 
 pub fn gif_open(data: [u8], caps: Caps) -> GifReader fails { Error } {
     let header = inspect(data, caps)?
     if header.format != .Gif { fail Error.Unsupported }
-    gif_reader_new(data, header, caps)?
+    gif_reader_new(data, header, caps, .None)?
 }
 
-priv fn gif_reader_new(data: [u8], header: Header, caps: Caps) -> GifReader fails { Error } {
+/// `small`: the size that the first image is to come out in, instead of a canvas.
+priv fn gif_reader_new(data: [u8], header: Header, caps: Caps, small: Option<(u32, u32)>) -> GifReader fails { Error } {
     if header.w == 0 || header.h == 0 { fail Error.Malformed }
-    let pixels = pixel_bytes(header.w, header.h, caps.max_pixels)?
+    let area: Option<Smaller> = if small is .Some((ow, oh)) { .Some(Smaller.new(header.w, header.h, ow, oh, false)?) } else { .None }
+    let pixels = if area.is_some() { 0 } else { pixel_bytes(header.w, header.h, caps.max_pixels)? }
     require(data, 0, 13)?
     if !std.bytes.eq(data[0..6], b"GIF87a") && !std.bytes.eq(data[0..6], b"GIF89a") { fail Error.Malformed }
     if le16(data, 6) != header.w || le16(data, 8) != header.h { fail Error.Malformed }
@@ -603,11 +615,12 @@ priv fn gif_reader_new(data: [u8], header: Header, caps: Caps) -> GifReader fail
         done: false,
         compressed: Vec.new(),
         indices: Vec.new(),
+        area: move area,
     }
 }
 
 priv fn gif_decode(data: [u8], header: Header, caps: Caps) -> Image fails { Error } {
-    let reader = gif_reader_new(data, header, caps)?
+    let reader = gif_reader_new(data, header, caps, .None)?
     if gif_next(data, mut reader)? is .None { fail Error.Malformed }
     move reader.frame
 }
