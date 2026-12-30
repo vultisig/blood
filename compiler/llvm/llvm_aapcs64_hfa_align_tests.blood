@@ -388,7 +388,7 @@ test "extern declarations, calls, and export wrappers carry alignstack(16) on HF
     ir_export.push("declare fastcc $impl_ret @take_impl(${c_join(impl_params)})\n")
     ir_export.push("$eir\n$UNIT_ATTRS")
     let linux = "aarch64-unknown-linux-gnu"
-    let android = "aarch64-unknown-linux-android28"
+    let android = "aarch64-unknown-linux-android31"
     provide { std.os.Libc } {
         let cc = ir_judge_cc()
         assert cc != ""

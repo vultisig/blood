@@ -3454,7 +3454,7 @@ test "native_probe: Windows target detection fails closed on unrecognized triple
         "arm64-apple-macosx15.0",
         "wasm32-unknown-unknown",
         "wasm32-wasip1",
-        "aarch64-unknown-linux-android28",
+        "aarch64-unknown-linux-android31",
         "x86_64-pc-windows-gnu",
         "x86_64-pc-windows-gnullvm",
         "windows-gnu2.0",
@@ -3623,7 +3623,7 @@ test "native_probe: Windows cross-compile accepts SDK headers via INCLUDE and SD
             "x86_64-unknown-linux-gnu",
             "arm64-apple-macosx15.0",
             "wasm32-unknown-unknown",
-            "aarch64-unknown-linux-android28",
+            "aarch64-unknown-linux-android31",
             "x86_64-pc-windows-gnullvm",
         ] {
             let nw_memo = NativeProbeMemo.new()

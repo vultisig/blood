@@ -52,7 +52,7 @@ pub const WINDOWS_ARM64: Target = Target { spec: compiler.TargetSpec.windows(.Aa
 pub const WASM32_UNKNOWN: Target = Target { spec: compiler.TargetSpec.wasm32(.Freestanding) }
 /// 32-bit WebAssembly on WASI 0.1 (`wasm32-wasip1`), whose sysroot every WASI runtime serves.
 pub const WASM32_WASI: Target = Target { spec: compiler.TargetSpec.wasm32(.WasiP1) }
-/// ARM64 Android, API 28+ (Bionic libc).
+/// ARM64 Android, API 31+ (Bionic libc).
 pub const ANDROID_ARM64: Target = Target { spec: .Android }
 
 /// Why `Target.parse` rejected its text: it names no target Blood builds for.

@@ -57,7 +57,7 @@ test "probe_cc_cached preserves raw bare-default cc_path for Android LTO policy"
         std.os.mkdir_all(bin_dir)?
         std.os.mkdir_all(empty_home)?
 
-        let android_triple = "aarch64-unknown-linux-android28"
+        let android_triple = "aarch64-unknown-linux-android31"
         let mock_clang = "$bin_dir/clang"
         let script = "#!/bin/sh\ncase \"$$1\" in\n  --version) printf 'clang version 21.0.0\\n' ;;\n  -dumpmachine) printf '$android_triple\\n' ;;\n  -v) exit 0 ;;\n  *) exit 1 ;;\nesac\n"
         cc_test_write_script(mock_clang, script, true)?

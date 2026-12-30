@@ -319,7 +319,7 @@ test "AArch64 checked SIMD arithmetic avoids vector with.overflow while other ta
     let arm_triples = [
         "aarch64-apple-darwin",
         "aarch64-unknown-linux-gnu",
-        "aarch64-unknown-linux-android28",
+        "aarch64-unknown-linux-android31",
         "aarch64-pc-windows-msvc",
     ]
     let id: u64 = 0x9400

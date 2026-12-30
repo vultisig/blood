@@ -1702,7 +1702,7 @@ test "drive test_runner: an Android CDylib link emits 16 KiB page alignment, son
     let with_lld = link_argv_with_ver(plan.clone(), LinkInputs {}, "r.rsp", "r.tmp", LinkLld.At { path: "/ndk/bin/ld.lld" }, LinkKnobs {}, "r.ver")
     let no_lld = link_argv_with_ver(plan.clone(), LinkInputs {}, "r.rsp", "r.tmp", LinkLld.Absent, LinkKnobs {}, "r.ver")
     for argv in [with_lld, no_lld] {
-        assert argv.contains("--target=aarch64-unknown-linux-android28")
+        assert argv.contains("--target=aarch64-unknown-linux-android31")
         assert argv.contains("-shared")
         assert argv.contains("-Wl,-z,relro,-z,now")
         assert argv.contains("-Wl,-z,max-page-size=16384")

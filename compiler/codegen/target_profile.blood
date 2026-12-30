@@ -371,7 +371,7 @@ priv fn target_names(t: LlvmTarget) -> (str, str) {
         LlvmTarget.Aarch64Watchos => ("watchos-arm64", "arm64-apple-watchos26.0"),
         LlvmTarget.Aarch64WatchosSimulator =>
             ("watchos-sim-arm64", "arm64-apple-watchos10.4-simulator"),
-        LlvmTarget.Aarch64Android => ("android-arm64", "aarch64-unknown-linux-android28"),
+        LlvmTarget.Aarch64Android => ("android-arm64", "aarch64-unknown-linux-android31"),
     }
 }
 
@@ -861,9 +861,9 @@ priv fn triple_os_with_unknown(part: str) -> Option<TargetOsKind> {
 }
 
 /// Minimum supported Android API level.
-priv const ANDROID_MIN_API: u32 = 28u32
+priv const ANDROID_MIN_API: u32 = 31u32
 
-/// Whether `part` is `"android"` (defaulting to API 28) or `"android<digits>"` with an integer
+/// Whether `part` is `"android"` (defaulting to API 31) or `"android<digits>"` with an integer
 /// API level fitting in `u32` and meeting [[ANDROID_MIN_API]] (no dotted suffixes).
 priv fn triple_is_android_env(part: str) -> bool {
     if !part.starts_with("android") { return false }

@@ -1240,6 +1240,8 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
         return out
     }
     let is_internal: bool = is_internal_export_sym(syms.c_name)
+    let regs_clear: str = if firewall && !f.signal_safe && !is_internal { export_regs_clear_ir(mut e.traps, ctx.rt_mode) } else { "" }
+    let ret_inst: str = "$regs_clear$ret_inst"
     // A `signal_safe` callback is a symbol for C in the same image (`sigaction` is handed its
     // address), never a public entry: `hidden`, no `dllexport`, no Wasm export. Internal runtime
     // hooks (`blood.INTERNAL_EXPORT_HOOKS` / `__blood_*`) get `rt_visibility(ctx.rt_mode)`
@@ -1264,6 +1266,7 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
     // skips the boundary because it cannot trap but still calls `@__blood_trap_guard_reset()`.
     let track_arena: bool = (ctx.need is ExportFrameNeed.Full) || target_is_wasm(target) || (ctx.rt_mode is RtMode.Shared)
     let trap_zero: Vec<str> = if firewall { export_trap_zero(m, mut e.memo, plan, sa, c_ret_raw, sret is ExportSret.InMemory)? } else { Vec.new() }
+    if regs_clear != "" { let last = trap_zero.len() - 1; trap_zero[last] = "$regs_clear${trap_zero[last]}" }
     // `signal_safe` stays bare in every mode (no `setjmp`, frame, arena, or TLS read); a trap inside
     // aborts the process instead of unwinding to a boundary ([[unit_export_need]] refused a body
     // that needs a frame). Pure leaves and uncounted `Lean` units (outside both cones, even when

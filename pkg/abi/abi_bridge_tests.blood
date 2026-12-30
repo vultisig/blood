@@ -1007,7 +1007,7 @@ test "abi.C emits host-OS-independent blood_cnfds_t and blood_coff_t typedefs an
     assert std.text.count(hdr, "#ifndef blood_coff_t_defined\n") == 1
     assert std.text.count(hdr, "#ifdef _WIN32\n") == 1
     let targets: [(str, u64, str, u64, str); 7] = [
-        ("aarch64-unknown-linux-android28", 4, "uint32_t", 8, "int64_t"),
+        ("aarch64-unknown-linux-android31", 4, "uint32_t", 8, "int64_t"),
         ("x86_64-unknown-linux-gnu", 8, "uint64_t", 8, "int64_t"),
         ("aarch64-unknown-linux-gnu", 8, "uint64_t", 8, "int64_t"),
         ("aarch64-apple-darwin", 4, "uint32_t", 8, "int64_t"),
@@ -1682,7 +1682,7 @@ test "abi.C accepts direct target-sized C integers in CFn and @c_symbol while ke
     let targets: [(str, str, str); 4] = [
         ("x86_64-unknown-linux-gnu", "int64_t", "uint64_t"),
         ("aarch64-apple-darwin", "int64_t", "uint32_t"),
-        ("aarch64-unknown-linux-android28", "int64_t", "uint32_t"),
+        ("aarch64-unknown-linux-android31", "int64_t", "uint32_t"),
         ("x86_64-pc-windows-msvc", "long", "unsigned long"),
     ]
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
