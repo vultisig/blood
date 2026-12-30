@@ -112,6 +112,13 @@ profile data follows. Both `decode` and `bmp_decode_dib` accept bottom-up
 per MSDN. Bitfield alpha is returned verbatim without un-premultiplying; some clipboard
 producers write zeroed or uninitialized alpha bytes.
 
+## Mark a picture that is a secret
+
+`decode_secret`, `jpeg_decode_with_secret`, `png_encode_secret`, `jpeg_encode_secret` and `resize_secret`
+give the same bytes as the plain functions, and leave none of them behind: every heap block they free is
+zeroed first (`std.mem.wiping`), and then the stack below them. The picture that goes in and what comes out
+are the caller's to wipe. Not on wasm32.
+
 ## Choose how the intermediate samples round
 
 `image.resize(src, w, h)` uses high-precision premultiplied Lanczos3. It delays
