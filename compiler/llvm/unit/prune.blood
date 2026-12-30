@@ -22,7 +22,7 @@ pub fn needs_target_prune(f: BirFunction) -> bool {
 
 /// The `TARGET_FACT_*` bits register `mask` holds in `b`, when that is a constant set in `b` that
 /// names facts and nothing else: such a `CpuHas` asks about the target, not the running CPU.
-priv fn target_fact_mask(b: BirBlock, mask: u32) -> Option<u16> {
+pub fn target_fact_mask(b: BirBlock, mask: u32) -> Option<u16> {
     for inst in b.insts {
         if inst.op is BirOp.Const { dst, value: BirLiteral.Scalar { scalar: BirScalar.U16, bits } } && dst == mask {
             if bits == 0u64 || (bits & ~TARGET_FACT_ALL_MASK.to_u64()) != 0u64 { return .None }

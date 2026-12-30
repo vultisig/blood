@@ -167,6 +167,9 @@ priv fn scan_function(
 ) -> Option<str> {
     for blk in f.blocks {
         for inst in blk.insts {
+            // A question about the target, not about the running CPU: the BIR VM always answers
+            // `false` to it, and std then asks the system as it did before.
+            if inst.op is .CpuHas { mask, .. } && compiler.target_fact_mask(blk, mask) is .Some { continue }
             if nondet_op(inst.op) is .Some(why) { return .Some(why) }
         }
     }
