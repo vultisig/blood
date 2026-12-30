@@ -1,0 +1,115 @@
+/// What a message can learn of the press or the key that led to it: `Cmds.tap_origin`,
+/// `Cmds.pressed_control` and `Cmds.key_activation`.
+namespace ui.tap_origin_tests
+
+@derive(Copy, Eq)
+priv enum Msg { Go, Child, Late, Blurred }
+
+priv struct App {
+    name: ui.TextField = ui.TextField {}
+    said: Vec<(Msg, Option<(f32, f32)>, ui.Id, bool)> = []
+}
+
+priv enum Any { Plain { msg: Msg }, Field { change: ui.FieldChange } }
+
+priv fn draw(s: App, mut v: ui.View<Any>) {
+    v.col("root", ui.Box {}) { mut v =>
+        v.button_box("go", "Go", .Fixed(80.0), .Fixed(20.0), ui.StyleId.none(), .Plain { msg: .Go })
+        v.button_box("child", "Child", .Fixed(80.0), .Fixed(20.0), ui.StyleId.none(), .Plain { msg: .Child })
+        v.text_field("name", "Name", s.name, ui.FieldSpec {}, |move change| Any.Field { change: move change })
+        v.on_input { move e => match e.kind { .Blur => ui.Reply.Send(.Plain { msg: .Blurred }), _ => ui.Reply.Pass } }
+    }
+}
+
+priv fn note<M>(mut said: Vec<(Msg, Option<(f32, f32)>, ui.Id, bool)>, m: Msg, c: ui.Cmds<M>) {
+    said.push((m, c.tap_origin(), c.pressed_control, c.key_activation))
+}
+
+priv fn on(mut s: App, move msg: Any, move cmds: ui.Cmds<Any>) -> ui.Cmds<Any> {
+    match move msg {
+        .Plain { msg: .Child } => {
+            let (at, id, key, now): (Option<(f32, f32)>, ui.Id, bool, u64) =
+                cmds.scope(|move m: Msg| Any.Plain { msg: m }, |mut c| (c.tap_origin(), c.pressed_control, c.key_activation, c.now_ns()))
+            assert now == cmds.now_ns()
+            s.said.push((.Child, at, id, key))
+        }
+        .Plain { msg } => {
+            note(mut s.said, msg, cmds)
+            if msg is .Go { cmds.after(std.time.Duration { ns: 1_000_000_000 }, .Plain { msg: .Late }) }
+        }
+        .Field { change } => { let _ = s.name.apply_change(change) }
+    }
+    cmds
+}
+
+priv fn open(mut app: App) -> ui.Scene<Any> needs { ui.WindowHost } {
+    let w = ui.Scene.open<Any>(32, 300.0, 200.0)
+    w.prefer(.Instant)
+    tell(mut w, mut app, .Tick { now_ns: 5_000_000_000u64 })
+    w
+}
+
+/// One input, and the frame after it.
+priv fn tell(mut w: ui.Scene<Any>, mut app: App, ev: ui.Input) needs { ui.WindowHost } {
+    w.input_with(mut app, ev, draw, on)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn press(mut w: ui.Scene<Any>, mut app: App, id: ui.Id) -> (f32, f32) needs { ui.WindowHost } {
+    let r = w.rect_of(id) ?? ui.Rect.zero()
+    let (x, y) = (r.x + 3.0, r.y + 4.0)
+    tell(mut w, mut app, .Down { x, y })
+    tell(mut w, mut app, .Up { x: x + 1.0, y })
+    (x, y)
+}
+
+test "a click says where it began, a key and a reader say that they pressed, and none of it lingers" {
+    provide { ui.WindowHost } {
+        let app = App {}
+        let w = open(mut app)
+        let go = ui.key("root").child("go")
+        let at = press(mut w, mut app, go)
+        assert app.said.len() == 1u64 && app.said[0u64].0 == .Go
+        assert app.said[0u64].1 == .Some(at) && app.said[0u64].2.is_none() && !app.said[0u64].3
+        // A part of the app gets the same through its scope.
+        let at = press(mut w, mut app, ui.key("root").child("child"))
+        assert app.said.len() == 2u64 && app.said[1u64].1 == .Some(at) && !app.said[1u64].3
+        tell(mut w, mut app, .Focus { id: go })
+        tell(mut w, mut app, .Key { key: .Enter })
+        assert app.said.len() == 3u64 && app.said[2u64].1.is_none() && app.said[2u64].3
+        tell(mut w, mut app, .Activate { id: go })
+        assert app.said.len() == 4u64 && app.said[3u64].3
+        // The next click is none of a key's.
+        let _ = press(mut w, mut app, go)
+        assert app.said.len() == 5u64 && app.said[4u64].1.is_some() && !app.said[4u64].3
+    }
+}
+
+test "a field that loses the focus to a press can tell to which control" {
+    provide { ui.WindowHost } {
+        let app = App {}
+        let w = open(mut app)
+        let go = ui.key("root").child("go")
+        tell(mut w, mut app, .Focus { id: ui.key("root").child("name") })
+        assert app.said.len() == 0u64
+        let _ = press(mut w, mut app, go)
+        assert app.said.len() == 2u64 && app.said[0u64].0 == .Blurred && app.said[0u64].2 == go
+        // By then it is let go.
+        assert app.said[1u64].0 == .Go && app.said[1u64].2.is_none()
+    }
+}
+
+test "a message a second later has no place to begin at" {
+    let c = ui.Cmds.new<Msg>()
+    assert c.tap_origin().is_none()
+    c.remember_down(.Some((3.0, 4.0)), 1_000u64)
+    c.now = 1_000u64
+    assert c.tap_origin() == .Some((3.0, 4.0))
+    c.now = 850_000_999u64
+    assert c.tap_origin() == .Some((3.0, 4.0))
+    c.now = 850_001_000u64
+    assert c.tap_origin().is_none()
+    c.now = 999u64
+    assert c.tap_origin().is_none()
+}
