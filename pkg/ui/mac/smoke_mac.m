@@ -318,6 +318,10 @@ extern uint64_t ui_metal_test_label_trunc_builds(UiMetal *);
 extern uint32_t ui_metal_test_last_clip_count(UiMetal *);
 extern void ui_metal_test_set_cp_fast_path(UiMetal *, bool);
 extern uint64_t ui_metal_test_raster_grows(UiMetal *);
+extern void ui_metal_test_set_font_smoothing(UiMetal *, bool);
+extern void ui_metal_test_set_ahead(UiMetal *, bool);
+extern bool ui_metal_test_ahead_done(UiMetal *);
+extern uint64_t ui_metal_test_glyph_rasters(UiMetal *);
 extern uint64_t ui_metal_test_cp_ctline_builds(UiMetal *);
 extern uint32_t ui_metal_test_last_emitted_glyphs(UiMetal *);
 extern void ui_metal_test_set_glyph_budget(UiMetal *, uint32_t min_per_frame, uint64_t budget_ns, bool force);
@@ -1336,6 +1340,112 @@ done:
     return ok;
 }
 
+// How much ink a run has: the sum over its pixels of how far each is from the ground to the ink.
+static double run_ink(bool smooth, uint8_t ink, float ground, uint8_t pol, const char *word) {
+    enum { W = 320, H = 80 };
+    static uint8_t px[W * H * 4];
+    UiMetal *m = ui_metal_create(NULL, W / 2, H / 2, 2.0f, true);
+    if (!m) return 0.0;
+    ui_metal_test_set_font_smoothing(m, smooth);
+    QuadInst q = quad(-20, -20, W, H, ground, ground, ground);
+    TextRun t = run(8, 8, 140, 20, 0, (uint32_t)strlen(word), 13, 0);
+    t.rgba[0] = t.rgba[1] = t.rgba[2] = ink;
+    t.align = pol;
+    double sum = 0.0;
+    if (ui_metal_render(m, &q, 1, &t, 1, (const uint8_t *)word, t.byte_len, NULL, 0, NULL, 0, false, 0) > 0 &&
+        ui_metal_read_pixels(m, px, sizeof(px)) == sizeof(px)) {
+        double from = px[(size_t)(H - 2) * W * 4u];
+        // A quad is dithered: a step or two from the ground is no ink.
+        for (size_t i = 0; i < sizeof(px); i += 4) if (fabs((double)px[i] - from) > 3.0) sum += ((double)px[i] - from) / ((double)ink - from);
+    }
+    ui_metal_destroy(m);
+    return sum;
+}
+
+// Text is as heavy as AppKit's. Beside the plain raster, the words of Swift's own pictures have 1.18
+// times the ink in the light look and 1.35 in the dark one (13 pt, 2x), and an ink that is quiet as
+// much as a loud one.
+static bool verify_text_weight(void) {
+    static const char word[] = "To change";
+    double light = run_ink(true, 0x25, 0.92f, UI_RUN_ON_LIGHT, word) / run_ink(false, 0x25, 0.92f, UI_RUN_ON_LIGHT, word);
+    double quiet = run_ink(true, 0x79, 0.92f, UI_RUN_ON_LIGHT, word) / run_ink(false, 0x79, 0.92f, UI_RUN_ON_LIGHT, word);
+    double dark = run_ink(true, 0xDD, 0.01f, UI_RUN_ON_DARK, word) / run_ink(false, 0xDD, 0.01f, UI_RUN_ON_DARK, word);
+    bool ok = light > 1.10 && light < 1.26 && fabs(quiet - light) < 0.03 && dark > 1.27 && dark < 1.43;
+    printf("text_weight: light=%.3f quiet=%.3f dark=%.3f (Swift 1.18 1.18 1.35) %s\n", light, quiet, dark, ok ? "ok" : "FAIL");
+    return ok;
+}
+
+// What is rastered ahead is what the frame would have rastered: after a few letters in two colours, a page
+// of others in the same face needs CoreGraphics for none of them, and has the pixels it has without.
+static bool verify_glyph_ahead(void) {
+    enum { W = 400, H = 60 };
+    static uint8_t with[W * H * 16], without[W * H * 16];
+    static const char first[] = "ab", then[] = "Login password 0123, user.site.example Weak 5";
+    UiMetal *m = ui_metal_create(NULL, W, H, 2.0f, true), *plain = ui_metal_create(NULL, W, H, 2.0f, true);
+    bool ok = m && plain;
+    uint64_t rasters = 0;
+    if (ok) {
+        ui_metal_test_set_ahead(m, true);
+        TextRun a[2] = { run(8, 4, 380, 20, 0, 1, 13, 0), run(8, 30, 380, 20, 1, 1, 13, 0) };
+        TextRun b[2] = { run(8, 4, 380, 20, 0, sizeof(then) - 1, 13, 0), run(8.3f, 30, 380, 20, 0, sizeof(then) - 1, 13, 0) };
+        a[1].rgba[1] = a[1].rgba[2] = b[1].rgba[1] = b[1].rgba[2] = 80u;
+        ok = ui_metal_render(m, NULL, 0, a, 2, (const uint8_t *)first, 2, NULL, 0, NULL, 0, false, 0) > 0;
+        for (int i = 0; ok && i < 500 && !ui_metal_test_ahead_done(m); i++) usleep(10000);
+        ok = ok && ui_metal_test_ahead_done(m);
+        rasters = ui_metal_test_glyph_rasters(m);
+        ok = ok && ui_metal_render(m, NULL, 0, b, 2, (const uint8_t *)then, sizeof(then) - 1, NULL, 0, NULL, 0, false, 0) > 0 &&
+             ui_metal_read_pixels(m, with, sizeof(with)) == sizeof(with) &&
+             ui_metal_render(plain, NULL, 0, b, 2, (const uint8_t *)then, sizeof(then) - 1, NULL, 0, NULL, 0, false, 0) > 0 &&
+             ui_metal_read_pixels(plain, without, sizeof(without)) == sizeof(without);
+        rasters = ui_metal_test_glyph_rasters(m) - rasters;
+        printf("glyph_ahead: rasters in the frame=%llu, without it=%llu, same pixels=%s\n", (unsigned long long)rasters,
+               (unsigned long long)ui_metal_test_glyph_rasters(plain), memcmp(with, without, sizeof(with)) == 0 ? "yes" : "NO");
+        ok = ok && rasters == 0u && ui_metal_test_glyph_rasters(plain) > 40u && memcmp(with, without, sizeof(with)) == 0;
+    }
+    if (m) ui_metal_destroy(m);
+    if (plain) ui_metal_destroy(plain);
+    printf("glyph_ahead: %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
+
+// Every line of a wrapped run stands a pitch under the one before, the first where it stood without
+// one; a second pitch asks CoreText for nothing, unless its lines are closer than the face's own.
+static bool verify_line_pitch(void) {
+    enum { W = 80, H = 320, LINES = 5 };
+    static uint8_t px[W * H * 4];
+    static const uint8_t text[] = "H\nH\nH\nH\nH";
+    static const float pitches[3] = { 0.0f, 20.0f, 13.0f };
+    UiMetal *m = ui_metal_create(NULL, W, H, 1, true);
+    bool ok = m != NULL;
+    int first = -1;
+    for (int k = 0; ok && k < 3; k++) {
+        const float pitch = pitches[k];
+        TextRun t = run(8, 8, 60, pitch == 13.0f ? 65.0f : 100.0f, 0, sizeof(text) - 1, 13, 0);
+        uint32_t lane[2] = { UI_NO_CLIP, 0x80000000u | ((uint32_t)(pitch * 16.0f) << 19u) };
+        t.align = UI_RUN_BANDED | UI_RUN_CLIP_INDEX;
+        memcpy(&t.clip, lane, sizeof(lane));
+        ok = ui_metal_render(m, NULL, 0, &t, 1, text, sizeof(text) - 1, NULL, 0, NULL, 0, false, 0) > 0 &&
+             ui_metal_read_pixels(m, px, sizeof(px)) == sizeof(px);
+        int tops[LINES + 2], n = 0;
+        bool inked = false;
+        for (int y = 0; ok && y < H; y++) {
+            bool now = false;
+            for (int x = 0; x < W; x++) if (px[(y * W + x) * 4 + 1] > 120u) now = true;
+            if (now && !inked && n < LINES + 2) tops[n++] = y;
+            inked = now;
+        }
+        ok = ok && n == LINES;
+        if (ok && k == 0) first = tops[0];
+        for (int i = 0; ok && pitch > 0.0f && i < LINES; i++) ok = tops[i] == first + i * (int)pitch;
+        ok = ok && ui_metal_test_frame_builds(m) == (k == 2 ? 2u : 1u);
+        if (!ok) fprintf(stderr, "line_pitch failed at %.0f: lines=%d first=%d frames=%llu\n", (double)pitch, n, first,
+                         m ? (unsigned long long)ui_metal_test_frame_builds(m) : 0uLL);
+    }
+    if (m) ui_metal_destroy(m);
+    printf("line_pitch: %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
+
 // A 100-line paragraph draws every line: ink lands well past where a 64-line cap stopped.
 static bool verify_long_paragraph(void) {
     enum { PW = 120, PH = 1600 };
@@ -1447,18 +1557,22 @@ static bool verify_color_emoji(void) {
          ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
          ui_metal_test_glyph_uploads(m) == up1;
 
-    // 3. Recolor the run to orange (#ff8800) and green (#00dc40): 0 new uploads, ASCII changes hue, emoji stay intact.
+    // 3. Recolor the run to orange (#ff8800) and green (#00dc40): ASCII changes hue, emoji stay intact. The ten
+    // letters may be uploaded once more for each, as an ink's lightness decides how thick AppKit draws
+    // it (glyph_weight.h); the emoji never are, and a color shown before needs nothing.
+    const uint64_t letters = 10u;
     tr.rgba[0] = 255u; tr.rgba[1] = 136u; tr.rgba[2] = 0u; tr.rgba[3] = 255u;
     ok = ok &&
          ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
          ui_metal_read_pixels(m, px_orange, N) == N &&
-         ui_metal_test_glyph_uploads(m) == up1;
+         ui_metal_test_glyph_uploads(m) <= up1 + letters;
 
     tr.rgba[0] = 0u; tr.rgba[1] = 220u; tr.rgba[2] = 64u; tr.rgba[3] = 255u;
     ok = ok &&
          ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)s, slen, NULL, 0, NULL, 0, false, 0) > 0 &&
          ui_metal_read_pixels(m, px_green, N) == N &&
-         ui_metal_test_glyph_uploads(m) == up1;
+         ui_metal_test_glyph_uploads(m) <= up1 + 2u * letters;
+    up1 = ui_metal_test_glyph_uploads(m);
 
     // 4. Half-opacity run (rgba[3] = 128): 0 new uploads, scales emoji alpha linearly.
     tr.rgba[0] = 255u; tr.rgba[1] = 136u; tr.rgba[2] = 0u; tr.rgba[3] = 128u;
@@ -5309,7 +5423,7 @@ int main(int argc, char **argv) {
     bool measure_key_ok = verify_measure_key_face_mask();
     bool colon_ok = verify_tabular_colon();
     bool text_cache_ok = verify_text_caches();
-    bool label_cache_ok = verify_label_cache() && verify_long_paragraph() && verify_fast_text_and_clip_dedup();
+    bool label_cache_ok = verify_label_cache() && verify_text_weight() && verify_glyph_ahead() && verify_line_pitch() && verify_long_paragraph() && verify_fast_text_and_clip_dedup();
 #else
     bool exact_size_ok = true, measure_key_ok = true, colon_ok = true;
     bool text_cache_ok = true, label_cache_ok = true;

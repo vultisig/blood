@@ -140,6 +140,24 @@ static inline float ui_run_scale_y(const TextRun *tr, float scale_x) {
     return isfinite(scale_y) && scale_y > 0.0f ? scale_y : scale_x;
 }
 
+// Baseline to baseline of a wrapped run's lines in points, before its presentation scale
+// (`Font.run_style`: bits 19..30 of lane 1, in sixteenths). Zero is the face's own line box.
+static inline float ui_run_pitch(const TextRun *tr) {
+    if ((tr->align & (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) != (UI_RUN_BANDED | UI_RUN_CLIP_INDEX)) return 0.0f;
+    uint32_t lane1 = 0u;
+    memcpy(&lane1, (const uint8_t *)&tr->clip + sizeof(uint32_t), sizeof(lane1));
+    return (float)((lane1 >> 19u) & 0xFFFu) / 16.0f;
+}
+
+// How high a frame of lines of `line_h` has to be to hold as many as the run's box holds at `pitch`:
+// the box's own height, or more where the pitch is under the face's line box.
+static inline float ui_run_frame_height(const TextRun *tr, float pitch, float line_h) {
+    float h = tr->rect[3];
+    if (!(pitch > 0.0f) || !(line_h > pitch)) return h;
+    float lines = floorf((h + 0.5f) / pitch);
+    return fmaxf(h, fminf(lines * line_h + 0.5f, 1e7f));
+}
+
 // Shape in natural coordinates, then scale the glyph instances. Clip boxes stay in screen space.
 static inline TextRun ui_natural_run_xy(const TextRun *tr, float scale_x, float scale_y) {
     TextRun run = *tr;

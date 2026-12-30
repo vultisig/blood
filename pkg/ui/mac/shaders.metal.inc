@@ -555,6 +555,13 @@ static inline float txb_text_coverage(float cov, float luminance, uint pol) {
     return mix(txb_srgb_cov(a, ink_lin, ink_srgb, 0.94f), txb_srgb_cov(a, ink_lin, ink_srgb, 0.06f), t);
 }
 
+// The same for a tinted sign, whose ground is not known: a dark ink is taken to be on a light one and
+// a light ink on a dark one. `tint` is linear and premultiplied.
+static inline float txb_sign_coverage(float cov, float4 tint) {
+    float3 ink = tint.rgb / max(tint.a, 1e-6f);
+    return txb_text_coverage(cov, saturate(dot(ink, float3(0.2126f, 0.7152f, 0.0722f))), 0u);
+}
+
 fragment float4 glyph_fs(
     GlyphVOut in                  [[stage_in]],
     constant FrameUniforms &u     [[buffer(1)]],
@@ -678,7 +685,7 @@ fragment float4 icon_fs(
     if (tex.a <= 0.002f) discard_fragment();
     float4 tint = float4(in.color);
     if (tint.a > 0.001f) {
-        return tint * (tex.a * clip_cov);
+        return tint * (txb_sign_coverage(tex.a, tint) * clip_cov);
     }
     float op = tint.a < -0.001f ? -tint.a : 1.0f;
     float3 sr = clamp(tex.rgb / tex.a, float3(0.0f), float3(1.0f));
