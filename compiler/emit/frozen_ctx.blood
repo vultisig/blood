@@ -3,7 +3,7 @@
 namespace blood.emit;
 
 @derive(bind.Pack)
-pub struct FrozenCalleeEntry { id: blood.link.UnitId, abi: blood.link.CalleeAbi, failure: Option<blood.link.FailureSet>, switch_arm_inline: bool = false }
+pub struct FrozenCalleeEntry { id: blood.link.UnitId, abi: blood.link.CalleeAbi, failure: Option<blood.link.FailureSet>, switch_arm_inline: bool = false, pub with_capacity_empty: bool = false }
 
 @derive(bind.Pack)
 pub struct FrozenConstEntry { id: blood.link.UnitId, slice: blood.link.UnitConstSlice }
@@ -29,6 +29,9 @@ pub struct EmitFrozenTable {
     consts: Vec<FrozenConstEntry>
     nominals: Vec<blood.link.NominalLayout>
     labels: Vec<(blood.link.UnitId, str)> = []
+    /// Shared blame-symbol hashes for units whose [[compiler.symbol_blame_hash]] differs from their
+    /// own link hash.
+    pub blame_hashes: Vec<(blood.link.UnitId, compiler.SymbolHash)> = []
     /// Canonical sanitized nominal labels keyed by nominal lookup id (lex-first per structural layout).
     nominal_labels: Vec<(blood.link.LayoutId, str)> = []
     debug_labels: Vec<(blood.link.LayoutId, str)> = []

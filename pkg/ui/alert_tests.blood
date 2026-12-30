@@ -5,15 +5,15 @@ namespace ui.alert_tests
 priv enum Msg { Deleted, Kept, Third, Typed { text: str }, Name { text: str } }
 priv struct App { kind: u32 = 1u32, typed: str = "", name: str = "abc", got: Vec<Msg> = [], pale: bool = false }
 
-priv fn question(s: App) -> ui.Alert<Msg> {
+priv fn question(s: App) -> ui.AppAlert<Msg> {
     match s.kind {
-        1u32 => ui.Alert<Msg> {
+        1u32 => ui.AppAlert<Msg> {
             title: "Delete vault", text: "Only a backup brings it back."
             buttons: [ui.AlertButton { title: "Delete", role: .Destructive, enabled: s.typed == "DELETE", msg: .Deleted }, ui.AlertButton { title: "Cancel", role: .Cancel, msg: .Kept }]
             field: .Some(ui.AlertField { label: "Type DELETE", value: s.typed.clone() })
         }
-        2u32 => ui.Alert<Msg> { title: "Error", buttons: [ui.AlertButton { title: "OK", msg: .Kept }] }
-        _ => ui.Alert<Msg> { title: "Which?", buttons: [ui.AlertButton { title: "One", role: .Default, msg: .Deleted }, ui.AlertButton { title: "Two", msg: .Third }, ui.AlertButton { title: "Cancel", role: .Cancel, msg: .Kept }] }
+        2u32 => ui.AppAlert<Msg> { title: "Error", buttons: [ui.AlertButton { title: "OK", msg: .Kept }] }
+        _ => ui.AppAlert<Msg> { title: "Which?", buttons: [ui.AlertButton { title: "One", role: .Default, msg: .Deleted }, ui.AlertButton { title: "Two", msg: .Third }, ui.AlertButton { title: "Cancel", role: .Cancel, msg: .Kept }] }
     }
 }
 

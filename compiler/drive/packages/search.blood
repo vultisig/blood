@@ -1,0 +1,200 @@
+/// Offline search over the embedded first-party package catalog (`catalog_data.blood`).
+namespace blood.drive
+
+@derive(std.Json)
+priv struct PkgSearchItemJson {
+    priv name: str
+    priv category: str
+    priv summary: str
+    priv early: bool
+    priv external: bool
+    priv caps: Vec<str>
+    priv ffi: str
+    @std.Json(omit_empty: true) priv add: str = ""
+}
+
+@derive(std.Json)
+priv struct PkgSearchJson {
+    priv schema_version: u64
+    priv ok: bool
+    priv command: str
+    priv query: str
+    priv count: u64
+    priv total: u64
+    priv packages: Vec<PkgSearchItemJson>
+}
+
+@derive(Copy)
+priv struct PkgSearchHit {
+    priv rank: u8
+    priv index: u64
+}
+
+/// Splits `query` on ASCII whitespace into deduplicated lowercase non-empty search tokens in
+/// first-seen order.
+priv fn pkg_search_tokens(query: str) -> Vec<str> {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let out: Vec<str> = []
+    for tok in std.text.split_whitespace(std.text.ascii_lower_str(query)) {
+        if seen.insert(tok.clone()) { out.push(tok.clone()) }
+    }
+    out
+}
+
+/// Returns whether `pos` starts an ASCII word in original-case `hay`: byte 0, after a
+/// non-alphanumeric byte, or at a lowercase-to-uppercase camelCase transition (leaving
+/// `upper -> upper + lower` like `PDFs` and `LUTs` intact).
+priv fn pkg_search_is_word_start(hay: str, pos: u64) -> bool {
+    if pos == 0u64 { return true }
+    let prev = hay.byte(pos - 1u64)
+    !std.text.is_ascii_alnum(prev)
+        || (std.text.is_ascii_lower(prev) && std.text.is_ascii_upper(hay.byte(pos)))
+}
+
+/// Returns whether `tok` occurs in original-case `hay` (ignoring ASCII case) at an ASCII word
+/// start, so `aws` does not match `draws` while `limit` matches `limits`, `compress` matches
+/// `Compression`, and `sql` matches `PostgreSQL`. Tokens starting with a non-alphanumeric byte
+/// (such as `.pg` or `.env`) match without a leading boundary check.
+priv fn pkg_search_matches_token(hay: str, tok: str) -> bool {
+    if tok.is_empty() { return false }
+    let check_start = std.text.is_ascii_alnum(tok.byte(0u64))
+    let n = hay.len()
+    let from = 0u64
+    while from <= n {
+        let pos = std.text.find_fold_from(hay, tok, from) ?? n
+        if pos >= n { return false }
+        if !check_start || pkg_search_is_word_start(hay, pos) { return true }
+        from = pos + 1u64
+    }
+    false
+}
+
+/// Returns a match rank (lower is better) when every lowercase token matches `entry`'s name,
+/// category, or summary: exact name (0) < name prefix (1) < all tokens in name (2) < some token in
+/// name (3) < summary/category only (4). Category, summary, and short (`< 3`-byte) name tokens
+/// match at ASCII word starts; `>= 3`-byte tokens may also match as substrings of compact lowercase
+/// package names (such as `pack` in `msgpack` or `fmt` in `binfmt`).
+priv fn pkg_search_rank(entry: PkgCatalogEntry, tokens: [str], joined: str) -> Option<u8> {
+    let name_l = std.text.ascii_lower_str(entry.name)
+    let all_in_name = true
+    let any_in_name = false
+    for tok in tokens {
+        let in_name = if tok.len() >= 3u64 {
+            name_l.contains(tok)
+        } else {
+            pkg_search_matches_token(entry.name, tok)
+        }
+        if in_name {
+            any_in_name = true
+        } else {
+            all_in_name = false
+            if !pkg_search_matches_token(entry.category, tok)
+                && !pkg_search_matches_token(entry.summary, tok)
+            {
+                return .None
+            }
+        }
+    }
+    if name_l == joined { return .Some(0u8) }
+    if name_l.starts_with(joined) { return .Some(1u8) }
+    if all_in_name { return .Some(2u8) }
+    if any_in_name { return .Some(3u8) }
+    .Some(4u8)
+}
+
+priv fn pkg_search_caps(entry: PkgCatalogEntry) -> Vec<str> {
+    if entry.caps == "" { [] } else { entry.caps.split(",") }
+}
+
+priv fn pkg_search_ffi_wire(ffi: CatalogFfi) -> str {
+    match ffi {
+        .Absent => "none"
+        .Own => "own"
+        .ViaDep => "via_dep"
+    }
+}
+
+priv fn pkg_search_authority_text(caps: [str], ffi: CatalogFfi) -> str {
+    let parts: Vec<str> = [c.clone() for c in caps]
+    match ffi {
+        .Own => parts.push("ffi")
+        .ViaDep => parts.push("ffi (via dep)")
+        .Absent => ()
+    }
+    if parts.is_empty() { "pure" } else { std.text.join(parts, ", ") }
+}
+
+priv fn pkg_search_label(entry: PkgCatalogEntry) -> str {
+    if entry.early && !entry.external {
+        "${entry.name} (early, workspace-only)"
+    } else if entry.early {
+        "${entry.name} (early)"
+    } else if !entry.external {
+        "${entry.name} (workspace-only)"
+    } else {
+        entry.name.clone()
+    }
+}
+
+/// Runs `blood pkg search [QUERY...]` against `PKG_CATALOG` (no network, disk, or workspace).
+priv fn exec_pkg_search(query: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let tokens = pkg_search_tokens(query)
+    let total = PKG_CATALOG.len()
+    let hits: Vec<PkgSearchHit> = []
+    if tokens.is_empty() {
+        for i in 0u64..total {
+            hits.push(PkgSearchHit { rank: 0u8, index: i })
+        }
+    } else {
+        let joined = std.text.join(tokens, " ")
+        for i in 0u64..total {
+            if pkg_search_rank(PKG_CATALOG[i], tokens.view_of(), joined) is .Some(rank) {
+                hits.push(PkgSearchHit { rank, index: i })
+            }
+        }
+        hits.sort_by { a, b =>
+            if a.rank != b.rank { a.rank.cmp(b.rank) } else { a.index.cmp(b.index) }
+        }
+    }
+    if fmt is blood.diag.RenderFormat.Json {
+        let packages: Vec<PkgSearchItemJson> = []
+        for h in hits {
+            let e = PKG_CATALOG[h.index]
+            let add = if e.external { "blood pkg add ${e.name}" } else { "" }
+            packages.push(PkgSearchItemJson {
+                name: e.name.clone(),
+                category: e.category.clone(),
+                summary: e.summary.clone(),
+                early: e.early,
+                external: e.external,
+                caps: pkg_search_caps(e),
+                ffi: pkg_search_ffi_wire(e.ffi),
+                add,
+            })
+        }
+        let body = PkgSearchJson {
+            schema_version: 1u64,
+            ok: true,
+            command: "search",
+            query: query.clone(),
+            count: packages.len(),
+            total,
+            packages,
+        }
+        return blood.diag.Rendered.json(body, 0u8)
+    }
+    if hits.is_empty() {
+        let shown = blood.drive_core.sanitize_terminal_text(query, false, 0u64)
+        return blood.diag.Rendered { text: "no first-party packages match '${shown}'\n", code: 0u8 }
+    }
+    let out = ""
+    for h in hits {
+        let e = PKG_CATALOG[h.index]
+        let caps = pkg_search_caps(e)
+        let auth = pkg_search_authority_text(caps.view_of(), e.ffi)
+        let label = pkg_search_label(e)
+        let tail = if e.external { "  (blood pkg add ${e.name})" } else { "" }
+        out.push("${label}  [${auth}]  ${e.summary}${tail}\n")
+    }
+    blood.diag.Rendered { text: out, code: 0u8 }
+}

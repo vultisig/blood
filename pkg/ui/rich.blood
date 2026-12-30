@@ -41,7 +41,7 @@ struct RichLineAt { bytes: u32, units: u32, h: f32, carry: u32, known: bool = fa
 /// What only a line that is looked at needs. The places in `looks` are bytes of the line.
 struct RichMore { looks: Vec<Look> = [], laid: RichLaid = RichLaid {} }
 
-struct RichStep { at: u64, gone: Vec<u8>, came: Vec<u8>, before: ui.FieldSelection, after: ui.FieldSelection }
+struct RichStep { at: u64, gone: Vec<u8>, came: Vec<u8>, before: ui.doc.Selection, after: ui.doc.Selection }
 
 /// A composition: `text` in place of bytes `lo..hi`.
 struct RichMark { text: Vec<u8> = [], lo: u64 = 0u64, hi: u64 = 0u64, from: u64 = 0u64, to: u64 = 0u64 }
@@ -49,7 +49,7 @@ struct RichMark { text: Vec<u8> = [], lo: u64 = 0u64, hi: u64 = 0u64, from: u64 
 struct RichBook {
     text: Vec<u8> = []
     rev: u64 = 1u64
-    sel: ui.FieldSelection = ui.FieldSelection {}
+    sel: ui.doc.Selection = ui.doc.Selection {}
     at: Vec<RichLineAt> = []
     more: Vec<RichMore> = []
     undo: Vec<RichStep> = []
@@ -431,9 +431,9 @@ fn RichBook.settle_caret(s: RichBook, to: u64, old: u64) -> u64 {
 /// After an edit, with the caret at `old` before it.
 @budget(max_heap_allocs: 0)
 fn RichBook.keep_caret_out(mut s: RichBook, old: u64) {
-    if !s.sel.empty() { return }
+    if !s.sel.is_empty() { return }
     let at = s.settle_caret(s.sel.caret, old)
-    s.sel = ui.FieldSelection { anchor: at, caret: at }
+    s.sel = ui.doc.Selection { anchor: at, caret: at }
 }
 
 /// Whether byte `k` of a line is laid out as nothing or not drawn.
@@ -793,10 +793,10 @@ priv fn RichBook.put(mut s: RichBook, lo: u64, hi: u64, move add: Vec<u8>, sel: 
     // A joiner can make one character of both sides.
     let caret = s.snap(lo + n)
     if caret < lo + n { caret = ui.next_utf8_cluster(s.text.view_of(), caret, s.text.len()) }
-    s.sel = ui.FieldSelection { anchor: caret, caret }
+    s.sel = ui.doc.Selection { anchor: caret, caret }
     if sel is .Some((a, len)) {
         let from = s.byte_of(a)
-        s.sel = ui.FieldSelection { anchor: s.snap(from), caret: s.snap(if len == 0u64 { from } else { s.byte_of(a + len) }) }
+        s.sel = ui.doc.Selection { anchor: s.snap(from), caret: s.snap(if len == 0u64 { from } else { s.byte_of(a + len) }) }
     }
     s.rev += 1u64
     for x in mut s.redo { x.wipe() }
@@ -861,7 +861,7 @@ priv fn RichBook.app_edit(mut s: RichBook, move e: ui.RichEdit, looks: |[u16], m
     let done = s.put(lo, hi, move add, .Some((e.sel, e.sel_len)), false, looks)
     if !done {
         let from = s.byte_of(e.sel)
-        s.sel = ui.FieldSelection { anchor: from, caret: s.byte_of(e.sel + e.sel_len) }
+        s.sel = ui.doc.Selection { anchor: from, caret: s.byte_of(e.sel + e.sel_len) }
     }
     s.keep_caret_out(was)
     s.typing = false
@@ -887,7 +887,7 @@ pub fn RichText.new(text: str, looks: |[u16], mut u32, mut Vec<ui.Look>| -> ()) 
     s.more = move more
     let end = s.text.len()
     let caret = s.settle_caret(end, 0u64)
-    s.sel = ui.FieldSelection { anchor: caret, caret }
+    s.sel = ui.doc.Selection { anchor: caret, caret }
     ui.RichText { book: std.hot.box_new<RichBook>(move s) }
 }
 
@@ -908,7 +908,7 @@ pub fn RichText.apply_change(t: ui.RichText, move change: ui.FieldChange, looks:
         if tapped is .Some(_) { return ui.RichDid { tapped } }
         if change.basis is .Some(rev) && rev != s.rev { return ui.RichDid {} }
         let (a, c) = (s.snap(change.selection.anchor), s.snap(change.selection.caret))
-        if a != s.sel.anchor || c != s.sel.caret { s.sel = ui.FieldSelection { anchor: a, caret: c }; s.typing = false }
+        if a != s.sel.anchor || c != s.sel.caret { s.sel = ui.doc.Selection { anchor: a, caret: c }; s.typing = false }
         s.compose([], 0u64, 0u64)
         let (lo, hi) = (s.sel.start(), s.sel.end())
         let plain = lo == hi
@@ -984,7 +984,8 @@ pub fn RichText.with_text<R>(t: ui.RichText, f: |str| -> R from { f }) -> Option
 
 /// `b` as a text, in a block of its size: one that grows leaves pieces behind.
 fn rich_str(b: [u8]) -> str {
-    let out = std.text.with_capacity(b.len + 1u64)
+    // A few letters fit in the string itself, whatever stands for those that are not valid.
+    let out: str = if b.len < 8u64 { "" } else { std.text.with_capacity(b.len + 1u64) }
     let p = 0u64
     while p < b.len {
         let (c, n) = ui.utf8_scalar(b, p, b.len)
@@ -1014,7 +1015,7 @@ pub fn RichText.selection(t: ui.RichText) -> (u64, u64) {
 pub fn RichText.select(t: ui.RichText, at: u64, len: u64) {
     let _ = std.hot.try_with_box_mut<RichBook, ()>(t.book, |mut s: RichBook| {
         s.typing = false
-        s.sel = ui.FieldSelection { anchor: s.snap(s.byte_of(at)), caret: s.snap(s.byte_of(at + len)) }
+        s.sel = ui.doc.Selection { anchor: s.snap(s.byte_of(at)), caret: s.snap(s.byte_of(at + len)) }
     })
 }
 

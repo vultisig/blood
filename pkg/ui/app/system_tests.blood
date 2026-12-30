@@ -99,8 +99,8 @@ test "a pop-up menu keeps the messages it opened with, then says it closed, once
         take_system(mut r, .PopupClosed { rev: 5u32 })
         take_system(mut r, .PopupClosed { rev: 5u32 })
         assert r.pending_shell.len() == 2u64
-        assert r.pending_shell[0u64] is .Msg { msg: .Copy { row: 7u32 }, .. }
-        assert r.pending_shell[1u64] is .Msg { msg: .Closed, .. }
+        assert r.pending_shell.get(0u64) is .Some(.Msg { msg: .Copy { row: 7u32 }, .. })
+        assert r.pending_shell.get(1u64) is .Some(.Msg { msg: .Closed, .. })
     }
 }
 
@@ -113,7 +113,7 @@ test "a pop-up menu the desktop cannot open says at once that it closed" {
         r.sh.popup_menu(4.0, 5.0, .Closed)
         r.sh.item("Copy", .Copy { row: 7u32 })
         reconcile_system(mut r)
-        assert r.pending_shell.len() == 1u64 && r.pending_shell[0u64] is .Msg { msg: .Closed, .. }
+        assert r.pending_shell.len() == 1u64 && r.pending_shell.get(0u64) is .Some(.Msg { msg: .Closed, .. })
         reconcile_system(mut r)
         assert r.pending_shell.len() == 1u64
     }
@@ -636,9 +636,9 @@ test "a native view that takes the keyboard while a field is being drag-selected
 
 priv struct Asking { ask: u32 = 1u32, typed: str = "", got: Vec<SMsg> = [], windows: u64 = 0u64 }
 
-priv fn a_alert(s: Asking) -> ui.Alert<SMsg> {
-    if s.ask == 2u32 { return ui.Alert<SMsg> { title: "Error", text: "It failed.", buttons: [ui.AlertButton { title: "OK", role: .Default, msg: .Closed }] } }
-    ui.Alert<SMsg> {
+priv fn a_alert(s: Asking) -> ui.AppAlert<SMsg> {
+    if s.ask == 2u32 { return ui.AppAlert<SMsg> { title: "Error", text: "It failed.", buttons: [ui.AlertButton { title: "OK", role: .Default, msg: .Closed }] } }
+    ui.AppAlert<SMsg> {
         title: "Delete vault", text: "Only a backup brings it back."
         buttons: [ui.AlertButton { title: "Delete vault", role: .Destructive, enabled: s.typed == "DELETE", msg: .Deleted }, ui.AlertButton { title: "Cancel", role: .Cancel, msg: .Kept }]
         field: .Some(ui.AlertField { label: "Type DELETE", value: s.typed.clone() })

@@ -326,7 +326,7 @@ fn emit_rich_marks_at(decl: Decl, shown: Shown, i: u64, from: u64, mut bands: Dr
     while k < decl.rich_marks.len() && decl.rich_marks[k].node.to_u64() == i {
         let m = decl.rich_marks[k]
         k += 1u64
-        let at = m.at.scaled_xy(zx, zy).offset(box.x, box.y)
+        let at = ui.Rect.new(m.at.x * zx + box.x, m.at.y * zy + box.y, m.at.w * zx, m.at.h * zy)
         if !(alpha > 0.0) || !touches_clip(at, clip, 0.0) { continue }
         if m.image.is_none() {
             let d = at.w
@@ -362,8 +362,8 @@ fn field_rich<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<ui.RichText> {
 }
 
 @budget(max_heap_allocs: 0)
-fn rich_snap(t: ui.RichText, sel: ui.FieldSelection) -> ui.FieldSelection {
-    t.ask(sel, |s: ui.RichBook| -> ui.FieldSelection { ui.FieldSelection { anchor: s.snap(sel.anchor), caret: s.snap(sel.caret) } })
+fn rich_snap(t: ui.RichText, sel: ui.doc.Selection) -> ui.doc.Selection {
+    t.ask(sel, |s: ui.RichBook| -> ui.doc.Selection { ui.doc.Selection { anchor: s.snap(sel.anchor), caret: s.snap(sel.caret) } })
 }
 
 /// Tells the text where the scene has its selection, so that an edit by the app finds it.
@@ -387,7 +387,7 @@ priv fn put_rich_caret<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, t: ui.RichText, 
 @budget(max_heap_allocs: 0)
 fn step_rich_caret<Msg>(mut w: ui.Scene<Msg>, f: FieldBinding, t: ui.RichText, unit: ui.CaretUnit, right: bool, shift: bool) -> FrameKind {
     let sel = input_selection(w, f.id, f)
-    let whole = !shift && !sel.empty() && unit is .Grapheme
+    let whole = !shift && !sel.is_empty() && unit is .Grapheme
     let to = if whole { if right { sel.end() } else { sel.start() } } else { t.ask(sel.caret, |s: ui.RichBook| -> u64 { s.step(sel.caret, right, unit) }) }
     let anchor: Option<u32> = if shift { .Some(field_u64_to_u32(sel.anchor)) } else { .None }
     if put_rich_caret(mut w, f.id, t, to, sel.caret, anchor) { .Paint } else { .Idle }
@@ -409,7 +409,7 @@ fn step_rich_row<Msg>(mut w: ui.Scene<Msg>, f: FieldBinding, t: ui.RichText, dow
 /// A press at a point from the text's corner: the caret, the word at the second click, the line at the
 /// third.
 @budget(max_heap_allocs: 0)
-fn press_rich<Msg>(mut w: ui.Scene<Msg>, f: FieldBinding, t: ui.RichText, x: f32, y: f32, before: ui.FieldSelection) -> bool {
+fn press_rich<Msg>(mut w: ui.Scene<Msg>, f: FieldBinding, t: ui.RichText, x: f32, y: f32, before: ui.doc.Selection) -> bool {
     let press = w.eph.field_press
     let to = t.ask(0u64, |s: ui.RichBook| -> u64 { s.hit(x, y) })
     if press.clicks < 2u32 {
@@ -425,7 +425,7 @@ fn press_rich<Msg>(mut w: ui.Scene<Msg>, f: FieldBinding, t: ui.RichText, x: f32
         let (a, z) = ui.edit_run(b, start, body, to - start)
         (start + a, start + z)
     })
-    let moved = sync_field_eph(mut w, f.id, ui.FieldSelection { anchor: lo, caret: hi })
+    let moved = sync_field_eph(mut w, f.id, ui.doc.Selection { anchor: lo, caret: hi })
     note_rich_selection(w, f.id)
     moved
 }

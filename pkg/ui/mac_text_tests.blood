@@ -1,5 +1,5 @@
 /// How the Mac host draws text and signs as AppKit does, as far as that can be judged without a Mac:
-/// `mac/glyph_weight.h`, `mac/glyph_ahead.h`, the pitch in `ui_clips.h`, and the coverage functions of
+/// `mac/glyph_weight.h`, `mac/glyph_ahead.h` and the coverage functions of
 /// `mac/shaders.metal.inc`. What CoreText makes of them is judged by `mac_smoke_tests.blood`.
 namespace ui.mac_text_tests
 
@@ -9,7 +9,7 @@ priv fn run(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { 
     std.sys.Process.run_status(cmd)?
 }
 
-test "an ink has the stroke weight AppKit gives it, and a run's lines stand at the run's own pitch" {
+test "an ink has the stroke weight AppKit gives it" {
     if std.os.target_os() == 2u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let td = std.r#test.TempDir.with_prefix("ui_mac_text")?
@@ -22,19 +22,6 @@ test "an ink has the stroke weight AppKit gives it, and a run's lines stand at t
     }
 }
 
-test "the pitch the Mac host reads is the one Font.run_style writes" {
-    let f = ui.Font { line_height: 14.0, trim_line_height: false, ..ui.Font.sized(11.0, 0u8) }
-    assert (f.run_style() >> 19u32) & 0xFFFu32 == 224u32
-    provide { std.sys.FsSys, std.sys.SystemFs } {
-        let h = std.sys.Fs.read_text("pkg/ui/ui_clips.h")?
-        assert h.contains("(float)((lane1 >> 19u) & 0xFFFu) / 16.0f")
-        // The host places the later lines with it, and keys the kept frame by the height it asks for.
-        let m = std.sys.Fs.read_text("pkg/ui/mac/metal_mac.m")?
-        assert m.contains("const float pitch = ui_run_pitch(tr);") && m.contains("(float)(first + li) * pitch;")
-        assert m.contains("double h_milli_d = round((double)frame_h * 1000.0);")
-    }
-}
-
 test "a sign's soft edge comes out of the linear blend as AppKit makes it" {
     if std.os.target_os() == 2u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
@@ -42,7 +29,7 @@ test "a sign's soft edge comes out of the linear blend as AppKit makes it" {
         defer std.r#test.TempDir.close_quiet(move td)
         let msl = std.sys.Fs.read_text("pkg/ui/mac/shaders.metal.inc")?
         let from = msl.find("static inline float txb_srgb_encode(") ?? 0u64
-        let to = msl.find("fragment float4 glyph_fs(") ?? 0u64
+        let to = msl.find("// Sample a glyph strictly inside its own") ?? 0u64
         assert from > 0u64 && to > from
         let part: str = td.join("part.inc")?
         std.sys.write_text(part, msl[from..to])?

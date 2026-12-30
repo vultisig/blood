@@ -149,34 +149,9 @@ static UiSysMenuTarget *sys_menu_target(uint32_t key, uint32_t rev) {
     return t;
 }
 
-// Runs the app's own item in `menu` that `e` chooses. menu_bar_perform_key skips the Edit menu so
-// that Copy and Paste reach Blood's fields; the app's items there must work all the same.
-static bool sys_perform_app_item(NSMenu *menu, NSEvent *e) {
-    const NSEventModifierFlags mask = NSEventModifierFlagCommand | NSEventModifierFlagShift |
-                                      NSEventModifierFlagOption | NSEventModifierFlagControl;
-    NSString *typed = e.charactersIgnoringModifiers.lowercaseString;
-    for (NSMenuItem *item in menu.itemArray) {
-        if (item.submenu) {
-            if (sys_perform_app_item(item.submenu, e)) return true;
-            continue;
-        }
-        if (![item.representedObject isKindOfClass:[UiSysMenuTarget class]] || item.keyEquivalent.length == 0) continue;
-        // "?" and its like need Shift to be typed at all, so only a letter tells Cmd from Cmd+Shift.
-        unichar first = [item.keyEquivalent.lowercaseString characterAtIndex:0];
-        bool letter = first >= 'a' && first <= 'z';
-        NSEventModifierFlags ignore = letter ? 0 : NSEventModifierFlagShift;
-        if ((item.keyEquivalentModifierMask & ~ignore) != (e.modifierFlags & mask & ~ignore)) continue;
-        if (![item.keyEquivalent.lowercaseString isEqualToString:typed]) continue;
-        UiSysMenuTarget *t = (UiSysMenuTarget *)item.representedObject;
-        if ([t validateMenuItem:item]) [t choose:item];
-        return true;
-    }
-    return false;
-}
-
 static uint64_t sys_set_menu_bar(const uint8_t *data, uint64_t len) {
     START_STEP("the app's own menus are asked for");
-    ensure_app_initialized([[NSProcessInfo processInfo] processName]);
+    ensure_app_initialized();
     g_edit_menu = nil;
     g_close_menu_item = nil;
     g_close_menu_app_title = false;
@@ -200,7 +175,7 @@ static uint64_t sys_set_status_item(const uint8_t *data, uint64_t len) {
         g_sys_status = nil;
         return 1u;
     }
-    ensure_app_initialized([[NSProcessInfo processInfo] processName]);
+    ensure_app_initialized();
     UiSysReader r = ui_sys_reader(data, len);
     uint32_t rev = ui_sys_u32(&r);
     NSString *symbol = sys_nsstring(ui_sys_str(&r));

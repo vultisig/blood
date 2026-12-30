@@ -209,7 +209,7 @@ test "the Mac host asks no more than one question at a time, keeps the window be
         assert told < (inc.find("(void)ui_system_emit_alert(rev, button);") ?? 0u64)
         assert inc.contains("popUpMenuPositioningItem:target.at_point atLocation")
         let shell = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
-        assert shell.contains("} else if (dst->window.attachedSheet && t != NSEventTypeFlagsChanged) {")
+        assert shell.contains("if (!dst || (dst->window && dst->window.attachedSheet != nil && t != NSEventTypeFlagsChanged)) {")
     }
 }
 

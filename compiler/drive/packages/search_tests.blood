@@ -1,0 +1,266 @@
+/// Tests for offline `blood pkg search [QUERY...]` CLI parsing, ranking, and text/JSON output.
+namespace blood.drive
+
+priv fn pkg_search_parse(args: Vec<str>) -> CliInvocation fails { CliError } {
+    parse_args(args, "", .Compact)?
+}
+
+priv fn pkg_search_first_line(text: str) -> str {
+    let nl = std.text.find(text, "\n") ?? text.len()
+    text[0u64..nl].clone()
+}
+
+priv fn pkg_search_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let sp = std.text.find(line, " ") ?? line.len()
+        out.push(line[0u64..sp].clone())
+    }
+    out
+}
+
+test "pkg search parses optional query, allows --frozen, and rejects subcommand flags" {
+    assert pkg_search_parse(["pkg", "search"])?.cmd is Command.Pkg { req: PkgRequest.Search { query: "" }, offline: false }
+    assert pkg_search_parse(["pkg", "search", "cron"])?.cmd is Command.Pkg { req: PkgRequest.Search { query: "cron" }, offline: false }
+    assert pkg_search_parse(["pkg", "search", "rate", "limit"])?.cmd is Command.Pkg { req: PkgRequest.Search { query: "rate limit" }, offline: false }
+    let frozen = pkg_search_parse(["--frozen", "pkg", "search", "cache"])?
+    assert frozen.frozen
+    assert frozen.cmd is Command.Pkg { req: PkgRequest.Search { query: "cache" }, offline: false }
+    let as_json = pkg_search_parse(["pkg", "search", "--json", "retry"])?
+    assert as_json.format is blood.diag.RenderFormat.Json
+
+    assert (try pkg_search_parse(["pkg", "search", "--offline"])) is .Err(_)
+    assert (try pkg_search_parse(["pkg", "search", "cache", "--dry-run"])) is .Err(_)
+    assert (try pkg_search_parse(["pkg", "search", "--test"])) is .Err(_)
+
+    assert verb_help("pkg").contains("pkg search [QUERY...]")
+    let bad = try { let _ = pkg_search_parse(["pkg", "unknown-sub"])?; "" } catch { e => cli_error_message(e) }
+    assert bad.contains("search")
+}
+
+test "pkg search runs offline without a workspace, ranks matches, and formats text and JSON" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let empty = blood.drive_core.scratch_work_dir("pkg-search-empty")?
+        defer { std.os.remove_all(empty) ?? () }
+        let total = PKG_CATALOG.len()
+        assert total > 0u64
+
+        // Empty and whitespace-only queries list the full catalog in order outside any workspace.
+        let all_json = exec_pkg_from_with_opts(empty, PkgRequest.Search { query: "" }, true, false, .Json)
+        assert all_json.code == 0u8
+        assert all_json.text.contains("\"schema_version\":1")
+        assert all_json.text.contains("\"ok\":true")
+        assert all_json.text.contains("\"command\":\"search\"")
+        assert all_json.text.contains("\"count\":${total}")
+        assert all_json.text.contains("\"total\":${total}")
+        assert !all_json.text.contains("\"add\":\"\"")
+        let ws_text = exec_pkg_search("   \t  ", .Compact)
+        let all_text = exec_pkg_search("", .Compact)
+        assert ws_text.code == 0u8
+        assert ws_text.text == all_text.text
+        assert pkg_search_first_line(all_text.text).starts_with(PKG_CATALOG[0u64].name)
+
+        // Case-insensitive multi-token AND matching and ranking (exact > prefix > substr > text).
+        let cron = exec_pkg_search("RETRY CRON", .Compact)
+        assert cron.code == 0u8
+        assert pkg_search_first_line(cron.text).starts_with("schedule  [Clock]  ")
+        assert cron.text.contains("(blood pkg add schedule)")
+
+        let rl = exec_pkg_search("rate limit", .Compact)
+        assert rl.code == 0u8
+        assert pkg_search_first_line(rl.text).starts_with("ratelimit (early)  ")
+
+        let http = exec_pkg_search("http", .Compact)
+        assert http.code == 0u8
+        assert pkg_search_first_line(http.text).starts_with("http  ")
+
+        let cache = exec_pkg_search("cache", .Compact)
+        assert cache.code == 0u8
+        assert pkg_search_first_line(cache.text).starts_with("cache (early)  [pure]  ")
+
+        // Queries whose catalog order differs from rank order prove sort_by and every rank tier.
+        assert pkg_search_names(exec_pkg_search("sql", .Compact).text)
+            == ["sql", "sql.sqlite", "sql.pg", "bsqlite", "bsqlite.cabi", "pg"]
+        assert pkg_search_names(exec_pkg_search("sql pg", .Compact).text)
+            == ["sql.pg", "pg", "sql", "sql.sqlite"]
+        let audio_time = exec_pkg_search("audio time", .Compact).text
+        let time_pos = std.text.find(audio_time, "\ntime ") ?? audio_time.len()
+        let color_pos = std.text.find(audio_time, "\ncolor ") ?? audio_time.len()
+        assert color_pos < audio_time.len()
+        assert time_pos < color_pos
+        // Duplicate tokens do not demote exact/prefix matches below substring matches.
+        assert pkg_search_tokens("  TLS  http tls  SQL http ") == ["tls", "http", "sql"]
+        assert pkg_search_names(exec_pkg_search("tls tls", .Compact).text)
+            == ["tls", "tls.io", "tls.openssl", "http.tls"]
+        for name in ["tls", "tls.io", "http.tls"] {
+            let line = pkg_search_first_line(exec_pkg_search(name, .Compact).text)
+            assert line.starts_with("${name}  [")
+            assert line.contains("(unaudited; not for production)")
+        }
+        let probe = PkgCatalogEntry { name: "sql.pg", category: "Data", summary: "driver", caps: "", early: false, external: true, ffi: .Absent }
+        assert pkg_search_rank(probe, ["sql.pg"], "sql.pg") is .Some(0u8)
+        assert pkg_search_rank(probe, ["sql"], "sql") is .Some(1u8)
+        assert pkg_search_rank(probe, ["pg"], "pg") is .Some(2u8)
+        assert pkg_search_rank(probe, ["sql", "driver"], "sql driver") is .Some(3u8)
+        assert pkg_search_rank(probe, ["data", "driver"], "data driver") is .Some(4u8)
+
+        // Caps and FFI display: bare `add` command (no pre-baked --caps or --allow-ffi).
+        let cfg = exec_pkg_search("dotenv", .Json)
+        assert cfg.code == 0u8
+        assert cfg.text.contains("\"name\":\"config\"")
+        assert cfg.text.contains("\"caps\":[\"Env\",\"Fs\"]")
+        assert cfg.text.contains("\"ffi\":\"none\"")
+        assert cfg.text.contains("\"add\":\"blood pkg add config\"")
+        let cfg_txt = exec_pkg_search("dotenv", .Compact)
+        assert cfg_txt.text.contains("config  [Env, Fs]  ")
+
+        // Own FFI, via-dep FFI, and workspace-only entries (omit `add` when !external).
+        let saw_own = false
+        let saw_via = false
+        let saw_ws_only = false
+        for e in PKG_CATALOG {
+            if !saw_own && e.ffi is .Own && e.external {
+                saw_own = true
+                let j = exec_pkg_search(e.name, .Json)
+                assert j.text.contains("\"ffi\":\"own\"")
+                assert j.text.contains("\"add\":\"blood pkg add ${e.name}\"")
+                assert !j.text.contains("--allow-ffi")
+                assert exec_pkg_search(e.name, .Compact).text.contains("ffi]")
+            }
+            if !saw_via && e.ffi is .ViaDep {
+                saw_via = true
+                assert exec_pkg_search(e.name, .Json).text.contains("\"ffi\":\"via_dep\"")
+                assert exec_pkg_search(e.name, .Compact).text.contains("ffi (via dep)]")
+            }
+            if !saw_ws_only && !e.external {
+                saw_ws_only = true
+                let j = exec_pkg_search(e.name, .Json)
+                assert j.text.contains("\"external\":false")
+                assert j.text.contains("\"count\":1")
+                assert !j.text.contains("\"add\":")
+                let first = pkg_search_first_line(exec_pkg_search(e.name, .Compact).text)
+                assert first.contains("workspace-only)")
+                assert !first.contains("(blood pkg add ")
+            }
+        }
+        assert saw_own
+        assert saw_via
+        assert saw_ws_only
+
+        // Zero matches exit 0, emit empty `packages`, and sanitize control bytes in text output.
+        let miss_q = "no-such-pkg-\x1b[31m\nxyz"
+        let miss_txt = exec_pkg_search(miss_q, .Compact)
+        assert miss_txt.code == 0u8
+        assert miss_txt.text.starts_with("no first-party packages match '")
+        assert !miss_txt.text.contains("\x1b")
+        assert miss_txt.text.split("\n").len() == 2u64
+        let miss_json = exec_pkg_search("no-such-pkg-zzzz", .Json)
+        assert miss_json.code == 0u8
+        assert miss_json.text.contains("\"ok\":true")
+        assert miss_json.text.contains("\"count\":0")
+        assert miss_json.text.contains("\"packages\":[]")
+    }
+}
+
+priv fn pkg_search_entry(name: str, category: str, summary: str) -> PkgCatalogEntry {
+    PkgCatalogEntry {
+        name: name.clone(),
+        category: category.clone(),
+        summary: summary.clone(),
+        caps: "",
+        early: false,
+        external: true,
+        ffi: .Absent,
+    }
+}
+
+priv fn pkg_search_index(names: [str], want: str) -> Option<u64> {
+    for i in 0u64..names.len() {
+        if names[i] == want { return .Some(i) }
+    }
+    .None
+}
+
+test "pkg search matches tokens at word starts, camelCase, and compound names" {
+    // Mid-word false positives are rejected without pinning full live catalog lists.
+    let aws = exec_pkg_search("aws", .Compact)
+    assert aws.code == 0u8
+    assert pkg_search_index(pkg_search_names(aws.text).view_of(), "svg") is .None
+    let ai = pkg_search_names(exec_pkg_search("ai", .Compact).text)
+    assert pkg_search_index(ai.view_of(), "mermaid") is .None
+    assert pkg_search_index(ai.view_of(), "grammar") is .None
+    let tar = pkg_search_names(exec_pkg_search("tar", .Compact).text)
+    assert pkg_search_index(tar.view_of(), "tar") is .Some(0u64)
+    assert pkg_search_index(tar.view_of(), "pty") is .None
+    let log = pkg_search_names(exec_pkg_search("log", .Compact).text)
+    assert pkg_search_index(log.view_of(), "log") is .Some(0u64)
+    assert pkg_search_index(log.view_of(), "otel.grpc") is .Some(_)
+    assert pkg_search_index(log.view_of(), "sketch") is .Some(_)
+    assert pkg_search_index(log.view_of(), "ui.desktop") is .None
+    let ping = pkg_search_names(exec_pkg_search("ping", .Compact).text)
+    assert pkg_search_index(ping.view_of(), "html") is .None
+    let fs = pkg_search_names(exec_pkg_search("fs", .Compact).text)
+    assert pkg_search_index(fs.view_of(), "pdf") is .None
+    let ts = pkg_search_names(exec_pkg_search("ts", .Compact).text)
+    assert pkg_search_index(ts.view_of(), "color") is .None
+
+    // Word-prefix, camelCase (lower -> upper), and >= 3-byte compound-name matches stay intact.
+    let postgres = pkg_search_names(exec_pkg_search("postgres", .Compact).text)
+    assert pkg_search_index(postgres.view_of(), "pg") is .Some(_)
+    let compress = pkg_search_names(exec_pkg_search("compress", .Compact).text)
+    assert pkg_search_index(compress.view_of(), "brotli") is .Some(_)
+    assert pkg_search_index(compress.view_of(), "tar") is .Some(_)
+    let telemetry = pkg_search_names(exec_pkg_search("telemetry", .Compact).text)
+    assert pkg_search_index(telemetry.view_of(), "otel") is .Some(_)
+    let ssl = pkg_search_names(exec_pkg_search("ssl", .Compact).text)
+    let ssl_tls = pkg_search_index(ssl.view_of(), "tls.openssl") ?? ssl.len()
+    let ssl_crypto = pkg_search_index(ssl.view_of(), "crypto.openssl") ?? ssl.len()
+    let ssl_quic = pkg_search_index(ssl.view_of(), "quic") ?? ssl.len()
+    assert ssl_quic < ssl.len()
+    assert ssl_tls < ssl_quic && ssl_crypto < ssl_quic
+    assert pkg_search_index(ssl.view_of(), "ffv1") is .None
+    let rpc = pkg_search_names(exec_pkg_search("rpc", .Compact).text)
+    assert pkg_search_index(rpc.view_of(), "grpc") is .Some(_)
+    assert pkg_search_index(rpc.view_of(), "jsonrpc") is .Some(_)
+    assert pkg_search_index(rpc.view_of(), "otel.grpc") is .Some(_)
+    let pack = pkg_search_names(exec_pkg_search("pack", .Compact).text)
+    assert pkg_search_index(pack.view_of(), "msgpack") is .Some(_)
+    let fmt = pkg_search_names(exec_pkg_search("fmt", .Compact).text)
+    assert pkg_search_index(fmt.view_of(), "binfmt") is .Some(_)
+    let map = pkg_search_names(exec_pkg_search("map", .Compact).text)
+    assert pkg_search_index(map.view_of(), "bitmap") is .Some(_)
+    let n256 = pkg_search_names(exec_pkg_search("256", .Compact).text)
+    assert pkg_search_index(n256.view_of(), "secp256k1") is .Some(_)
+
+    // Start/end of string, repeated occurrence, and camelCase vs acronym plural boundaries.
+    let draws = pkg_search_entry("svg", "Graphics", "draws on cpu")
+    assert pkg_search_rank(draws, ["aws"], "aws") is .None
+    assert pkg_search_rank(draws, ["draw"], "draw") is .Some(4u8)
+    assert pkg_search_rank(draws, ["cpu"], "cpu") is .Some(4u8)
+    let repeated = pkg_search_entry("svg", "Graphics", "draws aws")
+    assert pkg_search_rank(repeated, ["aws"], "aws") is .Some(4u8)
+    let camel = pkg_search_entry("doc", "Data", "OpenTelemetry PDFs and LUTs")
+    assert pkg_search_rank(camel, ["telemetry"], "telemetry") is .Some(4u8)
+    assert pkg_search_rank(camel, ["fs"], "fs") is .None
+    assert pkg_search_rank(camel, ["ts"], "ts") is .None
+
+    // Punctuation and underscores separate words; leading punctuation needs no boundary even
+    // immediately after an alphanumeric byte (such as `.pg` in `sql.pg` or `/2` in `http/2`).
+    let sep = pkg_search_entry("tree_sitter", "Text-tools", "http/2 and sql.pg from .env")
+    assert pkg_search_rank(sep, ["tree_sitter"], "tree_sitter") is .Some(0u8)
+    assert pkg_search_rank(sep, ["tree"], "tree") is .Some(1u8)
+    assert pkg_search_rank(sep, ["sitter"], "sitter") is .Some(2u8)
+    assert pkg_search_rank(sep, ["itter"], "itter") is .Some(2u8)
+    assert pkg_search_rank(sep, ["re"], "re") is .None
+    assert pkg_search_rank(sep, ["tree", "http/2"], "tree http/2") is .Some(3u8)
+    assert pkg_search_rank(sep, ["tools"], "tools") is .Some(4u8)
+    assert pkg_search_rank(sep, ["2"], "2") is .Some(4u8)
+    assert pkg_search_rank(sep, ["/2"], "/2") is .Some(4u8)
+    assert pkg_search_rank(sep, ["sql.pg"], "sql.pg") is .Some(4u8)
+    assert pkg_search_rank(sep, [".pg"], ".pg") is .Some(4u8)
+    assert pkg_search_rank(sep, [".env"], ".env") is .Some(4u8)
+    assert pkg_search_rank(sep, ["env"], "env") is .Some(4u8)
+    assert pkg_search_rank(sep, ["ools"], "ools") is .None
+    assert pkg_search_rank(sep, ["ttp"], "ttp") is .None
+}

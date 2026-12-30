@@ -152,7 +152,9 @@ priv fn send(mut t: Tracks, id: ui.Id, prop: ui.Prop, from: motion.Pose, to: f32
 pub fn start_turns(decl: Decl, laid: Laid, prev: Shown, mut t: Tracks, t_ns: u64) {
     if decl.turns.len() == 0u64 || t.morph.pending { return }
     let pref = t.pref
-    if t.turn_pref is .Some(p) { t.pref = p; t.was.fill(prev.id) }
+    // `start_tracks` fills it only when a node of its own needs it.
+    t.was.fill(prev.id)
+    if t.turn_pref is .Some(p) { t.pref = p }
     for n in decl.turns {
         let i = n.node.to_u64()
         let id = decl.id[i]
@@ -232,7 +234,7 @@ fn carry_leaves(decl: Decl, prev: Shown, t: Tracks, t_ns: u64, mut shown: Shown)
 /// Appends row `j` of `prev`, part `leaf` of a page that leaves. A full table drops it: the rows of a
 /// page are as faint as each other.
 @budget(max_heap_allocs: 0)
-priv fn push_leaf(prev: Shown, j: u64, leaf: Leaf, text: u32, icon: u32, image: ui.ImageId, slide: Option<TextSlide>, payload: bool, limit: u64, mut shown: Shown) {
+priv fn push_leaf(prev: Shown, j: u64, leaf: Leaf, text: u32, icon: u32, image: u32, slide: Option<TextSlide>, payload: bool, limit: u64, mut shown: Shown) {
     let live = shown.exiting_from.to_u64()
     if shown.id.len() - live >= limit { return }
     let l = shown.leaves[leaf.leave.to_u64()]
@@ -253,25 +255,19 @@ priv fn push_leaf(prev: Shown, j: u64, leaf: Leaf, text: u32, icon: u32, image: 
     shown.alpha.push(leaf.alpha * l.alpha)
     shown.state.push(0u8)
     shown.style.push(prev.style[j])
+    shown.exit_transition.push(prev.exit_transition_at(j))
     shown.leaf.push(leaf)
-    if payload { shown.ghost_payload.push(copy_ghost_payload(prev, dst, text, icon, false, slide, mut shown)) }
-    if !image.is_none() { shown.fade_images.push(ImageAt { node: dst, image }) }
-}
-
-@budget(max_heap_allocs: 0)
-priv fn image_at(images: Vec<ImageAt>, first: u64, node: u64) -> ui.ImageId {
-    for i in first..images.len() { if images[i].node.to_u64() == node { return images[i].image } }
-    ui.ImageId.none()
+    if payload { shown.ghost_payload.push(copy_ghost_payload(prev, dst, text, icon, image, false, slide, mut shown)) }
 }
 
 /// Row `j` of `prev`, a ghost of a page that `carry_leaves` kept.
 @budget(max_heap_allocs: 0)
-fn carry_leaf(prev: Shown, j: u64, text: u32, icon: u32, payload: bool, limit: u64, mut shown: Shown) {
+fn carry_leaf(prev: Shown, j: u64, text: u32, icon: u32, image: u32, payload: bool, limit: u64, mut shown: Shown) {
     let leaf = prev.leaf[j - prev.exiting_from.to_u64()]
     for i in 0u64..shown.leaves.len() {
         if shown.leaves[i].from == leaf.leave {
             leaf.leave = i.to_u32()
-            push_leaf(prev, j, leaf, text, icon, image_at(prev.fade_images, prev.ghost_images_from.to_u64(), j), .None, payload, limit, mut shown)
+            push_leaf(prev, j, leaf, text, icon, image, .None, payload, limit, mut shown)
             return
         }
     }
@@ -332,7 +328,7 @@ fn leave_turns(decl: Decl, prev: Shown, mut t: Tracks, bare: bool, payload: bool
         let g = shown.leaves.len().to_u32()
         shown.leaves.push(now)
         let above = prev.alpha[pp] / prev.alpha[r]
-        let (ti, ii, si): (u64, u64, u64) = (0u64, 0u64, 0u64)
+        let (ti, ii, mi, si): (u64, u64, u64, u64) = (0u64, 0u64, 0u64, 0u64)
         let end = if bare { r + 1u64 } else { std.num.min<u64>(o.end.to_u64(), prev.exiting_from.to_u64()) }
         let j = r
         while j < end {
@@ -347,8 +343,8 @@ fn leave_turns(decl: Decl, prev: Shown, mut t: Tracks, bare: bool, payload: bool
             let k = prev.kind[row]
             let text = if k is .Text | .Button { find_live_fade_text(prev, row, mut ti) } else { ui.NO_NODE }
             let icon = if k is .Icon { find_live_fade_icon(prev, row, mut ii) } else { ui.NO_NODE }
-            let image = if k is .Spacer { image_at(prev.fade_images, 0u64, row) } else { ui.ImageId.none() }
-            if text == ui.NO_NODE && icon == ui.NO_NODE && image.is_none() && !(k is .Surface { slot: _ }) && !style_shows(prev.style[row]) { continue }
+            let image = if k is .Spacer { find_live_fade_image(prev, row, mut mi) } else { ui.NO_NODE }
+            if text == ui.NO_NODE && icon == ui.NO_NODE && image == ui.NO_NODE && !(k is .Surface { slot: _ }) && !style_shows(prev.style[row]) { continue }
             let slide = if k is .Text | .Button { find_field_slide(prev.field_slides, row, mut si) } else { Option<TextSlide>.None }
             let q = prev.presented[row]
             let c = own_clip(prev.clip[row], prev.clip[r])

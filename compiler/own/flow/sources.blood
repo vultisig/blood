@@ -806,12 +806,17 @@ priv fn flow_handle_reach(
 }
 /// Whether a value of type `ty` can hold a borrow into what one of its own handles points at:
 /// e.g. `([Vec<u64>], [u64])`, `enum E { R([str]), V(view str) }`, `([str], [u8])`, or `[Node]`
-/// where `Node` owns `Vec<Node>`.
+/// where `Node` owns `Vec<Node>`. When `held_stage` is `.Inside` (because the source projection
+/// already crossed a handle), also walks `ty` at `.Inside` so its own `Buf`/`Array` elements,
+/// `str`, and inline fields are recorded as borrowable targets while keeping outer handles.
 priv fn flow_ty_looks_inside(
-    g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, ty: ArgKey,
+    g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, ty: ArgKey, held_stage: ReachDepth,
 ) -> bool {
     let reach = HandleReach {}
     flow_handle_reach(g, env, mut memo, ty, .Outer, 0, mut reach)
+    if !(held_stage is .Outer) {
+        flow_handle_reach(g, env, mut memo, ty, held_stage, 0, mut reach)
+    }
     if reach.cut || (reach.text && reach.inner_text) { return true }
     let dh = g.header.hash
     for s in reach.slices {
@@ -836,24 +841,35 @@ priv fn flow_ty_looks_inside(
     false
 }
 /// What `targets` (at `target_steps`) can hold besides another copy of the handle at
-/// `(src_ty, src_steps)`. Returns `.None` only when every borrow-capable target is provably the
-/// same type (`.Must`) and cannot borrow into itself, or both are direct `.Field`/`.VariantField`
-/// projections of one shared root type (`.Must`) that cannot borrow into itself.
+/// `(src_ty, src_steps)`. Returns `.None` when `src_ty` cannot hold a borrow (per
+/// `flow_ty_may_borrow`), or when every borrow-capable target is provably the same type (`.Must`)
+/// and cannot borrow into itself, or both are direct `.Field`/`.VariantField` projections of one
+/// shared root type (`.Must`) that cannot borrow into itself.
 priv fn flow_hands_out(
-    g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mut memo: TypeMemo, src_ty: blood.TyId,
-    src_steps: Vec<blood.PathStep>, targets: Vec<blood.TyId>, target_steps: Vec<blood.PathStep>,
+    g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, loans: LoanTable, mut memo: TypeMemo,
+    src_ty: blood.TyId, src_steps: Vec<blood.PathStep>, targets: Vec<blood.TyId>,
+    target_steps: Vec<blood.PathStep>,
 ) -> Option<HandedOut> {
-    if !flow_may_borrow(d, src_ty) { return .None }
+    // A `std.Storable`-bounded moved value holds no reference, slice, closure, or scope-bound
+    // handle, so it cannot hand out a borrow into storage aliased by another copy of itself.
+    // Read `loans.type_borrow_free` (populated once per `TyId` by `flow_seed_moved` when
+    // `ctx.has_storable`) instead of rescanning `g.evidence` on every moved source.
+    if !flow_ty_may_borrow(d, loans, src_ty) { return .None }
     let dh = g.header.hash
     let .Some(held) = own_project_key(dh, g.types, env, mut memo, src_ty, src_steps) else {
         return .Some(.Any)
     }
     let src_root = ArgKey { home: 0, ty: src_ty }
+    let src_behind = src_steps.len() > 0
+        && sg_path_has_handle(dh, g.types, env, mut memo, .Some(src_ty), src_steps)
+    let held_stage: ReachDepth = if src_behind { .Inside } else { .Outer }
     let direct_steps = (src_steps.len() > 0 || target_steps.len() > 0)
         && src_steps.all({ s => s is .Field | .VariantField })
         && target_steps.all({ s => s is .Field | .VariantField })
     let out: Option<HandedOut> = .None
     for ty in targets {
+        // Keep `flow_may_borrow` on targets: a `T: std.Storable` target may instantiate to `str`
+        // (`type_own[T].has_str` is false) and borrow text from a handle-bearing source.
         if !flow_may_borrow(d, ty) && !d.type_own[blood.Ordinal.index(ty)].has_str { continue }
         let .Some(to) = own_project_key(dh, g.types, env, mut memo, ty, target_steps) else {
             return .Some(.Any)
@@ -863,12 +879,12 @@ priv fn flow_hands_out(
         // `to` cannot borrow into `held` when the root cannot borrow into itself. This avoids
         // spurious `handed_out` loans on whole-value swap wrappers pairing root and field rows.
         if flow_ty_match(dh, g.types, env, mut memo, held, to, .Must, 0) {
-            if !flow_ty_looks_inside(g, env, mut memo, held) { continue }
+            if !flow_ty_looks_inside(g, env, mut memo, held, held_stage) { continue }
         } else if direct_steps
             && flow_ty_match(
                 dh, g.types, env, mut memo, src_root, ArgKey { home: 0, ty }, .Must, 0,
             )
-            && !flow_ty_looks_inside(g, env, mut memo, src_root) {
+            && !flow_ty_looks_inside(g, env, mut memo, src_root, .Outer) {
             continue
         }
         let .Some(uto) = own_unwrap_refined(dh, g.types, env, mut memo, to) else {

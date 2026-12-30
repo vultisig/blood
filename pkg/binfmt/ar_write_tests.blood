@@ -9,91 +9,91 @@ priv struct ArSym { name: str, class: u8, section: u16 }
 
 /// A relocatable ELF64 object holding only a symbol table and its strings.
 priv fn ar_elf(symbols: Vec<ArSym>) -> Vec<u8> {
-    let names = ByteSink.new()
-    names.push_u8(0)
-    let table = ByteSink.new()
-    table.zeros(24)
+    let names: Vec<u8> = []
+    names.push(0)
+    let table: Vec<u8> = []
+    push_zeros(mut table, 24)
     for sym in symbols {
         table.push_u32_le(names.len().to_u32())
-        table.push_u8(sym.class)
-        table.push_u8(2) // hidden, which an archive still lists
+        table.push(sym.class)
+        table.push(2) // hidden, which an archive still lists
         table.push_u16_le(sym.section)
-        table.zeros(16)
+        push_zeros(mut table, 16)
         push_text(mut names, sym.name)
-        names.push_u8(0)
+        names.push(0)
     }
-    let s = ByteSink.new()
+    let s: Vec<u8> = []
     push_text(mut s, "\x7fELF\x02\x01\x01")
-    s.zeros(9)
+    push_zeros(mut s, 9)
     s.push_u16_le(ET_REL)
     s.push_u16_le(EM_X86_64)
     s.push_u32_le(1)
-    s.zeros(16)
+    push_zeros(mut s, 16)
     let table_at: u64 = 64
     let names_at = table_at + table.len()
     s.push_u64_le(names_at + names.len())
     s.push_u32_le(0)
     s.push_u16_le(64)
-    s.zeros(4)
+    push_zeros(mut s, 4)
     s.push_u16_le(64)
     s.push_u16_le(3)
     s.push_u16_le(2)
-    s.push_bytes(table.view())
-    s.push_bytes(names.view())
-    s.zeros(64)
+    s.push_bytes(table.view_of())
+    s.push_bytes(names.view_of())
+    push_zeros(mut s, 64)
     for (kind, at, size, link) in [(SHT_SYMTAB, table_at, table.len(), 2u32), (3u32, names_at, names.len(), 0u32)] {
         s.push_u32_le(0)
         s.push_u32_le(kind)
-        s.zeros(16)
+        push_zeros(mut s, 16)
         s.push_u64_le(at)
         s.push_u64_le(size)
         s.push_u32_le(link)
-        s.zeros(20)
+        push_zeros(mut s, 20)
     }
-    s.into_vec()
+    s
 }
 
 /// An x64 COFF object holding only a symbol table and its strings. A class-105 symbol gets the
 /// record that makes it an alias.
 priv fn ar_coff(symbols: Vec<ArSym>) -> Vec<u8> {
-    let names = ByteSink.new()
-    let table = ByteSink.new()
+    let names: Vec<u8> = []
+    let table: Vec<u8> = []
     let count: u32 = 0
     for sym in symbols {
         if sym.name.len() <= 8 {
             push_text(mut table, sym.name)
-            table.zeros(8 - sym.name.len())
+            push_zeros(mut table, 8 - sym.name.len())
         } else {
             table.push_u32_le(0)
             table.push_u32_le((names.len() + 4).to_u32())
             push_text(mut names, sym.name)
-            names.push_u8(0)
+            names.push(0)
         }
         table.push_u32_le(0)
         table.push_u16_le(sym.section)
         table.push_u16_le(0)
-        table.push_u8(sym.class)
+        table.push(sym.class)
         count += 1
         if sym.class == 105 {
-            table.push_u8(1)
+            table.push(1)
             table.push_u32_le(0)
             table.push_u32_le(3)
-            table.zeros(10)
+            push_zeros(mut table, 10)
             count += 1
         } else {
-            table.push_u8(0)
+            table.push(0)
         }
     }
-    let s = ByteSink.new()
+    let s: Vec<u8> = []
     s.push_u16_le(0x8664)
-    s.zeros(6)
+    push_zeros(mut s, 6)
     s.push_u32_le(20)
     s.push_u32_le(count)
-    s.zeros(4)
-    s.push_bytes(table.view())
+    push_zeros(mut s, 4)
+    s.push_bytes(table.view_of())
     s.push_u32_le((names.len() + 4).to_u32())
-    s.push_bytes(names.view())
-    s.into_vec()
+    s.push_bytes(names.view_of())
+    s
 }
 
 /// The refusal `members` earn, or `None` when they make an archive.

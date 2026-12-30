@@ -1164,3 +1164,153 @@ test "flow hot helpers allocate nothing across clamped, interior, and pulse path
     let p = Pulse.cross(a, 1.0, 2.0)?
     assert exercise_flow_helpers(r, p)
 }
+
+test "spring: critical and underdamped segments keep small initial velocities at large offsets" {
+    let bounces: [f32; 6] = [0.0, 0.000_05, 0.000_5, 0.15, 0.5, 0.7]
+    let spans: [[f32; 2]; 2] = [[1_000_000.0, 0.0], [1_000_100.0, 100.0]]
+    let neg_zero: f32 = std.f32.from_bits(0x8000_0000)
+    let speeds: [f32; 4] = [0.125, -0.125, 0.0, neg_zero]
+    let dt: f32 = 1.0e-12
+    for bi in 0..6 {
+        let s = Spring { duration: 0.5, bounce: bounces[bi] }
+        let w: f64 = omega(s).to_f64()
+        for si in 0..2 {
+            let x0: f32 = spans[si][0]
+            let target: f32 = spans[si][1]
+            let a: f64 = (x0 - target).to_f64()
+            for vi in 0..4 {
+                let v0: f32 = speeds[vi]
+                let seg = segment(s, x0, v0, target)
+                match seg.form {
+                    .Critical { v_const, .. } => {
+                        assert bi < 2
+                        assert v_const.to_bits() == v0.to_bits()
+                    },
+                    .Under { v_cos, .. } => {
+                        assert bi >= 2
+                        assert v_cos.to_bits() == v0.to_bits()
+                    },
+                    .Rest | .Over | .Eased { .. } => { assert false },
+                }
+                let want: f32 = (v0.to_f64() - w * w * a * dt.to_f64()).to_f32()
+                assert (pose(seg, dt).v - want).abs() < 1.0e-6
+            }
+        }
+    }
+}
+
+test "ease: power-out curves keep positive progress near zero and stay monotonic near one" {
+    let sub1 = std.f32.from_bits(1)
+    let half_ulp = std.f32.from_bits(0x3300_0000) // 2^-25
+    let near_one: [f32; 5] = [
+        0.9,
+        0.99,
+        std.f32.from_bits(0x3f7f_f000),
+        std.f32.from_bits(0x3f7f_f001),
+        std.f32.from_bits(0x3f7f_ffff),
+    ]
+    let cases: [(Ease, u32, f32); 4] = [
+        (.QuadOut, 2, 2.0),
+        (.CubicOut, 3, 3.0),
+        (.QuartOut, 4, 4.0),
+        (.QuintOut, 5, 5.0),
+    ]
+    for (curve, sub_bits, slope) in cases {
+        assert ease_at(curve, sub1) == std.f32.from_bits(sub_bits)
+        let at_half = ease_at(curve, half_ulp)
+        assert at_half > 0.0
+        assert (slope * half_ulp - at_half).abs() <= 2.0e-14
+        assert ease_at(curve, 1.0e-10) == slope * 1.0e-10
+        // Guard the factored f64 path against overshoot or dips as u approaches 1.0.
+        let prev: f32 = 0.0
+        for u in near_one {
+            let cur = ease_at(curve, u)
+            assert cur >= prev
+            assert cur <= 1.0
+            prev = cur
+        }
+        assert prev == 1.0
+    }
+    // At u = 1e-5, `1 - (1 - u)^2` in f32 drifted by ~2.7e-8; factored f64 stays exact in f32.
+    assert (ease_at(.QuadOut, 1.0e-5) - 1.99999e-5).abs() < 1.0e-10
+}
+
+test "ease: Bezier preserves the endpoint term for large opposite control values" {
+    let ys: [f32; 4] = [1.0e16, 1.0e20, std.f32.MAX, -std.f32.MAX]
+    let mids: [(f32, f32, f32); 7] = [
+        (0.0, 1.0, 0.5),
+        (0.25, 0.75, 0.5),
+        (0.5, 0.5, 0.5),
+        (1.0, 0.0, 0.5),
+        (0.75, 1.0, 0.78125),
+        (0.0, 0.0, 0.125),
+        (0.25, 0.5, 0.40625),
+    ]
+    for y in ys {
+        for (x1, x2, u) in mids {
+            assert ease_at(.Bezier { x1, y1: y, x2, y2: -y }, u) == 0.125
+        }
+    }
+    // Exact midpoint hits t = 0.5 even when Newton alone stops 1 ULP short.
+    let y51 = std.f32.from_bits(0x5900_0000) // 2^51
+    assert ease_at(.Bezier { x1: 0.77734375, y1: y51, x2: 0.0, y2: -y51 }, 0.41650390625) == 0.125
+    // Factored Bernstein keeps `t^3` at exact cancelling roots without a midpoint override.
+    assert bezier_coord(0.5, 1.0e25, -1.0e25) == 0.125
+    assert ease_at(.Bezier { x1: 1.0e-35, y1: 1.0e25, x2: 1.0, y2: -1.0e25 }, 0.5) == 0.125
+    let y60 = std.f32.from_bits(0x5d80_0000) // 2^60
+    assert ease_at(.Bezier { x1: 0.0, y1: y60, x2: 1.0, y2: -3.0 * y60 }, 0.15625) == 0.015625
+    assert ease_at(.Bezier { x1: 0.0, y1: -3.0 * y60, x2: 1.0, y2: y60 }, 0.84375) == 0.421875
+    // Sub-ULP handles that round away in f64 addition must not count as exact midpoints.
+    assert !bezier_is_midpoint(0.41650390625, 0.77734375, std.f32.from_bits(0x2464_0000).to_f64())
+    assert !bezier_is_midpoint(0.5, 1.0e-35, 1.0)
+}
+
+test "spring: critically damped pose stays anchored at x0 for small t and huge targets" {
+    let s = Spring { duration: 1.0, bounce: 0.0 }
+    let w: f32 = omega(s)
+    // Exact repro plus t <= 0, NaN, subnormal t, and extreme span where x0 drops out of f64 diff too.
+    assert sample(s, 1.0, 0.0, 1.0e8, 0.0).x == 1.0
+    assert sample(s, 1.0, 0.0, 1.0e8, std.f32.NAN).x == 1.0
+    assert sample(s, 1.0, 0.0, 1.0e8, std.f32.from_bits(1)).x == 1.0
+    assert sample(s, 1.0, 0.0, 1.0e8, 1.0e-10).x == 1.0
+    assert sample(s, 1.0, 0.0, 1.0e30, 1.0e-20).x == 1.0
+
+    // Monotonic from rest toward both positive and negative huge targets across small and large u.
+    let pairs: [(f32, f32); 4] = [(1.0, 1.0e8), (-1.0, -1.0e8), (1.0, -1.0e8), (-1.0, 1.0e8)]
+    let times: [f32; 8] = [0.0, 1.0e-10, 1.0e-7, 1.0e-5, 1.0e-3, 1.0e-2, 0.1, 0.2]
+    for (x0, target) in pairs {
+        let seg = segment(s, x0, 0.0, target)
+        let prev: f32 = x0
+        for t in times {
+            let x: f32 = pose(seg, t).x
+            assert if target > x0 { x >= prev && x <= target } else { x <= prev && x >= target }
+            prev = x
+        }
+    }
+
+    // Non-zero initial velocity (toward and away from target) at small t.
+    let dt: f32 = 1.0e-6
+    let u_dt: f64 = w.to_f64() * dt.to_f64()
+    let step_dt: f64 = (1.0e8 - 1.0) * 0.5 * u_dt * u_dt
+    assert (sample(s, 1.0, 1000.0, 1.0e8, dt).x - (1.0 + step_dt + 1.0e-3).to_f32()).abs() < 1.0e-5
+    assert (sample(s, 1.0, -1.0e4, 1.0e8, dt).x - (1.0 + step_dt - 1.0e-2).to_f32()).abs() < 1.0e-5
+
+    // Continuity across the u = 1e-2 Taylor cutoff and the u = 1.0 small-u cutoff.
+    let seg = segment(s, 1.0, 0.0, 1.0e8)
+    let t_tay: f32 = 1.0e-2 / w
+    let x_tay_lo: f32 = pose(seg, std.f32.from_bits(t_tay.to_bits() - 1)).x
+    let x_tay_hi: f32 = pose(seg, std.f32.from_bits(t_tay.to_bits() + 1)).x
+    assert x_tay_hi >= x_tay_lo && (x_tay_hi - x_tay_lo) < 0.01
+    let t_one: f32 = 1.0 / w
+    let x_one_lo: f32 = pose(seg, std.f32.from_bits(t_one.to_bits() - 1)).x
+    let x_one_hi: f32 = pose(seg, std.f32.from_bits(t_one.to_bits() + 1)).x
+    assert (x_one_hi - x_one_lo).abs() < 32.0
+
+    // Overflowing f32 position falls back to (target, 0.0); custom/NaN hand-built segments keep x_const/x_lin.
+    let ovf = sample(Spring { duration: TAU, bounce: 0.0 }, 3.0e38, 3.0e38, 3.0e38, 0.5)
+    assert ovf.x == 3.0e38 && ovf.v == 0.0
+    let custom = Segment { target: 10.0, x0: 1.0, v0: 0.0, form: Form.Critical { decay: 1.0, x_const: -2.0, x_lin: 0.0, v_const: 0.0, v_lin: 0.0 } }
+    assert (pose(custom, 0.1).x - (10.0 - 2.0 * (-0.1f32).exp())).abs() < 1.0e-6
+    let nan_x0 = Segment { target: 10.0, x0: std.f32.NAN, v0: 0.0, form: Form.Critical { decay: 1.0, x_const: -2.0, x_lin: 0.0, v_const: 0.0, v_lin: 0.0 } }
+    assert (pose(nan_x0, 0.1).x - (10.0 - 2.0 * (-0.1f32).exp())).abs() < 1.0e-6
+}

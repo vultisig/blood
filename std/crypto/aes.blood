@@ -1,7 +1,7 @@
 /// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
 /// APIs will change.
 ///
-/// FIPS 197 AES-128 and AES-256 encryption in constant-time bit planes (package-internal core
+/// FIPS 197 AES-128 and AES-256 encryption in constant-time bit planes ([[AesBlockKey]], and the core
 /// backing `aes_gcm.blood`).
 ///
 /// Pure Blood, zero heap allocations. Each byte lane holds one bit from eight independent blocks,
@@ -363,4 +363,50 @@ priv fn aes_encrypt(keys: [u8; 3840], rounds: u64, mut batch: [u8; 256]) require
     std.simd.u8x32.store(q[6], mut batch, 192)
     std.simd.u8x32.store(q[7], mut batch, 224)
     aes_wipe_planes(mut q)
+}
+
+/// An AES-128 or AES-256 key that encrypts one block at a time (FIPS 197 §5.1), as QUIC's header
+/// protection (RFC 9001 §5.4.3) needs it. One block is no cipher for messages: use [[AesGcmKey]].
+///
+/// Runs on the target's AES instructions where it has them, else in the bit planes of this file;
+/// neither looks anything up by the key or the block. Not `Copy`; call [[AesBlockKey.wipe]] when done.
+pub struct AesBlockKey {
+    priv rk: [u8; 240]
+    priv rounds: u8
+}
+
+/// Expands a 16-byte (AES-128) or 32-byte (AES-256) `key`. Fails [[AeadError.InvalidKeyLength]]
+/// for any other length.
+pub fn AesBlockKey.new(key: [u8]) -> AesBlockKey fails { AeadError } {
+    if key.len != AES128_KEY_LEN && key.len != AES256_KEY_LEN { fail AeadError.InvalidKeyLength }
+    let k = AesBlockKey { rk: [0u8; 240], rounds: 0u8 }
+    k.rounds = aes_expand_rk(key, mut k.rk).to_u8()
+    k
+}
+
+/// `block`, encrypted. Traps on a wiped key.
+pub fn AesBlockKey.encrypt(k: AesBlockKey, block: [u8; 16]) -> [u8; 16] requires k.rounds == 10u8 || k.rounds == 14u8 {
+    let rounds = k.rounds.to_u64()
+    let out: [u8; 16] = [0; 16]
+    let zero: [u8; 16] = [0; 16]
+    // The first block of the counter stream that begins at `block`, over zeros, is its encryption.
+    if !gcm_hw_ctr(mut out, k.rk[0..16 * (rounds + 1)], block, zero) { aes_block_planes(k.rk, rounds, block, mut out) }
+    out
+}
+
+priv fn aes_block_planes(rk: [u8; 240], rounds: u64, block: [u8; 16], mut out: [u8; 16]) requires rounds == 10 || rounds == 14 {
+    let planes: [u8; 3840] = [0; 3840]
+    aes_rk_to_planes(rk, rounds, mut planes)
+    let batch: [u8; 256] = [0; 256]
+    for i in 0..16 { batch[i] = block[i] }
+    aes_encrypt(planes, rounds, mut batch)
+    for i in 0..16 { out[i] = batch[i] }
+    std.mem.volatile_zero(mut batch)
+    std.mem.volatile_zero(mut planes)
+}
+
+/// Overwrites the round keys in place with `std.mem.volatile_zero` and marks `k` as wiped.
+pub fn AesBlockKey.wipe(mut k: AesBlockKey) {
+    std.mem.volatile_zero(mut k.rk)
+    k.rounds = 0u8
 }

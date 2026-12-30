@@ -1,6 +1,6 @@
 /// A question of the system's own kind: a title, a line below it, a few buttons, perhaps a field.
 ///
-/// Give the same [[ui.Alert]] to `ui.app.Shell.alert` and to `View.alert`, for as long as the question is
+/// Give the same [[ui.AppAlert]] to `ui.app.Shell.alert` and to `View.alert`, for as long as the question is
 /// open. Where the desktop has such alerts (macOS) it shows one on the window, and `View.alert` draws
 /// nothing; anywhere else, in a scene without a window too, `View.alert` draws the question in the window.
 /// Either way a button sends its message, and the app then stops declaring the alert.
@@ -27,13 +27,13 @@ pub struct AlertField { pub label: str, pub value: str = "" }
 
 /// Another title, text, label, or other buttons make it another question: it replaces the one shown.
 /// Whether a button is enabled may change while it is open.
-pub struct Alert<Msg> { pub title: str, pub text: str = "", pub buttons: Vec<ui.AlertButton<Msg>>, pub field: Option<ui.AlertField> = Option<ui.AlertField>.None }
+pub struct AppAlert<Msg> { pub title: str, pub text: str = "", pub buttons: Vec<ui.AlertButton<Msg>>, pub field: Option<ui.AlertField> = Option<ui.AlertField>.None }
 
 priv const ALERT_WIDTH: f32 = 260.0
 
 /// The stand-in for the system's alert, in its measures. Declare it last in the page. `typed` gets the
 /// field's text as it changes.
-pub fn View.alert<Msg: std.Clone>(mut v: ui.View<Msg>, move a: ui.Alert<Msg>, theme: ui.tokens.Theme, typed: |move str| -> Msg) {
+pub fn View.alert<Msg: std.Clone>(mut v: ui.View<Msg>, move a: ui.AppAlert<Msg>, theme: ui.tokens.Theme, typed: |move str| -> Msg) {
     if v.host_alerts { return }
     let t = if theme is .Dark { ui.Theme.dark() } else { ui.Theme.light() }
     let red = if theme is .Dark { ui.Color.srgb(255u8, 105u8, 97u8, 1.0) } else { ui.Color.srgb(196u8, 32u8, 24u8, 1.0) }
@@ -61,7 +61,7 @@ pub fn View.alert<Msg: std.Clone>(mut v: ui.View<Msg>, move a: ui.Alert<Msg>, th
     }
 }
 
-priv fn alert_buttons<Msg: std.Clone>(mut v: ui.View<Msg>, a: ui.Alert<Msg>, t: ui.Theme, red: ui.Color, cancel_first: bool) {
+priv fn alert_buttons<Msg: std.Clone>(mut v: ui.View<Msg>, a: ui.AppAlert<Msg>, t: ui.Theme, red: ui.Color, cancel_first: bool) {
     for pass in 0u64..2u64 {
         for i in 0u64..a.buttons.len() {
             let b = a.buttons[i]

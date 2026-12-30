@@ -375,8 +375,8 @@ test "typing: selecting with the mouse gets one frame a refresh, in a plain and 
                 let g = drag(kept, false, secret)
                 assert g.frames >= 59u64 && g.frames <= 63u64 && g.blocked_ns == 0u64
                 assert g.stale_ns <= 3_000_000u64 && g.first_ns <= 3u64 * TURN_NS
-                // It ends where the pointer is: six letters, or six dots.
-                assert g.selected == (if secret { 6u64 * ui.SECRET_DOT_LEN } else { 6u64 })
+                // It ends where the pointer is: 36 points in a field scrolled to its end, five letters or dots.
+                assert g.selected == (if secret { 5u64 * ui.SECRET_DOT_LEN } else { 5u64 })
             }
         }
     }

@@ -119,14 +119,14 @@ pub fn coff_archive_symbols(bytes: [u8]) -> Option<Vec<str>> {
 }
 
 /// `text` left-aligned in `width` columns.
-priv fn put_column(mut s: ByteSink, text: str, width: u64) {
+priv fn put_column(mut s: Vec<u8>, text: str, width: u64) {
     s.push_bytes(text)
-    for _ in text.len()..width { s.push_u8(' ') }
+    for _ in text.len()..width { s.push(' ') }
 }
 
 /// One member header. The two tables carry mode 0 and members 644, as `llvm-ar D` writes them; the
 /// name table leaves every field but its size blank.
-priv fn put_ar_header(mut s: ByteSink, name: str, size: u64) {
+priv fn put_ar_header(mut s: Vec<u8>, name: str, size: u64) {
     let blank = name == "//"
     put_column(mut s, name, 16)
     put_column(mut s, if blank { "" } else { "0" }, 12)
@@ -147,7 +147,7 @@ pub fn write_ar(members: Vec<ArInput>, format: ArFormat) -> Vec<u8> fails { ArWr
     if coff && members.len() > 0xFFFF { fail .TooManyMembers { count: members.len() } }
 
     // Names over 15 bytes go to the name table, and the header points there.
-    let long = ByteSink.new()
+    let long: Vec<u8> = []
     let shown: Vec<str> = []
     // Each symbol and the member that defines it.
     let symbols: Vec<str> = []
@@ -176,7 +176,7 @@ pub fn write_ar(members: Vec<ArInput>, format: ArFormat) -> Vec<u8> fails { ArWr
             owners.push(m)
         }
     }
-    if long.len() % 2 != 0 { long.push_u8('\n') }
+    if long.len() % 2 != 0 { long.push('\n') }
 
     // Sizes first: the symbol tables hold the offsets of members written after them. The byte that
     // makes a symbol table even is part of a GNU one and comes after a COFF one.
@@ -194,13 +194,13 @@ pub fn write_ar(members: Vec<ArInput>, format: ArFormat) -> Vec<u8> fails { ArWr
     }
     if at > AR_OFFSET_LIMIT { fail .TooLarge }
 
-    let s = ByteSink.with_capacity(at)
+    let s: Vec<u8> = Vec.with_capacity(at)
     s.push_bytes("!<arch>\n")
     put_ar_header(mut s, "/", table)
     s.push_u32_be(count.to_u32())
     for m in owners { s.push_u32_be(offsets[m].to_u32()) }
-    for symbol in symbols { s.push_bytes(symbol); s.push_u8(0) }
-    if s.len() % 2 != 0 { s.push_u8(if coff { '\n' } else { 0 }) }
+    for symbol in symbols { s.push_bytes(symbol); s.push(0) }
+    if s.len() % 2 != 0 { s.push(if coff { '\n' } else { 0 }) }
     if coff {
         put_ar_header(mut s, "/", sorted_table)
         s.push_u32_le(members.len().to_u32())
@@ -208,17 +208,17 @@ pub fn write_ar(members: Vec<ArInput>, format: ArFormat) -> Vec<u8> fails { ArWr
         s.push_u32_le(count.to_u32())
         symbols.sort()
         for symbol in symbols { s.push_u16_le(((first.get(symbol) ?? 0) + 1).to_u16()) }
-        for symbol in symbols { s.push_bytes(symbol); s.push_u8(0) }
-        if s.len() % 2 != 0 { s.push_u8('\n') }
+        for symbol in symbols { s.push_bytes(symbol); s.push(0) }
+        if s.len() % 2 != 0 { s.push('\n') }
     }
     if long.len() != 0 {
         put_ar_header(mut s, "//", long.len())
-        s.push_bytes(long.view())
+        s.push_bytes(long.view_of())
     }
     for m in 0..members.len() {
         put_ar_header(mut s, shown[m], members[m].data.len())
         s.push_bytes(members[m].data.view_of())
-        if s.len() % 2 != 0 { s.push_u8('\n') }
+        if s.len() % 2 != 0 { s.push('\n') }
     }
-    s.into_vec()
+    s
 }

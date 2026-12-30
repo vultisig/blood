@@ -6,6 +6,11 @@ enum Msg { Sheet, Alert, Close, CloseFor(ui.Id), Drop, Page, Edit, None }
 
 struct App { sheet: bool = false, alert: bool = false, page: bool = false }
 
+fn commit_sink<M>(mut w: ui.Scene<M>, move sink: ui.Cmds<M>) {
+    ui.dispatch_enqueue(mut w, move sink)
+    ui.start_refresh_draft(mut w)
+}
+
 fn shade(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
     let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.3)) })
     let box = v.style(ui.Style { overlay: true, blocks_input: true })
@@ -170,7 +175,7 @@ fn Rig.held(mut r: Rig, k: ui.KeyIn, repeat: bool) {
             .On { msg } => {
                 let sink = ui.dispatch_prepare(mut r.w)
                 let back = on(mut r.app, move msg, move sink)
-                ui.dispatch_commit(mut r.w, move back)
+                commit_sink(mut r.w, move back)
                 pump = .Draw
             }
         }
@@ -419,7 +424,7 @@ fn hold(mut w: ui.Scene<Do2>, mut s: Keys, mut sh: ui.FakeShell, key: ui.KeyIn, 
                 .On { msg } => {
                     let sink = ui.dispatch_prepare(mut w)
                     let back = on_keys(mut s, move msg, move sink)
-                    ui.dispatch_commit(mut w, move back)
+                    commit_sink(mut w, move back)
                     pump = .Draw
                 }
             }
@@ -505,7 +510,7 @@ test "Return held since it opened a sheet does not press the sheet's own Done, a
                     .On { msg } => {
                         let sink = ui.dispatch_prepare(mut w)
                         let back = on_held(mut s, move msg, move sink)
-                        ui.dispatch_commit(mut w, move back)
+                        commit_sink(mut w, move back)
                         pump = .Draw
                     }
                 }

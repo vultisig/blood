@@ -240,9 +240,9 @@ pub fn Shell.item_with<WinId, Msg>(mut sh: ui.app.Shell<WinId, Msg>, title: str,
 }
 
 /// Shows `alert` as the desktop's own, on the most recently declared window, for as long as it is declared:
-/// give the same one to `View.alert` for desktops without. See [[ui.Alert]]. The window behind takes no
+/// give the same one to `View.alert` for desktops without. See [[ui.AppAlert]]. The window behind takes no
 /// clicks or keys meanwhile. One at a time: a second in the same turn takes the first one's place.
-pub fn Shell.alert<WinId, Msg: std.Clone>(mut sh: ui.app.Shell<WinId, Msg>, alert: ui.Alert<Msg>) {
+pub fn Shell.alert<WinId, Msg: std.Clone>(mut sh: ui.app.Shell<WinId, Msg>, alert: ui.AppAlert<Msg>) {
     if probing(sh) || alert.buttons.is_empty() || alert.buttons.len() > ui.engine.SYS_MAX_ALERT_BUTTONS || alert.title.is_empty() { return }
     let .Some(ix) = sh.last_win else { return }
     sh.system.alert.on = true
@@ -390,7 +390,7 @@ priv fn send_menu(host: u64, key: u64, on: bool, body: Vec<u8>, mut last: Vec<u8
         let _ = ui.WindowHost.system_set(host, key, out.view_of())
         return false
     }
-    if !last.is_empty() && bytes_eq(last.view_of(), body.view_of()) { return false }
+    if !last.is_empty() && std.bytes.eq(last.view_of(), body.view_of()) { return false }
     rev = if rev == 4294967295u32 { 1u32 } else { rev + 1u32 }
     mine = rev
     copy_bytes(body.view_of(), mut last)
@@ -563,7 +563,7 @@ priv fn reconcile_alert<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.
         return
     }
     let host = host_of(r, r.sh.system.alert.win)
-    let same = host == r.system.alert_host && !r.system.alert.is_empty() && bytes_eq(r.system.alert.view_of(), r.sh.system.alert.about.view_of())
+    let same = host == r.system.alert_host && !r.system.alert.is_empty() && std.bytes.eq(r.system.alert.view_of(), r.sh.system.alert.about.view_of())
     if same && r.system.alert_done { return }
     r.system.alert_msgs.clear()
     for at in r.sh.system.alert.msgs { r.system.alert_msgs.push(r.sh.msgs[at].clone()) }
@@ -591,13 +591,13 @@ priv fn queue_popup_closed<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
     let closed = vec_pop_opt(mut r.system.popup_msgs)
     r.system.popup_msgs.clear()
     if move closed is .Some(msg) {
-        r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .None, msg: move msg })
+        r.pending_shell.push_back(PendingShell<Msg>.Msg { seq: 0u64, commit: .None, msg: move msg })
     }
 }
 
 priv fn reconcile_drag<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost } {
     if r.sh.system.drag.is_empty() { r.system.drag.clear(); return }
-    if bytes_eq(r.system.drag.view_of(), r.sh.system.drag.view_of()) { return }
+    if std.bytes.eq(r.system.drag.view_of(), r.sh.system.drag.view_of()) { return }
     copy_bytes(r.sh.system.drag.view_of(), mut r.system.drag)
     let host = match find_live(r, r.sh.items[r.sh.system.drag_win].id) { .Some(ix) => r.live[ix].sh.host_handle(), .None => 0u64 }
     if ui.WindowHost.system_set(host, r.sh.system.drag_key, r.system.drag.view_of()) == 0u64 {
@@ -731,7 +731,7 @@ fn take_system<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, move got
                 .None
             }
             if move msg is .Some(m) {
-                r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .None, msg: move m })
+                r.pending_shell.push_back(PendingShell<Msg>.Msg { seq: 0u64, commit: .None, msg: move m })
             }
         }
         .PopupClosed { rev } => { if rev == r.system.popup_rev { queue_popup_closed(mut r) } }

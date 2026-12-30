@@ -429,8 +429,9 @@ priv enum DriveResult {
     /// `rejected_head` is true when a `HEAD` request asked for SSE: headers only go out, the
     /// connection closes, and the caller still gets a `Closed` notification for the stream id.
     /// `pause_reads` is true when `rx[at..]` holds what the client pipelined behind a request a
-    /// worker still runs, so those bytes must be kept until its reply.
-    StartSse { config: SseConfig, rejected_head: bool, pause_reads: bool = false },
+    /// worker still runs, so those bytes must be kept until its reply. `peer_read` lets a deferred
+    /// worker slot stay open across a clean peer write-side EOF until its response finishes.
+    StartSse { config: SseConfig, rejected_head: bool, pause_reads: bool = false, peer_read: PeerRead = .Open },
     UpgradeDetach,
 }
 
@@ -832,6 +833,7 @@ priv fn wire_chunked_end(src: [u8], empty: bool) -> bool {
     }
     if empty && decoded != 0 { return false }
     // Trailer lines, then the blank line that must end exactly at the body's last byte.
+    let trailer_start: u64 = at
     loop {
         if at + 1 < src.len() && src[at] == '\r' && src[at + 1] == '\n' {
             at += 2
@@ -839,8 +841,10 @@ priv fn wire_chunked_end(src: [u8], empty: bool) -> bool {
         }
         let line_end: u64 = line_end_of(src, at, src.len())
         if line_end == src.len() { return false }
+        if line_end - trailer_start > CHUNK_TRAILER_MAX - 2 { return false }
         let colon: u64 = token_end(src, at, line_end)
         if colon == at || colon >= line_end || src[colon] != ':' { return false }
+        if is_forbidden_trailer(src[at..colon]) { return false }
         if field_value_end(src, colon + 1, line_end) != line_end { return false }
         at = line_end + 2
     }

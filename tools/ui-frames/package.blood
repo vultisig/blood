@@ -1,0 +1,16 @@
+/// `ui.frames.main` times the toolkit's frames. Not a member of the workspace: it depends on `ui.app`,
+/// and `ui.app` may hold a `main` that opens a window only while no package of the workspace does.
+/// `run.sh` gives it a workspace of its own: `./run.sh build ui.frames.main --release -o "$PWD/ui-frames"`,
+/// `./run.sh test ui.frames_scene_tests`.
+Package {
+    name: "ui.frames"
+    entry: "ui.frames.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "motion" },
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.app", allow_ffi: true },
+        Dep { name: "ui.tokens" },
+    ]
+}

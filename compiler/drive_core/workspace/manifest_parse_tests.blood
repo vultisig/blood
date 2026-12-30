@@ -105,7 +105,7 @@ test "workspace default accepts declared and wildcard-covered members and reject
     let dot = pkg_workspace_decode("Workspace { members: [\"pkg/http\", \".\"], default: [\".\"] }\n")?
     assert dot.default == ["."]
 
-    let multi = pkg_workspace_decode("Workspace { members: [\"core\", \"cli\", \"tools\"], default: [\"core\", \"cli\"], grants: [Grant { via: [\"http\", \"tls\"], allow_ffi: true }] }\n")?
+    let multi = pkg_workspace_decode("Workspace { members: [\"core\", \"cli\", \"tools\"], default: [\"core\", \"cli\"], grants: [Grant { via: [\"http\", \"tls\"], source: .Blood, allow_ffi: true }] }\n")?
     assert multi.default == ["core", "cli"] && multi.grants.len() == 1
 
     let folded = pkg_workspace_decode("Workspace { members: [\"app\"], default: [\"./app\"] }\n")?
@@ -207,15 +207,47 @@ test "workspace discovery rejects default member absent from expanded wildcard" 
         std.sys.Fs.make_dir_all("$rwild/real")?
         std.sys.Fs.write("$rwild/real/package.blood", std.bytes.of_str("Package { name: \"real\" }\n"))?
         std.sys.Fs.write("$rwild/real/main.blood", std.bytes.of_str("namespace real\npub fn main() {}\n"))?
-        for root_wild in ["./*", "./*/", "././*", "*"] {
-            std.sys.Fs.write("$rwild/workspace.blood", std.bytes.of_str("Workspace { members: [\"./*\"], default: [\"$root_wild\"] }\n"))?
-            let ok_rw = pkg_discover(mut disk, rwild)?
-            assert ok_rw.member_dirs == ["real"]
-            provide { SystemManifestWorkspaceReader } {
-                let snap_rw = manifest_workspace_snapshot_with(rwild, "", Option.None)?
-                assert snap_rw.found.len() == 1
+        std.sys.Fs.make_dir_all("$rwild/real/nested")?
+        let nested_pkg = std.bytes.of_str("Package { name: \"nested\" }\n")
+        std.sys.Fs.write("$rwild/real/nested/package.blood", nested_pkg)?
+        std.sys.Fs.make_dir_all("$rwild/.hidden")?
+        let hidden_pkg = std.bytes.of_str("Package { name: \"hidden\" }\n")
+        std.sys.Fs.write("$rwild/.hidden/package.blood", hidden_pkg)?
+        for mw in ["./*", "*"] {
+            for rw in ["./*", "./*/", "././*", "*", "real"] {
+                let ws_text = "Workspace { members: [\"$mw\"], default: [\"$rw\"] }\n"
+                std.sys.Fs.write("$rwild/workspace.blood", std.bytes.of_str(ws_text))?
+                let ok_rw = pkg_discover(mut disk, rwild)?
+                assert ok_rw.member_dirs == ["real"]
+                provide { SystemManifestWorkspaceReader } {
+                    let snap_rw = manifest_workspace_snapshot_with(rwild, "", Option.None)?
+                    assert snap_rw.found.len() == 1
+                    assert snap_rw.wildcard_member_dirs is .Some(dirs) && dirs == ["real"]
+                }
             }
         }
+        let dup_ws = "Workspace { members: [\"*\", \"./*\"] }\n"
+        std.sys.Fs.write("$rwild/workspace.blood", std.bytes.of_str(dup_ws))?
+        assert pkg_discover(mut disk, rwild)?.member_dirs == ["real"]
+        provide { SystemManifestWorkspaceReader } {
+            let snap_dup = manifest_workspace_snapshot_with(rwild, "", Option.None)?
+            assert snap_dup.found.len() == 1
+            assert snap_dup.wildcard_member_dirs is .Some(dirs) && dirs == ["real"]
+        }
+        assert pkg_workspace_member_covers(["*"], "real")
+        assert !pkg_workspace_member_covers(["*"], "real/nested")
+        assert !pkg_workspace_member_covers(["*"], ".hidden")
+        assert !pkg_workspace_member_covers(["*"], ".")
+        assert !pkg_workspace_member_covers(["*"], "")
+        let bad_nested = "Workspace { members: [\"*\"], default: [\"real/nested\"] }\n"
+        let nested_refused = try {
+            let _ = pkg_workspace_decode(bad_nested)?
+            false
+        } catch {
+            ManifestError.WrongShape { field, .. } => field == "default"
+            _ => ?
+        }
+        assert nested_refused
 
         std.sys.Fs.write("$root/workspace.blood", std.bytes.of_str("Workspace { members: [\"apps/*\"], default: [\"apps/missing\"] }\n"))?
         let refused = try {
@@ -492,7 +524,7 @@ test "manifest decoders accept leading UTF-8 BOM and keep line 1 and line 2 erro
 
 test "duplicate grants refusal explains keeping one merged Grant per target package" {
     let want = "'grants' names 'walk' twice: keep one Grant per target package (keyed by the last name in 'via'), merge caps, allow_ffi, and allow_callbacks, and root 'via' in 'deps' when used outside tests"
-    let ws = "Workspace { members: [\"a\", \"b\"], grants: [Grant { via: [\"git\", \"walk\"], caps: [.Env, .Fs], allow_ffi: true }, Grant { via: [\"watch\", \"walk\"], caps: [.Env, .Fs], allow_ffi: true }] }\n"
+    let ws = "Workspace { members: [\"a\", \"b\"], grants: [Grant { via: [\"git\", \"walk\"], source: .Git { url: \"https://example.test/walk\" }, caps: [.Env, .Fs], allow_ffi: true }, Grant { via: [\"watch\", \"walk\"], source: .Git { url: \"https://example.test/walk\" }, caps: [.Env, .Fs], allow_ffi: true }] }\n"
     let ws_msg = try {
         let _ = pkg_workspace_decode(ws)?
         ""
@@ -502,7 +534,7 @@ test "duplicate grants refusal explains keeping one merged Grant per target pack
     }
     assert ws_msg == want
 
-    let pkg = "Package { name: \"app\", grants: [Grant { via: [\"git\", \"walk\"], allow_ffi: true }, Grant { via: [\"watch\", \"walk\"], caps: [.Fs] }] }\n"
+    let pkg = "Package { name: \"app\", grants: [Grant { via: [\"git\", \"walk\"], source: .Git { url: \"https://example.test/walk\" }, allow_ffi: true }, Grant { via: [\"watch\", \"walk\"], source: .Git { url: \"https://example.test/walk\" }, caps: [.Fs] }] }\n"
     let pkg_msg = try {
         let _ = pkg_decode(pkg)?
         ""
@@ -574,4 +606,112 @@ test "workspace relative-path checks match segment rules with zero heap allocati
     assert pkg_home_of(empty_found, long_clean) is .None
     assert probe_add_walk_dir(mut walk, long_dir) && walk.len() == 4
     assert std.perf.heap_allocs() == before
+}
+
+test "non-constructor manifest entries name the field, expected tag, and span" {
+    for (field, item, want_msg) in [
+        ("deps", "\"regex\"", "1:31: 'deps' wants Dep { .. }"),
+        ("deps", "123", "1:31: 'deps' wants Dep { .. }"),
+        ("test_deps", "\"regex\"", "1:36: 'test_deps' wants Dep { .. }"),
+        ("grants", "\"walk\"", "1:33: 'grants' wants Grant { .. }"),
+    ] {
+        let src = "Package { name: \"app\", ${field}: [${item}] }\n"
+        let msg = try {
+            let _ = pkg_decode(src)?
+            ""
+        } catch {
+            ManifestError.WrongShape { at, field: f, want } =>
+                pkg_error_at(src, .WrongShape { at, field: f, want })
+            _ => ?
+        }
+        assert msg == want_msg
+    }
+    let root_bad = try { let _ = pkg_decode("\"nope\"\n")?; false } catch {
+        ManifestError.ExpectedTag { want, .. } => want == "Package"
+        _ => ?
+    }
+    assert root_bad
+    let wrong_tag = try {
+        let _ = pkg_decode("Package { name: \"app\", deps: [Other {}] }\n")?
+        false
+    } catch {
+        ManifestError.ExpectedTag { want, .. } => want == "Dep"
+        _ => ?
+    }
+    assert wrong_tag
+    let inner_src = "Package { name: \"app\", deps: [Dep { name: \"a\", source: \"bad\" }] }\n"
+    let bad_inner = try { let _ = pkg_decode(inner_src)?; false } catch {
+        ManifestError.WrongShape { field, .. } => field == "source"
+        _ => ?
+    }
+    assert bad_inner
+}
+
+test "Grant.source parses Blood and Git origins and rejects missing or invalid forms" {
+    let missing = try {
+        let _ = pkg_decode("Package { name: \"app\", grants: [Grant { via: [\"http\", \"tls\"], allow_ffi: true }] }\n")?
+        false
+    } catch {
+        ManifestError.MissingField { tag, name, .. } => tag == "Grant" && name == "source"
+        _ => ?
+    }
+    assert missing
+
+    let b_short = pkg_decode("Package { name: \"app\", grants: [Grant { via: [\"http\", \"tls\"], source: .Blood, allow_ffi: true }] }\n")?
+    assert b_short.grants[0].source == GrantSource.Blood
+    let b_qual = pkg_decode("Package { name: \"app\", grants: [Grant { via: [\"http\", \"tls\"], source: GrantSource.Blood, allow_ffi: true }] }\n")?
+    assert b_qual.grants[0].source == GrantSource.Blood
+
+    let gh = pkg_decode("Package { name: \"app\", grants: [Grant { via: [\"http\", \"x\"], source: .Git { url: \"github:org/repo\" }, caps: [.Net] }] }\n")?
+    assert gh.grants[0].source == GrantSource.Git { url: "https://github.com/org/repo.git", path: "" }
+
+    let sub = pkg_decode("Package { name: \"app\", grants: [Grant { via: [\"http\", \"x\"], source: .Git { url: \"https://example.test/x\", path: \"pkg/x\" }, caps: [.Net] }] }\n")?
+    assert sub.grants[0].source == GrantSource.Git { url: "https://example.test/x", path: "pkg/x" }
+
+    for (src_expr, want_field) in [
+        (".Blood {}", "source"),
+        (".Git", "source"),
+        (".Git { url: \"\" }", "url"),
+        (".Git { url: \"github:org/repo@v1\" }", "url"),
+        (".Git { url: \"https://example.test/x\", path: \"../x\" }", "path"),
+    ] {
+        let text = "Package { name: \"app\", grants: [Grant { via: [\"http\", \"x\"], source: ${src_expr}, allow_ffi: true }] }\n"
+        let refused = try { let _ = pkg_decode(text)?; false } catch {
+            ManifestError.WrongShape { field, .. } => field == want_field
+            _ => ?
+        }
+        assert refused
+    }
+
+    let with_rev = "Package { name: \"app\", grants: [Grant { via: [\"http\", \"x\"], source: .Git { url: \"https://example.test/x\", rev: \"v1\" }, allow_ffi: true }] }\n"
+    let rev_refused = try { let _ = pkg_decode(with_rev)?; false } catch {
+        ManifestError.UnknownField { tag, name, .. } => tag == "GrantSource.Git" && name == "rev"
+        _ => ?
+    }
+    assert rev_refused
+}
+
+test "external manifest readers ignore legacy grants while root readers require source" {
+    provide { std.os.Libc } {
+        let d = mem_files()
+        let legacy_pkg = "Package { name: \"dep\", grants: [Grant { via: [\"a\", \"b\"], caps: [.Fs] }] }\n"
+        let legacy_ws = "Workspace { members: [\"pkg/*\"], grants: [Grant { via: [\"a\", \"b\"], allow_ffi: true }] }\n"
+        let bad_shape = "Package { name: \"dep\", grants: \"nope\" }\n"
+        let bad_field = "Package { name: \"dep\", unknown_key: 1 }\n"
+        disk_replace(mut d, "dep/package.blood", std.bytes.of_str(legacy_pkg))?
+        disk_replace(mut d, "dep/workspace.blood", std.bytes.of_str(legacy_ws))?
+        disk_replace(mut d, "bad/package.blood", std.bytes.of_str(bad_shape))?
+        disk_replace(mut d, "unk/package.blood", std.bytes.of_str(bad_field))?
+
+        assert (try pkg_read_package(mut d, "dep/package.blood")) is .Err(_)
+        assert (try pkg_read_workspace(mut d, "dep/workspace.blood")) is .Err(_)
+
+        let ext_pkg = pkg_read_external_package(mut d, "dep/package.blood")?
+        assert ext_pkg.name == "dep" && ext_pkg.grants.is_empty()
+        let ext_ws = pkg_read_external_workspace(mut d, "dep/workspace.blood")?
+        assert ext_ws.members == ["pkg/*"] && ext_ws.grants.is_empty()
+
+        assert (try pkg_read_external_package(mut d, "bad/package.blood")) is .Err(_)
+        assert (try pkg_read_external_package(mut d, "unk/package.blood")) is .Err(_)
+    }
 }

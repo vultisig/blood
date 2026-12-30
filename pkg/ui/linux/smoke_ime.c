@@ -59,7 +59,7 @@ int main(void) {
     assert(wayland_sync_ime_cursor(s, cursor));
     assert(enabled == 1 && rectangles == 2 && commits == 2 && left == 12);
     ti_done(s, s->ti, 2);
-    assert(s->ime_preedit_len == 6);
+    assert(s->ime_preedit.len == 6);
     ti_commit(s, s->ti, "仮名");
     ti_done(s, s->ti, 2);
     uint8_t word[8];
@@ -91,9 +91,9 @@ int main(void) {
     ti_leave(s, s->ti, (void *)&other);
     ti_preedit(s, s->ti, "한", 0, 3);
     ti_done(s, s->ti, 6);
-    assert(s->ime_preedit_len == 3);
+    assert(s->ime_preedit.len == 3);
     ti_leave(s, s->ti, s->wl_surf);
-    assert(!s->ime_preedit_len);
+    assert(!s->ime_preedit.len);
     // A field may become inactive while the compositor ignores requests.
     assert(wayland_sync_ime_cursor(s, (UiImeCursor){0}));
     assert(disabled == 2 && commits == 6);
