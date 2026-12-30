@@ -2050,6 +2050,7 @@ priv fn pop_next_send_at<Msg>(
 
 /// Internal to `pkg/ui`: gives the sink back with what a message from outside the tree asked for, and the next `Cmds.send` of it.
 fn queue_and_next<Msg>(mut w: ui.Scene<Msg>, floor: u64, move sink: ui.Cmds<Msg>) -> Option<Msg> {
+    sink.key_activation = false
     drain_sink(mut sink, mut w.cmd_pending)
     w.cmd_buf = move sink
     // What the message brings is drawn only after it: a focus waits for that frame.
