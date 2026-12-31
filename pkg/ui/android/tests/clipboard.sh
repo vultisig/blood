@@ -153,7 +153,8 @@ public class Clip {
         afresh(); copy("three", 60000); die(); AlarmManager.set = null; pass(300, false); is("three".equals(there()), "force stopped: nothing can");
         BloodClipboard.focused(c); is(there() == null, "but its next focus does");
         afresh(); copy("four", 60000); die(); pass(20, false); BloodClipboard.focused(c); is("four".equals(there()), "started again within the minute: it stays"); ClipboardManager.focus = false; pass(41, true); is(there() == null, "until the minute is over");
-        afresh(); copy("five", 60000); other("theirs"); BloodClipboard.focused(c); ClipboardManager.focus = false; pass(200, true); is("theirs".equals(there()), "somebody else's, once seen, stays");
+        afresh(); SystemClock.now = 90000000; copy("again", 60000); die(); SystemClock.now = 5000; BloodClipboard.focused(c); pass(61, true); is(there() == null, "the clock begun anew: no more than its minute");
+        afresh(); SystemClock.now = 1000; copy("five", 60000); other("theirs"); BloodClipboard.focused(c); ClipboardManager.focus = false; pass(200, true); is("theirs".equals(there()), "somebody else's, once seen, stays");
         afresh(); copy("six", 60000); other("theirs"); pass(200, true); is("theirs".equals(there()), "and where the app may look when the time is over");
         afresh(); copy("seven", 60000); pass(50, true); copy("eight", 60000); ClipboardManager.focus = false; pass(58, true); is("eight".equals(there()), "a second secret has its own minute"); pass(3, true); is(there() == null, "and no more");
         afresh(); copy("nine", 60000); copy("plain", 0); ClipboardManager.focus = false; pass(300, true); is("plain".equals(there()), "a plain text stays");

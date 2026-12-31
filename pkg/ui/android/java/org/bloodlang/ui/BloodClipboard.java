@@ -21,7 +21,7 @@ import java.util.UUID;
  *
  * A secret goes when its time is over by a timer here; by an alarm, which {@link ClipboardExpiry} hears, when the process is gone or frozen by then;
  * and else when the app has the focus again (after a force stop, which takes the alarm too). The alarm is inexact and needs no permission: for a
- * minute Android takes up to three quarters of a minute more. The clip has a random mark, and what is kept on the disk is that mark and the time,
+ * minute Android takes up to three quarters of a minute more, and while the phone dozes, for a second secret, up to nine minutes. The clip has a random mark, and what is kept on the disk is that mark and the time,
  * nothing of the text.
  *
  * Where the app may look, only a clip with the mark is cleared. In the background it may not (API 29), so what another app has put there since is
@@ -82,14 +82,16 @@ final class BloodClipboard {
             if (mark == null) return;
             int there = whose(app, mark);
             if (there < 0) return;
-            long left = kept(app).getLong("due", 0) - SystemClock.elapsedRealtime();
+            // The time is counted from the phone's start: after another start it may lie far ahead.
+            long left = Math.min(kept(app).getLong("due", 0) - SystemClock.elapsedRealtime(), kept(app).getLong("ms", 0));
             if (there == 0 || left <= 0) clear(app);
             else if (!secretThere) { secretThere = true; after(app, ++last, left); }
         } catch (RuntimeException e) { }
     }
 
-    private static void outlive(Context app, String mark, long due) {
-        kept(app).edit().putString(MARK, mark).putLong("due", due).commit();
+    private static void outlive(Context app, String mark, long ms) {
+        long due = SystemClock.elapsedRealtime() + ms;
+        kept(app).edit().putString(MARK, mark).putLong("due", due).putLong("ms", ms).commit();
         app.getSystemService(AlarmManager.class).setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, due, alarm(app, mark));
     }
 
@@ -118,7 +120,7 @@ final class BloodClipboard {
                 told.putString(TOLD, mark);
                 clip.getDescription().setExtras(told);
                 // Before the clip: a process that ends right after it leaves nothing that nobody clears. Without it there is still the timer.
-                try { outlive(app, mark, SystemClock.elapsedRealtime() + ms); } catch (RuntimeException e) { }
+                try { outlive(app, mark, ms); } catch (RuntimeException e) { }
             }
             of(app).setPrimaryClip(clip);
             secretThere = ms > 0;
