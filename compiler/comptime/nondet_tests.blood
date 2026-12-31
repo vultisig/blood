@@ -183,6 +183,28 @@ test "const_nondet_fault walks indirect callees, closures, edges, unbaked consts
     assert const_nondet_fault(m_dup, [3]) is .Some((0, why)) && why.contains("BufPushWithinCap")
 }
 
+test "a cpu_has that asks a fact of the target is no runtime CPU probe" {
+    for (bits, refused) in [
+        (compiler.TARGET_FACT_X86_64, false),
+        (compiler.TARGET_FACT_AARCH64, false),
+        (compiler.TARGET_FACT_APPLE_APP, false),
+        (0u16, true),
+        (1u16, true),
+        (compiler.TARGET_FACT_X86_64 | 1u16, true),
+    ] {
+        let mask = nondet_inst(.Const { dst: 1, value: .Scalar { scalar: .U16, bits: bits.to_u64() } })
+        let ask = nondet_inst(.CpuHas { dst: 2, mask: 1 })
+        let ret = nondet_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 1 } })
+        let m = nondet_glue_mod()
+        m.functions.push(compiler.BirFunctionEntry { def: 0, function: nondet_fn(0, [mask, ask, ret], [0, 0, 0], 0, 0) })
+        if refused {
+            assert_derive_nondet_rejected(m, "op CpuHas: runtime CPU feature probe is not deterministic at comptime")
+        } else {
+            reject_derive_nondet(m)?
+        }
+    }
+}
+
 test "reject_derive_nondet rejects reachable CpuHas and BufPushWithinCap" {
     let cpu_op = nondet_inst(.CpuHas { dst: 0, mask: 0 })
     let push_op = nondet_inst(.BufPushWithinCap { dst: 0, enum_hash: 0, place: compiler.BirPlace { root: 0, projections: [] }, elem: 0 })
