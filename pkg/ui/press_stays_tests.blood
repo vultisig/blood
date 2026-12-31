@@ -1,0 +1,135 @@
+// A press belongs to the control it began on: also when a new layout moves that between down and up.
+namespace ui.press_stays_tests
+
+@derive(Eq, Show, Copy)
+enum Msg { Lock, Other, Sheet }
+
+/// `high`: what stands above the buttons; `on`, `there`, `sheet`: whether Lock is enabled, there, and under a sheet.
+struct Page { high: f32 = 0.0, on: bool = true, there: bool = true, says: str = "Lock", sheet: bool = false, heard: Vec<Msg> = [] }
+
+fn draw(s: Page, mut v: ui.View<Msg>) {
+    v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.high > 0.0 { v.col("busy", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: s.high } }) { mut _v => } }
+            if s.there { v.button_box("lock", s.says, .Fixed { pt: 100.0 }, .Fixed { pt: 40.0 }, ui.StyleId.none(), .Lock); if !s.on { v.describe(ui.DISABLED, "") } }
+            v.button_box("other", "Other", .Fixed { pt: 100.0 }, .Fixed { pt: 40.0 }, ui.StyleId.none(), .Other)
+        }
+        if s.sheet { shade(mut v) }
+    }
+}
+
+/// A sheet over the page, a little button of its own at its top.
+fn shade(mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.3)) })
+    v.stack("sheet", ui.Box { style: st, w: .Fill, h: .Fill }) { mut v => v.button_box("ok", "OK", .Fixed { pt: 10.0 }, .Fixed { pt: 10.0 }, ui.StyleId.none(), .Sheet) }
+}
+
+/// Drawn, laid out and on the screen.
+fn show(mut w: ui.Scene<Msg>, mut s: Page) {
+    let sh = ui.FakeShell {}
+    for _ in 0..3 {
+        w.input_with(mut s, .Tick { now_ns: w.now_ns + 16_666_667u64 }, draw, on)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+}
+fn on(mut s: Page, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { s.heard.push(m); c }
+
+/// Pressed at y 20, in the middle of Lock; `between` comes before it is let go, at (50, `up`).
+fn press(between: |mut Page| -> (), up: f32) -> (str, Page) {
+    let w = ui.Scene.open<Msg>(64, 200.0, 300.0)
+    w.prefer(.Instant)
+    let s = Page {}
+    show(mut w, mut s)
+    w.input_with(mut s, .Down { x: 50.0, y: 20.0 }, draw, on)
+    between(mut s)
+    show(mut w, mut s)
+    w.input_with(mut s, .Up { x: 50.0, y: up }, draw, on)
+    let t = ""
+    for m in s.heard { t.push("${m} ") }
+    (t, move s)
+}
+
+test "a press is its control's, wherever a new layout moves it" {
+    assert press({ mut _s => }, 20.0).0 == "Msg.Lock "
+    // Half its height, so that the pointer stands on its edge; its own height; under the pointer stands the next one.
+    for high in [22.0f32, 45.0, 90.0] { assert press({ mut s => s.high = high }, 20.0).0 == "Msg.Lock " }
+    // A hand trembles.
+    assert press({ mut s => s.high = 45.0 }, 23.0).0 == "Msg.Lock "
+}
+
+test "a press is not its control's when the pointer went away, or the control is gone, off or covered" {
+    assert press({ mut s => s.high = 45.0 }, 30.0).0 == ""
+    assert press({ mut s => s.there = false }, 20.0).0 == ""
+    assert press({ mut s => { s.on = false; s.high = 45.0 } }, 20.0).0 == ""
+    assert press({ mut s => { s.sheet = true; s.high = 45.0 } }, 20.0).0 == ""
+    // Another button by its words, in the same place of the page.
+    assert press({ mut s => { s.says = "Delete"; s.high = 45.0 } }, 20.0).0 == ""
+}
+
+test "a press let go just off the edge is none, with the control where it was and with it gone on" {
+    for high in [0.0f32, 45.0] {
+        let w = ui.Scene.open<Msg>(64, 200.0, 300.0)
+        w.prefer(.Instant)
+        let s = Page {}
+        show(mut w, mut s)
+        w.input_with(mut s, .Down { x: 99.0, y: 20.0 }, draw, on)
+        s.high = high
+        show(mut w, mut s)
+        w.input_with(mut s, .Up { x: 101.0, y: 20.0 }, draw, on)
+        assert s.heard.is_empty()
+    }
+}
+
+test "a press ends where something was scrolled or the pointer was dragged off and came back" {
+    let w = ui.Scene.open<Msg>(64, 200.0, 300.0)
+    w.prefer(.Instant)
+    let s = Page {}
+    show(mut w, mut s)
+    w.input_with(mut s, .Down { x: 50.0, y: 20.0 }, draw, on)
+    w.input_with(mut s, .Move { x: 50.0, y: 150.0 }, draw, on)
+    w.input_with(mut s, .Move { x: 50.0, y: 20.0 }, draw, on)
+    s.high = 45.0
+    show(mut w, mut s)
+    w.input_with(mut s, .Up { x: 50.0, y: 20.0 }, draw, on)
+    assert s.heard.is_empty()
+    s.high = 0.0
+    show(mut w, mut s)
+    w.input_with(mut s, .Down { x: 50.0, y: 20.0 }, draw, on)
+    w.input_with(mut s, .Wheel { x: 50.0, y: 20.0, dx: 0.0, dy: 10.0 }, draw, on)
+    s.high = 45.0
+    show(mut w, mut s)
+    w.input_with(mut s, .Up { x: 50.0, y: 20.0 }, draw, on)
+    assert s.heard.is_empty()
+}
+
+/// What can be dragged says itself whether it was: a row that slid away was only pressed.
+struct Row { high: f32 = 0.0, pulled: Vec<bool> = [] }
+fn draw_row(s: Row, mut v: ui.View<ui.DragEvent>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if s.high > 0.0 { v.col("busy", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: s.high } }) { mut _v => } }
+        v.col("row", ui.Box { w: .Fixed { pt: 100.0 }, h: .Fixed { pt: 40.0 } }) { mut _v => }
+        v.on_drag(|e: ui.DragEvent| -> Option<ui.DragEvent> { .Some(e) })
+    }
+}
+fn on_row(mut s: Row, move e: ui.DragEvent, move c: ui.Cmds<ui.DragEvent>) -> ui.Cmds<ui.DragEvent> { if e.kind is .End { s.pulled.push(e.pulled) }; c }
+
+test "a row that can be dragged and slid from under the pointer was pressed, not pulled" {
+    for (high, up, pulled) in [(0.0f32, 20.0f32, false), (22.0, 20.0, false), (45.0, 20.0, false), (45.0, 30.0, true)] {
+        let w = ui.Scene.open<ui.DragEvent>(64, 200.0, 300.0)
+        w.prefer(.Instant)
+        let s = Row {}
+        for at in [0.0f32, high] {
+            s.high = at
+            let sh = ui.FakeShell {}
+            for _ in 0..3 {
+                w.input_with(mut s, .Tick { now_ns: w.now_ns + 16_666_667u64 }, draw_row, on_row)
+                w.invalidate()
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_row)
+            }
+            if s.pulled.is_empty() && !w.is_dragging() { w.input_with(mut s, .Down { x: 50.0, y: 20.0 }, draw_row, on_row) }
+        }
+        w.input_with(mut s, .Up { x: 50.0, y: up }, draw_row, on_row)
+        assert s.pulled.len() == 1 && s.pulled[0] == pulled
+    }
+}

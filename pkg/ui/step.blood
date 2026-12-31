@@ -4541,16 +4541,64 @@ enum InputAction<Msg> {
 priv const PULL_FROM_PT: f32 = 4.0
 
 @budget(max_heap_allocs: 0)
-fn far_from_press(dg: ui.engine.DragGrip, x: f32, y: f32) -> bool {
-    let (dx, dy) = (x - dg.start_x, y - dg.start_y)
-    dx * dx + dy * dy > PULL_FROM_PT * PULL_FROM_PT
+fn far_from_press(dg: ui.engine.DragGrip, x: f32, y: f32) -> bool { far_from((dg.start_x, dg.start_y), x, y) }
+
+@budget(max_heap_allocs: 0)
+fn far_from(at: (f32, f32), x: f32, y: f32) -> bool {
+    let (dx, dy) = (x - at.0, y - at.1)
+    !(dx * dx + dy * dy <= PULL_FROM_PT * PULL_FROM_PT)
+}
+
+/// The words on and in the control `id` as it is declared now, as a number: a button that says something else
+/// by now is another one, though its key is the same.
+@budget(max_heap_allocs: 0)
+fn said<Msg>(w: Scene<Msg>, id: ui.Id) -> u64 {
+    let d = w.slab.v.decl
+    let h = 14695981039346656037u64
+    let .Some(at) = d.find(id) else { return h }
+    for n in at.to_u64()..d.end[at.to_u64()].to_u64() {
+        let from = d.text_at[n].to_u64()
+        for b in d.bytes[from..from + d.text_len[n].to_u64()] { h = (h ^ b.to_u64()).wrapping_mul(std.hash.FNV_PRIME) }
+        h = (h ^ 0xffu64).wrapping_mul(std.hash.FNV_PRIME)
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+fn press_place(table: ui.authority.RouteTable, t: ui.authority.Target) -> Option<ui.authority.Region> {
+    for r in table.rows { if r.lane == .Control && r.target == .Some(t) { return .Some(r) } }
+    .None
+}
+
+/// How the press on `picked` begins.
+@budget(max_heap_allocs: 0)
+fn press_at<Msg>(w: Scene<Msg>, picked: ui.authority.Pick, x: f32, y: f32) -> Option<ui.engine.PressAt> {
+    let place = (if w.routing.pointer_frozen { press_place(w.routing.pointer_routes, picked.target) } else { press_place(w.latch.routes(), picked.target) })?
+    .Some(ui.engine.PressAt { x, y, place, said: said(w, ui.Id { bits: picked.target.owner.key }) })
+}
+
+/// The control that a press began on, when it slid from under a pointer that stands still: a page may be laid
+/// out anew between down and up, and what was pressed is still what the person meant. Not one that is gone,
+/// disabled, replaced, covered or says something else since, and not after the pointer went away or something
+/// was scrolled. A pointer that itself went off the edge has let go of it.
+@budget(max_heap_allocs: 0)
+fn press_kept<Msg>(w: Scene<Msg>, down: ui.authority.Target, x: f32, y: f32) -> Option<ui.authority.Pick> {
+    let at = w.eph.grip_at?
+    let id = ui.Id { bits: down.owner.key }
+    if far_from((at.x, at.y), x, y) { return .None }
+    let p = w.control(id)?
+    if p.target != down || said(w, id) != at.said { return .None }
+    // The spot that was pressed, where it is now, is still the control's: nothing covers it.
+    let now = press_place(w.latch.routes(), down)?
+    if w.pick(.Control, x - at.place.x + now.x, y - at.place.y + now.y) is .Some(front) && front.target == down { .Some(p) } else { .None }
 }
 
 /// Whether what lies under the pointer is still the pressed control, as a click without a drag asks.
 @budget(max_heap_allocs: 0)
 fn let_go_on<Msg>(w: Scene<Msg>, dg: ui.engine.DragGrip, x: f32, y: f32) -> bool {
-    w.pick(.Control, x, y) is .Some(up) && up.target.owner == dg.owner
-        && up.target.window == dg.window && up.target.epoch == dg.epoch
+    if w.pick(.Control, x, y) is .Some(up) && up.target.owner == dg.owner
+        && up.target.window == dg.window && up.target.epoch == dg.epoch { return true }
+    w.eph.grip is .Some(g) && g.target.owner == dg.owner && press_kept(w, g.target, x, y).is_some()
 }
 
 @budget(max_heap_allocs: 0)
@@ -5180,6 +5228,10 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             w.eph.pointer_y = y
             let held = w.eph.grip
             let active_drag = w.eph.drag
+            let on_it = active_drag is .Some(dg) && let_go_on(w, dg, x, y)
+            let up_on: Option<ui.authority.Pick> = if held is .Some(down) {
+                if w.pick(.Control, x, y) is .Some(up) && up.target == down.target { .Some(up) } else { press_kept(w, down.target, x, y) }
+            } else { .None }
             w.eph.drag = .None
             let released = w.eph.press_to(ui.Id.none())
             if active_drag is .Some(dg) {
@@ -5192,13 +5244,13 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
                         start_x: dg.start_x, start_y: dg.start_y,
                         dx: px - dg.start_x, dy: py - dg.start_y,
                         rect: dg.rect,
-                        pulled: dg.pulled || far_from_press(dg, px, py) || !let_go_on(w, dg, x, y),
+                        pulled: dg.pulled || far_from_press(dg, px, py) || !on_it,
                     }
                     return .Ready { need: up_need, action: .Drag { key: dg.owner.key, event: drag_ev } }
                 }
                 return .Ready { need: up_need, action: .Done }
             }
-            if held is .Some(down) && w.pick(.Control, x, y) is .Some(up) && down.target == up.target {
+            if up_on is .Some(up) {
                 if take_pick_msg(mut w, up, .Primary) is .Some(msg) {
                     let _ = w.eph.press_to(ui.Id.none())
                     return .Ready { need: .Idle, action: .UpSend { msg: move msg, released } }
@@ -5226,6 +5278,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             }
             w.eph.pointer_x = x
             w.eph.pointer_y = y
+            if w.eph.grip_at is .Some(at) && far_from((at.x, at.y), x, y) { w.eph.grip_at = .None }
             let moved = w.eph.hover_to(pick_hover_id(w, x, y))
             let hover_need = if moved && scene_reads_hover(w) {
                 ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
@@ -5270,6 +5323,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             if ui.engine.rich_tapped(mut w, id, x, y) is .Some(tapped) { return .Ready { need: .Paint, action: .Edit { pending: move tapped } } }
             let keep = ui.engine.prior_field_sel(w, id)
             w.eph.grip = picked
+            w.eph.grip_at = if picked is .Some(p) { press_at(w, p, x, y) } else { .None }
             w.eph.grip_serial = serial
             let pressed = w.eph.press_to(id)
             let was_ptr = w.eph.pointer_focus
@@ -5324,9 +5378,10 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             (need, .Done)
         }
         ui.Input.Wheel { x, y, dx, dy, phase, momentum_phase, precise } => {
+            w.eph.grip_at = .None
             (on_wheel(mut w, x, y, dx, dy, phase, momentum_phase, precise), .Done)
         }
-        ui.Input.Pan { x, y, dy } => (on_pan(mut w, x, y, dy), .Done)
+        ui.Input.Pan { x, y, dy } => { w.eph.grip_at = .None; (on_pan(mut w, x, y, dy), .Done) }
         ui.Input.Files { .. } => (.Idle, .Done)
         ui.Input.Key { key, mods } => {
             let is_escape = w.escape_keeps_pointer_focus && key is ui.KeyIn.Escape

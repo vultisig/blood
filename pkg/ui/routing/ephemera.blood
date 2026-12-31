@@ -170,6 +170,10 @@ pub struct StretchOutset {
     pub bottom: f32 = 0.0
 }
 
+/// A press as it began: the pointer, the place that its control had then, and what that said (`said`).
+@derive(Copy)
+struct PressAt { x: f32, y: f32, place: ui.authority.Region, said: u64 }
+
 pub struct Ephemera {
     /// The host turns every stroke that moves with time (`ShellCore.spins_out`): no frame is due for them.
     spins_out: bool = false
@@ -180,6 +184,9 @@ pub struct Ephemera {
     press: ui.Id
     grip: Option<ui.authority.Pick> = .None
     grip_serial: u64 = 0
+    /// Where that press began, while the pointer has stayed there and nothing was scrolled: the press is then
+    /// its control's wherever a new layout moves it (`press_kept`).
+    grip_at: Option<PressAt> = .None
     /// Deferred touch-down target on a plain text field held until tap release.
     held_field_tap: Option<ui.authority.Pick> = .None
     drag: Option<ui.engine.DragGrip> = .None
@@ -321,6 +328,7 @@ pub fn Ephemera.press_to(mut e: ui.engine.Ephemera, id: ui.Id) -> bool {
     if id.is_none() {
         e.grip = .None
         e.grip_serial = 0
+        e.grip_at = .None
         if e.held_field_tap is .Some(_) {
             e.held_field_tap = .None
             if e.pointer is .Touches { .. } { e.pointer = .Away }
