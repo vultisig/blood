@@ -1469,7 +1469,7 @@ int main(void) {
     }
 }
 
-test "Linux windows that the processor draws ask for less motion, whatever the desktop said" {
+test "Linux says that the processor draws, and takes it for nobody's wish for less motion" {
     if std.os.target_os() != 0u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
@@ -1478,13 +1478,14 @@ void ui_gpu_resize(UiGpu *g, uint32_t w, uint32_t h, float s) { (void)g; (void)w
 int main(void) {
     uint32_t bits = 99u;
     // Nobody said anything, and a graphics card draws.
-    assert(!ui_system_platform_look(&bits) && bits == 0u);
-    linux_drawn_by_cpu();
-    assert(ui_system_platform_look(&bits) && bits == UI_LOOK_REDUCE_MOTION);
-    // The desktop turns dark, and light again: it stays still, and only what is new is told.
+    assert(!ui_system_platform_look(&bits) && bits == 0u && blood_linux_drawn_by_cpu() == 0u);
+    atomic_store(&g_linux_drawn_by_cpu, true);
+    assert(blood_linux_drawn_by_cpu() == 1u && !ui_system_platform_look(&bits) && bits == 0u);
+    // What the desktop says is told as it is, and only what is new.
     assert(blood_linux_set_look(UI_LOOK_DARK) == 1u && blood_linux_set_look(UI_LOOK_DARK) == 0u);
-    assert(ui_system_platform_look(&bits) && bits == (UI_LOOK_DARK | UI_LOOK_REDUCE_MOTION));
-    assert(blood_linux_set_look(0u) == 1u && ui_system_platform_look(&bits) && bits == UI_LOOK_REDUCE_MOTION);
+    assert(ui_system_platform_look(&bits) && bits == UI_LOOK_DARK);
+    assert(blood_linux_set_look(UI_LOOK_REDUCE_MOTION) == 1u && ui_system_platform_look(&bits) && bits == UI_LOOK_REDUCE_MOTION);
+    assert(blood_linux_set_look(0u) == 1u && ui_system_platform_look(&bits) && bits == 0u);
     return 0;
 }
 "##

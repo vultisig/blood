@@ -1112,7 +1112,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         const char *x = getenv("DISPLAY");
         ok = (wl && wl[0] && open_wayland(s)) || (x && x[0] && open_x11(s));
         if (!ok) fprintf(stderr, "ui linux: no Wayland (WAYLAND_DISPLAY) or X11 (DISPLAY) display to open a window on\n");
-        else if (ui_gpu_by_cpu(s->gpu)) linux_drawn_by_cpu();
+        else atomic_store(&g_linux_drawn_by_cpu, ui_gpu_by_cpu(s->gpu));
     }
     if (!ok) {
         destroy_shell(s, false);
@@ -3269,6 +3269,7 @@ uint64_t blood_ui_clipboard_write_secret(uint64_t host, const uint8_t *text, uin
 uint64_t blood_ui_clipboard_forget(uint64_t host) { (void)host; return 0uLL; }
 uint64_t blood_linux_set_look(uint64_t bits) { (void)bits; return 0uLL; }
 uint64_t blood_linux_out_of_sight(void) { return 0uLL; }
+uint64_t blood_linux_drawn_by_cpu(void) { return 0uLL; }
 uint64_t blood_linux_started_again(const uint8_t *link, uint64_t len, const uint8_t *token, uint64_t token_len) {
     (void)link; (void)len; (void)token; (void)token_len;
     return 0uLL;

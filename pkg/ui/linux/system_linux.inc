@@ -27,14 +27,11 @@ static _Atomic uint64_t g_linux_last_input_ns;
 static _Atomic uint32_t g_linux_look; // UI_LOOK_* and, once it was told, LINUX_LOOK_KNOWN
 #define LINUX_LOOK_KNOWN 0x80000000u
 // The processor draws the windows, as Mesa's lavapipe does where there is no graphics card. What moves without end would then keep every
-// core busy, so the person is taken to want less motion, as GNOME does.
+// core busy: the app asks (blood_linux_drawn_by_cpu) and lets it rest. It is no wish of the person's for less motion.
 static _Atomic bool g_linux_drawn_by_cpu;
-static uint32_t linux_look_bits(uint32_t look) {
-    return (look & ~LINUX_LOOK_KNOWN) | (atomic_load(&g_linux_drawn_by_cpu) ? UI_LOOK_REDUCE_MOTION : 0u);
-}
-static void linux_drawn_by_cpu(void) {
-    if (!atomic_exchange(&g_linux_drawn_by_cpu, true)) (void)ui_system_emit_appearance(linux_look_bits(atomic_load(&g_linux_look)));
-}
+static uint32_t linux_look_bits(uint32_t look) { return look & ~LINUX_LOOK_KNOWN; }
+// 1 when the processor draws the window that was opened last. Any thread.
+uint64_t blood_linux_drawn_by_cpu(void) { return atomic_load(&g_linux_drawn_by_cpu) ? 1uLL : 0uLL; }
 
 static void linux_note_input(uint32_t kind) {
     switch (kind) {
@@ -58,7 +55,7 @@ static bool ui_system_platform_idle(uint32_t *ms_out) {
 static bool ui_system_platform_look(uint32_t *bits_out) {
     uint32_t look = atomic_load(&g_linux_look);
     *bits_out = linux_look_bits(look);
-    return (look & LINUX_LOOK_KNOWN) != 0u || atomic_load(&g_linux_drawn_by_cpu);
+    return (look & LINUX_LOOK_KNOWN) != 0u;
 }
 
 static uint64_t ui_system_platform_frame_times(uint64_t host, uint8_t *out, uint64_t cap) {
