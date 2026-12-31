@@ -36,14 +36,17 @@ fn show(mut w: ui.Scene<Msg>, mut s: Page) {
 fn on(mut s: Page, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { s.heard.push(m); c }
 
 /// Pressed at y 20, in the middle of Lock; `between` comes before it is let go, at (50, `up`).
-fn press(between: |mut Page| -> (), up: f32) -> (str, Page) {
+fn press(between: |mut Page| -> (), up: f32, finger: bool = false, rolls: bool = false) -> (str, Page) {
     let w = ui.Scene.open<Msg>(64, 200.0, 300.0)
     w.prefer(.Instant)
     let s = Page {}
     show(mut w, mut s)
+    // A mouse is there before it presses, a finger is not.
+    if !finger { w.input_with(mut s, .Move { x: 50.0, y: 20.0 }, draw, on) }
     w.input_with(mut s, .Down { x: 50.0, y: 20.0 }, draw, on)
     between(mut s)
     show(mut w, mut s)
+    if rolls { w.input_with(mut s, .Move { x: 50.0, y: up }, draw, on) }
     w.input_with(mut s, .Up { x: 50.0, y: up }, draw, on)
     let t = ""
     for m in s.heard { t.push("${m} ") }
@@ -56,6 +59,15 @@ test "a press is its control's, wherever a new layout moves it" {
     for high in [22.0f32, 45.0, 90.0] { assert press({ mut s => s.high = high }, 20.0).0 == "Msg.Lock " }
     // A hand trembles.
     assert press({ mut s => s.high = 45.0 }, 23.0).0 == "Msg.Lock "
+}
+
+test "a finger that rolls as it is lifted still pressed what it was put on; a mouse that went as far did not" {
+    for rolls in [false, true] {
+        assert press({ mut s => s.high = 45.0 }, 27.0, true, rolls).0 == "Msg.Lock "
+        assert press({ mut s => s.high = 45.0 }, 13.0, true, rolls).0 == "Msg.Lock "
+        assert press({ mut s => s.high = 45.0 }, 31.0, true, rolls).0 == ""
+        assert press({ mut s => s.high = 45.0 }, 27.0, false, rolls).0 == ""
+    }
 }
 
 test "a press is not its control's when the pointer went away, or the control is gone, off or covered" {

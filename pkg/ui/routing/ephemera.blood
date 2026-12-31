@@ -170,9 +170,9 @@ pub struct StretchOutset {
     pub bottom: f32 = 0.0
 }
 
-/// A press as it began: the pointer, and the place that its control had then.
+/// A press as it began: the pointer, the place that its control had then, and how far from there the pointer still stands still.
 @derive(Copy)
-struct PressAt { x: f32, y: f32, place: ui.authority.Region }
+struct PressAt { x: f32, y: f32, place: ui.authority.Region, most: f32 }
 
 pub struct Ephemera {
     /// The host turns every stroke that moves with time (`ShellCore.spins_out`): no frame is due for them.

@@ -4539,14 +4539,16 @@ enum InputAction<Msg> {
 
 /// How far from its press the pointer goes, in points, before a drag is a pull and no longer a click.
 priv const PULL_FROM_PT: f32 = 4.0
+/// A finger rolls as it is lifted: a press of one is still where it was within this (`press_kept`).
+priv const FINGER_ROLLS_PT: f32 = 10.0
 
 @budget(max_heap_allocs: 0)
-fn far_from_press(dg: ui.engine.DragGrip, x: f32, y: f32) -> bool { far_from((dg.start_x, dg.start_y), x, y) }
+fn far_from_press(dg: ui.engine.DragGrip, x: f32, y: f32) -> bool { far_from((dg.start_x, dg.start_y), x, y, PULL_FROM_PT) }
 
 @budget(max_heap_allocs: 0)
-fn far_from(at: (f32, f32), x: f32, y: f32) -> bool {
+fn far_from(at: (f32, f32), x: f32, y: f32, most: f32) -> bool {
     let (dx, dy) = (x - at.0, y - at.1)
-    !(dx * dx + dy * dy <= PULL_FROM_PT * PULL_FROM_PT)
+    !(dx * dx + dy * dy <= most * most)
 }
 
 /// The words on and in the control `id` as it is declared now, as a number: a button that says something else
@@ -4574,7 +4576,7 @@ fn press_place(table: ui.authority.RouteTable, t: ui.authority.Target) -> Option
 @budget(max_heap_allocs: 0)
 fn press_at<Msg>(w: Scene<Msg>, picked: ui.authority.Pick, x: f32, y: f32) -> Option<ui.engine.PressAt> {
     let place = (if w.routing.pointer_frozen { press_place(w.routing.pointer_routes, picked.target) } else { press_place(w.latch.routes(), picked.target) })?
-    .Some(ui.engine.PressAt { x, y, place })
+    .Some(ui.engine.PressAt { x, y, place, most: if w.eph.pointer is .Touches { .. } { FINGER_ROLLS_PT } else { PULL_FROM_PT } })
 }
 
 /// The control that a press began on, when it slid from under a pointer that stands still: a page may be laid
@@ -4585,7 +4587,7 @@ fn press_at<Msg>(w: Scene<Msg>, picked: ui.authority.Pick, x: f32, y: f32) -> Op
 fn press_kept<Msg>(w: Scene<Msg>, down: ui.authority.Target, x: f32, y: f32) -> Option<ui.authority.Pick> {
     let at = w.eph.grip_at?
     let id = ui.Id { bits: down.owner.key }
-    if far_from((at.x, at.y), x, y) { return .None }
+    if far_from((at.x, at.y), x, y, at.most) { return .None }
     let p = w.control(id)?
     if p.target != down || said(w, id) != w.eph.grip_said { return .None }
     // The spot that was pressed, where it is now, is still the control's: nothing covers it.
@@ -5278,7 +5280,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             }
             w.eph.pointer_x = x
             w.eph.pointer_y = y
-            if w.eph.grip_at is .Some(at) && far_from((at.x, at.y), x, y) { w.eph.press_strays() }
+            if w.eph.grip_at is .Some(at) && far_from((at.x, at.y), x, y, at.most) { w.eph.press_strays() }
             let moved = w.eph.hover_to(pick_hover_id(w, x, y))
             let hover_need = if moved && scene_reads_hover(w) {
                 ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
