@@ -4574,7 +4574,7 @@ fn press_place(table: ui.authority.RouteTable, t: ui.authority.Target) -> Option
 @budget(max_heap_allocs: 0)
 fn press_at<Msg>(w: Scene<Msg>, picked: ui.authority.Pick, x: f32, y: f32) -> Option<ui.engine.PressAt> {
     let place = (if w.routing.pointer_frozen { press_place(w.routing.pointer_routes, picked.target) } else { press_place(w.latch.routes(), picked.target) })?
-    .Some(ui.engine.PressAt { x, y, place, said: said(w, ui.Id { bits: picked.target.owner.key }) })
+    .Some(ui.engine.PressAt { x, y, place })
 }
 
 /// The control that a press began on, when it slid from under a pointer that stands still: a page may be laid
@@ -4587,7 +4587,7 @@ fn press_kept<Msg>(w: Scene<Msg>, down: ui.authority.Target, x: f32, y: f32) -> 
     let id = ui.Id { bits: down.owner.key }
     if far_from((at.x, at.y), x, y) { return .None }
     let p = w.control(id)?
-    if p.target != down || said(w, id) != at.said { return .None }
+    if p.target != down || said(w, id) != w.eph.grip_said { return .None }
     // The spot that was pressed, where it is now, is still the control's: nothing covers it.
     let now = press_place(w.latch.routes(), down)?
     if w.pick(.Control, x - at.place.x + now.x, y - at.place.y + now.y) is .Some(front) && front.target == down { .Some(p) } else { .None }
@@ -5278,7 +5278,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             }
             w.eph.pointer_x = x
             w.eph.pointer_y = y
-            if w.eph.grip_at is .Some(at) && far_from((at.x, at.y), x, y) { w.eph.grip_at = .None }
+            if w.eph.grip_at is .Some(at) && far_from((at.x, at.y), x, y) { w.eph.press_strays() }
             let moved = w.eph.hover_to(pick_hover_id(w, x, y))
             let hover_need = if moved && scene_reads_hover(w) {
                 ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
@@ -5324,6 +5324,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             let keep = ui.engine.prior_field_sel(w, id)
             w.eph.grip = picked
             w.eph.grip_at = if picked is .Some(p) { press_at(w, p, x, y) } else { .None }
+            w.eph.grip_said = if w.eph.grip_at is .Some(_) { said(w, id) } else { 0 }
             w.eph.grip_serial = serial
             let pressed = w.eph.press_to(id)
             let was_ptr = w.eph.pointer_focus
@@ -5378,10 +5379,10 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             (need, .Done)
         }
         ui.Input.Wheel { x, y, dx, dy, phase, momentum_phase, precise } => {
-            w.eph.grip_at = .None
+            w.eph.press_strays()
             (on_wheel(mut w, x, y, dx, dy, phase, momentum_phase, precise), .Done)
         }
-        ui.Input.Pan { x, y, dy } => { w.eph.grip_at = .None; (on_pan(mut w, x, y, dy), .Done) }
+        ui.Input.Pan { x, y, dy } => { w.eph.press_strays(); (on_pan(mut w, x, y, dy), .Done) }
         ui.Input.Files { .. } => (.Idle, .Done)
         ui.Input.Key { key, mods } => {
             let is_escape = w.escape_keeps_pointer_focus && key is ui.KeyIn.Escape

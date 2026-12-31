@@ -133,3 +133,24 @@ test "a row that can be dragged and slid from under the pointer was pressed, not
         assert s.pulled.len() == 1 && s.pulled[0] == pulled
     }
 }
+
+test "what the pressed control said is kept as a number for as long as the press lasts, and no longer" {
+    let w = ui.Scene.open<Msg>(64, 200.0, 300.0)
+    w.prefer(.Instant)
+    let s = Page { says: "4711" }
+    show(mut w, mut s)
+    // Let go on it, off it, dragged off, scrolled, taken away by the system.
+    for how in 0..5 {
+        w.input_with(mut s, .Down { x: 50.0, y: 20.0 }, draw, on)
+        assert w.eph.grip_said != 0 && w.eph.grip_at is .Some(_)
+        match how {
+            0 => w.input_with(mut s, .Up { x: 50.0, y: 20.0 }, draw, on)
+            1 => w.input_with(mut s, .Up { x: 50.0, y: 200.0 }, draw, on)
+            2 => w.input_with(mut s, .Move { x: 50.0, y: 200.0 }, draw, on)
+            3 => w.input_with(mut s, .Wheel { x: 50.0, y: 20.0, dx: 0.0, dy: 10.0 }, draw, on)
+            _ => w.input_with(mut s, .Cancel, draw, on)
+        }
+        assert w.eph.grip_said == 0 && w.eph.grip_at is .None
+        w.input_with(mut s, .Cancel, draw, on)
+    }
+}
