@@ -148,6 +148,14 @@ test "apple staticlib LTO: policy, prelink argv, anchor metadata, libLTO lookup 
         StaticlibPrelinkSpec { pfx: "myrt", filelist: "f.list", exp: "f.exp", out: "pre.o" },
         .Some(ApplePrelinkLto { mode: .Full, library: "/x/libLTO.dylib", opt: .Some(.O3), cpu: "", features: "", anchor: "anc.o" }),
     )
+    // The objects' architecture is the target's: Apple's `ld -r` refuses arm64_32 objects under
+    // `-arch arm64`, and no run off a Mac reaches that link.
+    assert apple_ld_arch(compiler.LlvmTarget.Arm64_32Watchos) == "arm64_32"
+    assert apple_ld_arch(compiler.LlvmTarget.Aarch64Watchos) == "arm64" && apple_ld_arch(compiler.LlvmTarget.Aarch64Ios) == "arm64"
+    assert apple_ld_arch(compiler.LlvmTarget.Aarch64MacOs) == "arm64" && apple_ld_arch(compiler.LlvmTarget.X86_64MacOs) == "x86_64"
+    let w32_argv = staticlib_prelink_argv(StaticlibPrelinkSpec { pfx: "myrt", filelist: "f.list", exp: "f.exp", out: "pre.o", arch: apple_ld_arch(compiler.LlvmTarget.Arm64_32Watchos) }, .None)
+    assert w32_argv[0] == "-r" && w32_argv[1] == "-arch" && w32_argv[2] == "arm64_32"
+    assert w32_argv.contains("-exported_symbols_list") && !w32_argv.contains("arm64")
     assert pfx_argv.contains("-lto_library") && pfx_argv.contains("-add_empty_section")
     assert pfx_argv.contains("-exported_symbols_list") && pfx_argv.contains("_myrt_thread_enter")
     assert pfx_argv.contains("anc.o")
