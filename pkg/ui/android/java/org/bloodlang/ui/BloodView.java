@@ -676,6 +676,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (focused) {
             reduced = !android.animation.ValueAnimator.areAnimatorsEnabled();
             applyIcons();
+            // It reads a file and asks Android: not on the thread that draws.
+            Context app = getContext().getApplicationContext();
+            new Thread(() -> BloodClipboard.focused(app), "clip").start();
         } else {
             cancelImeFollow();
             stopTouch();
