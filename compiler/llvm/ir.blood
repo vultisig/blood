@@ -110,15 +110,19 @@ priv fn ir_ret_type(ret: str) -> str {
 pub const SCRUB_VREGS_GLOBAL: str = "@__blood_scrub_vregs = internal global i8 0, align 1\n"
 
 /// `define`s the probe: what vector state the CPU and the OS have, 1 for SSE alone, 2 with AVX, 3
-/// with AVX-512 (CPUID.1:ECX.OSXSAVE, then XCR0, whose bits only a CPU with the state can set). Kept
-/// in [[SCRUB_VREGS_GLOBAL]], since CPUID traps to the host in a virtual machine.
+/// with AVX-512 (CPUID.1:ECX.OSXSAVE, then XCR0, whose bits only a CPU with the state can set), 4 when
+/// that CPU also has AVX512VL (CPUID.7.0:EBX bit 31, asked only where leaf 7 exists), without which
+/// [[SCRUB_AVX512VL]] is an illegal instruction. Kept in [[SCRUB_VREGS_GLOBAL]], since CPUID traps to the host in a virtual machine.
 pub fn scrub_vregs_probe_ir() -> str {
-    "define internal fastcc i8 @__blood_scrub_vregs_probe() noinline cold nounwind #0 {\nentry:\n  %c = call { i32, i32, i32, i32 } asm sideeffect \"cpuid\", \"={ax},={bx},={cx},={dx},{ax},{cx}\"(i32 1, i32 0)\n  %ecx = extractvalue { i32, i32, i32, i32 } %c, 2\n  %os = and i32 %ecx, 134217728\n  %has = icmp ne i32 %os, 0\n  br i1 %has, label %xcr, label %done\nxcr:\n  %x = call { i32, i32 } asm sideeffect \"xgetbv\", \"={ax},={dx},{cx}\"(i32 0)\n  %lo = extractvalue { i32, i32 } %x, 0\n  %a = and i32 %lo, 6\n  %avx = icmp eq i32 %a, 6\n  %z = and i32 %lo, 230\n  %avx512 = icmp eq i32 %z, 230\n  %s1 = select i1 %avx, i8 2, i8 1\n  %s2 = select i1 %avx512, i8 3, i8 %s1\n  br label %done\ndone:\n  %s = phi i8 [ 1, %entry ], [ %s2, %xcr ]\n  store atomic i8 %s, ptr @__blood_scrub_vregs monotonic, align 1\n  ret i8 %s\n}\n"
+    "define internal fastcc i8 @__blood_scrub_vregs_probe() noinline cold nounwind #0 {\nentry:\n  %c = call { i32, i32, i32, i32 } asm sideeffect \"cpuid\", \"={ax},={bx},={cx},={dx},{ax},{cx}\"(i32 1, i32 0)\n  %ecx = extractvalue { i32, i32, i32, i32 } %c, 2\n  %os = and i32 %ecx, 134217728\n  %has = icmp ne i32 %os, 0\n  br i1 %has, label %xcr, label %done\nxcr:\n  %x = call { i32, i32 } asm sideeffect \"xgetbv\", \"={ax},={dx},{cx}\"(i32 0)\n  %lo = extractvalue { i32, i32 } %x, 0\n  %a = and i32 %lo, 6\n  %avx = icmp eq i32 %a, 6\n  %z = and i32 %lo, 230\n  %avx512 = icmp eq i32 %z, 230\n  %s1 = select i1 %avx, i8 2, i8 1\n  br i1 %avx512, label %leaves, label %done\nleaves:\n  %m = call { i32, i32, i32, i32 } asm sideeffect \"cpuid\", \"={ax},={bx},={cx},={dx},{ax},{cx}\"(i32 0, i32 0)\n  %max = extractvalue { i32, i32, i32, i32 } %m, 0\n  %none = icmp ult i32 %max, 7\n  br i1 %none, label %done, label %seven\nseven:\n  %f = call { i32, i32, i32, i32 } asm sideeffect \"cpuid\", \"={ax},={bx},={cx},={dx},{ax},{cx}\"(i32 7, i32 0)\n  %ebx = extractvalue { i32, i32, i32, i32 } %f, 1\n  %vl = icmp slt i32 %ebx, 0\n  %s4 = select i1 %vl, i8 4, i8 3\n  br label %done\ndone:\n  %s = phi i8 [ 1, %entry ], [ %s1, %xcr ], [ 3, %leaves ], [ %s4, %seven ]\n  store atomic i8 %s, ptr @__blood_scrub_vregs monotonic, align 1\n  ret i8 %s\n}\n"
 }
 
 /// Register zeroing in bytes, since the assembler takes a name only in a function compiled for it:
 /// `vpxord` on `zmm16` to `zmm31`; `vpxor` on `xmm0` to `xmm15`, which clears each to its full width; `pxor` on the same for a CPU without AVX.
 priv const SCRUB_AVX512: str = ".byte 0x62,0xa1,0x7d,0x40,0xef,0xc0,0x62,0xa1,0x75,0x40,0xef,0xc9,0x62,0xa1,0x6d,0x40,0xef,0xd2,0x62,0xa1,0x65,0x40,0xef,0xdb,0x62,0xa1,0x5d,0x40,0xef,0xe4,0x62,0xa1,0x55,0x40,0xef,0xed,0x62,0xa1,0x4d,0x40,0xef,0xf6,0x62,0xa1,0x45,0x40,0xef,0xff,0x62,0x01,0x3d,0x40,0xef,0xc0,0x62,0x01,0x35,0x40,0xef,0xc9,0x62,0x01,0x2d,0x40,0xef,0xd2,0x62,0x01,0x25,0x40,0xef,0xdb,0x62,0x01,0x1d,0x40,0xef,0xe4,0x62,0x01,0x15,0x40,0xef,0xed,0x62,0x01,0x0d,0x40,0xef,0xf6,0x62,0x01,0x05,0x40,0xef,0xff"
+/// The same sixteen in the 128-bit form (`vpxord` on `xmm16` to `xmm31`), which zeroes each register to
+/// its full width too and leaves the code after it at full speed. It needs AVX512VL.
+priv const SCRUB_AVX512VL: str = ".byte 0x62,0xa1,0x7d,0x00,0xef,0xc0,0x62,0xa1,0x75,0x00,0xef,0xc9,0x62,0xa1,0x6d,0x00,0xef,0xd2,0x62,0xa1,0x65,0x00,0xef,0xdb,0x62,0xa1,0x5d,0x00,0xef,0xe4,0x62,0xa1,0x55,0x00,0xef,0xed,0x62,0xa1,0x4d,0x00,0xef,0xf6,0x62,0xa1,0x45,0x00,0xef,0xff,0x62,0x01,0x3d,0x00,0xef,0xc0,0x62,0x01,0x35,0x00,0xef,0xc9,0x62,0x01,0x2d,0x00,0xef,0xd2,0x62,0x01,0x25,0x00,0xef,0xdb,0x62,0x01,0x1d,0x00,0xef,0xe4,0x62,0x01,0x15,0x00,0xef,0xed,0x62,0x01,0x0d,0x00,0xef,0xf6,0x62,0x01,0x05,0x00,0xef,0xff"
 priv const SCRUB_AVX: str = ".byte 0xc5,0xf9,0xef,0xc0,0xc5,0xf1,0xef,0xc9,0xc5,0xe9,0xef,0xd2,0xc5,0xe1,0xef,0xdb,0xc5,0xd9,0xef,0xe4,0xc5,0xd1,0xef,0xed,0xc5,0xc9,0xef,0xf6,0xc5,0xc1,0xef,0xff,0xc4,0x41,0x39,0xef,0xc0,0xc4,0x41,0x31,0xef,0xc9,0xc4,0x41,0x29,0xef,0xd2,0xc4,0x41,0x21,0xef,0xdb,0xc4,0x41,0x19,0xef,0xe4,0xc4,0x41,0x11,0xef,0xed,0xc4,0x41,0x09,0xef,0xf6,0xc4,0x41,0x01,0xef,0xff"
 priv const SCRUB_SSE: str = ".byte 0x66,0x0f,0xef,0xc0,0x66,0x0f,0xef,0xc9,0x66,0x0f,0xef,0xd2,0x66,0x0f,0xef,0xdb,0x66,0x0f,0xef,0xe4,0x66,0x0f,0xef,0xed,0x66,0x0f,0xef,0xf6,0x66,0x0f,0xef,0xff,0x66,0x45,0x0f,0xef,0xc0,0x66,0x45,0x0f,0xef,0xc9,0x66,0x45,0x0f,0xef,0xd2,0x66,0x45,0x0f,0xef,0xdb,0x66,0x45,0x0f,0xef,0xe4,0x66,0x45,0x0f,0xef,0xed,0x66,0x45,0x0f,0xef,0xf6,0x66,0x45,0x0f,0xef,0xff"
 
@@ -168,8 +172,12 @@ priv fn push_scrub_vregs(mut out: str, avx: bool, wide: bool, in_vector: bool, w
     out.push("  %__scrub_seen = load atomic i8, ptr @__blood_scrub_vregs monotonic, align 1\n  %__scrub_new = icmp eq i8 %__scrub_seen, 0\n  br i1 %__scrub_new, label %scrub_probe, label %scrub_known, !prof !{!\"branch_weights\", i32 1, i32 1000000}\n")
     out.push("scrub_probe:\n  %__scrub_probed = call fastcc i8 @__blood_scrub_vregs_probe()\n  br label %scrub_known\n")
     out.push("scrub_known:\n  %__scrub_state = phi i8 [ %__scrub_seen, %scrub_done ], [ %__scrub_probed, %scrub_probe ]\n")
-    out.push("  %__scrub_z = icmp eq i8 %__scrub_state, 3\n  br i1 %__scrub_z, label %scrub_avx512, label %scrub_low\n")
-    out.push("scrub_avx512:\n  call void asm sideeffect \""); out.push(SCRUB_AVX512); out.push("\", \"~{xmm16},~{xmm17},~{xmm18},~{xmm19},~{xmm20},~{xmm21},~{xmm22},~{xmm23},~{xmm24},~{xmm25},~{xmm26},~{xmm27},~{xmm28},~{xmm29},~{xmm30},~{xmm31}\"()\n  call void asm sideeffect \""); out.push(SCRUB_MASKS); out.push("\", \"~{ecx},~{flags},~{k1},~{k2},~{k3},~{k4},~{k5},~{k6},~{k7}\"()\n  br label %scrub_low\n")
+    let high: str = "\", \"~{xmm16},~{xmm17},~{xmm18},~{xmm19},~{xmm20},~{xmm21},~{xmm22},~{xmm23},~{xmm24},~{xmm25},~{xmm26},~{xmm27},~{xmm28},~{xmm29},~{xmm30},~{xmm31}\"()\n  br label %scrub_masks\n"
+    out.push("  %__scrub_vl = icmp eq i8 %__scrub_state, 4\n  br i1 %__scrub_vl, label %scrub_avx512vl, label %scrub_no_vl\n")
+    out.push("scrub_avx512vl:\n  call void asm sideeffect \""); out.push(SCRUB_AVX512VL); out.push(high)
+    out.push("scrub_no_vl:\n  %__scrub_z = icmp eq i8 %__scrub_state, 3\n  br i1 %__scrub_z, label %scrub_avx512, label %scrub_low\n")
+    out.push("scrub_avx512:\n  call void asm sideeffect \""); out.push(SCRUB_AVX512); out.push(high)
+    out.push("scrub_masks:\n  call void asm sideeffect \""); out.push(SCRUB_MASKS); out.push("\", \"~{ecx},~{flags},~{k1},~{k2},~{k3},~{k4},~{k5},~{k6},~{k7}\"()\n  br label %scrub_low\n")
     out.push("scrub_low:\n")
     if in_vector { return }
     if avx { out.push("  call void asm sideeffect \""); out.push(avx_low); out.push("\", \"\"()\n"); return }

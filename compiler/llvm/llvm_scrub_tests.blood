@@ -94,6 +94,7 @@ test "a @scrub definition is a wrapper over an internal body that reports its st
     // or only traps, clears `xmm0` to `xmm15` alone; a vector result is left to the backend.
     let x64 = ir_fn_text(scrub_leaky_def("@leak", FrameScrub.WipeX64 { avx: true, avx512: false, win64: false }), false, FnPlacement.Normal)
     assert x64.contains("\"zero-call-used-regs\"=\"all-gpr\"") && x64.contains("@__blood_scrub_vregs_probe()")
+    assert x64.contains(".byte 0x62,0xa1,0x7d,0x00,0xef,0xc0,") && x64.contains("icmp eq i8 %__scrub_state, 4")
     assert x64.contains(".byte 0x62,0xa1,0x7d,0x40,0xef,0xc0,") && x64.contains("\".byte 0xc5,0xf9,0xef,0xc0,") && !x64.contains("0x66,0x0f,0xef,0xc0")
     let old_cpu = ir_fn_text(scrub_leaky_def("@leak", FrameScrub.WipeX64 { avx: false, avx512: false, win64: false }), false, FnPlacement.Normal)
     assert old_cpu.contains("0xc5,0xf9,0xef,0xc0") && old_cpu.contains("0x66,0x0f,0xef,0xc0")
@@ -328,6 +329,98 @@ test "Windows x64 gets the caller's xmm6 to xmm15 back from a register wipe" {
             let ran = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/run"))? }
             let code: i64 = if ran.status is std.sys.Exit.Code { code: c } { c.to_i64() } else { -1i64 }
             std.r#test.assert_msg(code == 0i64, "win $win: $code (10 + n = the low half of xmm n is not what its ABI says, 30 + n = its upper half is left)")
+        }
+    }
+}
+
+/// `vpxord` on `xmm16` to `xmm31` needs AVX512VL, which a CPU with AVX-512 may lack: there it is an
+/// illegal instruction. The run steps through the `@scrub` call and counts which form it executes: as
+/// the CPU is, with CPUID made to hide AVX512VL, and with CPUID made to end before leaf 7. All
+/// three leave none of the sixteen registers. Caught: a wipe that skips one register, in each form, and
+/// a probe that does not ask for AVX512VL.
+/// A machine without AVX-512 or without CPUID faulting (exit 77) cannot say.
+test "a @scrub definition clears zmm16 to zmm31 in the 128-bit form only where the CPU has AVX512VL" {
+    provide { std.os.Libc } {
+        let cc: str = ir_judge_any_cc()
+        std.r#test.assert_msg(cc.len() > 0u64, "no clang to judge emitted IR with")
+        if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return }
+        let c_src: str = ""
+        c_src.push("#define _GNU_SOURCE\n")
+        c_src.push("#include <signal.h>\n")
+        c_src.push("#include <stdint.h>\n")
+        c_src.push("#include <stdlib.h>\n")
+        c_src.push("#include <unistd.h>\n")
+        c_src.push("#include <sys/syscall.h>\n")
+        c_src.push("#include <ucontext.h>\n")
+        c_src.push("extern uint64_t call_plain(const uint8_t *k);\n")
+        c_src.push("extern uint64_t call_scrub(const uint8_t *k);\n")
+        c_src.push("extern char __executable_start, etext;\n")
+        c_src.push("#define V __attribute__((target(\"avx512f\"), noinline))\n")
+        c_src.push("static uint8_t secret[128], z[16][64];\n")
+        c_src.push("static int mode; static volatile int vl, full, mark;\n")
+        c_src.push("/* CPUID as a CPU without AVX512VL (1), or without leaf 7 at all (2), answers it. */\n")
+        c_src.push("static void on_cpuid(int s, siginfo_t *i, void *u) {\n")
+        c_src.push("  greg_t *g = ((ucontext_t *)u)->uc_mcontext.gregs; const uint8_t *p = (const uint8_t *)g[REG_RIP];\n")
+        c_src.push("  if (p[0] != 0x0f || p[1] != 0xa2) _exit(20);\n")
+        c_src.push("  uint32_t l = g[REG_RAX], a = l, b, c = g[REG_RCX], d;\n")
+        c_src.push("  syscall(SYS_arch_prctl, 0x1012, 1); __asm__ volatile(\"cpuid\" : \"+a\"(a), \"=b\"(b), \"+c\"(c), \"=d\"(d)); syscall(SYS_arch_prctl, 0x1012, 0);\n")
+        c_src.push("  if (l == 7) b &= 0x7fffffffu;\n")
+        c_src.push("  if (l == 0 && mode == 2) a = 6;\n")
+        c_src.push("  if (l == 7 && mode == 2) _exit(21);\n")
+        c_src.push("  g[REG_RAX] = a; g[REG_RBX] = b; g[REG_RCX] = c; g[REG_RDX] = d; g[REG_RIP] += 2;\n")
+        c_src.push("}\n")
+        c_src.push("/* Every instruction of this program, one by one: which form of vpxord the wipe runs. */\n")
+        c_src.push("static void on_step(int s, siginfo_t *i, void *u) {\n")
+        c_src.push("  const uint8_t *p = (const uint8_t *)((ucontext_t *)u)->uc_mcontext.gregs[REG_RIP];\n")
+        c_src.push("  if ((const char *)p < &__executable_start || (const char *)p >= &etext || p[0] != 0x62) return;\n")
+        c_src.push("  if ((p[3] & 0x60) != 0x40) { vl++; if (p[4] != 0xef) _exit(22); } else if (p[4] == 0xef) full++;\n")
+        c_src.push("}\n")
+        c_src.push("uint64_t stepped(uint64_t (*f)(const uint8_t *), const uint8_t *k);\n")
+        c_src.push("__asm__(\".text\\nstepped:\\n push %rbp\\n pushfq\\n orq $$0x100,(%rsp)\\n popfq\\n mov %rdi,%rax\\n mov %rsi,%rdi\\n call *%rax\\n pushfq\\n andq $$~0x100,(%rsp)\\n popfq\\n pop %rbp\\n ret\\n\");\n")
+        c_src.push("V static void fill(void) { __asm__ volatile(\"vpbroadcastd %0, %%zmm16;vpbroadcastd %0, %%zmm17;vpbroadcastd %0, %%zmm18;vpbroadcastd %0, %%zmm19;vpbroadcastd %0, %%zmm20;vpbroadcastd %0, %%zmm21;vpbroadcastd %0, %%zmm22;vpbroadcastd %0, %%zmm23;vpbroadcastd %0, %%zmm24;vpbroadcastd %0, %%zmm25;vpbroadcastd %0, %%zmm26;vpbroadcastd %0, %%zmm27;vpbroadcastd %0, %%zmm28;vpbroadcastd %0, %%zmm29;vpbroadcastd %0, %%zmm30;vpbroadcastd %0, %%zmm31;\" :: \"r\"(0x5aa5)); }\n")
+        c_src.push("void scrub_seen(const void *p) { (void)p; fill(); }\n")
+        c_src.push("V static int left(uint64_t (*f)(const uint8_t *)) {\n")
+        c_src.push("  stepped(f, secret); __asm__ volatile(\"vmovdqu64 %%zmm16, 0(%0);vmovdqu64 %%zmm17, 64(%0);vmovdqu64 %%zmm18, 128(%0);vmovdqu64 %%zmm19, 192(%0);vmovdqu64 %%zmm20, 256(%0);vmovdqu64 %%zmm21, 320(%0);vmovdqu64 %%zmm22, 384(%0);vmovdqu64 %%zmm23, 448(%0);vmovdqu64 %%zmm24, 512(%0);vmovdqu64 %%zmm25, 576(%0);vmovdqu64 %%zmm26, 640(%0);vmovdqu64 %%zmm27, 704(%0);vmovdqu64 %%zmm28, 768(%0);vmovdqu64 %%zmm29, 832(%0);vmovdqu64 %%zmm30, 896(%0);vmovdqu64 %%zmm31, 960(%0);\" :: \"r\"(z) : \"memory\");\n")
+        c_src.push("  int n = 0; for (int r = 0; r < 16; r++) for (int i = 0; i < 64; i++) n += z[r][i] != 0;\n")
+        c_src.push("  return n;\n")
+        c_src.push("}\n")
+        c_src.push("int main(int n, char **v) {\n")
+        c_src.push("  mode = n > 1 ? atoi(v[1]) : 0;\n")
+        c_src.push("  if (!__builtin_cpu_supports(\"avx512f\")) return 77;\n")
+        c_src.push("  int has = mode == 0 && __builtin_cpu_supports(\"avx512vl\");\n")
+        c_src.push("  struct sigaction a = {.sa_flags = SA_SIGINFO}; a.sa_sigaction = on_step; sigaction(SIGTRAP, &a, 0); a.sa_sigaction = on_cpuid; sigaction(SIGSEGV, &a, 0);\n")
+        c_src.push("  if (mode && syscall(SYS_arch_prctl, 0x1012, 0)) return 77;\n")
+        c_src.push("  if (left(call_plain) == 0) return 12;\n")
+        c_src.push("  if (vl || full) return 13;\n")
+        c_src.push("  if (left(call_scrub)) return 14;\n")
+        c_src.push("  return vl == (has ? 16 : 0) && full == (has ? 0 : 16) ? 0 : 15;\n")
+        c_src.push("}\n")
+        let dir = std.os.temp_dir("/tmp", "blood-scrub-vl")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/d.c", c_src)?
+        let whole = scrub_module("x86_64-unknown-linux-gnu")
+        // `zmm23` left as it was: three-byte nops in the place of its instruction, in each form.
+        let nops: str = ",0x0f,0x1f,0x00,0x0f,0x1f,0x00"
+        let gap_vl = std.text.replace(whole, ",0x62,0xa1,0x45,0x00,0xef,0xff", nops)
+        let gap_full = std.text.replace(whole, ",0x62,0xa1,0x45,0x40,0xef,0xff", nops)
+        // And one that takes the 128-bit form wherever AVX-512 is, without asking for AVX512VL.
+        let unasked = std.text.replace(whole, "%s4 = select i1 %vl, i8 4, i8 3", "%s4 = select i1 %vl, i8 4, i8 4")
+        assert gap_vl != whole && gap_full != whole && unasked != whole
+        for (ir, name) in [(whole, "whole"), (gap_vl, "gap_vl"), (gap_full, "gap_full"), (unasked, "unasked")] {
+            shard_test_write("$dir/m.ll", ir)?
+            let bcmd = std.sys.command(cc)
+            for a in ["-O2", "-w", "-no-pie", "$dir/m.ll", "$dir/d.c", "-o", "$dir/run"] { std.sys.arg(mut bcmd, a) }
+            let bout = provide { std.sys.SystemProcess } { std.sys.Process.run_status(bcmd)? }
+            std.r#test.assert_msg(bout.status is std.sys.Exit.Code { code: 0 }, bout.stderr)
+            for mode in 0u64..3u64 {
+                let cmd = std.sys.command("$dir/run")
+                std.sys.arg(mut cmd, "$mode")
+                let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+                let code: i64 = if out.status is std.sys.Exit.Code { code: c } { c.to_i64() } else { -1i64 }
+                // The gap is in the form this mode does not run on a CPU with AVX512VL, or it is found.
+                let ok = code == 77 || (if name == "whole" { code == 0 } else if name == "unasked" { code == (if mode == 1 { 15i64 } else { 0i64 }) } else if mode == 0 { code == 0 || code == 14 } else { code == (if name == "gap_full" { 14i64 } else { 0i64 }) })
+                std.r#test.assert_msg(ok, "$name, mode $mode: $code (12 = the plain call left nothing to find, 14 = a register left, 15 = the wrong form ran, 22 = another instruction needs AVX512VL)")
+            }
         }
     }
 }
