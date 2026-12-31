@@ -1389,6 +1389,29 @@ test "a narrowed mmap result keeps MAP_FAILED all ones in 64 bits" {
     }
 }
 
+/// `struct timespec` is 8 bytes on `arm64_32` (the watchOS SDK's own assertion) and std's record is
+/// 16: a clock read into std's record puts the nanoseconds in the seconds' upper half. Both calls
+/// that carry one go through stand-ins there, and on no other target.
+test "arm64_32 reads the clock and sleeps through the system's 32-bit timespec; no other target does" {
+    for (name, want) in [("clock_gettime", "__blood_t32_clock_gettime"), ("nanosleep", "__blood_t32_nanosleep")] {
+        assert target_c_symbol_alias(LlvmTarget.Arm64_32Watchos, name) == Option.Some(want.clone())
+        for other in [LlvmTarget.Aarch64Watchos, LlvmTarget.Aarch64Ios, LlvmTarget.Aarch64MacOs, LlvmTarget.X86_64Linux, LlvmTarget.Wasm32Wasi] {
+            assert target_c_symbol_alias(other, name) is .None
+        }
+    }
+    assert target_c_symbol_alias(LlvmTarget.Arm64_32Watchos, "getrlimit") is .None
+    for other in [LlvmTarget.Aarch64Watchos, LlvmTarget.Aarch64MacOs, LlvmTarget.X86_64Linux, LlvmTarget.Wasm32Wasi] {
+        let none: str = ""
+        write_time32_calls(mut none, "hidden ", other)
+        assert none.len() == 0
+    }
+    let ir: str = ""
+    write_time32_calls(mut ir, "hidden ", LlvmTarget.Arm64_32Watchos)
+    assert ir.contains("define hidden i32 @__blood_t32_clock_gettime(i32 %c, ptr %ts)")
+    assert ir.contains("%np = getelementptr inbounds i8, ptr %b, i32 4\n") && ir.contains("%tp = getelementptr inbounds i8, ptr %ts, i32 8\n")
+    assert ir.contains("define hidden i32 @__blood_t32_nanosleep(ptr %req, ptr %rem)")
+}
+
 /// WASI libc's `read` and `write` take a 32-bit `size_t` and answer a 32-bit `ssize_t`. A unit
 /// that declares them 64-bit, or the runtime's own stderr helper that calls them that way, is a
 /// second signature for one import: clang lowers the disagreement to a `_bitcast_invalid` stub
