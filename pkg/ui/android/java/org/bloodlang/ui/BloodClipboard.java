@@ -86,6 +86,11 @@ final class BloodClipboard {
         } catch (RuntimeException e) { }
     }
 
+    private static void outlive(Context app, String mark, long due) {
+        kept(app).edit().putString(MARK, mark).putLong("due", due).commit();
+        app.getSystemService(AlarmManager.class).setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, due, alarm(app, mark));
+    }
+
     private static void after(Context app, int mine, long ms) {
         main.postDelayed(() -> { synchronized (BloodClipboard.class) { if (mine == last) forget(app); } }, ms);
     }
@@ -110,10 +115,8 @@ final class BloodClipboard {
                 String mark = UUID.randomUUID().toString();
                 told.putString(MARK, mark);
                 clip.getDescription().setExtras(told);
-                // Both before the clip: a process that ends right after it leaves nothing that nobody clears.
-                long due = SystemClock.elapsedRealtime() + ms;
-                kept(app).edit().putString(MARK, mark).putLong("due", due).commit();
-                app.getSystemService(AlarmManager.class).setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, due, alarm(app, mark));
+                // Before the clip: a process that ends right after it leaves nothing that nobody clears. Without it there is still the timer.
+                try { outlive(app, mark, SystemClock.elapsedRealtime() + ms); } catch (RuntimeException e) { }
             }
             of(app).setPrimaryClip(clip);
             secretThere = ms > 0;
