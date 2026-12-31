@@ -1323,7 +1323,7 @@ priv fn emit_entry_ir_direct(spec: EntryIrSpec) -> UnitEmission fails { BodyGap 
     out.push(body)
     out.push(main_ir)
     out.push(unit_attrs_for(unit_unwind_for(target, spec.apple_objc, spec.rt_mode), target, spec.target_attrs))
-    UnitEmission { ir: out, meta }
+    UnitEmission { ir: arm32_tls_block(out, target, false)?, meta }
 }
 
 priv fn push_entry_blames_linkage(mut out: str, blames: Vec<EntryBlame>, target: LlvmTarget, linkage: str) {

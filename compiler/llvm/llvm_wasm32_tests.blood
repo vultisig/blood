@@ -1479,6 +1479,30 @@ test "android-armv7's stand-ins translate system call numbers, refuse unknown on
     }
 }
 
+/// On 32-bit ARM Android every access to one of the runtime's hot thread-locals goes through one
+/// block, so that a function pays one `__tls_get_addr`; another target's module is not touched,
+/// and a member reached without `llvm.threadlocal.address` is refused, not left dangling.
+test "android-armv7 reaches the runtime's thread-locals through one block; no other target's text moves" {
+    let decls: str = "@__blood_arena_base = external dso_local thread_local global ptr, align 8\n@__blood_arena_wm = external dso_local thread_local global i64, align 8\n@other = external global i32\n"
+    let body: str = "define void @f() {\n  %a = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %b = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %c = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  ret void\n}\n"
+    let ir: str = "$decls$body"
+    for other in [LlvmTarget.Aarch64Android, LlvmTarget.X86_64Linux, LlvmTarget.Arm64_32Watchos, LlvmTarget.X86_64Windows] {
+        assert arm32_tls_block(ir.clone(), other, false)? == ir
+    }
+    let out = arm32_tls_block(ir.clone(), LlvmTarget.Armv7Android, false)?
+    assert !out.contains("@__blood_arena_base") && !out.contains("@__blood_arena_wm")
+    assert out.contains("@other = external global i32\n")
+    assert out.contains("  %a = call ptr @__blood_tlsb_arena_base()\n  %b = call ptr @__blood_tlsb_arena_wm()\n  %c = call ptr @__blood_tlsb_arena_base()\n")
+    assert out.contains("@__blood_tls_block = external dso_local thread_local global [")
+    assert out.contains("define internal ptr @__blood_tlsb_arena_base() alwaysinline nounwind {\n  %b = call ptr @llvm.threadlocal.address.p0(ptr @__blood_tls_block)\n  %p = getelementptr inbounds i8, ptr %b, i32 1552\n")
+    assert out.contains("define internal ptr @__blood_tlsb_arena_wm() alwaysinline nounwind {\n  %b = call ptr @llvm.threadlocal.address.p0(ptr @__blood_tls_block)\n  %p = getelementptr inbounds i8, ptr %b, i32 1560\n")
+    let direct: str = "${decls}define ptr @g() {\n  ret ptr @__blood_arena_base\n}\n"
+    let refused = try { let _ = arm32_tls_block(direct, LlvmTarget.Armv7Android, false)?; false } catch { BodyGap { .. } => true }
+    assert refused
+    let unowned = try { let _ = arm32_tls_block("define void @h() {\n  ret void\n}\n", LlvmTarget.Armv7Android, true)?; false } catch { BodyGap { .. } => true }
+    assert unowned
+}
+
 /// WASI libc's `read` and `write` take a 32-bit `size_t` and answer a 32-bit `ssize_t`. A unit
 /// that declares them 64-bit, or the runtime's own stderr helper that calls them that way, is a
 /// second signature for one import: clang lowers the disagreement to a `_bitcast_invalid` stub

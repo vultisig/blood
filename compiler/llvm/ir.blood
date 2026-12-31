@@ -1191,7 +1191,7 @@ pub fn shard_finish(assembly: ShardAssembly, cfg: ShardConfig) -> str fails { Bo
         out.push("}\n")
     }
     if module_flags_line.len() > 0 { out.push(module_flags_line) }
-    out
+    arm32_tls_block(out, target, false)?
 }
 
 /// Starting metadata node ID for ELF `PIC Level` / `PIE Level` module flags (kept clear of

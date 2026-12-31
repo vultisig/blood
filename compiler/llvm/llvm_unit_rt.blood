@@ -279,7 +279,10 @@ pub fn check_unit_shared_syms(mut seen: Map<str, str>, unit: str, rows: Vec<Unit
 }
 
 /// A loaded generation imports the host's runtime and must never define a second copy.
-pub fn unit_rt_ir(rt: RtInput) -> str fails { BodyGap } { write_unit_runtime(rt, .Local)? }
+pub fn unit_rt_ir(rt: RtInput) -> str fails { BodyGap } {
+    let out = write_unit_runtime(rt, .Local)?
+    arm32_tls_block(out, rt_input_target(rt)?, true)?
+}
 
 /// A development dylib owns Program state and traps, but its own Mach header
 /// does not describe the faulting instructions. Do not switch to HostExport

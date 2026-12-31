@@ -1,0 +1,127 @@
+/// 32-bit ARM Android: the runtime's thread-locals as one block.
+///
+/// There every thread-local of a library is reached through `__tls_get_addr`, about sixteen
+/// instructions of Bionic and a call, and each variable is a call of its own: an exported
+/// function that touches the export frame, the arena and the trap state paid some forty of them.
+/// LLVM merges two takings of the same variable's address in one function, never those of two
+/// variables. So on this target the runtime's thread-locals that a call's hot path reads become
+/// members of one thread-local block, `@__blood_tls_block`, and every access takes the block's
+/// address and adds the member's place: one call a function, and none on a path that touches no
+/// thread-local. No other target's text changes by a byte.
+namespace compiler
+
+/// The block's symbol.
+pub const A32_TLS_BLOCK: str = "@__blood_tls_block"
+
+/// One member: its symbol, its LLVM type on this target, the bytes that type takes and the
+/// padding behind it, so that every member starts on a multiple of eight.
+priv struct A32TlsSlot { priv sym: str, priv ty: str, priv bytes: u64, priv pad: u64 }
+
+priv fn a32_slot(sym: str, ty: str, bytes: u64, pad: u64) -> A32TlsSlot { A32TlsSlot { sym: sym.clone(), ty: ty.clone(), bytes, pad } }
+
+/// The members in the block's order. A thread-local not listed stays a variable of its own.
+priv fn a32_tls_slots() -> Vec<A32TlsSlot> {
+    [
+        a32_slot("@__blood_rt_tls", "[512 x i8]", 512, 0),
+        a32_slot("@__blood_tls_tid", "[1 x i8]", 1, 15),
+        a32_slot("@__blood_export_err", "[1024 x i8]", 1024, 0),
+        a32_slot("@__blood_arena_base", "ptr", 4, 4),
+        a32_slot("@__blood_arena_wm", "i64", 8, 0),
+        a32_slot("@__blood_export_jmp", "ptr", 4, 4),
+        a32_slot("@__blood_arena_drops", "ptr", 4, 4),
+        a32_slot("@__blood_heap_allocs", "i64", 8, 0),
+        a32_slot("@__blood_heap_bytes", "i64", 8, 0),
+        a32_slot("@__blood_heap_deadline", "i64", 8, 0),
+        a32_slot("@__blood_active_scope", "ptr", 4, 4),
+        a32_slot("@__blood_buffer_copies", "i64", 8, 0),
+        a32_slot("@__blood_copy_deadline", "i64", 8, 0),
+        a32_slot("@__blood_steps_left", "i64", 8, 0),
+        a32_slot("@__blood_export_frame", "ptr", 4, 4),
+        a32_slot("@__blood_trap_code", "i32", 4, 4),
+        a32_slot("@__blood_ctx_restore_head", "ptr", 4, 4),
+        a32_slot("@__blood_stack_cap_head", "ptr", 4, 4),
+        a32_slot("@__blood_dead_head", "ptr", 4, 4),
+        a32_slot("@__blood_dead_len", "i64", 8, 0),
+        a32_slot("@__blood_dead_cap", "i64", 8, 0),
+        a32_slot("@__blood_clone_head", "ptr", 4, 4),
+        a32_slot("@__blood_clone_len", "i64", 8, 0),
+        a32_slot("@__blood_clone_cap", "i64", 8, 0),
+        a32_slot("@__blood_in_trap", "i8", 1, 7),
+        a32_slot("@__blood_draining", "i1", 1, 7),
+        a32_slot("@__blood_cloning", "i1", 1, 7),
+    ]
+}
+
+/// The function a module calls for member `sym`'s address: `@__blood_tlsb_<stem>`.
+priv fn a32_tls_accessor(sym: str) -> str { "@__blood_tlsb_${sym[9..]}" }
+
+/// `text` without its line that begins `start` (a member's declaration or definition), and that
+/// line without its newline; the text itself and `""` when there is none.
+priv fn a32_cut_line(move text: str, start: str) -> (str, str) {
+    let at: u64 = if text.starts_with(start) { 0 } else {
+        let needle: str = "\n$start"
+        let found: u64 = try { text.find_from(needle, 0)? } catch { NotFound {} => return (text, "") }
+        found + 1
+    }
+    let end: u64 = try { text.find_from("\n", at)? } catch { NotFound {} => text.len() }
+    let line: str = text[at..end].clone()
+    let rest: str = text[0..at].clone()
+    if end < text.len() { rest.push(text[end + 1..text.len()]) }
+    (rest, line)
+}
+
+/// `ir`, a finished module for `target`, with every access to a member of the block through the
+/// block. `owner` is the runtime's own module, which defines the block from the members'
+/// own definitions (linkage, thread-local model and initial values); any other module declares it.
+/// On another target `ir` comes back as it is.
+pub fn arm32_tls_block(move ir: str, target: LlvmTarget, owner: bool) -> str fails { BodyGap } {
+    if !(target is LlvmTarget.Armv7Android) { return ir }
+    let slots = a32_tls_slots()
+    let total: u64 = 0
+    for s in slots { total = total + s.bytes + s.pad }
+    let text: str = ir
+    let accessors: str = ""
+    let head: str = ""
+    let types: str = ""
+    let inits: str = ""
+    let any: bool = false
+    let off: u64 = 0
+    for s in slots {
+        let (rest, line) = a32_cut_line(text, "${s.sym} = ")
+        text = rest
+        if line.len() > 0 {
+            let global_at: u64 = try { line.find_from(" global ", 0)? } catch { NotFound {} => fail BodyGap { reason: "thread-local ${s.sym} is not written as a global" } }
+            if head.len() == 0 || s.sym == "@__blood_rt_tls" { head = line[s.sym.len() + 3..global_at].clone() }
+            if owner {
+                let align_at: u64 = try { line.find_from(", align ", global_at)? } catch { NotFound {} => line.len() }
+                let want: str = "${s.ty} "
+                let body: view str = line[global_at + 8..align_at]
+                if !body.starts_with(want) { fail BodyGap { reason: "thread-local ${s.sym} is not the ${s.ty} the block holds" } }
+                if types.len() > 0 { types.push(", "); inits.push(", ") }
+                types.push(s.ty); inits.push(body)
+                if s.pad > 0 { types.push(", [${s.pad} x i8]"); inits.push(", [${s.pad} x i8] zeroinitializer") }
+            }
+        } else if owner {
+            fail BodyGap { reason: "the runtime does not define thread-local ${s.sym}, which the block holds" }
+        }
+        let needle: str = "call ptr @llvm.threadlocal.address.p0(ptr ${s.sym})"
+        if text.contains(needle) {
+            let acc = a32_tls_accessor(s.sym)
+            text = std.text.replace(text, needle, "call ptr $acc()")
+            accessors.push("define internal ptr $acc() alwaysinline nounwind {\n  %b = call ptr @llvm.threadlocal.address.p0(ptr $A32_TLS_BLOCK)\n  %p = getelementptr inbounds i8, ptr %b, i32 $off\n  ret ptr %p\n}\n")
+            any = true
+        }
+        if text.contains("${s.sym})") || text.contains("${s.sym},") || text.contains("${s.sym}\n") || text.contains("${s.sym} ") {
+            fail BodyGap { reason: "thread-local ${s.sym} is reached otherwise than through llvm.threadlocal.address" }
+        }
+        off = off + s.bytes + s.pad
+    }
+    if owner {
+        text.push("$A32_TLS_BLOCK = $head global <{ $types }> <{ $inits }>, align 16\n")
+    } else if any {
+        if head.len() == 0 { fail BodyGap { reason: "a module reaches the thread-local block and declares none of its members" } }
+        text.push("$A32_TLS_BLOCK = $head global [$total x i8], align 16\n")
+    }
+    text.push(accessors)
+    text
+}
