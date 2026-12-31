@@ -76,6 +76,7 @@ fn Scene.wipe_old_texts<Msg>(mut w: ui.Scene<Msg>) {
 }
 
 priv fn Scene.wipe_but_styles<Msg>(mut w: ui.Scene<Msg>) {
+    w.eph.press_strays()
     w.slab.v.reset_memo()
     std.crypto.wipe_spare(mut w.slab.v.decl.bytes)
     w.draft.wipe_texts()
