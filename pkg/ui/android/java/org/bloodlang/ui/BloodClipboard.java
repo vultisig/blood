@@ -36,6 +36,8 @@ final class BloodClipboard {
     private BloodClipboard() {}
 
     private static final String MARK = "org.bloodlang.ui.clip";
+    /** Under what the clip has its mark: every app may read it, so it names nobody. */
+    private static final String TOLD = "mark";
 
     private static SharedPreferences kept(Context app) { return app.getSharedPreferences(MARK, Context.MODE_PRIVATE); }
 
@@ -49,7 +51,7 @@ final class BloodClipboard {
         ClipDescription d = of(app).getPrimaryClipDescription();
         if (d == null) return -1;
         PersistableBundle told = d.getExtras();
-        return told != null && mark != null && mark.equals(told.getString(MARK)) ? 1 : 0;
+        return told != null && mark != null && mark.equals(told.getString(TOLD)) ? 1 : 0;
     }
 
     /** Nothing of ours is there to be cleared any more. */
@@ -113,7 +115,7 @@ final class BloodClipboard {
                 // ClipDescription.EXTRA_IS_SENSITIVE, a constant since API 33.
                 told.putBoolean("android.content.extra.IS_SENSITIVE", true);
                 String mark = UUID.randomUUID().toString();
-                told.putString(MARK, mark);
+                told.putString(TOLD, mark);
                 clip.getDescription().setExtras(told);
                 // Before the clip: a process that ends right after it leaves nothing that nobody clears. Without it there is still the timer.
                 try { outlive(app, mark, SystemClock.elapsedRealtime() + ms); } catch (RuntimeException e) { }

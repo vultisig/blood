@@ -93,7 +93,7 @@ public class ClipboardManager {
 J
 put android/os/PersistableBundle.java <<'J'
 package android.os;
-public class PersistableBundle { java.util.Map<String, Object> m = new java.util.HashMap<>(); public void putBoolean(String k, boolean v) { m.put(k, v); } public boolean getBoolean(String k) { return m.get(k) == Boolean.TRUE; } public void putString(String k, String v) { m.put(k, v); } public String getString(String k) { return (String) m.get(k); } }
+public class PersistableBundle { java.util.Map<String, Object> m = new java.util.HashMap<>(); public String all() { return m.toString(); } public void putBoolean(String k, boolean v) { m.put(k, v); } public boolean getBoolean(String k) { return m.get(k) == Boolean.TRUE; } public void putString(String k, String v) { m.put(k, v); } public String getString(String k) { return (String) m.get(k); } }
 J
 put android/os/SystemClock.java <<'J'
 package android.os;
@@ -145,6 +145,7 @@ public class Clip {
     public static void main(String[] a) throws Exception {
         afresh(); copy("one", 60000);
         is(ClipboardManager.there.getDescription().getExtras().getBoolean("android.content.extra.IS_SENSITIVE"), "it is marked sensitive");
+        is(!ClipboardManager.there.getDescription().getExtras().all().contains("blood"), "what others may read of it names nobody");
         is(!SharedPreferences.disk.toString().contains("one"), "nothing of it is on the disk");
         ClipboardManager.focus = false; pass(59, true); is("one".equals(there()), "it is there for its time"); pass(2, true); is(there() == null, "a process that lives clears it");
         is(AlarmManager.set == null && SharedPreferences.disk.isEmpty(), "and leaves nothing behind");
