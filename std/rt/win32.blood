@@ -128,6 +128,8 @@ pub shareable extern service std.rt.WinRtSys {
     fn query_performance_counter(mut count: i64) -> i32 = "QueryPerformanceCounter";
     fn query_performance_frequency(mut freq: i64) -> i32 = "QueryPerformanceFrequency";
     fn get_system_time_precise_as_file_time(mut ft: WinFileTime) = "GetSystemTimePreciseAsFileTime";
+    /// `process` is a `HANDLE` as `u64`, as other packages declare this symbol.
+    fn get_process_times(process: u64, mut creation: WinFileTime, mut exit: WinFileTime, mut kernel: WinFileTime, mut user: WinFileTime) -> i32 = "GetProcessTimes";
     fn create_thread(sec: Option<WinPtr>, stack_size: u64, start_addr: Option<WinPtr>, param: Option<WinPtr>, flags: u32, tid_out: Option<WinPtr>) -> u64 = "CreateThread";
     fn switch_to_thread() -> i32 = "SwitchToThread";
     fn get_active_processor_count(group: u16) -> u32 = "GetActiveProcessorCount";

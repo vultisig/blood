@@ -13752,11 +13752,18 @@ test "idle telemetry gate, backoff, and rescue wake invariants keep timed waits 
     assert pool_idle_sample_backoff_ns(POOL_IDLE_SAMPLE_MAX_NS) == POOL_IDLE_SAMPLE_MAX_NS
     assert pool_idle_sample_backoff_ns(std.u64.MAX) == POOL_IDLE_SAMPLE_MAX_NS
 
-    if std.os.target_os() < 2 {
+    if std.os.target_os() < 3 {
         let c1 = std.rt.proc_cpu_ns()
         let c2 = std.rt.proc_cpu_ns()
         assert c1 > 0 && c2 >= c1
     }
+    // Windows: 100 ns units over two 32-bit halves, zero told as a reading, no wrap.
+    assert win_cpu_ns(WinFileTime { lo: 0, hi: 0 }, WinFileTime { lo: 0, hi: 0 }) == 1
+    assert win_cpu_ns(WinFileTime { lo: 156_250, hi: 0 }, WinFileTime { lo: 312_500, hi: 0 }) == 46_875_000
+    assert win_cpu_ns(WinFileTime { lo: 1, hi: 1 }, WinFileTime { lo: 0, hi: 0 }) == 429_496_729_700
+    let top = WinFileTime { lo: std.u32.MAX, hi: std.u32.MAX }
+    assert win_cpu_ns(top, top) == std.u64.MAX
+    assert win_cpu_ns(top, WinFileTime { lo: 0, hi: 0 }) == std.u64.MAX
 
     // On a live root page: pool_p_retake wakes DISARMED (preserving DISARMED => p_held == 0) and
     // stays quiet on BACKOFF; pool_width_nudge_narrow wakes DISARMED and BACKOFF even when the

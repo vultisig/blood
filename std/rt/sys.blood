@@ -76,11 +76,38 @@ priv fn rt_cputime_ns(clock: i32) -> Option<u64> {
     .Some(if base > std.u64.MAX - nsec { std.u64.MAX } else { base + nsec })
 }
 
-/// Cumulative user + system CPU time (ns) of this process via `CLOCK_PROCESS_CPUTIME_ID`, or `0`
-/// where unsupported or unreadable. Performs no procfs/cgroupfs opens and no heap allocations.
+/// Win32's pseudo-handle for the calling process, `(HANDLE)-1`: what `GetCurrentProcess` returns.
+priv const WIN_CURRENT_PROCESS: u64 = std.u64.MAX
+
+/// Kernel + user time of `GetProcessTimes` in nanoseconds, saturating. Windows charges CPU time by
+/// the clock tick (about 15.6 ms), so a young process may truly read zero: that is told as `1`,
+/// since `0` means "no reading" to the callers of [[std.rt.proc_cpu_ns]].
+@overflow(trap)
+priv fn win_cpu_ns(kernel: WinFileTime, user: WinFileTime) -> u64 {
+    let k = kernel.lo.to_u64() | (kernel.hi.to_u64() << 32u64)
+    let u = user.lo.to_u64() | (user.hi.to_u64() << 32u64)
+    if k > std.u64.MAX - u { return std.u64.MAX }
+    let ticks = k + u
+    if ticks > std.u64.MAX / 100 { return std.u64.MAX }
+    if ticks == 0 { 1 } else { ticks * 100 }
+}
+
+/// Cumulative user + system CPU time (ns) of this process via `CLOCK_PROCESS_CPUTIME_ID`, or
+/// `GetProcessTimes` on Windows; `0` where unsupported or unreadable. Performs no procfs/cgroupfs
+/// opens and no heap allocations.
 @overflow(trap)
 pub fn std.rt.proc_cpu_ns() -> u64 {
-    if std.os.target_os() == 2 || std.os.target_os() == 3 { return 0 }
+    if std.os.target_os() == 2u8 {
+        let creation = WinFileTime { lo: 0, hi: 0 }
+        let exit = WinFileTime { lo: 0, hi: 0 }
+        let kernel = WinFileTime { lo: 0, hi: 0 }
+        let user = WinFileTime { lo: 0, hi: 0 }
+        let ok = provide { std.rt.WinRtSys } {
+            std.rt.WinRtSys.get_process_times(WIN_CURRENT_PROCESS, mut creation, mut exit, mut kernel, mut user)
+        }
+        return if ok == 0 { 0 } else { win_cpu_ns(kernel, user) }
+    }
+    if std.os.target_os() == 3 { return 0 }
     let clock = if std.os.linux() {
         CLOCK_PROCESS_CPUTIME_LINUX
     } else {
