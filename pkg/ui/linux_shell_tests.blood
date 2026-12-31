@@ -7653,8 +7653,8 @@ void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
 void ui_gpu_retire_swapchain(UiGpu *) {}
 
 // How a new toplevel's first commit is answered: with its size and states, without them, or never.
-// REFUSE answers a later fullscreen request with the old state.
-enum { STATES, BARE, SILENT, REFUSE };
+// REFUSE answers a later fullscreen request with the old state. ASLEEP does too, and says that the window is out of sight.
+enum { STATES, BARE, SILENT, REFUSE, ASLEEP };
 static _Atomic int answer = STATES;
 static _Atomic uint32_t live; // toplevels the compositor still holds
 
@@ -7671,10 +7671,16 @@ static void copy_string(char *dst, size_t cap, const uint32_t *a, uint32_t size)
     assert(dst[a[0] - 1u] == '\0');
 }
 
-enum TopState { TOP_WINDOWED, TOP_FULLSCREEN };
+enum TopState { TOP_WINDOWED, TOP_FULLSCREEN, TOP_SUSPENDED };
 
 static void top_states(int fd, uint32_t top, enum TopState state) {
     if (state == TOP_FULLSCREEN) event(fd, top, (uint32_t[]){ 800, 600, 4, XDG_TOPLEVEL_STATE_FULLSCREEN }, 4);
+    else if (state == TOP_SUSPENDED) {
+        // What versions 4 and 5 add comes with it: the bounds, and no capabilities.
+        wl_send_ev(fd, top, 2u, (uint32_t[]){ 1000, 800 }, 2);
+        wl_send_ev(fd, top, 3u, (uint32_t[]){ 0 }, 1);
+        event(fd, top, (uint32_t[]){ 0, 0, 4, XDG_TOPLEVEL_STATE_SUSPENDED }, 4);
+    }
     else event(fd, top, (uint32_t[]){ 0, 0, 0 }, 3);
 }
 
@@ -7692,7 +7698,7 @@ static void *compositor(void *arg) {
         } else if (id == 1u && op == WL_DISPLAY_GET_REGISTRY) {
             registry = a[0];
             wl_send_global(fd, registry, 1, "wl_compositor", 4);
-            wl_send_global(fd, registry, 2, "xdg_wm_base", 1);
+            wl_send_global(fd, registry, 2, "xdg_wm_base", 7);
             wl_send_global(fd, registry, 3, "zxdg_decoration_manager_v1", 1);
         } else if (id == registry && op == WL_REGISTRY_BIND) {
             assert(size >= 16u && a[0] >= 1u && a[0] <= 3u);
@@ -7742,6 +7748,7 @@ static void *compositor(void *arg) {
             } else {
                 enum TopState state = full ? TOP_FULLSCREEN : TOP_WINDOWED;
                 if (atomic_load(&answer) == REFUSE) state = full ? TOP_WINDOWED : TOP_FULLSCREEN;
+                if (atomic_load(&answer) == ASLEEP) state = TOP_SUSPENDED;
                 top_states(fd, top, state);
                 event(fd, xdg, (uint32_t[]){ ++serial }, 1);
             }
@@ -7842,6 +7849,19 @@ int main(void) {
     hide();
     show(STATES);
     assert(!s.fullscreen);
+
+    // 7 still: the compositor says that nobody sees it, and then that somebody does.
+    assert(xdg_wm_base_get_version(s.xdg_base) == 6u && !atomic_load(&s.out_of_sight));
+    atomic_store(&answer, ASLEEP);
+    assert(wayland_toggle_fullscreen(&s) == 1);
+    sync_up();
+    assert(atomic_load(&s.out_of_sight) && !s.acked_full);
+    atomic_store(&answer, STATES);
+    for (int i = 0; i < 2; i++) {
+        assert(wayland_toggle_fullscreen(&s) == 1);
+        sync_up();
+        assert(!atomic_load(&s.out_of_sight) && s.fullscreen == (i == 0));
+    }
 
     // 8: a request answered with the old state can be made again, and survives the hide.
     atomic_store(&answer, REFUSE);
@@ -10474,6 +10494,7 @@ enum {
     ATOM_NET_STATE = 10u,
     ATOM_NET_FULL = 11u,
     ATOM_NET_ABOVE = 12u,
+    ATOM_NET_HIDDEN = 1012u,
     ATOM_NET_STICKY = 13u,
     ATOM_WM_STATE = 14u,
     ROOT_REDIRECT_MASK = XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT
@@ -10735,6 +10756,7 @@ static void init_shell(LinuxShell *shell, bool is_panel, bool is_overlay,
     shell->net_state = ATOM_NET_STATE;
     shell->net_full = ATOM_NET_FULL;
     shell->net_above = ATOM_NET_ABOVE;
+    shell->net_unseen = ATOM_NET_HIDDEN;
     shell->net_sticky = net_sticky;
     shell->wm_state = ATOM_WM_STATE;
     shell->wake_fds[0] = -1;
@@ -10945,6 +10967,23 @@ int main(void) {
     clear_records();
     assert(x11_toggle_fullscreen(&synced) == 1u);
     assert(!synced.fullscreen && g_records[0].action == 0u);
+
+    // Minimised: the desktop says _NET_WM_STATE_HIDDEN, beside other states or alone; without it the window is seen again.
+    set_net_state(2u, (xcb_atom_t[]){ ATOM_NET_FULL, ATOM_NET_HIDDEN });
+    queue_property_notify(TEST_WINDOW, ATOM_NET_STATE, g_seq, XCB_PROPERTY_NEW_VALUE, false);
+    pump_events(&synced);
+    assert(atomic_load(&synced.out_of_sight));
+    set_net_state(1u, (xcb_atom_t[]){ ATOM_NET_FULL });
+    queue_property_notify(TEST_WINDOW, ATOM_NET_STATE, g_seq, XCB_PROPERTY_NEW_VALUE, false);
+    pump_events(&synced);
+    assert(!atomic_load(&synced.out_of_sight));
+    set_net_state(1u, (xcb_atom_t[]){ ATOM_NET_HIDDEN });
+    queue_property_notify(TEST_WINDOW, ATOM_NET_STATE, g_seq, XCB_PROPERTY_NEW_VALUE, false);
+    pump_events(&synced);
+    assert(atomic_load(&synced.out_of_sight));
+    queue_property_notify(TEST_WINDOW, ATOM_NET_STATE, g_seq, XCB_PROPERTY_DELETE, false);
+    pump_events(&synced);
+    assert(!atomic_load(&synced.out_of_sight));
 
     // Hidden and withdrawing windows ignore MapNotify and _NET_WM_STATE notifications.
     set_net_state(1u, (xcb_atom_t[]){ ATOM_NET_FULL });

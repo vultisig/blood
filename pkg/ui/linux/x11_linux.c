@@ -1424,22 +1424,22 @@ static void x11_sync_net_wm_state(LinuxShell *s) {
     if (r->type == XCB_ATOM_NONE) {
         free(r);
         x11_observe_fullscreen(s, false);
+        atomic_store(&s->out_of_sight, false);
         return;
     }
     if (r->type == XCB_ATOM_ATOM && r->format == 32u
         && r->value_len <= r->length && r->value_len <= X11_NET_WM_STATE_MAX_ATOMS) {
         const uint8_t *raw = (const uint8_t *)xcb_get_property_value(r);
         if (r->value_len == 0u || raw) {
-            bool found = false;
+            bool found = false, hidden = false;
             for (uint32_t i = 0u; i < r->value_len; i++) {
                 xcb_atom_t atom = XCB_ATOM_NONE;
                 memcpy(&atom, raw + (size_t)i * sizeof(atom), sizeof(atom));
-                if (atom == s->net_full) {
-                    found = true;
-                    break;
-                }
+                if (atom == s->net_full) found = true;
+                if (atom == s->net_unseen && atom != XCB_ATOM_NONE) hidden = true;
             }
             if (found || r->bytes_after == 0u) x11_observe_fullscreen(s, found);
+            if (hidden || r->bytes_after == 0u) atomic_store(&s->out_of_sight, hidden);
         }
     }
     free(r);
@@ -1542,6 +1542,7 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     s->net_state = intern(s->xcb, "_NET_WM_STATE");
     s->net_full = intern(s->xcb, "_NET_WM_STATE_FULLSCREEN");
     s->net_above = intern(s->xcb, "_NET_WM_STATE_ABOVE");
+    s->net_unseen = intern(s->xcb, "_NET_WM_STATE_HIDDEN");
     s->net_workarea = intern(s->xcb, "_NET_WORKAREA");
     s->wm_state = intern(s->xcb, "WM_STATE");
     X11ClipState *cs = x11_clip_acquire(s);
@@ -1784,6 +1785,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                        && pn->window == s->xwin && pn->atom == s->net_state) {
                 if (pn->state == XCB_PROPERTY_DELETE) {
                     x11_observe_fullscreen(s, false);
+                    atomic_store(&s->out_of_sight, false);
                 } else if (pn->state == XCB_PROPERTY_NEW_VALUE) {
                     x11_sync_net_wm_state(s);
                 }
@@ -2122,6 +2124,7 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     s->x11_cursor_font_failed = false;
     s->wm_state = XCB_ATOM_NONE;
     s->net_sticky = XCB_ATOM_NONE;
+    s->net_unseen = XCB_ATOM_NONE;
     s->x11_withdraw_deadline_ns = 0uLL;
     s->x11_withdraw_seq = 0u;
     s->x11_map_seq = 0u;
@@ -2129,6 +2132,7 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     s->x11_withdraw_state = X11_WITHDRAW_IDLE;
     s->x11_mapped = false;
     s->x11_acked_full = false;
+    atomic_store(&s->out_of_sight, false);
     if (s->kind == UI_SURFACE_XCB) s->cur_kind = UI_CURSOR_DEFAULT;
 }
 
@@ -2149,6 +2153,7 @@ UI_LINUX_INTERNAL void x11_set_visible(LinuxShell *s) {
     if (!ui_shell_core_is_visible(&s->core)) {
         s->x11_mapped = false;
         s->x11_acked_full = false;
+        atomic_store(&s->out_of_sight, false);
         if (managed && s->x11_withdraw_state != X11_WITHDRAW_IDLE) {
             // Already withdrawing: cancel any deferred remap without resending unmap.
             s->x11_withdraw_state = X11_WITHDRAW_PENDING;
