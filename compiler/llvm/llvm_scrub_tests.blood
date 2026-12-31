@@ -336,8 +336,8 @@ test "Windows x64 gets the caller's xmm6 to xmm15 back from a register wipe" {
 /// `vpxord` on `xmm16` to `xmm31` needs AVX512VL, which a CPU with AVX-512 may lack: there it is an
 /// illegal instruction. The run steps through the `@scrub` call and counts which form it executes: as
 /// the CPU is, with CPUID made to hide AVX512VL, and with CPUID made to end before leaf 7. All
-/// three leave none of the sixteen registers. Caught: a wipe that skips one register, in each form, and
-/// a probe that does not ask for AVX512VL.
+/// three leave none of the sixteen registers. Caught: a wipe that skips one register, in each form, a
+/// probe that does not ask for AVX512VL, and one that asks without looking for the leaf.
 /// A machine without AVX-512 or without CPUID faulting (exit 77) cannot say.
 test "a @scrub definition clears zmm16 to zmm31 in the 128-bit form only where the CPU has AVX512VL" {
     provide { std.os.Libc } {
@@ -405,8 +405,12 @@ test "a @scrub definition clears zmm16 to zmm31 in the 128-bit form only where t
         let gap_full = std.text.replace(whole, ",0x62,0xa1,0x45,0x40,0xef,0xff", nops)
         // And one that takes the 128-bit form wherever AVX-512 is, without asking for AVX512VL.
         let unasked = std.text.replace(whole, "%s4 = select i1 %vl, i8 4, i8 3", "%s4 = select i1 %vl, i8 4, i8 4")
-        assert gap_vl != whole && gap_full != whole && unasked != whole
-        for (ir, name) in [(whole, "whole"), (gap_vl, "gap_vl"), (gap_full, "gap_full"), (unasked, "unasked")] {
+        // And one that asks for leaf 7 without looking whether the CPU has it.
+        let blind = std.text.replace(whole, "%none = icmp ult i32 %max, 7", "%none = icmp ult i32 %max, 0")
+        assert gap_vl != whole && gap_full != whole && unasked != whole && blind != whole
+        let skipped = false
+        let gaps_found: u64 = 0
+        for (ir, name) in [(whole, "whole"), (gap_vl, "gap_vl"), (gap_full, "gap_full"), (unasked, "unasked"), (blind, "blind")] {
             shard_test_write("$dir/m.ll", ir)?
             let bcmd = std.sys.command(cc)
             for a in ["-O2", "-w", "-no-pie", "$dir/m.ll", "$dir/d.c", "-o", "$dir/run"] { std.sys.arg(mut bcmd, a) }
@@ -417,10 +421,15 @@ test "a @scrub definition clears zmm16 to zmm31 in the 128-bit form only where t
                 std.sys.arg(mut cmd, "$mode")
                 let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
                 let code: i64 = if out.status is std.sys.Exit.Code { code: c } { c.to_i64() } else { -1i64 }
-                // The gap is in the form this mode does not run on a CPU with AVX512VL, or it is found.
-                let ok = code == 77 || (if name == "whole" { code == 0 } else if name == "unasked" { code == (if mode == 1 { 15i64 } else { 0i64 }) } else if mode == 0 { code == 0 || code == 14 } else { code == (if name == "gap_full" { 14i64 } else { 0i64 }) })
-                std.r#test.assert_msg(ok, "$name, mode $mode: $code (12 = the plain call left nothing to find, 14 = a register left, 15 = the wrong form ran, 22 = another instruction needs AVX512VL)")
+                if code == 77 { skipped = true; continue }
+                let want: i64 = if name == "gap_full" && mode != 0 { 14 } else if name == "unasked" && mode == 1 { 15 } else if name == "blind" && mode == 2 { 21 } else { 0 }
+                // As the CPU is, one of the two gaps is in the form it runs: counted below.
+                let own_gap = mode == 0 && (name == "gap_vl" || name == "gap_full")
+                if own_gap && code == 14 { gaps_found += 1 }
+                let ok = code == want || (own_gap && code == 14)
+                std.r#test.assert_msg(ok, "$name, mode $mode: $code (12 = the plain call left nothing to find, 14 = a register left, 15 = the wrong form ran, 21 = asked for a leaf the CPU does not have, 22 = another instruction needs AVX512VL)")
             }
         }
+        std.r#test.assert_msg(skipped || gaps_found == 1, "a register skipped in the form this CPU runs must be found, and only that one: $gaps_found")
     }
 }
