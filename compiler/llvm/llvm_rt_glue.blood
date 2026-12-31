@@ -499,17 +499,17 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
                         let ev = reg_ssa(fe, er)
                         emit_ir1(mut out, fe, "  %pkp_~n = inttoptr i64 ~0 to ptr\n", n, a)
                         emit_ir1(mut out, fe, "  %pke_~n = zext i32 ~0 to i64\n", n, ev)
-                        emit_ir0(mut out, fe, DARWIN_PARK_WAIT_CALL_IR, n)
+                        emit_ir0(mut out, fe, if fe.ptr_width is .B32 { DARWIN_PARK_WAIT_CALL_IR_B32 } else { DARWIN_PARK_WAIT_CALL_IR }, n)
                     }
                     ParkOp.WakeOne => {
                         push_c_decls(mut fe.traps.sites, ["os_sync_wake_by_address_any"], c.target)
                         emit_ir1(mut out, fe, "  %pkp_~n = inttoptr i64 ~0 to ptr\n", n, a)
-                        emit_ir0(mut out, fe, DARWIN_PARK_WAKE_ANY_CALL_IR, n)
+                        emit_ir0(mut out, fe, if fe.ptr_width is .B32 { DARWIN_PARK_WAKE_ANY_CALL_IR_B32 } else { DARWIN_PARK_WAKE_ANY_CALL_IR }, n)
                     }
                     ParkOp.WakeAll => {
                         push_c_decls(mut fe.traps.sites, ["os_sync_wake_by_address_all"], c.target)
                         emit_ir1(mut out, fe, "  %pkp_~n = inttoptr i64 ~0 to ptr\n", n, a)
-                        emit_ir0(mut out, fe, DARWIN_PARK_WAKE_ALL_CALL_IR, n)
+                        emit_ir0(mut out, fe, if fe.ptr_width is .B32 { DARWIN_PARK_WAKE_ALL_CALL_IR_B32 } else { DARWIN_PARK_WAKE_ALL_CALL_IR }, n)
                     }
                 }
             } else if target_is_windows(c.target) {
@@ -656,6 +656,14 @@ priv const DARWIN_PARK_WAKE_ANY_CALL_IR: str =
     "  %pkr_~n = call i32 @os_sync_wake_by_address_any(ptr %pkp_~n, i64 4, i32 0)\n"
 priv const DARWIN_PARK_WAKE_ALL_CALL_IR: str =
     "  %pkr_~n = call i32 @os_sync_wake_by_address_all(ptr %pkp_~n, i64 4, i32 0)\n"
+/// The same three on a Darwin target with a 32-bit `size_t` (`arm64_32`): the size is `i32`, as the
+/// declarations there have it; the value compared stays 64 bits wide.
+priv const DARWIN_PARK_WAIT_CALL_IR_B32: str =
+    "  %pkr_~n = call i32 @os_sync_wait_on_address(ptr %pkp_~n, i64 %pke_~n, i32 4, i32 0)\n"
+priv const DARWIN_PARK_WAKE_ANY_CALL_IR_B32: str =
+    "  %pkr_~n = call i32 @os_sync_wake_by_address_any(ptr %pkp_~n, i32 4, i32 0)\n"
+priv const DARWIN_PARK_WAKE_ALL_CALL_IR_B32: str =
+    "  %pkr_~n = call i32 @os_sync_wake_by_address_all(ptr %pkp_~n, i32 4, i32 0)\n"
 
 priv fn atom_width_ty(w: AtomWidth) -> (str, u64) {
     match w { AtomWidth.U8 => ("i8", 1), AtomWidth.U16 => ("i16", 2), AtomWidth.U32 => ("i32", 4), AtomWidth.U64 => ("i64", 8) }
