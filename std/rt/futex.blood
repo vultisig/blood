@@ -114,11 +114,11 @@ pub fn linux_futex_nr_from_word(word: u64) -> Option<i64> {
     }
 }
 
-/// Resolves Linux `SYS_futex`: 240 for ARMv7-A by the target's own fact (`TARGET_FACT_ARM32`), else
-/// from `std.rt.host_cpu_word()` or the `std.rt` host-arch probe (`getauxval(AT_PLATFORM)`, then `uname(2)`),
-/// never falling back to `x86_64`, caching a failed probe, or calling step-counted helpers outside `std.rt`.
+/// Resolves Linux `SYS_futex` from `std.rt.host_cpu_word()` or the shared `std.rt` host-arch
+/// probe (`getauxval(AT_PLATFORM)` with `uname(2)` fallback) without falling back to `x86_64`,
+/// caching a failed/unknown probe, or calling step-counted helpers outside `std.rt`.
 priv fn resolve_linux_futex_nr() -> Option<i64> {
-    if target_has(0x0400u16) { return Option<i64>.Some(240i64) }; let cached = linux_futex_nr_from_word(std.rt.host_cpu_word())
+    let cached = linux_futex_nr_from_word(std.rt.host_cpu_word())
     if cached is .Some { return cached }
     let word = if std.os.target() is .Linux { host_arch_word() } else { 0 }
     let nr = linux_futex_nr_from_word(word)

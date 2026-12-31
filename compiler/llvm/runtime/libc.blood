@@ -59,6 +59,10 @@ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
             "nanosleep" => .Some("__blood_a32_nanosleep")
             "getrlimit" => .Some("__blood_a32_getrlimit")
             "syscall" => .Some("__blood_a32_syscall")
+            "fstat" => .Some("__blood_a32_fstat")
+            "stat" => .Some("__blood_a32_stat")
+            "lstat" => .Some("__blood_a32_lstat")
+            "fstatat" => .Some("__blood_a32_fstatat")
             _ => .None
         }
     }
@@ -339,10 +343,17 @@ pub fn argv_helper_rows(ptr: PtrWidth) -> Vec<EmitRow> {
 /// while the system's is 32-bit there (`time_t`, `long` and `rlim_t` of 4 bytes): each calls the
 /// system with a record of its own on the stack and widens the answer into std's.
 /// `nanosleep` sleeps `i32::MAX` seconds for anything longer; `RLIM_INFINITY` stays all ones.
-/// `syscall` passes every call on as it came, but a futex wait (number 240, `FUTEX_WAIT`) with a
-/// timeout: the kernel reads that one as two 32-bit words, seconds then nanoseconds (422, which
-/// reads 64-bit ones, is not in every kernel a watch runs). Like `syscall` itself it takes six
-/// words after the number whether or not the caller passed them.
+/// To std the target's records and numbers are AArch64's (`TARGET_FACT_AARCH64`), so:
+/// `syscall` turns the number std passes into ARM's own (futex 98 to 240, `getdents64` 61 to 217,
+/// `accept4` 242 to 366, `statx` 291 to 397, `perf_event_open` 241 to 364, `renameat2` 276 to 382,
+/// `membarrier` 283 to 389; from 403 up every processor has the same). **Any other number is
+/// refused with `ENOSYS`, never passed on:** below 403 it would name another call on ARM. A futex
+/// wait (`FUTEX_WAIT`) with a timeout gets the two 32-bit words the kernel reads there, seconds
+/// then nanoseconds (422, which reads 64-bit ones, is not in every kernel a watch runs). Like
+/// `syscall` itself it takes six words after the number whether or not the caller passed them.
+/// `fstat`, `stat`, `lstat` and `fstatat` let the system fill its record of 104 bytes and bring it
+/// to AArch64's of 128: the inode from the end to the second word, the three times from two
+/// 32-bit words each to two 64-bit ones; the fields between lie where AArch64's do.
 /// [[target_c_symbol_alias]] sends every call from Blood code here. Nothing on another target.
 pub fn write_arm32_record_calls(mut out: str, link: str, target: LlvmTarget) {
     if !(target is LlvmTarget.Armv7Android) { return }
@@ -352,8 +363,17 @@ pub fn write_arm32_record_calls(mut out: str, link: str, target: LlvmTarget) {
     ensure_rt_decl(mut out, "@syscall", "declare i32 @syscall(i32, ...) nounwind")
     ensure_rt_decl(mut out, "@llvm.va_start", "declare void @llvm.va_start(ptr)")
     ensure_rt_decl(mut out, "@llvm.va_end", "declare void @llvm.va_end(ptr)")
-    out.push("define ${link}i32 @__blood_a32_syscall(i32 %nr, ...) #0 {\nentry:\n  %ap = alloca ptr, align 4\n  %t = alloca [2 x i32], align 4\n  call void @llvm.va_start(ptr %ap)\n")
+    ensure_rt_decl(mut out, "@__errno", "declare ptr @__errno() nounwind")
+    let prev: str = "%m0"
+    out.push("define ${link}i32 @__blood_a32_syscall(i32 %nr0, ...) #0 {\nentry:\n  %ap = alloca ptr, align 4\n  %t = alloca [2 x i32], align 4\n  call void @llvm.va_start(ptr %ap)\n")
     out.push("  %a = va_arg ptr %ap, i32\n  %b = va_arg ptr %ap, i32\n  %c = va_arg ptr %ap, i32\n  %d = va_arg ptr %ap, i32\n  %e = va_arg ptr %ap, i32\n  %f = va_arg ptr %ap, i32\n  call void @llvm.va_end(ptr %ap)\n")
+    out.push("  %k0 = icmp sge i32 %nr0, 403\n  %m0 = select i1 %k0, i32 %nr0, i32 -1\n")
+    for (from, to) in [("98", "240"), ("61", "217"), ("242", "366"), ("291", "397"), ("241", "364"), ("276", "382"), ("283", "389")] {
+        out.push("  %k$from = icmp eq i32 %nr0, $from\n  %m$from = select i1 %k$from, i32 $to, i32 $prev\n")
+        prev = "%m$from"
+    }
+    out.push("  %nr = add i32 $prev, 0\n  %unknown = icmp slt i32 %nr, 0\n  br i1 %unknown, label %nosys, label %known\n")
+    out.push("nosys:\n  %ep = call ptr @__errno()\n  store i32 38, ptr %ep, align 4\n  ret i32 -1\nknown:\n")
     out.push("  %isf = icmp eq i32 %nr, 240\n  %cmd = and i32 %b, 127\n  %isw = icmp eq i32 %cmd, 0\n  %hasp = icmp ne i32 %d, 0\n  %x = and i1 %isf, %isw\n  %y = and i1 %x, %hasp\n  br i1 %y, label %conv, label %plain\n")
     out.push("conv:\n  %tp = inttoptr i32 %d to ptr\n  %s64 = load i64, ptr %tp, align 4\n  %np = getelementptr inbounds i8, ptr %tp, i32 8\n  %n64 = load i64, ptr %np, align 4\n")
     out.push("  %big = icmp ugt i64 %s64, 2147483647\n  %sc = select i1 %big, i64 2147483647, i64 %s64\n  %s = trunc i64 %sc to i32\n  %n = trunc i64 %n64 to i32\n")
@@ -373,4 +393,17 @@ pub fn write_arm32_record_calls(mut out: str, link: str, target: LlvmTarget) {
     out.push("  %c = load i32, ptr %b, align 4\n  %mp = getelementptr inbounds i8, ptr %b, i32 4\n  %m = load i32, ptr %mp, align 4\n  %cz = zext i32 %c to i64\n  %mz = zext i32 %m to i64\n")
     out.push("  %ci = icmp eq i32 %c, -1\n  %mi = icmp eq i32 %m, -1\n  %c64 = select i1 %ci, i64 -1, i64 %cz\n  %m64 = select i1 %mi, i64 -1, i64 %mz\n")
     out.push("  store i64 %c64, ptr %lim, align 4\n  %lp = getelementptr inbounds i8, ptr %lim, i32 8\n  store i64 %m64, ptr %lp, align 4\n  ret i32 %r\n}\n\n")
+    for (name, params, args) in [
+        ("fstat", "i32 %a, ptr %st", "i32 %a, ptr %st"), ("stat", "ptr %a, ptr %st", "ptr %a, ptr %st"),
+        ("lstat", "ptr %a, ptr %st", "ptr %a, ptr %st"), ("fstatat", "i32 %a, ptr %b, ptr %st, i32 %c", "i32 %a, ptr %b, ptr %st, i32 %c"),
+    ] {
+        let proto: str = if name == "fstatat" { "i32, ptr, ptr, i32" } else if name == "fstat" { "i32, ptr" } else { "ptr, ptr" }
+        ensure_rt_decl(mut out, "@$name", "declare i32 @$name($proto) nounwind")
+        out.push("define ${link}i32 @__blood_a32_$name($params) #0 {\nentry:\n  %r = call i32 @$name($args)\n  %ok = icmp eq i32 %r, 0\n  br i1 %ok, label %fix, label %done\nfix:\n")
+        out.push("  %ip = getelementptr inbounds i8, ptr %st, i32 96\n  %ino = load i64, ptr %ip, align 4\n")
+        for k in 0u64..6u64 { let at = 72u64 + 4u64 * k; out.push("  %tp$k = getelementptr inbounds i8, ptr %st, i32 $at\n  %t$k = load i32, ptr %tp$k, align 4\n  %w$k = sext i32 %t$k to i64\n") }
+        out.push("  %np = getelementptr inbounds i8, ptr %st, i32 8\n  store i64 %ino, ptr %np, align 4\n")
+        for k in 0u64..6u64 { let at = 72u64 + 8u64 * k; out.push("  %wp$k = getelementptr inbounds i8, ptr %st, i32 $at\n  store i64 %w$k, ptr %wp$k, align 4\n") }
+        out.push("  %zp = getelementptr inbounds i8, ptr %st, i32 120\n  store i64 0, ptr %zp, align 4\n  br label %done\ndone:\n  ret i32 %r\n}\n\n")
+    }
 }

@@ -1442,6 +1442,43 @@ test "android-armv7 passes syscall's numbers and addresses as words, also behind
     }
 }
 
+/// To std, 32-bit ARM has AArch64's records and system call numbers; the runtime's stand-ins turn
+/// each number into ARM's own and refuse one they do not know, since below 403 it would name
+/// another call. No other target gets a byte of them, and clang takes the IR for ARM.
+test "android-armv7's stand-ins translate system call numbers, refuse unknown ones, and exist on no other target" {
+    provide { std.os.Libc } {
+        assert target_facts(LlvmTarget.Armv7Android) == TARGET_FACT_AARCH64
+        for other in [LlvmTarget.Aarch64Android, LlvmTarget.X86_64Linux, LlvmTarget.Arm64_32Watchos, LlvmTarget.Wasm32Wasi] {
+            let none: str = ""
+            write_arm32_record_calls(mut none, "hidden ", other)
+            assert none.len() == 0
+        }
+        let ir: str = "target triple = \"armv7-unknown-linux-androideabi31\"\n"
+        write_arm32_record_calls(mut ir, "hidden ", LlvmTarget.Armv7Android)
+        ir.push("attributes #0 = { nounwind }\n")
+        assert ir.contains("define hidden i32 @__blood_a32_syscall(i32 %nr0, ...)")
+        for (from, to) in [("98", "240"), ("61", "217"), ("242", "366"), ("291", "397"), ("241", "364"), ("276", "382"), ("283", "389")] {
+            assert ir.contains("%k$from = icmp eq i32 %nr0, $from\n  %m$from = select i1 %k$from, i32 $to,")
+        }
+        assert ir.contains("icmp sge i32 %nr0, 403") && ir.contains("store i32 38, ptr %ep") && ir.contains("ret i32 -1")
+        for name in ["clock_gettime", "nanosleep", "getrlimit", "fstat", "stat", "lstat", "fstatat"] {
+            assert ir.contains("@__blood_a32_$name(")
+            assert target_c_symbol_alias(LlvmTarget.Armv7Android, name) == Option.Some("__blood_a32_$name")
+            assert target_c_symbol_alias(LlvmTarget.Aarch64Android, name) is .None
+        }
+        // The judge is there on a machine with the pinned clang; the NDK's clang takes these in
+        // every `android-armv7` build either way.
+        let cc = ir_judge_cc()
+        if cc != "" {
+            let dir = std.os.temp_dir("/tmp", "blood-a32-standins")?
+            defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+            shard_test_write("$dir/u.ll", ir)?
+            let asm = w32_run_out(cc, ["-x", "ir", "-Wno-override-module", "--target=armv7-unknown-linux-androideabi31", "-O1", "-S", "$dir/u.ll", "-o", "-"])?
+            assert asm.contains("__blood_a32_syscall") && asm.contains("__blood_a32_fstatat")
+        }
+    }
+}
+
 /// WASI libc's `read` and `write` take a 32-bit `size_t` and answer a 32-bit `ssize_t`. A unit
 /// that declares them 64-bit, or the runtime's own stderr helper that calls them that way, is a
 /// second signature for one import: clang lowers the disagreement to a `_bitcast_invalid` stub

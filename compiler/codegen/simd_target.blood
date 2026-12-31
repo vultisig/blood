@@ -1226,20 +1226,20 @@ priv const TARGET_FEATURE_AVX512_MASK: u16 =
 /// `prune_target_blocks` when the mask is a literal at the call. A compiler that does not know them
 /// answers `false` to each, so std built by an older one falls back to asking the system.
 pub const TARGET_FACT_X86_64: u16 = 0x0100u16
+/// The target's Linux records and system call numbers are AArch64's, which is what std asks this
+/// for: AArch64 itself, and ARMv7-A, whose own the runtime's stand-ins convert
+/// (`write_arm32_record_calls`). It says nothing about the instruction set.
 pub const TARGET_FACT_AARCH64: u16 = 0x0200u16
-/// ARMv7-A: 32-bit registers and pointers, and its own system call numbers and C records.
-pub const TARGET_FACT_ARM32: u16 = 0x0400u16
 /// An Apple target other than macOS: only the public functions of its SDK may be named there.
 pub const TARGET_FACT_APPLE_APP: u16 = 0x1000u16
-pub const TARGET_FACT_ALL_MASK: u16 = 0x1700u16
+pub const TARGET_FACT_ALL_MASK: u16 = 0x1300u16
 
 /// The `TARGET_FACT_*` bits that hold for `target`.
 pub fn target_facts(target: LlvmTarget) -> u16 {
     let p = target_profile(target)
     let cpu: u16 = match p.arch {
         TargetArch.X86_64 => TARGET_FACT_X86_64,
-        TargetArch.Aarch64 => TARGET_FACT_AARCH64,
-        TargetArch.Arm32 => TARGET_FACT_ARM32,
+        TargetArch.Aarch64 | TargetArch.Arm32 => TARGET_FACT_AARCH64,
         TargetArch.Wasm32 => 0u16,
     }
     if p.is_apple_app() { cpu | TARGET_FACT_APPLE_APP } else { cpu }
