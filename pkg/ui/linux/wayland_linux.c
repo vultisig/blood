@@ -1213,16 +1213,23 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h,
     s->pending_w = w;
     s->pending_h = h;
     s->pending_full = false;
+    s->pending_suspended = false;
     const uint32_t *st;
     wl_array_for_each(st, states) {
         if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN) s->pending_full = true;
+        if (*st == XDG_TOPLEVEL_STATE_SUSPENDED) s->pending_suspended = true;
     }
 }
 static void top_close(void *d, struct xdg_toplevel *t) {
     (void)t;
     ui_linux_push((LinuxShell *)d, (HostEvent){ .kind = EV_QUIT, .t_ns = mono_ns() });
 }
-static const struct xdg_toplevel_listener top_l = { .configure = top_configure, .close = top_close };
+// Said from versions 4 and 5 on; libwayland ends a program that has no function for an event.
+static void top_bounds(void *d, struct xdg_toplevel *t, int32_t w, int32_t h) { (void)d; (void)t; (void)w; (void)h; }
+static void top_capabilities(void *d, struct xdg_toplevel *t, struct wl_array *all) { (void)d; (void)t; (void)all; }
+static const struct xdg_toplevel_listener top_l = {
+    .configure = top_configure, .close = top_close, .configure_bounds = top_bounds, .wm_capabilities = top_capabilities,
+};
 
 static uint32_t wayland_points(const LinuxShell *s, uint32_t size) {
     long pt = lroundf((float)size / ui_scale_of(s));
@@ -1234,6 +1241,7 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     xdg_surface_ack_configure(xs, ser);
     // Only a change is news: a configure sent before a fullscreen request repeats the old state.
     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
+    atomic_store(&s->out_of_sight, s->pending_suspended);
     s->configured = true;
     if (s->pending_w > 0 && s->pending_h > 0) {
         set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
@@ -1505,7 +1513,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
         s->wl_comp = wl_registry_bind(reg, name, &wl_compositor_interface, bind_ver);
         if (s->wl_comp) s->wl_comp_ver = bind_ver;
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0 && !s->xdg_base) {
-        s->xdg_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, ver < 2u ? ver : 2u);
+        s->xdg_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, ver < XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION ? ver : XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION);
         if (s->xdg_base) xdg_wm_base_add_listener(s->xdg_base, &wm_l, s);
     } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0 && !s->deco_mgr) {
         s->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
@@ -1617,6 +1625,8 @@ static void destroy_toplevel(LinuxShell *s) {
     s->pending_h = 0;
     s->pending_full = false;
     s->acked_full = false;
+    s->pending_suspended = false;
+    atomic_store(&s->out_of_sight, false);
 }
 
 // Gives the surface its xdg-shell window; the caller commits. On false, destroy_toplevel cleans up.

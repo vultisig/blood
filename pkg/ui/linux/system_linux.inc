@@ -229,6 +229,15 @@ uint64_t blood_linux_set_look(uint64_t bits) {
     return 1uLL;
 }
 
+// Whether nobody sees the main window (remember_frame("main")): the desktop said that it is minimised, or on
+// Wayland not in sight at all. 0 where the desktop says neither, and without such a window. Any thread.
+uint64_t blood_linux_out_of_sight(void) {
+    uint64_t host = atomic_load(&g_linux_main_frame);
+    if (!host) return 0uLL;
+    BORROW_SHELL(s, host);
+    return s && !s->dead && atomic_load(&s->out_of_sight) ? 1uLL : 0uLL;
+}
+
 static uint64_t ui_system_platform_set(uint64_t host, uint32_t key, const uint8_t *data, uint64_t len) {
     if (key == UI_SYS_FORGET_TEXTS) return linux_forget_texts(host);
     if (key == UI_SYS_FRAME_NAME) {

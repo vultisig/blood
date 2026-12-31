@@ -212,6 +212,7 @@ typedef struct LinuxShell {
     int32_t               pending_w, pending_h;
     bool                  pending_full;
     bool                  acked_full; // the last acked configure was fullscreen
+    bool                  pending_suspended;
     double                ptr_x, ptr_y;
     bool                  axis_fine;
 
@@ -286,6 +287,7 @@ typedef struct LinuxShell {
     xcb_cursor_t      x11_cursors[UI_CURSOR_RESIZE_NS + 1u];
     xcb_atom_t        wm_state;
     xcb_atom_t        net_sticky;
+    xcb_atom_t        net_unseen;
     uint64_t          x11_withdraw_deadline_ns;
     uint32_t          x11_withdraw_seq;
     uint32_t          x11_map_seq;
@@ -293,6 +295,10 @@ typedef struct LinuxShell {
     uint8_t           x11_withdraw_state; // 0 = idle, 1 = pending, 2 = show pending
     bool              x11_mapped;         // non-synthetic MapNotify seen since open or last hide
     bool              x11_acked_full;     // last WM-observed _NET_WM_STATE_FULLSCREEN while mapped
+
+    // The desktop said that nobody sees this window: _NET_WM_STATE_HIDDEN, or xdg_toplevel's suspended.
+    // Read from any thread. A desktop that says neither leaves it false.
+    _Atomic bool    out_of_sight;
 
     pthread_mutex_t mu;
     bool            mu_init;
