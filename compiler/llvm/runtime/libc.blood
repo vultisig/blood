@@ -66,6 +66,15 @@ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
             _ => .None
         }
     }
+    // `struct timespec` is two 32-bit words on `arm64_32` and std's record is two 64-bit ones: the
+    // runtime's stand-ins ([[write_time32_calls]]) call the system and widen.
+    if t is .Arm64_32Watchos {
+        return match symbol {
+            "clock_gettime" => .Some("__blood_t32_clock_gettime")
+            "nanosleep" => .Some("__blood_t32_nanosleep")
+            _ => .None
+        }
+    }
     if t is .X86_64MacOs {
         return match symbol {
             "stat" => .Some("stat$$INODE64")
@@ -339,6 +348,21 @@ pub fn argv_helper_rows(ptr: PtrWidth) -> Vec<EmitRow> {
 }
 
 
+/// The pair both writers below share: `clock_gettime` and `nanosleep` over a `struct timespec` of
+/// two 32-bit words, for std's of two 64-bit ones. Each calls the system with a record of its own
+/// on the stack and widens the answer; `nanosleep` sleeps `i32::MAX` seconds for anything longer.
+priv fn write_timespec32_pair(mut out: str, link: str, prefix: str) {
+    out.push("define ${link}i32 @${prefix}clock_gettime(i32 %c, ptr %ts) #0 {\nentry:\n  %b = alloca [2 x i32], align 4\n  store i64 0, ptr %b, align 4\n  %r = call i32 @clock_gettime(i32 %c, ptr %b)\n")
+    out.push("  %s = load i32, ptr %b, align 4\n  %np = getelementptr inbounds i8, ptr %b, i32 4\n  %n = load i32, ptr %np, align 4\n  %s64 = sext i32 %s to i64\n  %n64 = sext i32 %n to i64\n")
+    out.push("  store i64 %s64, ptr %ts, align 4\n  %tp = getelementptr inbounds i8, ptr %ts, i32 8\n  store i64 %n64, ptr %tp, align 4\n  ret i32 %r\n}\n\n")
+    out.push("define ${link}i32 @${prefix}nanosleep(ptr %req, ptr %rem) #0 {\nentry:\n  %q = alloca [2 x i32], align 4\n  %m = alloca [2 x i32], align 4\n  store i64 0, ptr %m, align 4\n")
+    out.push("  %s64 = load i64, ptr %req, align 4\n  %np = getelementptr inbounds i8, ptr %req, i32 8\n  %n64 = load i64, ptr %np, align 4\n")
+    out.push("  %big = icmp sgt i64 %s64, 2147483647\n  %sc = select i1 %big, i64 2147483647, i64 %s64\n  %s = trunc i64 %sc to i32\n  %n = trunc i64 %n64 to i32\n")
+    out.push("  store i32 %s, ptr %q, align 4\n  %qn = getelementptr inbounds i8, ptr %q, i32 4\n  store i32 %n, ptr %qn, align 4\n  %r = call i32 @nanosleep(ptr %q, ptr %m)\n")
+    out.push("  %has = icmp ne ptr %rem, null\n  br i1 %has, label %back, label %done\nback:\n  %ms = load i32, ptr %m, align 4\n  %mnp = getelementptr inbounds i8, ptr %m, i32 4\n  %mn = load i32, ptr %mnp, align 4\n")
+    out.push("  %ms64 = sext i32 %ms to i64\n  %mn64 = sext i32 %mn to i64\n  store i64 %ms64, ptr %rem, align 4\n  %rp = getelementptr inbounds i8, ptr %rem, i32 8\n  store i64 %mn64, ptr %rp, align 4\n  br label %done\ndone:\n  ret i32 %r\n}\n\n")
+}
+
 /// 32-bit ARM Android's stand-ins for the C functions whose record std holds in 64-bit words
 /// while the system's is 32-bit there (`time_t`, `long` and `rlim_t` of 4 bytes): each calls the
 /// system with a record of its own on the stack and widens the answer into std's.
@@ -380,15 +404,7 @@ pub fn write_arm32_record_calls(mut out: str, link: str, target: LlvmTarget) {
     out.push("  store i32 %s, ptr %t, align 4\n  %tn = getelementptr inbounds i8, ptr %t, i32 4\n  store i32 %n, ptr %tn, align 4\n  %t32 = ptrtoint ptr %t to i32\n")
     out.push("  %r1 = call i32 (i32, ...) @syscall(i32 %nr, i32 %a, i32 %b, i32 %c, i32 %t32, i32 %e, i32 %f)\n  ret i32 %r1\n")
     out.push("plain:\n  %r2 = call i32 (i32, ...) @syscall(i32 %nr, i32 %a, i32 %b, i32 %c, i32 %d, i32 %e, i32 %f)\n  ret i32 %r2\n}\n\n")
-    out.push("define ${link}i32 @__blood_a32_clock_gettime(i32 %c, ptr %ts) #0 {\nentry:\n  %b = alloca [2 x i32], align 4\n  store i64 0, ptr %b, align 4\n  %r = call i32 @clock_gettime(i32 %c, ptr %b)\n")
-    out.push("  %s = load i32, ptr %b, align 4\n  %np = getelementptr inbounds i8, ptr %b, i32 4\n  %n = load i32, ptr %np, align 4\n  %s64 = sext i32 %s to i64\n  %n64 = sext i32 %n to i64\n")
-    out.push("  store i64 %s64, ptr %ts, align 4\n  %tp = getelementptr inbounds i8, ptr %ts, i32 8\n  store i64 %n64, ptr %tp, align 4\n  ret i32 %r\n}\n\n")
-    out.push("define ${link}i32 @__blood_a32_nanosleep(ptr %req, ptr %rem) #0 {\nentry:\n  %q = alloca [2 x i32], align 4\n  %m = alloca [2 x i32], align 4\n  store i64 0, ptr %m, align 4\n")
-    out.push("  %s64 = load i64, ptr %req, align 4\n  %np = getelementptr inbounds i8, ptr %req, i32 8\n  %n64 = load i64, ptr %np, align 4\n")
-    out.push("  %big = icmp sgt i64 %s64, 2147483647\n  %sc = select i1 %big, i64 2147483647, i64 %s64\n  %s = trunc i64 %sc to i32\n  %n = trunc i64 %n64 to i32\n")
-    out.push("  store i32 %s, ptr %q, align 4\n  %qn = getelementptr inbounds i8, ptr %q, i32 4\n  store i32 %n, ptr %qn, align 4\n  %r = call i32 @nanosleep(ptr %q, ptr %m)\n")
-    out.push("  %has = icmp ne ptr %rem, null\n  br i1 %has, label %back, label %done\nback:\n  %ms = load i32, ptr %m, align 4\n  %mnp = getelementptr inbounds i8, ptr %m, i32 4\n  %mn = load i32, ptr %mnp, align 4\n")
-    out.push("  %ms64 = sext i32 %ms to i64\n  %mn64 = sext i32 %mn to i64\n  store i64 %ms64, ptr %rem, align 4\n  %rp = getelementptr inbounds i8, ptr %rem, i32 8\n  store i64 %mn64, ptr %rp, align 4\n  br label %done\ndone:\n  ret i32 %r\n}\n\n")
+    write_timespec32_pair(mut out, link, "__blood_a32_")
     out.push("define ${link}i32 @__blood_a32_getrlimit(i32 %res, ptr %lim) #0 {\nentry:\n  %b = alloca [2 x i32], align 4\n  store i64 0, ptr %b, align 4\n  %r = call i32 @getrlimit(i32 %res, ptr %b)\n")
     out.push("  %c = load i32, ptr %b, align 4\n  %mp = getelementptr inbounds i8, ptr %b, i32 4\n  %m = load i32, ptr %mp, align 4\n  %cz = zext i32 %c to i64\n  %mz = zext i32 %m to i64\n")
     out.push("  %ci = icmp eq i32 %c, -1\n  %mi = icmp eq i32 %m, -1\n  %c64 = select i1 %ci, i64 -1, i64 %cz\n  %m64 = select i1 %mi, i64 -1, i64 %mz\n")
@@ -406,4 +422,15 @@ pub fn write_arm32_record_calls(mut out: str, link: str, target: LlvmTarget) {
         for k in 0u64..6u64 { let at = 72u64 + 8u64 * k; out.push("  %wp$k = getelementptr inbounds i8, ptr %st, i32 $at\n  store i64 %w$k, ptr %wp$k, align 4\n") }
         out.push("  %zp = getelementptr inbounds i8, ptr %st, i32 120\n  store i64 0, ptr %zp, align 4\n  br label %done\ndone:\n  ret i32 %r\n}\n\n")
     }
+}
+
+/// Stand-ins for the two C functions that pass a `struct timespec`, on a target where that record
+/// is two 32-bit words (Apple's `arm64_32`: 8 bytes, `tv_nsec` at 4, asserted against the watchOS
+/// SDK) and std's is two 64-bit ones ([[write_timespec32_pair]]).
+/// [[target_c_symbol_alias]] sends every call from Blood code here. Nothing on another target.
+pub fn write_time32_calls(mut out: str, link: str, target: LlvmTarget) {
+    if !(target is LlvmTarget.Arm64_32Watchos) { return }
+    ensure_rt_decl(mut out, "@clock_gettime", "declare i32 @clock_gettime(i32, ptr) nounwind")
+    ensure_rt_decl(mut out, "@nanosleep", "declare i32 @nanosleep(ptr, ptr) nounwind")
+    write_timespec32_pair(mut out, link, "__blood_t32_")
 }

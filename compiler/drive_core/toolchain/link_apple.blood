@@ -432,6 +432,10 @@ priv fn link_static_archive_unsupported(plan: view LinkPlan, inputs: LinkInputs)
     if is_apple && plan.debug_symbols && staticlib_needs_lto_prelink(plan) {
         return .Some("--symbols cannot preserve DWARF in an Apple LTO static archive; use --lto off")
     }
+    // The LTO prelink's anchor object is a 64-bit arm64 Mach-O; none is written for the 32-bit slice.
+    if target.llvm_target() is compiler.LlvmTarget.Arm64_32Watchos && staticlib_needs_lto_prelink(plan) {
+        return .Some("an arm64_32 static archive cannot use --lto yet: its prelink anchor is written for arm64 only; use --lto off")
+    }
     let link_only = inputs.libs.len() + inputs.lib_dirs.len() + inputs.frameworks.len() + inputs.ld_flags.len()
     if link_only > 0 {
         return Option<str>.Some("static archive cannot embed a package's -l/-L/-framework/ld flags; the app linking '${plan.out_path}' must link them")
@@ -665,12 +669,24 @@ priv struct StaticlibPrelinkSpec {
     priv filelist: str
     priv exp: str
     priv out: str
+    /// Apple `ld`'s name for the objects' architecture ([[apple_ld_arch]]).
+    priv arch: str = "arm64"
+}
+
+/// The architecture name Apple's `ld -arch` takes for `t`'s objects: it refuses objects of another
+/// one, so the 32-bit watch slice and x86-64 macOS must each be named.
+priv fn apple_ld_arch(t: compiler.LlvmTarget) -> str {
+    match t {
+        compiler.LlvmTarget.Arm64_32Watchos => "arm64_32"
+        compiler.LlvmTarget.X86_64MacOs => "x86_64"
+        _ => "arm64"
+    }
 }
 
 /// Build Apple `ld -r` arguments for `--rt-prefix` (`spec.pfx != ""`), LTO bitcode lowering
 /// (`lto is .Some(_)`), or both in one relocatable link pass.
 priv fn staticlib_prelink_argv(spec: StaticlibPrelinkSpec, lto: Option<ApplePrelinkLto>) -> Vec<str> {
-    let argv: Vec<str> = ["-r", "-arch", "arm64"]
+    let argv: Vec<str> = ["-r", "-arch", spec.arch.clone()]
     if lto is .Some(cfg) {
         argv.push("-lto_library")
         argv.push(safe_arg_path(cfg.library))
@@ -779,7 +795,7 @@ pub fn link_static_archive(plan: LinkPlan, inputs: LinkInputs, cc_path: str, scr
             .None => .None
         }
         let ld = std.sys.command(apple_xcrun_find("ld", "/usr/bin/ld"))
-        let spec = StaticlibPrelinkSpec { pfx: move pfx, filelist: filelist.clone(), exp: prelink_exp.clone(), out: prelink_obj.clone() }
+        let spec = StaticlibPrelinkSpec { pfx: move pfx, filelist: filelist.clone(), exp: prelink_exp.clone(), out: prelink_obj.clone(), arch: apple_ld_arch(plan.target.llvm_target()) }
         for a in staticlib_prelink_argv(spec, lto_cfg) { std.sys.arg(mut ld, a) }
         link_run_tool(ld, "prelink ${plan.out_path}", Option<Target>.None)?
         write_rsp(filelist, "${prelink_obj}\n")?

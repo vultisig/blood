@@ -464,6 +464,7 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     }
     write_arena_foreign_exit(mut out, link, pal, target)
     write_arm32_record_calls(mut out, link, target)
+    write_time32_calls(mut out, link, target)
     write_export_frame_runtime(mut out, link, export_frame_mode(mode), target)
     // Every native runtime-owning image registers the thread-exit hook so C-started threads drain
     // their arena and buffer cache on exit; only `--cdylib` adds the trap-guard and host C API.
