@@ -409,6 +409,7 @@ UI_LINUX_INTERNAL void     x11_wait(LinuxShell *s, uint64_t host, int timeout);
 UI_LINUX_INTERNAL void     x11_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level);
 UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s);
+UI_LINUX_INTERNAL const char *linux_desktop_id(void);
 UI_LINUX_INTERNAL void     x11_set_title(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t x11_set_cursor(LinuxShell *s, uint32_t kind);
 UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDisplayMetrics *out);

@@ -1594,6 +1594,9 @@ uint64_t blood_linux_set_app_id(const uint8_t *id, uint64_t len) {
     return 1u;
 }
 
+// The same for X11, whose desktop looks for it in WM_CLASS (StartupWMClass). Empty: none was given.
+UI_LINUX_INTERNAL const char *linux_desktop_id(void) { return desktop_id; }
+
 // Without an explicit id, keep the lowercase, dash-joined opening title.
 static void app_id_of(const char *title, char *out, size_t cap) {
     if (desktop_id[0]) {

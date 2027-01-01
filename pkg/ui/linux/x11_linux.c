@@ -548,6 +548,13 @@ static void x11_set_identity(LinuxShell *s) {
     // executable name so multiple windows of the same app share a stable class.
     char buf[512];
     size_t pos = x11_format_wm_class(inst, buf);
+    const char *id = linux_desktop_id();
+    if (id[0]) {   // As it was given, both times: it is compared with its desktop file letter by letter.
+        size_t len = strlen(id) + 1u;
+        memcpy(buf, id, len);
+        memcpy(buf + len, id, len);
+        pos = 2u * len;
+    }
     xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 8u, (uint32_t)pos, buf);
 }
 

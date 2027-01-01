@@ -1425,6 +1425,7 @@ static void check(const char *title, const char *want) {
 int main(void) {
     check("My Window", "my-window");
     assert(blood_linux_set_app_id((const uint8_t *)"org.Test-1_ui", 13));
+    assert(!strcmp(linux_desktop_id(), "org.Test-1_ui"));
     check("My Window", "org.Test-1_ui");
     check("Hilfe", "org.Test-1_ui");
     assert(!blood_linux_set_app_id(NULL, 1));
@@ -1435,6 +1436,7 @@ int main(void) {
     assert(!blood_linux_set_app_id(large, sizeof large));
     check("Another", "org.Test-1_ui");
     assert(blood_linux_set_app_id(NULL, 0));
+    assert(!linux_desktop_id()[0]);
     check("Help Window", "help-window");
     return 0;
 }
