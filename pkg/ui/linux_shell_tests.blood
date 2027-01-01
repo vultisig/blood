@@ -8004,6 +8004,18 @@ int main(void) {
     UiDisplayMetrics dm;
     assert(fill_wayland_display(&s, &dm) == 1u && dm.scale == 1.0f && dm.frame[2] == 1000.0f);
 
+    // A broken scale is the window's own (preferred_scale); the output's number is whole, and says 1 or 2 then.
+    void *had = wl_registry_get_user_data(s.wl_reg);
+    wl_registry_set_user_data(s.wl_reg, &registry);
+    registry.viewport = (struct wp_viewport *)(void *)&registry;
+    registry.preferred = 180u;
+    s.scale = 1.5f;
+    assert(fill_wayland_display(&s, &dm) == 1u && dm.scale == 1.5f && fabsf(dm.frame[2] * 1.5f - 1000.0f) < 0.01f);
+    registry.viewport = NULL;
+    registry.preferred = 0u;
+    s.scale = 1.0f;
+    wl_registry_set_user_data(s.wl_reg, had);
+
     // A new scale for its output counts once wl_output.done ends the change.
     out_l.scale(&s, one, 2);
     unchanged();

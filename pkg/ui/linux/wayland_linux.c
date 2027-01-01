@@ -2002,7 +2002,10 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
         w_px = h_px;
         h_px = tmp;
     }
-    float sc = s->out_scale[idx] > 0 ? (float)s->out_scale[idx] : 1.0f;
+    // An output's own number is whole. Where the compositor recommends another (1.25, 1.5), the
+    // window is drawn at that (preferred_scale), and the output is as large as that makes it.
+    const WaylandRegistry *reg = wayland_registry(s);
+    float sc = reg && reg->viewport && reg->preferred && s->scale > 0.0f ? s->scale : s->out_scale[idx] > 0 ? (float)s->out_scale[idx] : 1.0f;
     float w_pt = (float)w_px / sc;
     float h_pt = (float)h_px / sc;
     memset(out, 0, sizeof(*out));
