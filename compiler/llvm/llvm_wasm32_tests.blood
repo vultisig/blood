@@ -1503,6 +1503,17 @@ test "android-armv7 reaches the runtime's thread-locals through one block; no ot
     assert unowned
 }
 
+/// A program's runtime has no export frame, a library's has one: both define the whole block, at
+/// the same size, so a module's offsets hold in either. C's words there are 32 bits wide, so no
+/// runtime calls `getauxval` with 64-bit ones.
+test "android-armv7's runtime defines the thread-local block for a program and for a library" {
+    for mode in [RtMode.Program, RtMode.Library] {
+        let rt = unit_rt_ir(RtInput { target: "armv7-unknown-linux-androideabi31", arena_capacity_bytes: 65536, unchecked_bounds: false, mode })?
+        assert rt.contains("\n@__blood_tls_block = ") && rt.contains(" global <{ [512 x i8], [1 x i8], [15 x i8], [1024 x i8], ptr, ")
+        assert !rt.contains("call i64 @getauxval(")
+    }
+}
+
 /// `struct timespec` is 8 bytes on `arm64_32` (the watchOS SDK's own assertion) and std's record is
 /// 16: a clock read into std's record puts the nanoseconds in the seconds' upper half. Both calls
 /// that carry one go through stand-ins there, and on no other target.

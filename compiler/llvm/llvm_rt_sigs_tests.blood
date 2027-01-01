@@ -346,7 +346,8 @@ test "unit_stack_probe_attrs covers every LlvmTarget and lowers to real probes i
             LlvmTarget.Aarch64MacOs | LlvmTarget.Aarch64Ios | LlvmTarget.Aarch64IosSimulator
             | LlvmTarget.Aarch64MacCatalyst | LlvmTarget.Aarch64Tvos | LlvmTarget.Aarch64TvosSimulator
             | LlvmTarget.Aarch64Xros | LlvmTarget.Aarch64XrosSimulator
-            | LlvmTarget.Aarch64Watchos | LlvmTarget.Aarch64WatchosSimulator =>
+            | LlvmTarget.Aarch64Watchos | LlvmTarget.Aarch64WatchosSimulator
+            | LlvmTarget.Arm64_32Watchos =>
                 assert frag == " \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"16384\" ${want_warn}"
             _ => assert frag == " \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\" ${want_warn}"
         }

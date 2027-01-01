@@ -52,6 +52,19 @@ priv fn a32_tls_slots() -> Vec<A32TlsSlot> {
     ]
 }
 
+/// The members of an exported call's frame and trap, which a library's runtime defines and a
+/// program's does not.
+priv const A32_TLS_LIBRARY_ONLY: [str; 7] = [
+    "@__blood_export_err", "@__blood_export_jmp", "@__blood_export_frame", "@__blood_trap_code",
+    "@__blood_ctx_restore_head", "@__blood_stack_cap_head", "@__blood_in_trap",
+]
+
+/// Whether `sym` is one of [[A32_TLS_LIBRARY_ONLY]].
+priv fn a32_library_only(sym: str) -> bool {
+    for s in A32_TLS_LIBRARY_ONLY { if s == sym { return true } }
+    false
+}
+
 /// The function a module calls for member `sym`'s address: `@__blood_tlsb_<stem>`.
 priv fn a32_tls_accessor(sym: str) -> str { "@__blood_tlsb_${sym[9..]}" }
 
@@ -73,6 +86,8 @@ priv fn a32_cut_line(move text: str, start: str) -> (str, str) {
 /// `ir`, a finished module for `target`, with every access to a member of the block through the
 /// block. `owner` is the runtime's own module, which defines the block from the members'
 /// own definitions (linkage, thread-local model and initial values); any other module declares it.
+/// A program's runtime defines none of [[A32_TLS_LIBRARY_ONLY]]: their places are zeros that
+/// nothing reads. One of them missing beside the others, or any other member, is refused.
 /// On another target `ir` comes back as it is.
 pub fn arm32_tls_block(move ir: str, target: LlvmTarget, owner: bool) -> str fails { BodyGap } {
     if !(target is LlvmTarget.Armv7Android) { return ir }
@@ -85,6 +100,7 @@ pub fn arm32_tls_block(move ir: str, target: LlvmTarget, owner: bool) -> str fai
     let types: str = ""
     let inits: str = ""
     let any: bool = false
+    let absent: u64 = 0
     let off: u64 = 0
     for s in slots {
         let (rest, line) = a32_cut_line(text, "${s.sym} = ")
@@ -101,6 +117,12 @@ pub fn arm32_tls_block(move ir: str, target: LlvmTarget, owner: bool) -> str fai
                 types.push(s.ty); inits.push(body)
                 if s.pad > 0 { types.push(", [${s.pad} x i8]"); inits.push(", [${s.pad} x i8] zeroinitializer") }
             }
+        } else if owner && a32_library_only(s.sym) {
+            // The place stays, empty, so that every later member keeps its offset.
+            absent = absent + 1
+            let gap: u64 = s.bytes + s.pad
+            if types.len() > 0 { types.push(", "); inits.push(", ") }
+            types.push("[$gap x i8]"); inits.push("[$gap x i8] zeroinitializer")
         } else if owner {
             fail BodyGap { reason: "the runtime does not define thread-local ${s.sym}, which the block holds" }
         }
@@ -115,6 +137,9 @@ pub fn arm32_tls_block(move ir: str, target: LlvmTarget, owner: bool) -> str fai
             fail BodyGap { reason: "thread-local ${s.sym} is reached otherwise than through llvm.threadlocal.address" }
         }
         off = off + s.bytes + s.pad
+    }
+    if absent != 0 && absent != A32_TLS_LIBRARY_ONLY.len() {
+        fail BodyGap { reason: "the runtime defines only some of a library's thread-locals, which the block holds" }
     }
     if owner {
         text.push("$A32_TLS_BLOCK = $head global <{ $types }> <{ $inits }>, align 16\n")
